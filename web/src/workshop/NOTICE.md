@@ -87,20 +87,3 @@ and PyYAML (MIT); and [Pyodide](https://github.com/pyodide/pyodide) 0.29.0
 (Mozilla Public License 2.0) with CPython (PSF License) and OpenSSL 1.1.1
 (OpenSSL and SSLeay licenses). Their code is not changed;
 `src/emulator/awscli/runtime.ts` adjusts how the CLI runs at load time.
-
-## Amazon S3 Workshop (AWS Workshop Studio)
-
-`workshop-studio/s3-workshop.json` and `public/lab-images/s3-workshop/` come from
-the public page content of the
-[Amazon S3 Workshop](https://catalog.us-east-1.prod.workshops.aws/workshops/093c6055-093f-4928-ba16-83a79874e2fe/en-US)
-(content build `b56a9d5a-ab1c-4678-b49b-867aa8bfabdc`), © Amazon Web Services,
-Inc. or its affiliates. Unlike the other labs here, it is not published under an
-open-source license; it is shown with credit and a link to the original. The pages
-are the Data Protection Lab's introduction and its S3 Versioning module, except
-Extra Credit 5 (a bucket-policy deny AWS Emulator doesn't enforce).
-
-`scripts/import-workshop-studio.mjs` converts Workshop Studio's `:::code` and
-`:::alert` blocks to code blocks and notes, and numbers the steps in order. It
-cuts the steps that look at the bucket in the S3 console, the CloudShell paste
-tip and the sentence about the event account, and says "the terminal" where the
-text says CloudShell. Each change is listed in the script.

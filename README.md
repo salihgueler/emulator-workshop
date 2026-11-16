@@ -51,16 +51,6 @@ commands all match gets one in the page list.
   [sample-developer-tutorials](https://github.com/aws-samples/sample-developer-tutorials)
   (Apache-2.0, 19 commands): buckets, objects, versioning, encryption, Block
   Public Access, tags, and a cleanup loop over every version.
-- `s3-workshop`: the S3 Versioning module of the "Amazon S3 Workshop" on AWS
-  Workshop Studio (30 commands), imported by `node scripts/import-workshop-studio.mjs`
-  from the catalog's public page markdown. A workshop's `setup` commands create the
-  bucket an event's account would already have. Two steps ask the reader to paste a
-  version ID; their checks carry a `run` command that looks the ID up. Its other
-  modules (Security, Object Lock, Replication, Conditional writes, S3 Tables and
-  Metadata) and the bucket-policy Extra Credit are left out, because AWS Emulator
-  doesn't implement or enforce them. To make the lifecycle step pass, the emulator
-  now accepts `NoncurrentDays` 0 on a noncurrent-version transition, as S3 does
-  (`emulator-wasm/tests/s3_lifecycle.rs`).
 - `sqs-eventbridge`: "Route events to a queue with EventBridge and SQS" (21
   commands), written for this site because no published lab covers these
   services from the CLI. It follows the SQS Developer Guide and the EventBridge
