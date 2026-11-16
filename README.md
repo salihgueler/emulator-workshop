@@ -181,3 +181,8 @@ module locally first, since a host's build step usually has no Rust toolchain:
 ```bash
 cd web && npm run wasm && npm run cli && npm run build
 ```
+
+The live site is [workshop.salih.dev](https://workshop.salih.dev/). Its hosting
+(a private S3 bucket behind CloudFront) is the `SalihDevWorkshop` stack in the
+salih.dev infrastructure; `web/scripts/publish.sh <aws-profile>` uploads
+`web/dist` to it and invalidates the cache.
