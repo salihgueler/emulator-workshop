@@ -1,0 +1,32 @@
+[package]
+name = "emulator-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+engine = { workspace = true }
+smithy-server-runtime = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+service-com-amazonaws-eventbridge-awsevents = { workspace = true }
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+service-com-amazonaws-s3-amazons3 = { workspace = true }
+service-com-amazonaws-dynamodb-dynamodb-20120810 = { workspace = true }
+service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = true }
+service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+
+serde = { workspace = true }
+base64 = "0.22"
+# A current-thread runtime drives each dispatch to completion in `handle`.
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

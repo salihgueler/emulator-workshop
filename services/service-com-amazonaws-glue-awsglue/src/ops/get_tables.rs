@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: CC0-1.0
+
+//! @op GetTables
+//!
+//! This is the ONLY file to touch for this operation.
+//!
+//! Lists the tables actually stored in one database, in folded-name order.
+//!
+//! The tables of a FEDERATED database are not among them: that database "points to an
+//! entity outside the Glue Data Catalog", so its tables are held by the source its
+//! registration names, and no such source can be reached from here — which is
+//! `FederationSourceRetryableException`, exactly as it is for the single-table read
+//! (`crate::state::federated_source_refusal`).
+//!
+//! `Expression` is "A regular expression pattern. If present, only those tables whose
+//! names match the pattern are returned" (`GetTablesRequest$Expression`), and it selects
+//! the tables whose WHOLE name matches it: a metacharacter keeps its regular-expression
+//! meaning (`ev_.*` selects `ev_one` and `ev_two`, `ev?` selects `ev`), while `*` stands
+//! for any run of characters (including none), so `events*` selects `events` and
+//! `events_raw` and a bare `*` selects everything — unless that `*` is escaped (`\*`) or
+//! inside a character class (`[*]`), where it is the expression's own star. That pattern
+//! language is [`crate::state::compile_name_pattern`], which every listing of these
+//! tables shares (Athena's `ListTableMetadata` over this same catalog is the other), so
+//! two listings of one set of tables can never disagree; the `*` substitution is what
+//! keeps it Hive-metastore compatible, the model folding both `DatabaseInput$Name` and
+//! `TableInput$Name` "for Hive compatibility". The match is case-SENSITIVE, so a pattern
+//! spelled in another case than the stored (folded) name selects nothing. A value that is
+//! no pattern at all (an unclosed group, a quantifier with nothing to repeat) is refused
+//! with `InvalidInputException`, as is one whose compiled matcher would be larger than
+//! [`MAX_PATTERN_PROGRAM_BYTES`], so the work a caller-supplied pattern can buy stays
+//! bounded. `MaxResults` truncates the page and the returned `NextToken` is the last name
+//! on it, so the next call resumes at the first stored name strictly after it. A page size
+//! LARGER than the bound the model declares for that member is served rather than refused,
+//! which is what the service does: one call asking for a thousand tables answers with
+//! every matching table and no `NextToken`. A size below the modelled minimum names no
+//! servable page and is refused with this service's own `InvalidInputException`, the error
+//! class a Glue client can match, rather than with the cross-service `ValidationException`.
+//!
+//! Members this slice does not act on, and why: `AuditContext` is input-only Lake
+//! Formation audit metadata that does not change this operation's answer. Every other
+//! member IS acted on: `Expression`, `MaxResults` and `NextToken` as above;
+//! `AttributesToGet` projects each returned table (and its documented validation is
+//! enforced); `ResourceShareType` selects federated tables only, a stored table being
+//! federated exactly when it carries a `FederatedTable`; and `TransactionId`,
+//! `QueryAsOfTime` and `IncludeStatusDetails` are REFUSED, because serving the latest
+//! unqualified state for a point-in-time, transactional or view-status read would be a
+//! wrong-but-live answer.
+//!
+//! `DatabaseName` supplied as null or empty, `ResourceShareType` and the entries of
+//! `AttributesToGet` are judged outside the framework's constraint walk: the name by
+//! [`crate::service`]'s pre-handler wrapper (an absent required member never reaches a
+//! handler) and the two enumerated members by this handler
+//! ([`crate::service::resource_share_type_not_valid`],
+//! [`crate::service::ATTRIBUTE_NOT_VALID_TO_GET`]), so each earns the catalog's own
+//! `InvalidInputException` and its own sentence.
+//!
+//! ## Shape of an operation
+//!
+//! Each operation is a struct that owns the shared engine and implements
+//! [`smithy_server_runtime::Operation`]. The framework constructs one per service via
+//! `GetTables::new(engine)` and drives it through the centralized request walk:
+//! deserialize → validate → `handle` → serialize. You write ONLY the `handle` body.
+//!
+//! ## Reaching this service's state
+//!
+//! The engine is held on `self` (constructor-injected), NOT passed per request — so
+//! engine access is guaranteed by the time any request runs. Reach the store through
+//! [`crate::state::service_state`] and read and write it through the guard it hands back:
+//!
+//! ```ignore
+//!     let state = crate::state::service_state(&*self.engine)
+//!         .ok_or(/* a modelled server error */)?;
+//!     state.lock().your_field = /* ... */;
+//! ```
+//!
+//! `ctx` ([`smithy_server_runtime::OperationContext`]) carries request metadata only —
+//! headers, URI, method, and anything middleware placed in `ctx.parts().extensions`.
+//! The engine is NOT reached through `ctx`.
+//!
+//! @generated by the emulator core scaffold op-stub generator.
+//! Shared types live in `super::types`; the error channel in `crate::scaffolded`.
+//!
+//! ---
+//!
+//! # Modeled contract for `GetTables`
+//!
+//! What AWS documents for this operation, from this service's Smithy model. HTML is
+//! stripped and long entries are clipped at ` …`. For the FULL text of any one item,
+//! ask the model rather than reading the raw JSON:
+//!
+//! ```text
+//! smithy_query(query="doc",shape="<Shape>",member="<Member>",model_path="services/service-com-amazonaws-glue-awsglue/smithy-model/com-amazonaws-glue-awsglue.json")
+//! ```
+//!
+//! Retrieves the definitions of some or all of the tables in a given Database.
+//!
+//! ## Input
+//!
+//! * `AttributesToGet` (TableAttributesList) — Specifies the table fields returned by the
+//!   GetTables call. This parameter doesn’t accept an empty list. The request must include
+//!   NAME. The following are the valid combinations of values: NAME - Names of all tables in
+//!   the database. NAME, TABLE_TYPE - Names of all tables and the table types.
+//! * `AuditContext` (AuditContext) — A structure containing the Lake Formation audit context.
+//! * `CatalogId` (CatalogIdString, len 1..255, pattern
+//!   ^[\u0020-\uD7FF\uE000-\uFFFD\uD800\uDC00-\uDBFF\uDFFF\t]*$) — The ID of the Data Catalog
+//!   where the tables reside. If none is provided, the Amazon Web Services account ID is used
+//!   by default.
+//! * `DatabaseName` (NameString, len 1..255, pattern
+//!   ^[\u0020-\uD7FF\uE000-\uFFFD\uD800\uDC00-\uDBFF\uDFFF\t]*$) **required** — The database
+//!   in the catalog whose tables to list. For Hive compatibility, this name is entirely
+//!   lowercase.
+//! * `Expression` (FilterString, len 0..2048, pattern
+//!   ^[\u0020-\uD7FF\uE000-\uFFFD\uD800\uDC00-\uDBFF\uDFFF\t]*$) — A regular expression
+//!   pattern. If present, only those tables whose names match the pattern are returned.
+//! * `IncludeStatusDetails` (BooleanNullable) — Specifies whether to include status details
+//!   related to a request to create or update an Glue Data Catalog view.
+//! * `MaxResults` (CatalogGetterPageSize, range 1..100) — The maximum number of tables to
+//!   return in a single response.
+//! * `NextToken` (Token) — A continuation token, included if this is a continuation call.
+//! * `QueryAsOfTime` (Timestamp) — The time as of when to read the table contents. If not
+//!   set, the most recent transaction commit time will be used. Cannot be specified along
+//!   with TransactionId.
+//! * `ResourceShareType` (TableResourceShareType, one of: ALL | FEDERATED) — Specifies which
+//!   tables the GetTables call returns. The allowable values are FEDERATED or ALL. If set to
+//!   FEDERATED, returns only federated tables, which reference an entity outside the Glue
+//!   Data Catalog. If set to ALL, returns all tables in the database, both federated and
+//!   non-federated.
+//! * `TransactionId` (TransactionIdString, len 1..255, pattern ^[\p{L}\p{N}\p{P}]*$) — The
+//!   transaction ID at which to read the table contents.
+//!
+//! ## Output
+//!
+//! * `NextToken` (Token) — A continuation token, present if the current list segment is not
+//!   the last.
+//! * `TableList` (TableList) — A list of the requested Table objects.
+//!
+//! ## Errors
+//!
+//! * `EntityNotFoundException` (HTTP 400) — A specified entity does not exist
+//! * `FederationSourceException` (HTTP 400) — A federation source failed.
+//! * `FederationSourceRetryableException` (HTTP 400) — A federation source failed, but the
+//!   operation may be retried.
+//! * `GlueEncryptionException` (HTTP 400) — An encryption operation failed.
+//! * `InternalServiceException` (HTTP 500) — An internal service error occurred.
+//! * `InvalidInputException` (HTTP 400) — The input provided was not valid.
+//! * `OperationTimeoutException` (HTTP 400) — The operation timed out.
+//! * `AccessDeniedException` (HTTP 400) — widened in through `extra_errors` (see below):
+//!   "Access to a resource was denied." A `CatalogId` naming another account's Data
+//!   Catalog is reachable only through that catalog's resource-based policy, so a caller
+//!   with no grant on it is refused here before any database is looked up.
+
+#[allow(unused_imports)]
+use super::types::*;
+
+/// The page this operation serves when the request names no `MaxResults`. Source: the
+/// model's `MaxResults` target `CatalogGetterPageSize`, whose range is 1..100, so the
+/// largest page the model describes is the one a request that asks for no particular size
+/// is served.
+///
+/// A request that DOES name a size is served that size, above this one included: the
+/// service answers a `MaxResults` of a thousand with every matching table on one page, so
+/// the modelled maximum bounds the default and not the request.
+const DEFAULT_PAGE_SIZE: i32 = 100;
+
+/// The smallest page a request may ask for: the minimum of that same modelled range. A
+/// request naming fewer than one table per page asks for a page no listing can serve, and
+/// is refused with this service's own `InvalidInputException` — never with the
+/// cross-service `ValidationException`, which no Glue error class matches (`MaxResults`
+/// carries `skip_validation`, see `super::types::get_tables_types`).
+const MIN_PAGE_SIZE: i32 = 1;
+
+/// Ceiling on the size of the matcher one `Expression` compiles to, re-exported from
+/// where it lives beside the pattern language it bounds
+/// ([`crate::state::MAX_PATTERN_PROGRAM_BYTES`]) so every listing of these tables is
+/// bounded by ONE number. A pattern past it is refused here with `InvalidInputException`.
+pub use crate::state::MAX_PATTERN_PROGRAM_BYTES;
+
+/// Which members of each `Table` the request asked for.
+///
+/// From `AttributesToGet`, whose documented valid combinations for this operation are
+/// exactly `NAME` and `NAME, TABLE_TYPE`; absent, the whole `Table` is returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Full,
+    Name,
+    NameAndTableType,
+}
+
+impl Projection {
+    /// Narrow a rebuilt `Table` to the members this projection asked for.
+    fn apply(self, table: Table) -> Table {
+        match self {
+            Self::Full => table,
+            Self::Name => Table {
+                name: table.name,
+                ..Table::default()
+            },
+            Self::NameAndTableType => Table {
+                name: table.name,
+                table_type: table.table_type,
+                ..Table::default()
+            },
+        }
+    }
+}
+
+// `#[operation_error]` below expands to an invocation of the LOCAL declarative
+// `smithy!` macro, which this line is what emits into the module. Without it the
+// expansion fails with `cannot find macro 'smithy' in this scope` and the
+// `GetTablesError` enum is never produced.
+smithy_macros::smithy_model!("smithy-model/com-amazonaws-glue-awsglue.json");
+
+// The operation's MODELED errors. `#[operation_error]` accepts only variants the
+// model declares for this operation, so the scaffold's `NotImplemented` cannot live
+// here — hence the `GetTablesError` alias below. An operation that models no errors
+// generates an UNINHABITED enum here, which is correct and expected: there is nothing
+// to construct until the model says otherwise.
+//
+// `AccessDeniedException` — "Access to a resource was denied." — is widened in through
+// `extra_errors`: this SERVICE models the shape, but this operation's own `errors` list
+// omits it, and a cross-account read of a Data Catalog the caller holds no grant on is
+// refused as unauthorized rather than as a missing entity.
+#[smithy_macros::operation_error(
+    "com.amazonaws.glue#GetTables",
+    extra_errors = ["AccessDeniedException"]
+)]
+#[derive(Debug)]
+pub enum GetTablesErrorModeled {
+    AccessDeniedException(AccessDeniedException),
+    EntityNotFoundException(EntityNotFoundException),
+    FederationSourceException(FederationSourceException),
+    FederationSourceRetryableException(FederationSourceRetryableException),
+    GlueEncryptionException(GlueEncryptionException),
+    InternalServiceException(InternalServiceException),
+    InvalidInputException(InvalidInputException),
+    OperationTimeoutException(OperationTimeoutException),
+}
+
+/// This operation's error channel, as the generated `impl Operation` names it
+/// (`crate::ops::get_tables::GetTablesError`). Wrapping the modeled enum is what
+/// lets a scaffolded operation answer 501 for one whose model declares no errors at all.
+pub type GetTablesError = crate::scaffolded::Scaffolded<GetTablesErrorModeled>;
+
+/// Lets `?` and `.into()` lift a modeled failure into the error channel, so an
+/// implemented handler writes `Err(SomeModeledError.into())` rather than naming the
+/// wrapper variant. See `crate::scaffolded` for how to drop the wrapper entirely once
+/// this operation is implemented.
+impl From<GetTablesErrorModeled> for GetTablesError {
+    fn from(modeled: GetTablesErrorModeled) -> Self {
+        crate::scaffolded::Scaffolded::Modeled(modeled)
+    }
+}
+
+/// The `GetTables` operation.
+///
+/// Owns the shared engine (the constructor seam) and implements
+/// [`smithy_server_runtime::Operation`]. Generic over the engine type `Eng`, so this
+/// crate names no concrete engine type: a migrated service that needs state picks a
+/// concrete engine where it mounts the service, not here.
+pub struct GetTables<Eng> {
+    engine: ::std::sync::Arc<Eng>,
+}
+
+impl<Eng> GetTables<Eng> {
+    /// Construct the operation from the shared engine. INFALLIBLE — the engine is a
+    /// construction-time dependency, so engine access is guaranteed by the time any
+    /// request runs. Called by the generated `EmulatedService::new(engine)` constructor.
+    pub fn new(engine: ::std::sync::Arc<Eng>) -> Self {
+        Self { engine }
+    }
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_runtime::Operation
+    for GetTables<Eng>
+{
+    type Input = GetTablesInput;
+    type Output = GetTablesOutput;
+    type Error = GetTablesError;
+
+    const NAME: &'static str = "GetTables";
+    const INPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::GET_TABLES_INPUT_SCHEMA;
+    const OUTPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::GET_TABLES_OUTPUT_SCHEMA;
+    const SUCCESS_STATUS: u16 = 200u16;
+
+    async fn handle(
+        &self,
+        input: Self::Input,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+    ) -> Result<Self::Output, Self::Error> {
+        // The model documents that `QueryAsOfTime` "cannot be specified along with
+        // TransactionId", so that pair is a client error whatever else is supported.
+        if input.transaction_id.is_some() && input.query_as_of_time.is_some() {
+            return Err(GetTablesErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(
+                        "QueryAsOfTime cannot be specified along with TransactionId".into(),
+                    ),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
+        // Governed tables and point-in-time reads need a transaction log and a table
+        // version history this emulator does not keep, so a request that asks for one
+        // is answered "not written yet" rather than silently served from the latest
+        // state.
+        if input.transaction_id.is_some() || input.query_as_of_time.is_some() {
+            return Err(crate::scaffolded::Scaffolded::not_implemented(
+                "GetTables with TransactionId or QueryAsOfTime",
+            ));
+        }
+        // `IncludeStatusDetails` asks for the status of a Data Catalog VIEW create or
+        // update, which this slice does not model, so ASKING for it is refused; not
+        // asking for it is served normally.
+        if input.include_status_details == Some(true) {
+            return Err(crate::scaffolded::Scaffolded::not_implemented(
+                "GetTables with IncludeStatusDetails",
+            ));
+        }
+
+        // `AttributesToGet` projects each returned table. The model: it "doesn't accept
+        // an empty list", "must include NAME", and its valid combinations are `NAME`
+        // and `NAME, TABLE_TYPE`.
+        let projection = match input.attributes_to_get.as_deref() {
+            None => Projection::Full,
+            Some([]) => {
+                return Err(GetTablesErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some("AttributesToGet does not accept an empty list".into()),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
+            Some(attributes) => {
+                // An entry that is no member of the enum this list targets
+                // (`TableAttributes`) is judged here rather than at the framework boundary
+                // (`skip_validation` on `GetTablesRequest`), so it earns the catalog's own
+                // sentence for an attribute it does not get. Which values the enum admits
+                // comes from the generated, model-derived value set.
+                if crate::service::attribute_outside_set(attributes, TABLE_ATTRIBUTES_VALUES) {
+                    return Err(GetTablesErrorModeled::InvalidInputException(
+                        InvalidInputException {
+                            message: Some(
+                                crate::service::ATTRIBUTE_NOT_VALID_TO_GET.to_string(),
+                            ),
+                            from_federation_source: None,
+                        },
+                    )
+                    .into());
+                }
+                let wanted: Vec<&str> = attributes.iter().map(String::as_str).collect();
+                match wanted.as_slice() {
+                    ["NAME"] => Projection::Name,
+                    ["NAME", "TABLE_TYPE"] | ["TABLE_TYPE", "NAME"] => {
+                        Projection::NameAndTableType
+                    }
+                    _ => {
+                        return Err(GetTablesErrorModeled::InvalidInputException(
+                            InvalidInputException {
+                                message: Some(format!(
+                                    "AttributesToGet must include NAME; the valid combinations \
+                                     are NAME and NAME,TABLE_TYPE, not {wanted:?}"
+                                )),
+                                from_federation_source: None,
+                            },
+                        )
+                        .into())
+                    }
+                }
+            }
+        };
+
+        // `ResourceShareType`: "If set to FEDERATED, returns only federated tables,
+        // which reference an entity outside the Glue Data Catalog. If set to ALL,
+        // returns all tables in the database, both federated and non-federated.\" A
+        // stored table is federated exactly when it carries a `FederatedTable`.
+        let federated_only = match input.resource_share_type.as_deref() {
+            None | Some("ALL") => false,
+            Some("FEDERATED") => true,
+            // A share type outside the enum this member targets
+            // (`TableResourceShareType`) is judged here rather than at the framework
+            // boundary (`skip_validation` on `GetTablesRequest`), so it earns the
+            // catalog's own sentence naming the value the request sent.
+            Some(other) => {
+                return Err(GetTablesErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(crate::service::resource_share_type_not_valid(other)),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
+        };
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(GetTablesErrorModeled::InternalServiceException(
+                InternalServiceException {
+                    message: Some("the Glue Data Catalog store is unavailable".into()),
+                },
+            )
+            .into());
+        };
+
+        let catalog_id = crate::state::resolve_catalog_id(input.catalog_id.as_ref());
+        let region = crate::state::request_region(ctx.parts());
+        // Whether the caller may read this catalog at all is decided BEFORE any database
+        // is looked up: a `CatalogId` of another account is reachable only through that
+        // catalog's own resource policy (see `crate::state::foreign_catalog_refusal`).
+        if let Some(message) =
+            crate::state::foreign_catalog_refusal(&catalog_id, &region, Self::NAME)
+        {
+            return Err(GetTablesErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
+
+        // `Expression` is a regular expression in which `*` stands for any run of
+        // characters, matched against the WHOLE table name through the ONE pattern
+        // language every listing of these tables shares
+        // ([`crate::state::compile_name_pattern`]). A value that is no pattern at all, or
+        // whose matcher would be larger than that language compiles, is refused rather
+        // than silently selecting nothing.
+        let filter = match input.expression.as_deref() {
+            None => None,
+            Some(pattern) => match crate::state::compile_name_pattern(pattern) {
+                Ok(matcher) => Some(matcher),
+                Err(error) => {
+                    return Err(GetTablesErrorModeled::InvalidInputException(
+                        InvalidInputException {
+                            message: Some(format!(
+                                "Expression {pattern:?} is not a valid regular expression: \
+                                 {error}"
+                            )),
+                            from_federation_source: None,
+                        },
+                    )
+                    .into())
+                }
+            },
+        };
+
+        // The page size: what the request asked for, else the page a request that names no
+        // size is served. A size below the modelled minimum names no servable page and is
+        // refused as this service's own input error; a size ABOVE the modelled maximum is
+        // served, because the service serves it.
+        let requested_page_size = input.max_results.unwrap_or(DEFAULT_PAGE_SIZE);
+        if requested_page_size < MIN_PAGE_SIZE {
+            return Err(GetTablesErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(crate::state::messages::page_size_below_minimum(
+                        requested_page_size,
+                        MIN_PAGE_SIZE,
+                    )),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
+        let page_size = usize::try_from(requested_page_size).unwrap_or(usize::MAX);
+
+        // The page is built under the store's guard and the guard released before KMS is
+        // asked anything: the key material of the tables on the page travels out with it.
+        let (table_list, next_token, encryptions) = {
+            let store = state.lock();
+            let Some(database) = store.database(&catalog_id, &input.database_name) else {
+                return Err(GetTablesErrorModeled::EntityNotFoundException(
+                    EntityNotFoundException {
+                        message: Some(crate::state::messages::database_not_found(
+                            &input.database_name,
+                        )),
+                        from_federation_source: None,
+                    },
+                )
+                .into());
+            };
+
+            // The tables of a FEDERATED database are held by the source that database
+            // points at, not by the catalog, so the listing is answered by that source —
+            // and no such source can be reached from here
+            // (`crate::state::federated_source_refusal`).
+            if let Some(message) = crate::state::federated_source_refusal(database) {
+                return Err(GetTablesErrorModeled::FederationSourceRetryableException(
+                    FederationSourceRetryableException {
+                        message: Some(message),
+                    },
+                )
+                .into());
+            }
+
+            let matching: Vec<&crate::state::TableEntry> = database
+                .tables_ordered()
+                .into_iter()
+                .filter(|table| !federated_only || table.federated_table.is_some())
+                .filter(|table| {
+                    filter
+                        .as_ref()
+                        .is_none_or(|matcher| matcher.is_match(&table.name))
+                })
+                .collect();
+
+            // The token is the last name of the previous page, so the page resumes at the
+            // first stored name strictly after it — which stays correct across tables
+            // created or deleted between two calls.
+            let start = match input.next_token.as_deref() {
+                Some(cursor) => matching.partition_point(|table| table.name.as_str() <= cursor),
+                None => 0,
+            };
+            let end = start.saturating_add(page_size).min(matching.len());
+
+            let page = &matching[start..end];
+            // The listing serves the SAME projection as the single-table read, element by
+            // element — including the catalog/database identity and the row-filtering flag
+            // — so a client that works from a listing is never less informed than one that
+            // re-reads each table. Only `AttributesToGet` narrows an element, and then to
+            // exactly the members it named.
+            let table_list: Vec<Table> = page
+                .iter()
+                .map(|table| projection.apply(table.to_table(&database.database_id)))
+                .collect();
+            // The key material of every table ON THE PAGE: this read answers each of them,
+            // so each has to be decrypted before any is served.
+            let encryptions: Vec<crate::state::catalog_encryption::ObjectEncryption> = page
+                .iter()
+                .filter_map(|table| table.encryption.clone())
+                .collect();
+            // The token names the last entry of the page, taken from the page itself so
+            // there is no index arithmetic to underflow on an empty page.
+            let next_token = if end < matching.len() {
+                page.last().map(|table| table.name.clone())
+            } else {
+                None
+            };
+            (table_list, next_token, encryptions)
+        };
+
+        // A table written while its catalog encrypted catalog writes under a KMS key is
+        // listed only while that key is usable, exactly as the single-table read serves it
+        // (`crate::ops::get_table`): the page is answered once KMS has opened the data key
+        // of every table on it, and KMS's own refusal is relayed as this operation's
+        // `GlueEncryptionException`.
+        if let Err(message) =
+            crate::state::catalog_encryption::unseal_all(ctx, &region, &encryptions).await
+        {
+            return Err(GetTablesErrorModeled::GlueEncryptionException(
+                GlueEncryptionException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
+
+        Ok(GetTablesOutput {
+            table_list: Some(table_list),
+            next_token,
+        })
+    }
+}

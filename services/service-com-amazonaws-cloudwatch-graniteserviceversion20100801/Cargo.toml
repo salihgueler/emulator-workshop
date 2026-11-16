@@ -1,0 +1,105 @@
+[package]
+name = "service-com-amazonaws-cloudwatch-graniteserviceversion20100801"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+# The alarm clock (`state::alarm_actions::drive_alarm_clock`) waits for the instant an
+# evaluation becomes due, so this crate needs tokio's timer as well as its runtime and
+# macros: the feature is declared here rather than relied on from another crate's resolution.
+tokio = { workspace = true, features = ["time"] }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Opaque pagination cursors: hex makes a token this service did not mint detectable,
+# which is what lets DescribeAlarms refuse a malformed NextToken.
+hex = { workspace = true }
+# Whether a `NextToken` is an opaque blob AT ALL is answered by the maintained base64 codec
+# (`state::reads_as_a_page_token`), which is what lets a paginated read tell a value that is no
+# token from a token it did not mint; the widget-image suite decodes the `MetricWidgetImage`
+# blob off this service's JSON wire with the same codec.
+base64 = "0.22"
+# `arn`: the ONE parse of a caller-supplied resource ARN, shared with every other service —
+# an alarm action's ARN (and the Region and account of the alarm's own ARN) is read through
+# it rather than split here.
+service-common = { path = "../common" }
+# The AWS SDK for SNS, driven over the in-process callback
+# (`OperationContext::callback`): an alarm state transition executes its SNS topic actions
+# with `Publish` (`state::alarm_actions::settle_alarms`). Only the generated client is
+# needed — the emulator supplies the transport, so the SDK's own HTTPS stack and runtime are
+# left out.
+aws-sdk-sns = { version = "1", default-features = false }
+# The AWS SDK for EC2, driven over the same in-process callback: an alarm's EC2 INSTANCE action
+# (`arn:aws:automate:region:ec2:stop|terminate|reboot|recover`) is that EC2 operation performed
+# on the instance the alarm watches (`state::alarm_actions::ec2_instance_actions`). Only the
+# generated client is needed — the emulator supplies the transport.
+aws-sdk-ec2 = { version = "1", default-features = false }
+# The AWS SDK for AWS Lambda, driven over the same in-process callback: an alarm's LAMBDA
+# function action is an invocation of the function its ARN names, decided by that function's own
+# resource-based policy (`state::alarm_actions::lambda_actions`). Only the generated client is
+# needed — the emulator supplies the transport.
+aws-sdk-lambda = { version = "1", default-features = false }
+# The AWS SDK for Amazon EventBridge, driven over the same in-process callback: every alarm
+# state transition publishes a state-change event onto the account's default event bus
+# (`state::alarm_actions::state_change_events`), through the shared client construction in
+# `service-common`. Only the generated client is needed — the emulator supplies the transport.
+aws-sdk-eventbridge = { version = "1", default-features = false }
+# The AWS SDK for Amazon Data Firehose, driven over the same in-process callback: a running
+# metric stream exports its records into the delivery stream its `FirehoseArn` names with
+# `PutRecord` (`state::metric_stream_export`). Pinned to the release the other producers of
+# Firehose records in this workspace are pinned to, so one version of the client is locked.
+# Only the generated client is needed — the emulator supplies the transport.
+aws-sdk-firehose = { version = "=1.126.0", default-features = false }
+# GetMetricData's cursor carries a fixed-size digest of the request it was minted for, so a
+# token replayed against a different request is refused at constant token size.
+sha2 = { workspace = true }
+# `state::metric_widget::render`: the graph `GetMetricWidgetImage` answers with IS a data plot,
+# so the maintained plotting library rasterises it (its lines, columns and markers) instead of
+# a second rasteriser being written here. Only the in-memory bitmap backend is taken: no file
+# or SVG output, and no system font lookup.
+plotters = { version = "0.3", default-features = false, features = ["bitmap_backend"] }
+# The bitmap that backend draws into is encoded as the PNG the `MetricWidgetImage` blob
+# carries by the maintained encoder.
+png = "0.17"
+# `state::metric_widget::render::lettering`: a graph's axis labels are the series' own numbers,
+# so the glyphs they are written in come from the maintained 8x8 bitmap font rather than from a
+# hand-drawn glyph table here. Only its glyph data is taken — the plotting library's own text
+# support needs a font file this emulator does not ship.
+font8x8 = "0.3"
+
+# `state::alarm_mute_rules`: an alarm mute rule's schedule is a cron expression
+# (`Schedule$Expression`), so the maintained cron grammar reads the instants its windows open at
+# rather than a second parser being written here.
+cron = "0.15"
+# The calendar arithmetic those windows need: the local instant an `at` expression names, and the
+# moment it happens at in the schedule's own time zone. `now` is taken as well as `std`: the mute
+# rule suites state the instants their rows mean relative to the clock they run on.
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
+# The time zone a schedule is evaluated in (`Schedule$Timezone`), resolved against the IANA
+# database rather than a hand-written offset table.
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# `state::metric_stream_export::open_telemetry`: the records a metric stream whose `OutputFormat`
+# is `opentelemetry1.0` or `opentelemetry0.7` exports are OpenTelemetry metrics messages in
+# protobuf, so the maintained protobuf codec encodes and frames them. Its derive is a proc macro,
+# so the message declarations here are encoded by generated code rather than by a hand-written
+# serializer; the codec parses and writes nothing else.
+prost = "0.14"
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

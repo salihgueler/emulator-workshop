@@ -1,0 +1,49 @@
+{
+  "name": "web",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build && node --no-warnings scripts/route-pages.mjs",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "wasm": "AR_wasm32_wasip1=\"$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-ar\" RUSTFLAGS=\"--remap-path-prefix=$HOME=/build\" cargo build --manifest-path ../Cargo.toml -p emulator-wasm --target wasm32-wasip1 --release && node scripts/pack-wasm.mjs",
+    "cli": "node scripts/pack-cli.mjs",
+    "smoke": "node --no-warnings scripts/smoke.mjs",
+    "serve": "node scripts/serve.mjs",
+    "workshop:e2e": "node --no-warnings scripts/workshop-e2e.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch": "3.1169.0",
+    "@aws-sdk/client-dynamodb": "3.1169.0",
+    "@aws-sdk/client-dynamodb-streams": "3.1169.0",
+    "@aws-sdk/client-eventbridge": "3.1169.0",
+    "@aws-sdk/client-iam": "3.1169.0",
+    "@aws-sdk/client-s3": "3.1169.0",
+    "@aws-sdk/client-sqs": "3.1169.0",
+    "@aws-sdk/client-sts": "3.1169.0",
+    "@bjorn3/browser_wasi_shim": "0.4.2",
+    "@fontsource-variable/jetbrains-mono": "5.3.0",
+    "@smithy/core": "3.40.0",
+    "@smithy/protocol-http": "5.6.2",
+    "@smithy/types": "4.20.0",
+    "@tanstack/react-router": "1.170.46",
+    "jmespath": "0.16.0",
+    "just-bash": "3.6.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0"
+  },
+  "devDependencies": {
+    "@types/jmespath": "0.15.2",
+    "@types/node": "24.19.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "oxlint": "1.93.0",
+    "pyodide": "0.29.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
+  }
+}

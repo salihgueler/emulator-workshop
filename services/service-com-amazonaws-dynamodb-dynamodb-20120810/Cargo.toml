@@ -1,0 +1,108 @@
+[package]
+name = "service-com-amazonaws-dynamodb-dynamodb-20120810"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+# `time` beyond the workspace features: `DescribeTable` waits out the remainder of a
+# table's clock-owed creation before it answers a poll (`ops::describe_table`).
+tokio = { workspace = true, features = ["time"] }
+bytes = { workspace = true }
+http = { workspace = true }
+# `preserve_order` keeps a JSON object's members in the order they were read, which is
+# what lets a document this service reads and reports back (a resource-based policy) keep
+# the member order it was written in (`state::policies`).
+serde_json = { workspace = true, features = ["preserve_order"] }
+tracing = { workspace = true }
+# Linear-time substring search over BYTES: `contains(path, :operand)` over a binary
+# attribute searches one caller-sized value for another, so the search has to cost the
+# SUM of the two lengths rather than their product (`state::expressions::contains_bytes`).
+memchr = "2"
+# Exact decimal arithmetic for the `N` attribute type: an `ADD`ed or `SET`-computed
+# number carries up to 38 significant digits, which no primitive float can hold.
+bigdecimal = "0.4"
+# Mints the UUID-format `TableId` DynamoDB generates for every table it creates
+# (`state::new_table_id`).
+uuid = { version = "1", features = ["v4"] }
+# Digests the canonical form of a transaction's request set, so one `ClientRequestToken`
+# stands for the same set across retries (`state::multi_item`), and fingerprints a PartiQL
+# statement (`state::partiql`).
+sha2 = { workspace = true }
+# The CRC-32 every response reports its own body under (`x-amz-crc32`), which an SDK
+# validates each DynamoDB response against (`service::body_checksum`).
+crc32fast = "1"
+# Hex rendering for those digests, and for the opaque pagination tokens the list
+# operations mint (`ops::list_exports`, `ops::list_imports`).
+hex = { workspace = true }
+# The DynamoDB Streams service owns the stream registry a table publishes into:
+# enabling a stream on CreateTable/UpdateTable registers it through that crate's
+# `state::register_stream` seam, which is what its own consumers then read.
+service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = true }
+# The Kinesis service owns the data streams a table's streaming destination replicates
+# to: enabling one resolves its `StreamArn` against that crate's own stream registry
+# (`state::kinesis_stream_exists`), so a destination pointed at a stream that does not
+# exist settles ENABLE_FAILED instead of ACTIVE.
+# `ExportTableToPointInTime` writes the exported items into the destination bucket through
+# Amazon S3's OWN store on the same engine, so a caller lists and reads those objects
+# where S3 holds them (`state::export_objects`).
+service-com-amazonaws-s3-amazons3 = { workspace = true }
+# The data file an export writes is GZIP-compressed (`.json.gz`), which is the encoder for
+# it; the pure-Rust backend, so nothing links a system library. The same decoder reads a
+# GZIP-compressed import source (`state::import_objects`).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# An import source may be CSV (`ImportTable$InputFormat`), whose quoting and escaping this
+# reads rather than splitting on the delimiter by hand (`state::import_objects`).
+csv = "1"
+# An import source may be Zstandard-compressed (`ImportTable$InputCompressionType`); the
+# pure-Rust decoder, so nothing links a system library (`state::import_objects`).
+ruzstd = "0.9"
+# The KMS service owns the keys a table's `SSESpecification` names: resolving the key id,
+# ARN, alias name or alias ARN a request carries into the key ARN `SSEDescription` reports
+# is that service's answer, read through its `state` seam (`state::encryption`).
+# CloudWatch owns the Contributor Insights rules this feature IS: enabling contributor
+# insights on a table or index mints them in that service's own insight-rule store, where
+# `DescribeInsightRules` lists them and `GetInsightRuleReport` reports the ranked keys
+# (`state::contributor_insights`). It also owns the metric store a table's own throughput
+# observations are published into: every request this service serves counts the capacity it
+# consumed into that store (`state::consumed_capacity_metrics`), which is where a client reads
+# `AWS/DynamoDB` `ConsumedReadCapacityUnits`/`ConsumedWriteCapacityUnits` back and what an
+# alarm on those metrics is evaluated against.
+service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# `query_error_envelope`: the tree's one statement of how a response names the request it
+# answers (`x-amzn-RequestId`), wired into this service's operation dispatch and its
+# framework-level error renderers (`service::EmulatedService`).
+# `iam_authorization`: the tree's one evaluation of IAM policy documents, which the
+# data-plane authorization gate judges the caller's identity-based policies by
+# (`state::authorization`).
+service-common = { path = "../common" }
+# Draws the characters of the request id every response names its request by: DynamoDB
+# spells that id as a fixed-width uppercase alphanumeric token rather than as a UUID, so
+# each character is drawn uniformly from its own alphabet (`service::request_id`).
+rand = "0.9"
+# `state::authorization` resolves WHO a data-plane request speaks for from the same place
+# `sts:GetCallerIdentity` answers from, and reads the identity-based policies the IAM store
+# holds for that principal through STS's own view of it.
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+
+# WASM SPIKE: not in the browser build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
+service-com-amazonaws-kms-trentservice = { workspace = true }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

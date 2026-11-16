@@ -1,0 +1,165 @@
+{
+  "source": "https://github.com/aws-samples/sample-developer-tutorials",
+  "license": "Apache-2.0",
+  "commit": "e56401c964fe15431e0f9c139d9ab88e4f77ce03",
+  "pages": [
+    {
+      "id": "introduction",
+      "title": "Creating a CloudWatch dashboard with function name as a variable",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "This tutorial guides you through creating a CloudWatch dashboard that uses a property variable to display metrics for different Lambda functions. You'll learn how to create a dashboard with a dropdown menu that allows you to switch between Lambda functions without creating separate dashboards for each function."
+        }
+      ]
+    },
+    {
+      "id": "create-a-cloudwatch-dashboard",
+      "title": "Create a CloudWatch dashboard",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "First, let's create a basic CloudWatch dashboard that will serve as the foundation for our dynamic dashboard with variables.\n\n**Create an empty dashboard**\n\nThe following command creates a new empty CloudWatch dashboard:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws cloudwatch put-dashboard --dashboard-name LambdaMetricsDashboard --dashboard-body '{\n  \"widgets\": []\n}'"
+        },
+        {
+          "kind": "md",
+          "text": "This command creates a dashboard named \"LambdaMetricsDashboard\" with no widgets. The dashboard body is specified as a JSON string that defines the layout and content of the dashboard."
+        }
+      ]
+    },
+    {
+      "id": "add-lambda-metrics-widgets-with-a-function-name-variable",
+      "title": "Add Lambda metrics widgets with a function name variable",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now, let's create a more comprehensive dashboard that includes Lambda metrics widgets and a function name variable. We'll define the dashboard body in a JSON file for better readability.\n\n**Create the dashboard body JSON file**\n\nFirst, create a JSON file that defines the dashboard layout, widgets, and variables. Replace `us-east-1` in the region fields with your preferred AWS region:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "cat > dashboard-body.json << EOF\n{\n  \"widgets\": [\n    {\n      \"type\": \"metric\",\n      \"x\": 0,\n      \"y\": 0,\n      \"width\": 12,\n      \"height\": 6,\n      \"properties\": {\n        \"metrics\": [\n          [ \"AWS/Lambda\", \"Invocations\", \"FunctionName\", \"\\${FunctionName}\" ],\n          [ \".\", \"Errors\", \".\", \".\" ],\n          [ \".\", \"Throttles\", \".\", \".\" ]\n        ],\n        \"view\": \"timeSeries\",\n        \"stacked\": false,\n        \"region\": \"us-east-1\",\n        \"title\": \"Lambda Function Metrics for \\${FunctionName}\",\n        \"period\": 300\n      }\n    },\n    {\n      \"type\": \"metric\",\n      \"x\": 0,\n      \"y\": 6,\n      \"width\": 12,\n      \"height\": 6,\n      \"properties\": {\n        \"metrics\": [\n          [ \"AWS/Lambda\", \"Duration\", \"FunctionName\", \"\\${FunctionName}\", { \"stat\": \"Average\" } ]\n        ],\n        \"view\": \"timeSeries\",\n        \"stacked\": false,\n        \"region\": \"us-east-1\",\n        \"title\": \"Duration for \\${FunctionName}\",\n        \"period\": 300\n      }\n    },\n    {\n      \"type\": \"metric\",\n      \"x\": 12,\n      \"y\": 0,\n      \"width\": 12,\n      \"height\": 6,\n      \"properties\": {\n        \"metrics\": [\n          [ \"AWS/Lambda\", \"ConcurrentExecutions\", \"FunctionName\", \"\\${FunctionName}\" ]\n        ],\n        \"view\": \"timeSeries\",\n        \"stacked\": false,\n        \"region\": \"us-east-1\",\n        \"title\": \"Concurrent Executions for \\${FunctionName}\",\n        \"period\": 300\n      }\n    }\n  ],\n  \"periodOverride\": \"auto\",\n  \"variables\": [\n    {\n      \"type\": \"property\",\n      \"id\": \"FunctionName\",\n      \"property\": \"FunctionName\",\n      \"label\": \"Lambda Function\",\n      \"inputType\": \"select\",\n      \"values\": [\n        {\n          \"value\": \"my-lambda-function\",\n          \"label\": \"my-lambda-function\"\n        }\n      ]\n    }\n  ]\n}\nEOF"
+        },
+        {
+          "kind": "md",
+          "text": "This JSON file defines a dashboard with three metric widgets that display different Lambda metrics: Invocations, Errors, Throttles, Duration, and Concurrent Executions. The dashboard also includes a variable named \"FunctionName\" that allows you to select different Lambda functions from a dropdown menu.\n\n**Apply the dashboard configuration**\n\nNow, apply this dashboard configuration using the following command:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws cloudwatch put-dashboard --dashboard-name LambdaMetricsDashboard --dashboard-body file://dashboard-body.json"
+        },
+        {
+          "kind": "md",
+          "text": "This command creates a dashboard with the specified widgets and variable. The `file://` prefix tells the AWS CLI to read the dashboard body from the specified file rather than treating it as a literal string."
+        }
+      ]
+    },
+    {
+      "id": "verify-the-dashboard",
+      "title": "Verify the dashboard",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "After creating the dashboard, you can verify that it was created successfully and check its configuration.\n\n**List all dashboards**\n\nTo see a list of all your CloudWatch dashboards, use the following command:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws cloudwatch list-dashboards"
+        },
+        {
+          "kind": "md",
+          "text": "This command returns a list of all dashboards in your account, including the one you just created.\n\n**Get dashboard details**\n\nTo view the details of your specific dashboard, use the following command:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws cloudwatch get-dashboard --dashboard-name LambdaMetricsDashboard"
+        },
+        {
+          "kind": "md",
+          "text": "This command returns the full configuration of your dashboard, including the dashboard body JSON. You can verify that the variable and widgets are configured correctly."
+        }
+      ]
+    },
+    {
+      "id": "understanding-the-dashboard-configuration",
+      "title": "Understanding the dashboard configuration",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Let's break down the key components of the dashboard configuration:\n\n**Widgets**\n\nEach widget in the dashboard is configured to display specific Lambda metrics. The `${FunctionName}` placeholder in the metrics configuration is replaced with the value selected in the dropdown menu.\n\n**Variables**\n\nThe `variables` section defines a property variable with the following attributes:\n\n- `type`: \"property\" indicates this is a property variable\n- `id`: The unique identifier for the variable\n- `property`: The CloudWatch metric dimension that will be changed (FunctionName)\n- `label`: The display label for the dropdown menu\n- `inputType`: \"select\" creates a dropdown menu\n- `values`: An array of values to populate the dropdown menu\n\nWhen you select a different function from the dropdown, all widgets that use `${FunctionName}` in their configuration will update to show metrics for the selected function."
+        }
+      ]
+    },
+    {
+      "id": "troubleshooting",
+      "title": "Troubleshooting",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Here are solutions to common issues you might encounter:\n\n**Dashboard validation errors**\n\nIf you receive validation errors when creating the dashboard, check:\n- The JSON syntax in your dashboard body\n- That all required fields are present in the variable definition\n- That the region specified in the widgets is valid"
+        }
+      ]
+    },
+    {
+      "id": "going-to-production",
+      "title": "Going to production",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "This tutorial demonstrates how to create a CloudWatch dashboard with a function name variable for educational purposes. When implementing this in a production environment, consider these additional best practices:\n\n**Security considerations:**\n- Implement proper IAM permissions to restrict who can view and modify dashboards\n- Consider using resource tags to organize and control access to your dashboards\n- Implement CloudWatch alarms for critical metrics to receive notifications when issues occur\n\n**Architecture best practices:**\n- For large environments, organize multiple dashboards by application or team\n- Implement automated dashboard creation and updates using AWS CloudFormation or other IaC tools\n- Consider cross-account and cross-region monitoring for distributed applications\n- Implement a tagging strategy for Lambda functions to enable more sophisticated filtering\n\nFor more information on building production-ready monitoring solutions:\n- [AWS Well-Architected Framework - Operational Excellence Pillar](https://docs.aws.amazon.com/wellarchitected/latest/operational-excellence-pillar/welcome.html)\n- [AWS Well-Architected Framework - Reliability Pillar](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/welcome.html)\n- [CloudWatch Best Practices](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch_concepts.html)"
+        }
+      ]
+    },
+    {
+      "id": "clean-up-resources",
+      "title": "Clean up resources",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "When you're finished with the dashboard, you can delete it to avoid cluttering your CloudWatch console.\n\n**Delete the dashboard**\n\nTo delete the dashboard, use the following command:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws cloudwatch delete-dashboards --dashboard-names LambdaMetricsDashboard"
+        },
+        {
+          "kind": "md",
+          "text": "This command removes the dashboard from your account. The `delete-dashboards` command accepts multiple dashboard names, allowing you to delete multiple dashboards at once if needed.\n\nDon't forget to delete the JSON file if you no longer need it:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "rm dashboard-body.json"
+        }
+      ]
+    },
+    {
+      "id": "next-steps",
+      "title": "Next steps",
+      "source": "tuts/031-cloudwatch-dynamicdash/cloudwatch-dynamicdash.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now that you've learned how to create a CloudWatch dashboard with a function name variable, you can explore other CloudWatch features:\n\n1. [Create composite alarms](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Create_Composite_Alarm.html) to monitor multiple metrics and conditions.\n2. [Create anomaly detection alarms](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Create_Anomaly_Detection_Alarm.html) to automatically detect unusual behavior in your metrics.\n3. [Use metric math](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html) to perform calculations on your metrics and create more advanced visualizations.\n4. [Create cross-account dashboards](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-crossaccount-dashboard.html) to monitor resources across multiple AWS accounts.\n5. [Use CloudWatch Logs Insights](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AnalyzingLogData.html) to analyze and visualize your log data alongside your metrics."
+        }
+      ]
+    }
+  ]
+}

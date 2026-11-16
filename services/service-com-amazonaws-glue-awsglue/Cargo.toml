@@ -1,0 +1,116 @@
+[package]
+name = "service-com-amazonaws-glue-awsglue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true, features = ["time", "rt", "sync"] }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# The content digest a resource policy's `PolicyHash` is derived from, hex-rendered.
+sha2 = { workspace = true }
+hex = { workspace = true }
+# The `Expression` filter of `GetTables` is a regular expression, matched here by the
+# regex crate rather than by a hand-rolled matcher.
+regex = "1.13"
+# `sqlparser`: the `Expression` of a partition listing is a SQL WHERE-clause predicate, so
+# it is PARSED with it rather than scanned for operators by hand
+# (`state::partition_predicate`).
+sqlparser = "0.59"
+# The calendar a `date` or `timestamp` partition key's values are read against, so a value
+# that is no real day is refused rather than compared (`state::partition_predicate`).
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# The shared IAM policy evaluator and IAM-ARN reading, for the crawler-role checks.
+service-common = { path = "../common" }
+# The account's own IAM records, read through the same shared engine, so a crawler's
+# `Role` is resolved against the roles `CreateRole`/`PutRolePolicy` wrote, and the role
+# behind an assumed-role session is the one the account holds.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+# WHO a signed request speaks for: STS's own resolution of the access key id, the same
+# record `sts:GetCallerIdentity` answers from, so the principal a Lake Formation decision
+# is made about is the one the caller reads back for the credentials it signed with.
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+# The account's own IAM Identity Center instances, read through the same shared engine, so
+# the `InstanceArn` of a Glue Identity Center configuration is resolved against the
+# instances `CreateInstance`/`ListInstances` answer for.
+service-com-amazonaws-ssoadmin-swbexternalservice = { workspace = true }
+# The account's own S3 Tables table buckets, reached through the same shared engine: the
+# Data Catalog export writes its metadata into a table bucket, and S3 Tables owns that
+# resource — so the bucket enabling the export brings into existence is created there and
+# the encryption a write is checked against is the bucket's own, read from that service.
+service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
+# The KMS client the catalog resolves `EncryptionAtRest$SseAwsKmsKeyId` through, and
+# encrypts and decrypts a catalog object's data key with, over the in-process callback
+# into this same emulator (no network client feature is enabled: the transport is the
+# emulator's own).
+aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The Amazon S3 client a column statistics task run reads the objects behind a table's
+# `StorageDescriptor.Location` through, over the in-process callback into this same
+# emulator (no network client feature is enabled: the transport is the emulator's own, so
+# no socket is opened and no host is resolved).
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The AWS SDK for EventBridge, driven over the in-process callback into this same emulator:
+# a Glue job run that comes to rest is published onto the account's default event bus as a
+# `Glue Job State Change` event (`state::job_run_events`), through the ONE in-process
+# EventBridge client `service_common::eventbridge_client` builds. Only the generated client
+# is needed — the emulator supplies the transport, so no network client feature is enabled.
+aws-sdk-eventbridge = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The Lake Formation client the Data Catalog's read paths consult the permissions held on
+# a database through, over the in-process callback into this same emulator: Lake Formation
+# owns those grants, so they are read from it rather than kept a second time here (no
+# network client feature is enabled: the transport is the emulator's own).
+aws-sdk-lakeformation = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The glob patterns a crawler's `S3Target$Exclusions` are written in, matched against each
+# object's path relative to the target — `**`, `{a,b}` and character classes included — by
+# the globset crate rather than by a hand-rolled matcher.
+globset = "0.4"
+# Reads the delimited text behind a Data Catalog table when a column statistics task run
+# aggregates its columns; a library computing over data in this process, with no native or
+# build-time code.
+csv = "1.3"
+# Decodes the base64 a text-format table writes a binary column's value as, so the lengths
+# a run reports for that column are the value's rather than the encoding's.
+base64 = "0.22"
+# Parses an Avro schema document and decides, by Avro's own schema-resolution rules,
+# whether a reader schema can read data written with a writer schema — the question the
+# schema registry's compatibility modes ask of two versions of a schema set. Only the
+# schema algebra is used; no codec feature is enabled.
+apache-avro = { version = "0.17", default-features = false }
+# The CONTAINED Python interpreter a Glue job run's own script is executed by, and the AWS
+# SDK modules that interpreter puts on a script's import path — both reached through the
+# Lambda service crate, which is where this workspace's ONE embedded Python execution
+# substrate lives (`state::execution::python`). Reused rather than stood up a second time
+# here, so a job script runs under exactly the containment and the bounds that engine
+# already enforces, and this crate adds no execution surface of its own: it supplies the
+# script's source, its command line and its ceilings
+# (`crate::state::job_script`) and nothing else.
+#
+# Capability class: an execution substrate. What it re-opens is answered by that engine and
+# by this crate's own module docs — the interpreter is built with the engine crate's
+# host-reaching features compiled out, its native modules are an allow-list that leaves
+# every socket, subprocess, memory-map and host-library module unregistered, the
+# operating-system modules a script can import are the workspace's own in-memory ones, and
+# every bound (wall clock, steps, memory, recursion, output size) lives in host code no
+# script can reach. It brings no build-time code of its own beyond the generated service
+# scaffolding every service crate here builds.
+service-com-amazonaws-lambda-awsgirapiservice = { workspace = true }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

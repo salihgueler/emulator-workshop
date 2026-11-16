@@ -1,0 +1,313 @@
+{
+  "source": "https://github.com/aws-samples/sample-developer-tutorials",
+  "license": "Apache-2.0",
+  "commit": "e56401c964fe15431e0f9c139d9ab88e4f77ce03",
+  "pages": [
+    {
+      "id": "introduction",
+      "title": "Getting started with Amazon S3 using the AWS CLI",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "This tutorial guides you through the basic operations of Amazon S3 using the AWS Command Line Interface (AWS CLI). You'll learn how to create buckets, upload and download objects, organize your data, and clean up resources."
+        }
+      ]
+    },
+    {
+      "id": "create-your-first-s3-bucket",
+      "title": "Create your first S3 bucket",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Amazon S3 stores data as objects within containers called buckets. Each bucket must have a globally unique name across all of AWS.\n\nFirst, let's generate a unique bucket name and determine your AWS region:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "BUCKET_NAME=\"s3api-$(cat /dev/urandom | tr -dc 'a-f0-9' | fold -w 12 | head -n 1)\"\nREGION=$(aws configure get region)\nREGION=${REGION:-us-east-1}\n\necho \"Using bucket name: $BUCKET_NAME\"\necho \"Using region: $REGION\""
+        },
+        {
+          "kind": "md",
+          "text": "Now, create your bucket. The command varies slightly depending on your region:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "# For us-east-1 region\naws s3api create-bucket --bucket \"$BUCKET_NAME\"\n\n# For all other regions\naws s3api create-bucket \\\n    --bucket \"$BUCKET_NAME\" \\\n    --create-bucket-configuration LocationConstraint=\"$REGION\""
+        },
+        {
+          "kind": "md",
+          "text": "The output shows the location URL of your new bucket:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"Location\": \"http://amzn-s3-demo-abcd1234abcd.s3.amazonaws.com/\"\n}"
+        }
+      ]
+    },
+    {
+      "id": "upload-an-object",
+      "title": "Upload an object",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now that your bucket is created, let's upload a file. First, create a sample text file:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "echo \"Hello, Amazon S3! This is a sample file for the getting started tutorial.\" > sample.txt"
+        },
+        {
+          "kind": "md",
+          "text": "Upload this file to your bucket:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api put-object \\\n    --bucket \"$BUCKET_NAME\" \\\n    --key \"sample.txt\" \\\n    --body \"sample.txt\""
+        },
+        {
+          "kind": "md",
+          "text": "The response includes an ETag (entity tag) that uniquely identifies the content of the object:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"ETag\": \"\\\"abcd1234abcd1234abcd1234abcd1234\\\"\"\n}"
+        }
+      ]
+    },
+    {
+      "id": "download-and-verify-objects",
+      "title": "Download and verify objects",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "To download an object from your bucket to your local machine:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api get-object \\\n    --bucket \"$BUCKET_NAME\" \\\n    --key \"sample.txt\" \\\n    \"downloaded-sample.txt\""
+        },
+        {
+          "kind": "md",
+          "text": "The command downloads the object and saves it as `downloaded-sample.txt` in your current directory. The output provides metadata about the object:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"AcceptRanges\": \"bytes\",\n    \"LastModified\": \"2026-01-13T20:39:53+00:00\",\n    \"ContentLength\": 75,\n    \"ETag\": \"\\\"abcd1234abcd1234abcd1234abcd1234\\\"\",\n    \"ContentType\": \"binary/octet-stream\",\n    \"Metadata\": {}\n}"
+        }
+      ]
+    },
+    {
+      "id": "copy-an-object-to-a-folder-prefix",
+      "title": "Copy an object to a folder prefix",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Although S3 is a flat object store, you can simulate folders by using key name prefixes. Let's copy the sample file into a `backup/` prefix:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api copy-object \\\n    --bucket \"$BUCKET_NAME\" \\\n    --copy-source \"$BUCKET_NAME/sample.txt\" \\\n    --key \"backup/sample.txt\""
+        },
+        {
+          "kind": "md",
+          "text": "The response includes information about the copy operation:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"CopyObjectResult\": {\n        \"ETag\": \"\\\"abcd1234abcd1234abcd1234abcd1234\\\"\",\n        \"LastModified\": \"2026-01-13T20:39:59+00:00\"\n    }\n}"
+        }
+      ]
+    },
+    {
+      "id": "enable-versioning",
+      "title": "Enable versioning",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Versioning helps protect against accidental deletion by keeping multiple variants of an object in the same bucket."
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api put-bucket-versioning \\\n    --bucket \"$BUCKET_NAME\" \\\n    --versioning-configuration Status=Enabled"
+        },
+        {
+          "kind": "md",
+          "text": "With versioning enabled, uploading a file with the same key creates a new version instead of overwriting the original. Let's upload a second version of the sample file:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "echo \"Hello, Amazon S3! This is version 2 of the sample file.\" > sample.txt\n\naws s3api put-object \\\n    --bucket \"$BUCKET_NAME\" \\\n    --key \"sample.txt\" \\\n    --body \"sample.txt\""
+        },
+        {
+          "kind": "md",
+          "text": "The response now includes a `VersionId`:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"ETag\": \"\\\"abcd1234abcd1234abcd1234abcd1234\\\"\",\n    \"VersionId\": \"abcdxmpl1234abcd1234abcd1234abcd\"\n}"
+        }
+      ]
+    },
+    {
+      "id": "configure-default-encryption",
+      "title": "Configure default encryption",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Default encryption ensures that all objects stored in the bucket are encrypted at rest using server-side encryption with Amazon S3 managed keys (SSE-S3):"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api put-bucket-encryption \\\n    --bucket \"$BUCKET_NAME\" \\\n    --server-side-encryption-configuration '{\n        \"Rules\": [\n            {\n                \"ApplyServerSideEncryptionByDefault\": {\n                    \"SSEAlgorithm\": \"AES256\"\n                },\n                \"BucketKeyEnabled\": true\n            }\n        ]\n    }'"
+        }
+      ]
+    },
+    {
+      "id": "block-public-access",
+      "title": "Block public access",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Blocking public access is a security best practice that prevents objects in your bucket from being made public:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api put-public-access-block \\\n    --bucket \"$BUCKET_NAME\" \\\n    --public-access-block-configuration '{\n        \"BlockPublicAcls\": true,\n        \"IgnorePublicAcls\": true,\n        \"BlockPublicPolicy\": true,\n        \"RestrictPublicBuckets\": true\n    }'"
+        }
+      ]
+    },
+    {
+      "id": "add-tags-to-your-bucket",
+      "title": "Add tags to your bucket",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Tags help you categorize your AWS resources for cost allocation, access control, and organization:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api put-bucket-tagging \\\n    --bucket \"$BUCKET_NAME\" \\\n    --tagging '{\n        \"TagSet\": [\n            {\n                \"Key\": \"Environment\",\n                \"Value\": \"Tutorial\"\n            },\n            {\n                \"Key\": \"Project\",\n                \"Value\": \"S3-GettingStarted\"\n            }\n        ]\n    }'"
+        },
+        {
+          "kind": "md",
+          "text": "Verify the tags were applied:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api get-bucket-tagging \\\n    --bucket \"$BUCKET_NAME\""
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "{\n    \"TagSet\": [\n        {\n            \"Key\": \"Environment\",\n            \"Value\": \"Tutorial\"\n        },\n        {\n            \"Key\": \"Project\",\n            \"Value\": \"S3-GettingStarted\"\n        }\n    ]\n}"
+        }
+      ]
+    },
+    {
+      "id": "list-objects-and-versions",
+      "title": "List objects and versions",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "List all objects in the bucket to see your folder structure:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api list-objects-v2 \\\n    --bucket \"$BUCKET_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "Since versioning is enabled, you can also list all versions of objects in the bucket. This shows both the current and previous versions of `sample.txt`:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api list-object-versions \\\n    --bucket \"$BUCKET_NAME\""
+        }
+      ]
+    },
+    {
+      "id": "clean-up-resources",
+      "title": "Clean up resources",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "For buckets with versioning enabled, you need to delete all object versions before you can delete the bucket:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "# Delete all object versions\naws s3api list-object-versions \\\n    --bucket \"$BUCKET_NAME\" \\\n    --query \"Versions[].{Key:Key,VersionId:VersionId}\" \\\n    --output text | while IFS=$'\\t' read -r KEY VERSION_ID; do\n    if [ -n \"$KEY\" ] && [ \"$KEY\" != \"None\" ]; then\n        aws s3api delete-object \\\n            --bucket \"$BUCKET_NAME\" \\\n            --key \"$KEY\" \\\n            --version-id \"$VERSION_ID\"\n    fi\ndone\n\n# Delete all delete markers\naws s3api list-object-versions \\\n    --bucket \"$BUCKET_NAME\" \\\n    --query \"DeleteMarkers[].{Key:Key,VersionId:VersionId}\" \\\n    --output text | while IFS=$'\\t' read -r KEY VERSION_ID; do\n    if [ -n \"$KEY\" ] && [ \"$KEY\" != \"None\" ]; then\n        aws s3api delete-object \\\n            --bucket \"$BUCKET_NAME\" \\\n            --key \"$KEY\" \\\n            --version-id \"$VERSION_ID\"\n    fi\ndone"
+        },
+        {
+          "kind": "md",
+          "text": "After deleting all object versions, you can delete the bucket:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "aws s3api delete-bucket --bucket \"$BUCKET_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "Don't forget to clean up local files:"
+        },
+        {
+          "kind": "code",
+          "lang": "",
+          "text": "rm -f sample.txt downloaded-sample.txt"
+        }
+      ]
+    },
+    {
+      "id": "next-steps",
+      "title": "Next steps",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now that you've learned the basics of Amazon S3 with the AWS CLI, you can explore more advanced features:\n\n1. **Access Control** – Learn about [S3 bucket policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-policies.html) and [IAM policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-policy-language-overview.html) to control access to your resources.\n\n2. **Lifecycle Management** – Configure [lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html) to automatically transition objects to lower-cost storage classes or delete them after a specified time.\n\n3. **Static Website Hosting** – Host a [static website](https://docs.aws.amazon.com/AmazonS3/latest/userguide/WebsiteHosting.html) on Amazon S3.\n\n4. **Event Notifications** – Set up [event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/NotificationHowTo.html) to trigger AWS Lambda functions or send messages to Amazon SNS or SQS when objects are created or deleted.\n\n5. **Cross-Region Replication** – Configure [replication](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication.html) to automatically copy objects across different AWS Regions.\n\nFor more information about available AWS CLI commands for S3, see the [AWS CLI Command Reference for S3](https://docs.aws.amazon.com/cli/latest/reference/s3/) and [S3API](https://docs.aws.amazon.com/cli/latest/reference/s3api/)."
+        }
+      ]
+    },
+    {
+      "id": "security-considerations",
+      "title": "Security Considerations",
+      "source": "tuts/003-s3-gettingstarted/s3-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "This tutorial demonstrates basic AWS CLI usage for educational purposes. For production environments:\n- Follow the [AWS Well-Architected Security Pillar](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/)\n- Implement least privilege access principles\n- Enable appropriate logging and monitoring\n- Review and apply security best practices specific to each service used\n\n**Important:** This tutorial does not provide security guidance. Consult AWS security documentation and your security team for production deployments."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+[package]
+name = "service-com-amazonaws-signer-wallabyservice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+# Calendar arithmetic for a signature's expiry: a `signatureValidityPeriod` is a
+# count of days, months or years, which months of unequal length rule out doing
+# in seconds.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Hex codec and digest for the opaque `nextToken` the profile listing hands out.
+hex = { workspace = true }
+sha2 = { workspace = true }
+# ECDSA key generation and signing for the payload-signing data plane: the
+# signature `SignPayload` answers with is made by this library, over the caller's
+# payload, under the signing profile version's key pair.
+aws-lc-rs = "1"
+# A code-signing job READS the object it signs out of Amazon S3 and WRITES the
+# signed artifact back there, over the in-process callback into this same
+# emulator (`state::code_signing`): this is the client that builds, signs and
+# parses those two calls, which bind their input to a path, a query and headers
+# rather than to a body. It is constructed through the one shared builder every
+# service reaches S3 with (`service-common`'s `s3_client`).
+aws-sdk-s3 = { version = "1", default-features = false }
+service-common = { path = "../common" }
+# The source of a code-signing job is a .zip archive, and the signed artifact is
+# that archive with the signature envelope added as one entry. Read and written
+# with `deflate` alone — no other compression method is linked in — and never
+# extracted to a host path.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,606 @@
+{
+  "source": "https://github.com/aws-samples/amazon-dynamodb-labs",
+  "license": "Apache-2.0",
+  "commit": "b4f86938021cc4584d32d765ea40249fa9597c12",
+  "pages": [
+    {
+      "id": "create-tables",
+      "title": "Create the DynamoDB Tables",
+      "source": "content/hands-on-labs/setup/create-tables.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "We will now create tables (and in a subsequent step load data into them) based on [sample data from the DynamoDB Developer Guide](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/SampleData.html).\n\nCopy the `create-table` commands below and paste them into the terminal, hitting enter on the last command to execute it. Then use the corresponding `wait` commands by pasting them into the same terminal and running them."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb create-table \\\n    --table-name ProductCatalog \\\n    --attribute-definitions \\\n        AttributeName=Id,AttributeType=N \\\n    --key-schema \\\n        AttributeName=Id,KeyType=HASH \\\n    --billing-mode PAY_PER_REQUEST \\\n    --query \"TableDescription.TableStatus\"\naws dynamodb create-table \\\n    --table-name Forum \\\n    --attribute-definitions \\\n        AttributeName=Name,AttributeType=S \\\n    --key-schema \\\n        AttributeName=Name,KeyType=HASH \\\n    --billing-mode PAY_PER_REQUEST \\\n    --query \"TableDescription.TableStatus\"\naws dynamodb create-table \\\n    --table-name Thread \\\n    --attribute-definitions \\\n        AttributeName=ForumName,AttributeType=S \\\n        AttributeName=Subject,AttributeType=S \\\n    --key-schema \\\n        AttributeName=ForumName,KeyType=HASH \\\n        AttributeName=Subject,KeyType=RANGE \\\n    --billing-mode PAY_PER_REQUEST \\\n    --query \"TableDescription.TableStatus\"\naws dynamodb create-table \\\n    --table-name Reply \\\n    --attribute-definitions \\\n        AttributeName=Id,AttributeType=S \\\n        AttributeName=ReplyDateTime,AttributeType=S \\\n    --key-schema \\\n        AttributeName=Id,KeyType=HASH \\\n        AttributeName=ReplyDateTime,KeyType=RANGE \\\n    --billing-mode PAY_PER_REQUEST \\\n    --query \"TableDescription.TableStatus\""
+        },
+        {
+          "kind": "md",
+          "text": "Run the wait commands. When they all run and end, you can move on:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb wait table-exists --table-name ProductCatalog\naws dynamodb wait table-exists --table-name Forum\naws dynamodb wait table-exists --table-name Thread\naws dynamodb wait table-exists --table-name Reply"
+        }
+      ]
+    },
+    {
+      "id": "load-sample-data",
+      "title": "Load Sample Data",
+      "source": "content/hands-on-labs/setup/load-sample-data.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Download and unzip the sample data:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "cd LHOL\n\ncurl -O https://amazon-dynamodb-labs.com/static/hands-on-labs/sampledata.zip\n\nunzip sampledata.zip"
+        },
+        {
+          "kind": "md",
+          "text": "Load the sample data using the `batch-write-item` CLI:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb batch-write-item --request-items file://ProductCatalog.json"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb batch-write-item --request-items file://Forum.json"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb batch-write-item --request-items file://Thread.json"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb batch-write-item --request-items file://Reply.json"
+        },
+        {
+          "kind": "md",
+          "text": "After each data load you should get this message saying that there were no Unprocessed Items:"
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "    {\n        \"UnprocessedItems\": {}\n    }"
+        },
+        {
+          "kind": "md",
+          "text": "#### Sample output"
+        },
+        {
+          "kind": "image",
+          "alt": "Processed Items",
+          "src": "lab-images/load-sample-data.png"
+        },
+        {
+          "kind": "md",
+          "text": "You can now continue with the section [Explore DynamoDB with the CLI](https://amazon-dynamodb-labs.com/hands-on-labs/explore-cli)."
+        }
+      ]
+    },
+    {
+      "id": "explore-cli",
+      "title": "2. Explore DynamoDB with the CLI",
+      "source": "content/hands-on-labs/explore-cli/index.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "We will be exploring the Amazon DynamoDB tables using the AWS CLI with the platform we have set up during the [environment setup](https://amazon-dynamodb-labs.com/hands-on-labs/setup/create-tables). \n\nThe highest level of abstraction in DynamoDB is a *Table* (there isn't a concept of a \"Database\" that has a bunch of tables inside of it like in other NOSQL or RDBMS services).  Inside of a Table you will insert *Items*, which are analogous to what you might think of as a row in other services.  Items are a collection of *Attributes*, which are analogous to columns.  Every item must have a *Primary Key* which will uniquely identify that row (two items may not contain the same Primary Key).  At a minimum when you create a table you must choose an attribute to be the *Partition Key* (aka the Hash Key) and you can optionally specify another attribute to be the *Sort Key*.  \n\nIf your table is a Partition Key only table, then the Partition Key is the *Primary Key* and must uniquely identify each item.  If your table has both a Partition Key and Sort Key, then it is possible to have multiple items that have the same Partition Key, but the combination of the Partition Key and Sort Key will be the Primary Key and uniquely identify the row.  In other words, you can have multiple items that have the same Partition Key as long as their Sort Keys are different. Items with the same Partition Key are said to belong to the same *Item Collection*.\n\nFor more information please read about [Core Concepts in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.CoreComponents.html).\n\nOperations in DynamoDB consume capacity from the table.  When the table is using On-Demand capacity, read operations will consume *Read Request Units (RRUs)* and write operations will consume *Write Request Units (WRUs)*. When the table is using Provisioned Capacity, read operations will consume *Read Capacity Units (RCUs)* and write operations will consume *Write Capacity Units (WCUs)*.  For more information please see the [Read/Write Capacity Mode](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadWriteCapacityMode.html) in the DynamoDB Developer Guide.\n\nNow lets dive into the shell and explore DynamoDB with the AWS CLI."
+        }
+      ]
+    },
+    {
+      "id": "read-data",
+      "title": "Read Sample Data",
+      "source": "content/hands-on-labs/explore-cli/cli-read-data.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Before we can do anything we have to learn what our data looks like.\n\nDynamoDB provides the [Scan API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html) which can be invoked using the [scan CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/scan.html). Scan will do a full table scan and return the items in 1MB chunks.  Scanning is the slowest and most expensive way to get data out of DynamoDB; Scanning this on a large table from the CLI might be unwieldy but we know there are only a few items in our sample data so its OK to do here.  Try running a scan on the ProductCatalog table:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan --table-name ProductCatalog"
+        },
+        {
+          "kind": "md",
+          "text": "Use the arrow keys to move up and down through the *Scan* response. **Type `:q` and hit enter to exit the viewer** once you're done reviewing the response.\n\nData input and output in the CLI utilizes the DynamoDB JSON format, which is described in the [DynamoDB Low-Level API](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.LowLevelAPI.html) section of the Developer Guide.\n\nWe can see from our data that this ProductCatalog table has two types of products: Book and Bicycle items.\n\nIf we wanted to read just a single item, we would use the [GetItem API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_GetItem.html) which can be invoked using the [get-item CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/get-item.html). GetItem is the fastest and cheapest way to get data out of DynamoDB as you must specify the full Primary Key so the command is guaranteed to match at most one item in the table."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb get-item \\\n    --table-name ProductCatalog \\\n    --key '{\"Id\":{\"N\":\"101\"}}'"
+        },
+        {
+          "kind": "md",
+          "text": "By default a read from DynamoDB will use *eventual consistency* because eventually consistent reads in DynamoDB are half the price of a *strongly consistent* read.  See [Read Consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html) in the DynamoDB Developer Guide for more information.\n\nThere are many useful options to the get-item command but a few that get used regularly are:\n\n* *\\-\\-consistent-read* : Specifying that you want a strongly consistent read\n* *\\-\\-projection-expression* : Specifying that you only want certain attributes returned in the request\n* *\\-\\-return-consume-capacity* : Tell us how much capacity was consumed by the request\n\nLet's run the previous command and add some of these options to the command line:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb get-item \\\n    --table-name ProductCatalog \\\n    --key '{\"Id\":{\"N\":\"101\"}}' \\\n    --consistent-read \\\n    --projection-expression \"ProductCategory, Price, Title\" \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "We can see from the returned values:"
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "{\n    \"Item\": {\n        \"Price\": {\n            \"N\": \"2\"\n        },\n        \"Title\": {\n            \"S\": \"Book 101 Title\"\n        },\n        \"ProductCategory\": {\n            \"S\": \"Book\"\n        }\n    },\n    \"ConsumedCapacity\": {\n        \"TableName\": \"ProductCatalog\",\n        \"CapacityUnits\": 1.0\n    }\n}"
+        },
+        {
+          "kind": "md",
+          "text": "That performing this request consume 1.0 RCU, because this item is less than 4KB.  If we run the command again but remove the *\\-\\-consistent-read* option, we will see that eventually consistent reads consume half as much capacity:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb get-item \\\n    --table-name ProductCatalog \\\n    --key '{\"Id\":{\"N\":\"101\"}}' \\\n    --projection-expression \"ProductCategory, Price, Title\" \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "We will see this output:"
+        },
+        {
+          "kind": "code",
+          "lang": "text",
+          "text": "{\n    \"Item\": {\n        \"Price\": {\n            \"N\": \"2\"\n        },\n        \"Title\": {\n            \"S\": \"Book 101 Title\"\n        },\n        \"ProductCategory\": {\n            \"S\": \"Book\"\n        }\n    },\n    \"ConsumedCapacity\": {\n        \"TableName\": \"ProductCatalog\",\n        \"CapacityUnits\": 0.5\n    }\n}"
+        }
+      ]
+    },
+    {
+      "id": "item-collections",
+      "title": "Reading Item Collections using Query",
+      "source": "content/hands-on-labs/explore-cli/cli-read-item-collection.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Item Collections are groups of Items that share a Partition Key.  By definition, Item Collections can only exist in tables that have both a Partition Key and a Sort Key.  We can read all or part of an Item Collection using the [Query API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html) which can be invoked using the [query CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/query.html).  It might seem confusing as the word \"query\" is generally used colloquially to mean \"reading data from a database\" but in DynamoDB \"query\" has a specific meaning: to read all or part of an Item Collection.  \n\nWhen we invoke the *Query* API we must specify a [Key Condition Expression](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.html#Query.KeyConditionExpressions). If we were comparing this to SQL, we would say \"this is the part of the WHERE clause that acts on the Partition Key and Sort Key attributes\".  This could take a couple of forms:\n\n* Just the Partition Key value of our Item Collection.  This indicates that we want to read ALL the items in the item collection.\n* The Partition Key value and some kind of Sort Key Condition which will match a subset of the rows in item collection.  Possible sort key conditions are =, <, >, <=, >=, BETWEEN, and BEGINS_WITH.\n\nThe Key Condition Expression will define the number of RRUs or RCUs that are consumed by our Query.  DynamoDB will add up the size of all the rows matched by the Key Condition Expression, then divide that total size by 4KB to calculate the consumed capacity (and then it will divide that number in half if you're using an eventually consistent read).\n\nWe can optionally also specify a [Filter Expression](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.html#Query.FilterExpression) for our Query. If we were comparing this to SQL, we would say \"this is the part of the WHERE clause that acts on the non-Key attributes\".  Filter Expressions act to remove some items from the Result Set returned by the Query, **but they do not affect the consumed capacity of the Query**.  If your Key Condition Expression matches 1,000,000 items and your FilterExpression reduces the result set down to 100 items, you will still be charged to read all 1,000,000 items.  But the Filter Expression reduces the amount of data returned from the network connection so there is still a benefit to our application in using Filter Expressions even if it doesn't affect the price of the Query.\n\nThe ProductCatalog table we used in the previous examples only has a Partition Key so let's look at the data in the **Reply** table which has both a Partition Key and a Sort Key:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan --table-name Reply"
+        },
+        {
+          "kind": "md",
+          "text": "Data in this table has an Id attribute which references items in the Thread table.  Our data has two threads, and each thread has 2 replies.  Let's use the *query* CLI to read just the items from thread 1:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'Id = :Id' \\\n    --expression-attribute-values '{\n        \":Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 1\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "Since the Sort Key in this table is a timestamp, we could specify a Key Condition Expression to return only the replies in a thread that were posted after a certain time by adding a sort key condition:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'Id = :Id and ReplyDateTime > :ts' \\\n    --expression-attribute-values '{\n        \":Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 1\"},\n        \":ts\" : {\"S\": \"2015-09-21\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "Remember we can use Filter Expressions if we want to limit our results based on non-key attributes.  For example, we could find all the replies in Thread 1 that were posted by User B:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'Id = :Id' \\\n    --filter-expression 'PostedBy = :user' \\\n    --expression-attribute-values '{\n        \":Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 1\"},\n        \":user\" : {\"S\": \"User B\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "Note than in the response we see these lines:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "\"Count\": 1,\n\"ScannedCount\": 2,"
+        },
+        {
+          "kind": "md",
+          "text": "This is telling us that the Key Condition Expression matched 2 items (ScannedCount) and thats what we were charged to read, but the Filter Expression reduced our result set size down to 1 item (Count).\n\n## Exercise\n\nRead the documentation for[--max-items](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/query.html#synopsis) and write two queries:\n\n* return only the first reply to a thread\n* return only the most recent reply for a thread\n\nHint: consider the *max-items*, *scan-index-forward*, and *no-scan-index-forward* options. The solution is expandable below but try to figure it out yourself before moving forward.\n\n**Click below to expand and see the exercise solutions**"
+        },
+        {
+          "kind": "expand",
+          "header": "Expand this to see the solution",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "If we want to order items in ascending order of the sort key then we tell DynamoDB to scan the index moving forward using the *\\-\\-scan-index-forward* option. If we want to limit the number of items then we use the *\\-\\-max-items* option. This would be analogous in SQL to \"ORDER BY ReplyDateTime ASC LIMIT 1\"."
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'Id = :Id' \\\n    --expression-attribute-values '{\n        \":Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 1\"}\n    }' \\\n    --max-items 1 \\\n    --scan-index-forward  \\\n    --return-consumed-capacity TOTAL"
+            },
+            {
+              "kind": "md",
+              "text": "If we want DynamoDB to order items in descending order of the sort key then we tell DynamoDB to scan the index backward using the *\\-\\-no-scan-index-forward* option. If we want to do the SQL analog to \"ORDER BY ReplyDateTime DESC LIMIT 1\" we would run:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'Id = :Id' \\\n    --expression-attribute-values '{\n        \":Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 1\"}\n    }' \\\n    --max-items 1 \\\n    --no-scan-index-forward  \\\n    --return-consumed-capacity TOTAL"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scans",
+      "title": "Working with Table Scans",
+      "source": "content/hands-on-labs/explore-cli/cli-scan.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "As mentioned previously, the [Scan API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html) which can be invoked using the [scan CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/scan.html). Scan will do a full table scan and return the items in 1MB chunks.\n\nThe Scan API is similar to the Query API except that since we want to scan the whole table and not just a single Item Collection, there is no Key Condition Expression for a Scan.  However, you can specify a [Filter Expression](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Scan.html#Scan.FilterExpression) which will reduce the size of the result set (even though it will not reduce the amount of capacity consumed).\n\nFor example, we could find all the replies in the Reply that were posted by User A:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan \\\n    --table-name Reply \\\n    --filter-expression 'PostedBy = :user' \\\n    --expression-attribute-values '{\n        \":user\" : {\"S\": \"User A\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "Note than in the response we see these lines:"
+        },
+        {
+          "kind": "code",
+          "lang": "text",
+          "text": "\"Count\": 3,\n\"ScannedCount\": 4,"
+        },
+        {
+          "kind": "md",
+          "text": "This is telling us that the Scan scanned all 4 items (ScannedCount) in the table and thats what we were charged to read, but the Filter Expression reduced our result set size down to 3 items (Count).\n\nSometimes when scanning data there will be more data than will fit in the response if the scan hits the 1MB limit on the server side, or there may be more items left than our specified *\\-\\-max-items* parameter.  In that case, the scan response will include a *NextToken* which we can then issue to a subsequent scan call to pick up where we left off.  For example in the previous scan we know that 3 items were in the result set.  Let's run it again but limit the max items to 2:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan \\\n    --table-name Reply \\\n    --filter-expression 'PostedBy = :user' \\\n    --expression-attribute-values '{\n        \":user\" : {\"S\": \"User A\"}\n    }' \\\n    --max-items 2 \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "We can see in the response that there is a"
+        },
+        {
+          "kind": "code",
+          "lang": "text",
+          "text": "\"NextToken\": \"eyJFeGNsdXNpdmVTdGFydEtleSI6IG51bGwsICJib3RvX3RydW5jYXRlX2Ftb3VudCI6IDJ9\""
+        },
+        {
+          "kind": "md",
+          "text": "So we can invoke the scan request again, this time passing that NextToken value into the *\\-\\-starting\\-token* parameter:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan \\\n    --table-name Reply \\\n    --filter-expression 'PostedBy = :user' \\\n    --expression-attribute-values '{\n        \":user\" : {\"S\": \"User A\"}\n    }' \\\n    --max-items 2 \\\n    --starting-token eyJFeGNsdXNpdmVTdGFydEtleSI6IG51bGwsICJib3RvX3RydW5jYXRlX2Ftb3VudCI6IDJ9 \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "## Exercise\n\nExplore the data in the *Forum* table and write a scan command to return only the Forums that have more than 1 thread and more than 50 views.\n\nHint: Read about [Reserved Words](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ReservedWords.html) in DynamoDB and how to deal with [situations where one of your attribute names is a reserved word](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ExpressionAttributeNames.html).\n\nThe solution is expandable below but try to figure it out yourself before moving forward.\n\n**Click below to expand and see the exercise solutions**"
+        },
+        {
+          "kind": "expand",
+          "header": "Expand this to see the solution",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "First we need to understand the structure of the data in the Forum Table so let's do a scan to see what attributes exist:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb scan \\\n    --table-name Forum"
+            },
+            {
+              "kind": "code",
+              "lang": "json",
+              "text": "{\n    \"Count\": 2,\n    \"Items\": [\n        {\n            \"Category\": {\n                \"S\": \"Amazon Web Services\"\n            },\n            \"Name\": {\n                \"S\": \"Amazon S3\"\n            }\n        },\n        {\n            \"Category\": {\n                \"S\": \"Amazon Web Services\"\n            },\n            \"Threads\": {\n                \"N\": \"2\"\n            },\n            \"Messages\": {\n                \"N\": \"4\"\n            },\n            \"Name\": {\n                \"S\": \"Amazon DynamoDB\"\n            },\n            \"Views\": {\n                \"N\": \"1000\"\n            }\n        }\n    ],\n    \"ScannedCount\": 2,\n    \"ConsumedCapacity\": null\n}"
+            },
+            {
+              "kind": "md",
+              "text": "We can see that some items have a `Threads` number attribute and a `Views` number attribute. To solve this problem we want to use those attributes in our FilterExpression.  Make sure to specify that these values are of the Number type by using \"N\" in the *\\-\\-expression\\-attribute\\-values* parameter."
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb scan \\\n    --table-name Forum \\\n    --filter-expression 'Threads >= :threads AND Views >= :views' \\\n    --expression-attribute-values '{\n        \":threads\" : {\"N\": \"1\"},\n        \":views\" : {\"N\": \"50\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+            },
+            {
+              "kind": "md",
+              "text": "When you run this command you receive the following error:"
+            },
+            {
+              "kind": "code",
+              "lang": "text",
+              "text": "An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: Views"
+            },
+            {
+              "kind": "md",
+              "text": "That's because the *Views* attribute name is actually a [DynamoDB Reserved Word](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ReservedWords.html).  DynamoDB gives us the ability to put a placeholder in the FilterExpression and provide the actual attribute name in the *\\-\\-expression\\-attribute\\-names* CLI parameter.  For more information please see the [Expression Attribute Names in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ExpressionAttributeNames.html) in the Developer Guide.\n\nTo solve our problem here:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb scan \\\n    --table-name Forum \\\n    --filter-expression 'Threads >= :threads AND #Views >= :views' \\\n    --expression-attribute-values '{\n        \":threads\" : {\"N\": \"1\"},\n        \":views\" : {\"N\": \"50\"}\n    }' \\\n    --expression-attribute-names '{\"#Views\" : \"Views\"}' \\\n    --return-consumed-capacity TOTAL"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "writing-data",
+      "title": "Inserting/Updating Data",
+      "source": "content/hands-on-labs/explore-cli/cli-writing-data.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "## Inserting Data\n\nThe DynamoDB [PutItem API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutItem.html) is used to create a new item or to replace existing items completely with a new item.  It is invoked using the [put-item CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/put-item.html).\n\nLet's say we wanted to insert a new item into the *Reply* table:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb put-item \\\n    --table-name Reply \\\n    --item '{\n        \"Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 2\"},\n        \"ReplyDateTime\" : {\"S\": \"2021-04-27T17:47:30Z\"},\n        \"Message\" : {\"S\": \"DynamoDB Thread 2 Reply 3 text\"},\n        \"PostedBy\" : {\"S\": \"User C\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "We can see in the response that this request consume 1 WCU:"
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "{\n    \"ConsumedCapacity\": {\n        \"TableName\": \"Reply\",\n        \"CapacityUnits\": 1.0\n    }\n}"
+        },
+        {
+          "kind": "md",
+          "text": "## Updating Data\n\nThe DynamoDB [UpdateItem API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_UpdateItem.html) is used to create a new item or to replace existing items completely with a new item.  It is invoked using the [update-item CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/update-item.html).  This API requires you to specify the full Primary Key and can selectively modify specific attributes without changing others(you don't need to pass in the full item).\n\nThe `update-item` API call also allows you to specify a ConditionExpression, meaning the Update request will only execute if the ConditionExpression is satisfied.  For more information please see [Condition Expressions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ConditionExpressions.html) in the Developer Guide.\n\nLet's say we want to update the Forum item for DynamoDB to note that there are 5 messages how instead of 4, we only want that change to execute if no other processing thread has updated the item first. This allows us to create idempotent modifications. For more information on idempotent changes please see [Working With Items](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html#WorkingWithItems.ConditionalUpdate) in the Developer Guide.\n\nTo do this from the CLI, we would run:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-item \\\n    --table-name Forum \\\n    --key '{\n        \"Name\" : {\"S\": \"Amazon DynamoDB\"}\n    }' \\\n    --update-expression \"SET Messages = :newMessages\" \\\n    --condition-expression \"Messages = :oldMessages\" \\\n    --expression-attribute-values '{\n        \":oldMessages\" : {\"N\": \"4\"},\n        \":newMessages\" : {\"N\": \"5\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "Note that if you run this exact same command again you will see this error:"
+        },
+        {
+          "kind": "code",
+          "lang": "text",
+          "text": "An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed"
+        },
+        {
+          "kind": "md",
+          "text": "Because the *Messages* attribute had already been incremented to *5* in the previous `update-item` call, the second request fails with a *ConditionalCheckFailedException*.\n\n## Exercise\n\nUpdate the ProductCatalog item where Id=201 to add new colors \"Blue\" and \"Yellow\" to the list of colors for that bike type.  Then use the API to remove those \"Blue\" and \"Yellow\" list entries to return it to the original state.\n\nHint: The [Update Expressions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.UpdateExpressions.html) page in the Developer Guide has sections on Appending and Removing Elements in a List.\n\nThe solution is expandable below but try to figure it out yourself before moving forward.\n\n**Click below to expand and see the exercise solutions**"
+        },
+        {
+          "kind": "expand",
+          "header": "Expand this to see the solution",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "First we need to see what the item looks like:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb get-item \\\n    --table-name ProductCatalog \\\n    --key '{\"Id\":{\"N\":\"201\"}}'"
+            },
+            {
+              "kind": "code",
+              "lang": "json",
+              "text": "{\n    \"Item\": {\n        \"Title\": {\n            \"S\": \"18-Bike-201\"\n        },\n        \"Price\": {\n            \"N\": \"100\"\n        },\n        \"Brand\": {\n            \"S\": \"Mountain A\"\n        },\n        \"Description\": {\n            \"S\": \"201 Description\"\n        },\n        \"Color\": {\n            \"L\": [\n                {\n                    \"S\": \"Red\"\n                },\n                {\n                    \"S\": \"Black\"\n                }\n            ]\n        },\n        \"ProductCategory\": {\n            \"S\": \"Bicycle\"\n        },\n        \"Id\": {\n            \"N\": \"201\"\n        },\n        \"BicycleType\": {\n            \"S\": \"Road\"\n        }\n    }\n}"
+            },
+            {
+              "kind": "md",
+              "text": "We can see that there is a List attribute called *Color* and that it has two colors already, Red and Black.  We will use the *list_append()* function in the UpdateExpression to add the color Blue."
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb update-item \\\n    --table-name ProductCatalog \\\n    --key '{\n        \"Id\" : {\"N\": \"201\"}\n    }' \\\n    --update-expression \"SET #Color = list_append(#Color, :values)\" \\\n    --expression-attribute-names '{\"#Color\": \"Color\"}' \\\n    --expression-attribute-values '{\n        \":values\" : {\"L\": [{\"S\" : \"Blue\"}, {\"S\" : \"Yellow\"}]}\n    }' \\\n    --return-consumed-capacity TOTAL"
+            },
+            {
+              "kind": "md",
+              "text": "Now when we want to remove those two color entries, we have to reference the index number in the list. DynamoDB lists are 0-based, which means the 3rd and 4th elements we just added are list indexes 2 and 3.  To remove them, we can use this command:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb update-item \\\n    --table-name ProductCatalog \\\n    --key '{\n        \"Id\" : {\"N\": \"201\"}\n    }' \\\n    --update-expression \"REMOVE #Color[2], #Color[3]\" \\\n    --expression-attribute-names '{\"#Color\": \"Color\"}' \\\n    --return-consumed-capacity TOTAL"
+            },
+            {
+              "kind": "md",
+              "text": "You can use the `get-item` command to verify that these changes were made after each step."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "deleting-data",
+      "title": "Deleting Data",
+      "source": "content/hands-on-labs/explore-cli/cli-deleting-data.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "The DynamoDB [DeleteItem API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DeleteItem.html) is used to delete an item.  It is invoked using the [delete-item CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/delete-item.html).\n\nDeletes in DynamoDB are always singleton operations.  There is no single command you can run that would delete all the rows in the table for example.\n\nRemember that item we added to the **Reply** table in the previous path:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb get-item \\\n    --table-name Reply \\\n    --key '{\n        \"Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 2\"},\n        \"ReplyDateTime\" : {\"S\": \"2021-04-27T17:47:30Z\"}\n    }'"
+        },
+        {
+          "kind": "md",
+          "text": "Let's delete this item.  When using the `delete-item` command we need to reference the full Primary Key just like we do with `get-item`:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb delete-item \\\n    --table-name Reply \\\n    --key '{\n        \"Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 2\"},\n        \"ReplyDateTime\" : {\"S\": \"2021-04-27T17:47:30Z\"}\n    }'"
+        },
+        {
+          "kind": "md",
+          "text": "It's safe to delete the same item more than once.  You can run the same command above as many times as you want and it won't report an error; if the key doesn't exist then the DeleteItem API still returns success.\n\nNow that we've removed that item from the **Reply** table we also need to decrement the related **Forum** *Messages* count."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-item \\\n    --table-name Forum \\\n    --key '{\n        \"Name\" : {\"S\": \"Amazon DynamoDB\"}\n    }' \\\n    --update-expression \"SET Messages = :newMessages\" \\\n    --condition-expression \"Messages = :oldMessages\" \\\n    --expression-attribute-values '{\n        \":oldMessages\" : {\"N\": \"5\"},\n        \":newMessages\" : {\"N\": \"4\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        }
+      ]
+    },
+    {
+      "id": "transactions",
+      "title": "Transactions",
+      "source": "content/hands-on-labs/explore-cli/cli-transactions.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "The DynamoDB [TransactWriteItems API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_TransactWriteItems.html) is a synchronous write operation that groups up to 100 action requests (subject to an aggregate 4MB size limit for the transaction). It is invoked using the [transact-write-items CLI command](https://docs.aws.amazon.com/cli/latest/reference/dynamodb/transact-write-items.html).\n\nThese actions can target items in different tables, but not in different AWS accounts or Regions, and no two actions can target the same item. The actions are completed atomically so that either all of them succeed, or all of them fail. For a greater discussion on Isolation Levels for Transactions see the [Developer Guide](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html#transaction-isolation).\n\nYou'll recall from previous modules that the sample data contains multiple related tables: **Forum**, **Thread**, and **Reply**.  When a new **Reply** item is added, we also need to increase the Messages count in the related **Forum** item. This should be done in a transaction so that both changes succeed or both changes fail at the same time, and someone reading this data should see both changes or neither change at the same time.\n\nTransactions in DynamoDB respect the concept of idempotency. Idempotency gives you the ability to send the same transaction more than once, but DynamoDB will only execute that transaction once.  This is especially useful when using APIs that aren't themselves idempotent, like using UpdateItem to increment or decrement a number field for example. When executing a transaction you will specify a string to represent the ClientRequestToken (aka Idempotency Token).  For more discussion of idempotency please see the [Developer Guide](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html)\n\nThat command in the CLI would be:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb transact-write-items --client-request-token TRANSACTION1 --transact-items '[\n    {\n        \"Put\": {\n            \"TableName\" : \"Reply\",\n            \"Item\" : {\n                \"Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 2\"},\n                \"ReplyDateTime\" : {\"S\": \"2021-04-27T17:47:30Z\"},\n                \"Message\" : {\"S\": \"DynamoDB Thread 2 Reply 3 text\"},\n                \"PostedBy\" : {\"S\": \"User C\"}\n            }\n        }\n    },\n    {\n        \"Update\": {\n            \"TableName\" : \"Forum\",\n            \"Key\" : {\"Name\" : {\"S\": \"Amazon DynamoDB\"}},\n            \"UpdateExpression\": \"ADD Messages :inc\",\n            \"ExpressionAttributeValues\" : { \":inc\": {\"N\" : \"1\"} }\n        }\n    }\n]'"
+        },
+        {
+          "kind": "md",
+          "text": "Look at the **Forum** item and you'll see that the Messages count was incremented by 1, from 4 to 5."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb get-item \\\n    --table-name Forum \\\n    --key '{\"Name\" : {\"S\": \"Amazon DynamoDB\"}}'"
+        },
+        {
+          "kind": "code",
+          "lang": "text",
+          "text": "...\n\"Messages\": {\n    \"N\": \"5\"\n}\n..."
+        },
+        {
+          "kind": "md",
+          "text": "If you run the same transaction command again, with the same `client-request-token` value, you can verify that the other invocations of the transaction are essentially ignored and the *Messages* attributed remains at **5**.\n\nNow we need to do another transaction to reverse the above operation and clean up the table:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb transact-write-items --client-request-token TRANSACTION2 --transact-items '[\n    {\n        \"Delete\": {\n            \"TableName\" : \"Reply\",\n            \"Key\" : {\n                \"Id\" : {\"S\": \"Amazon DynamoDB#DynamoDB Thread 2\"},\n                \"ReplyDateTime\" : {\"S\": \"2021-04-27T17:47:30Z\"}\n            }\n        }\n    },\n    {\n        \"Update\": {\n            \"TableName\" : \"Forum\",\n            \"Key\" : {\"Name\" : {\"S\": \"Amazon DynamoDB\"}},\n            \"UpdateExpression\": \"ADD Messages :inc\",\n            \"ExpressionAttributeValues\" : { \":inc\": {\"N\" : \"-1\"} }\n        }\n    }\n]'"
+        }
+      ]
+    },
+    {
+      "id": "gsi",
+      "title": "Global Secondary Indexes",
+      "source": "content/hands-on-labs/explore-cli/cli-gsi.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "We have concerned ourself hitherto with accessing data based on the key attributes. If we wanted to look for items based on non-key attributes we had to do a full table scan and use filter conditions to find what we wanted, which would be both very slow and very expensive for systems operating at large scale.\n\nDynamoDB provides a feature called [Global Secondary Indexes (GSIs)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html) which will automatically pivot your data around different Partition and Sort Keys. Data can be re-grouped and re-sorted to allow for more access patterns to be quickly served with the Query and Scan APIs.\n\nRemember the previous example where we wanted to find all the replies in the **Reply** table that were posted by User A:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb scan \\\n    --table-name Reply \\\n    --filter-expression 'PostedBy = :user' \\\n    --expression-attribute-values '{\n        \":user\" : {\"S\": \"User A\"}\n    }' \\\n    --return-consumed-capacity TOTAL"
+        },
+        {
+          "kind": "md",
+          "text": "When running that scan operation we could see that the *Count* returned was different than the *ScannedCount*.  If there had been a billion Reply items but only three of them were posted by User A, we would have to pay (both in time and money) to scan through a billion items just to find the three we wanted.\n\nArmed with this knowledge of GSIs, we can now create a GSI on the **Reply** table to service this new access pattern.  GSIs can be created and removed at any time, even if the table has data in it already! This new GSI will use the *PostedBy* attribute as the Partition (HASH) key and we will still keep the messages sorted by *ReplyDateTime* as the Sort (RANGE) key.  We want all the attributes from the table copied (projected) into the GSI so we will use the ALL ProjectionType.  Note that the name of the index we create is `PostedBy-ReplyDateTime-gsi`."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-table \\\n    --table-name Reply \\\n    --attribute-definitions AttributeName=PostedBy,AttributeType=S AttributeName=ReplyDateTime,AttributeType=S \\\n    --global-secondary-index-updates '[{\n        \"Create\":{\n            \"IndexName\": \"PostedBy-ReplyDateTime-gsi\",\n            \"KeySchema\": [\n                {\n                    \"AttributeName\" : \"PostedBy\",\n                    \"KeyType\": \"HASH\"\n                },\n                {\n                    \"AttributeName\" : \"ReplyDateTime\",\n                    \"KeyType\" : \"RANGE\"\n                }\n            ],\n            \"Projection\": {\n                \"ProjectionType\": \"ALL\"\n            }\n        }\n    }\n]'"
+        },
+        {
+          "kind": "md",
+          "text": "It can take a little time while DynamoDB creates the GSI and backfills data from the table into the index.  We can watch this from the command line and wait until the IndexStatus goes `ACTIVE`:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "#Get initial status\naws dynamodb describe-table --table-name Reply --query \"Table.GlobalSecondaryIndexes[0].IndexStatus\"\n#Watch the status with the wait command (use Ctrl+C to exit):\nwatch -n 5 \"aws dynamodb describe-table --table-name Reply --query \"Table.GlobalSecondaryIndexes[0].IndexStatus\"\""
+        },
+        {
+          "kind": "md",
+          "text": "Once the GSI has become `ACTIVE`, continue on to the exercise below. Use `Ctrl+C` to exit the watch command.\n\n## Exercise\n\n1. Find all the Replies written by User A sorted, using the query command instead of the scan command.\n\nHint: When using a GSI in DynamoDB you have to explicitly tell DynamoDB both the table name and the index name.\n\n2. Try running a `get-item` command against the GSI.  Why doesn't this work?\n\nThe solution is expandable below but try to figure it out yourself before moving forward.\n\n**Click below to expand and see the exercise solutions**"
+        },
+        {
+          "kind": "expand",
+          "header": "Expand this to see the solution",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "1. Running a `query` on a GSI is no different than running it against a table, except we also need to specify which GSI to use with the *\\-\\-index\\-name* option and we'll use the GSI key attributes in the KeyConditionExpression."
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "aws dynamodb query \\\n    --table-name Reply \\\n    --key-condition-expression 'PostedBy = :pb' \\\n    --expression-attribute-values '{\n        \":pb\" : {\"S\": \"User A\"}\n    }' \\\n    --index-name PostedBy-ReplyDateTime-gsi \\\n    --return-consumed-capacity TOTAL"
+            },
+            {
+              "kind": "md",
+              "text": "Note that in the output:"
+            },
+            {
+              "kind": "code",
+              "lang": "bash",
+              "text": "\"Count\": 3,\n\"ScannedCount\": 3,"
+            },
+            {
+              "kind": "md",
+              "text": "The `query` could not be more optimal than this.  Even if the table has a billion **Reply** items authored by other Users, this query will only cost us to read the exact 3 items we're hoping to return (unlike a `scan`).\n\n2. In the base table, the Primary Key uniquely identifies the row which means that a `get-item` request will match AT MOST one item. Since we can select any attributes as the Keys for a GSI, there is no guarantee that the keys of a GSI will uniquely identify a single item. Therefore, DynamoDB prevents you from executing a `get-item` against a GSI."
+            }
+          ]
+        },
+        {
+          "kind": "md",
+          "text": "### Cleanup\n\nWhen you're done, make sure to remove the GSI."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-table \\\n    --table-name Reply \\\n    --global-secondary-index-updates '[{\n        \"Delete\":{\n            \"IndexName\": \"PostedBy-ReplyDateTime-gsi\"\n        }\n    }\n]'"
+        }
+      ]
+    },
+    {
+      "id": "cleanup",
+      "title": "Cleanup",
+      "source": "content/hands-on-labs/setup/cleanup.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "* The four DynamoDB tables created in the Getting Started section of the lab:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb delete-table \\\n    --table-name ProductCatalog\n\naws dynamodb delete-table \\\n    --table-name Forum\n\naws dynamodb delete-table \\\n    --table-name Thread\n\naws dynamodb delete-table \\\n    --table-name Reply"
+        },
+        {
+          "kind": "md",
+          "text": "This should wrap up the cleanup process."
+        }
+      ]
+    }
+  ]
+}

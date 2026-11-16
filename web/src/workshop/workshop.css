@@ -1,0 +1,938 @@
+/* Workshop pages in the warm and friendly look (tokens in ../index.css).
+   Three columns: the lab pages on the sand ground, the lab text on a white
+   rounded panel, and the terminal in the AWS console's navy. */
+
+/* ---------- the page frame ---------- */
+
+.ws {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  box-sizing: border-box;
+  color: var(--ink);
+}
+
+.ws-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "back title progress actions"
+    "status status status status";
+  align-items: center;
+  column-gap: 20px;
+  padding: 12px 24px 0;
+}
+
+.ws-back {
+  grid-area: back;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--ink-soft);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.ws-back:hover {
+  color: var(--ink);
+}
+
+.ws-titleblock {
+  grid-area: title;
+  min-width: 0;
+}
+
+.ws-titleblock h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-meta {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ink-faint);
+}
+
+.ws-progress {
+  grid-area: progress;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.ws-bar {
+  width: 140px;
+  height: 7px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--sand-deep);
+}
+
+.ws-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 7px;
+  background: var(--violet);
+  transition: width 500ms var(--ease-out);
+}
+
+.ws-progress.done .ws-bar i {
+  background: var(--green);
+}
+
+.ws-progress-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-progress.done .ws-progress-text {
+  color: var(--green-deep);
+  font-weight: 650;
+}
+
+.ws-progress-bad {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.ws-actions {
+  grid-area: actions;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ws-cli {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--ink-faint);
+}
+
+.ws-status {
+  grid-area: status;
+  margin: 6px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 20px;
+  font-size: 0.75rem;
+  color: var(--ink-faint);
+}
+
+.ws-error {
+  margin: 12px 24px 0;
+  padding: 12px 16px;
+  border-radius: var(--radius);
+  background: var(--red-wash);
+  color: #9b2a22;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+
+.ws-body {
+  display: grid;
+  grid-template-columns: 260px minmax(360px, 1fr) minmax(380px, 0.95fr);
+  gap: 16px;
+  min-height: 0;
+  padding: 14px 16px 16px 8px;
+}
+
+/* ---------- column 1: lab pages ---------- */
+
+.ws-steps {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 4px 8px 12px;
+}
+
+.ws-steps-head {
+  margin: 4px 10px 10px;
+  font-size: 0.72rem;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.ws-steps ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ws-step {
+  width: 100%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font-size: 0.875rem;
+  font-weight: 450;
+  line-height: 1.35;
+}
+
+.ws-step:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.ws-step.active,
+.ws-step.active:hover:not(:disabled) {
+  background: var(--panel);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.step-mark {
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #cfc6b8;
+  border-radius: 50%;
+  font-size: 11px;
+}
+
+.step-mark.partial {
+  border-color: var(--violet);
+  background: conic-gradient(var(--violet) 0 50%, transparent 50% 100%);
+  background-clip: content-box;
+  padding: 2px;
+}
+
+.step-mark.ok {
+  border-color: var(--green);
+  background: var(--green);
+  color: #fff;
+}
+
+.step-mark.bad {
+  border-color: var(--red);
+  background: var(--red-wash);
+  color: var(--red);
+}
+
+.step-mark svg {
+  stroke-width: 2.5;
+}
+
+.step-title {
+  min-width: 0;
+}
+
+.step-count {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+}
+
+.ws-credit {
+  margin: auto 0 0;
+  padding: 20px 10px 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--ink-faint);
+}
+
+/* ---------- column 2: the lab text ---------- */
+
+.ws-guide {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 32px 40px 40px;
+  background: var(--panel);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 2px 8px rgba(60, 40, 10, 0.06);
+}
+
+.ws-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-bottom: 20px;
+}
+
+.ws-page-head h2 {
+  margin: 0;
+  max-width: 34ch;
+  font-size: 1.65rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.ws-page-sub {
+  margin: 6px 0 0;
+  font-size: 0.82rem;
+  color: var(--ink-faint);
+}
+
+.ws-done {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border-radius: var(--radius);
+  background: var(--green-wash);
+  color: var(--green-deep);
+  font-weight: 650;
+}
+
+.ws-done svg {
+  font-size: 1.1rem;
+  stroke-width: 2.25;
+}
+
+.ws-platform-note,
+.lab-note {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border-radius: var(--radius);
+  background: var(--violet-wash);
+  color: var(--ink);
+  font-size: 0.9rem;
+}
+
+.ws-platform-note strong {
+  color: var(--violet-deep);
+}
+
+.lab-note p {
+  margin: 0;
+}
+
+.lab-md {
+  max-width: 68ch;
+  line-height: 1.65;
+}
+
+.lab-md p {
+  margin: 0 0 14px;
+}
+
+.lab-md h2,
+.lab-md h3,
+.lab-md h4 {
+  margin: 28px 0 10px;
+  font-weight: 680;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.lab-md h2 {
+  font-size: 1.25rem;
+}
+
+.lab-md h3 {
+  font-size: 1.08rem;
+}
+
+.lab-md h4 {
+  font-size: 1rem;
+}
+
+.lab-md ul,
+.lab-md ol {
+  margin: 0 0 14px;
+  padding-left: 1.4em;
+}
+
+.lab-md li {
+  margin-bottom: 6px;
+}
+
+.lab-md li::marker {
+  color: var(--violet);
+}
+
+.ws-guide :not(pre) > code {
+  font-size: 0.86em;
+  padding: 1px 6px;
+  background: #f1ede6;
+  border-radius: 6px;
+  color: #3b2f22;
+}
+
+.lab-md table {
+  border-collapse: collapse;
+  margin: 0 0 16px;
+  font-size: 0.88rem;
+}
+
+.lab-md th,
+.lab-md td {
+  border-bottom: 1px solid var(--line);
+  padding: 7px 10px;
+  text-align: left;
+}
+
+.lab-md th {
+  font-weight: 650;
+}
+
+.lab-md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 24px 0;
+}
+
+/* Commands and output sit in soft wells; a command's result shows below it. */
+.lab-code {
+  margin: 14px 0 20px;
+  max-width: 78ch;
+  border-radius: var(--radius);
+  background: var(--well);
+  overflow: hidden;
+}
+
+.lab-code pre {
+  margin: 0;
+  padding: 16px 16px 12px;
+  color: var(--ink);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+.lab-command figcaption,
+.lab-output figcaption {
+  padding: 12px 16px 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-faint);
+}
+
+.lab-output {
+  background: transparent;
+  border: 1.5px dashed var(--line);
+}
+
+.lab-output pre {
+  color: var(--ink-soft);
+  max-height: 22rem;
+}
+
+.lab-edit-note {
+  margin: 0 16px 4px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--violet-wash);
+  font-size: 0.82rem;
+}
+
+.lab-code-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 4px 14px 14px;
+}
+
+.lab-code-foot button {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+}
+
+.lab-command.ok {
+  box-shadow: inset 0 0 0 1.5px rgba(31, 157, 107, 0.35);
+}
+
+.lab-command.bad {
+  box-shadow: inset 0 0 0 1.5px rgba(200, 55, 45, 0.45);
+}
+
+.lab-command.running .lab-code-foot button {
+  opacity: 0.7;
+}
+
+.ws-look {
+  font-size: 0.82rem;
+  color: var(--ink-faint);
+}
+
+/* The result pill; it pops in once when a check lands. */
+.ws-stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 650;
+  animation: ws-pop 360ms var(--ease-out) both;
+}
+
+.ws-stamp svg {
+  stroke-width: 2.5;
+}
+
+.ws-stamp.ok {
+  color: var(--green-deep);
+  background: var(--green-wash);
+}
+
+.ws-stamp.bad {
+  color: #9b2a22;
+  background: var(--red-wash);
+}
+
+@keyframes ws-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ws-verdict.bad {
+  flex-basis: 100%;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: #9b2a22;
+  overflow-wrap: anywhere;
+}
+
+.lab-expand {
+  margin: 14px 0 18px;
+  max-width: 78ch;
+  border-radius: var(--radius);
+  background: var(--well);
+}
+
+.lab-expand summary {
+  cursor: pointer;
+  padding: 12px 16px;
+  font-weight: 650;
+}
+
+.lab-expand > :not(summary) {
+  margin-inline: 16px;
+}
+
+.lab-image {
+  display: block;
+  max-width: 100%;
+  margin: 14px 0 20px;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.ws-nav {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 32px;
+}
+
+/* ---------- column 3: the terminal (AWS console navy) ---------- */
+
+.terminal {
+  display: flex;
+  flex-direction: column;
+  min-height: 420px;
+  max-height: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--term-bg);
+  color: var(--term-fg);
+  box-shadow: 0 2px 8px rgba(15, 27, 42, 0.18);
+}
+
+.terminal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--term-head);
+  color: var(--term-muted);
+  font-size: 0.78rem;
+}
+
+.terminal-name {
+  font-weight: 600;
+  color: #b6bec9;
+}
+
+.terminal-where {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+
+.terminal-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+}
+
+.terminal-banner {
+  margin: 0 0 12px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--term-muted);
+}
+
+.terminal pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.terminal-entry {
+  margin-bottom: 14px;
+}
+
+.terminal-prompt {
+  color: var(--term-prompt);
+}
+
+.terminal-output {
+  color: var(--term-fg);
+}
+
+.terminal-output.muted {
+  color: var(--term-muted);
+}
+
+.terminal-output.terminal-failed {
+  color: var(--term-error);
+}
+
+.terminal-input {
+  display: flex;
+  flex-direction: row;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 12px 16px;
+  border-top: 1px solid var(--term-rule);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.terminal-input .terminal-prompt {
+  padding-top: 2px;
+  white-space: nowrap;
+}
+
+.terminal-input textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 1.4em;
+  line-height: 1.45;
+  resize: none;
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  color: var(--term-fg);
+  caret-color: var(--term-prompt);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.terminal-input textarea::placeholder {
+  color: var(--term-muted);
+}
+
+.terminal-input textarea:focus-visible {
+  outline: none;
+}
+
+.terminal-input:focus-within {
+  box-shadow: inset 0 0 0 2px var(--term-prompt);
+}
+
+.terminal ::selection {
+  background: #2c4a6e;
+  color: #fff;
+}
+
+/* ---------- the workshop list ---------- */
+
+.nb-desk {
+  min-height: 100vh;
+  box-sizing: border-box;
+  padding: 56px 24px 72px;
+}
+
+.nb-sheet {
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+.contents-head h1 {
+  margin: 0;
+  font-size: clamp(2.2rem, 4.5vw, 3rem);
+  font-weight: 750;
+  line-height: 1.05;
+  letter-spacing: -0.025em;
+}
+
+.contents-intro {
+  max-width: 62ch;
+  margin: 14px 0 0;
+  font-size: 1.1rem;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+
+.contents-legend {
+  margin: 10px 0 0;
+  font-size: 0.85rem;
+  color: var(--ink-faint);
+}
+
+.lvl-key {
+  font-weight: 650;
+  color: var(--violet-deep);
+}
+
+.contents-list {
+  list-style: none;
+  margin: 32px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.entry {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 18px;
+  padding: 22px 24px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  text-decoration: none;
+  transition:
+    box-shadow 220ms var(--ease-out),
+    transform 220ms var(--ease-out);
+}
+
+.entry:hover,
+.entry:focus-visible {
+  box-shadow: var(--shadow-lift);
+  transform: translateY(-2px);
+}
+
+.entry-level {
+  align-self: start;
+  display: grid;
+  place-items: center;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--violet-wash);
+  color: var(--violet-deep);
+  font-size: 1rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.entry-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.entry-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.entry-name {
+  flex: 1;
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.entry-leader {
+  display: none;
+}
+
+.entry-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 650;
+  color: var(--violet-deep);
+  white-space: nowrap;
+}
+
+.entry-open svg {
+  transition: transform 220ms var(--ease-out);
+}
+
+.entry:hover .entry-open svg {
+  transform: translateX(3px);
+}
+
+.entry-summary {
+  max-width: 66ch;
+  color: var(--ink-soft);
+}
+
+.entry-learn {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.entry-learn span {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--well);
+  font-size: 0.8rem;
+  color: var(--ink-soft);
+}
+
+.entry-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: 0.78rem;
+  color: var(--ink-faint);
+}
+
+.contents-foot {
+  margin-top: 32px;
+  max-width: 70ch;
+  font-size: 0.85rem;
+  color: var(--ink-faint);
+}
+
+/* ---------- narrow screens ---------- */
+
+@media (max-width: 1180px) {
+  .ws {
+    height: auto;
+  }
+
+  .ws-header {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "back title"
+      "progress progress"
+      "actions actions"
+      "status status";
+    row-gap: 10px;
+    padding-bottom: 4px;
+  }
+
+  .ws-actions {
+    justify-content: flex-start;
+  }
+
+  .ws-body {
+    grid-template-columns: 1fr;
+    padding: 12px;
+  }
+
+  .ws-steps {
+    max-height: 300px;
+    padding: 4px;
+  }
+
+  .ws-guide {
+    overflow: visible;
+  }
+
+  .terminal {
+    height: 70vh;
+  }
+}
+
+@media (max-width: 640px) {
+  .ws-header {
+    padding: 12px 14px 0;
+  }
+
+  .ws-guide {
+    padding: 24px 18px 28px;
+  }
+
+  .ws-bar {
+    width: 100px;
+  }
+
+  .nb-desk {
+    padding: 32px 14px 48px;
+  }
+
+  .entry {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    padding: 18px;
+  }
+
+  .entry-level {
+    width: 56px;
+    height: 32px;
+    font-size: 0.85rem;
+  }
+
+  .entry-title {
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-stamp {
+    animation: none;
+  }
+
+  .ws-bar i,
+  .entry,
+  .entry-open svg {
+    transition: none;
+  }
+
+  .entry:hover {
+    transform: none;
+  }
+}

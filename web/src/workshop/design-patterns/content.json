@@ -1,0 +1,635 @@
+{
+  "source": "https://github.com/aws-samples/amazon-dynamodb-labs",
+  "license": "Apache-2.0",
+  "commit": "b4f86938021cc4584d32d765ea40249fa9597c12",
+  "pages": [
+    {
+      "id": "ex4",
+      "title": "Exercise 4: Global Secondary Index Key Overloading",
+      "source": "content/design-patterns/ex4gsioverload/index.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You can create 20 global secondary indexes for a DynamoDB table as of the time this page was written. Sometimes, though, your application might need to support multiple access patterns and exceed the current limit of global secondary indexes per table. The global secondary index key overloading design pattern is enabled by designating and reusing an attribute name (column header) across different item types and storing a value in that attribute depending on the context of the item type. When you create a global secondary index on that attribute, you are indexing for multiple access patterns, each for a different item type—and have used only 1 global secondary index. For example, an `employees` table. An employee can contain items of type `metadata` (for employee details), `employee-title` (all the job titles that the employee has held), or `employee-location` (all the office buildings and locations where the employee has worked).\n\nThe access patterns required for this scenario are:\n\n- Query all employees of a state\n- Query all employees with one specific current title\n- Query all employees who had ever one specific title\n- Query employees by name\n\nThe following screenshot shows the design of the `employees table`. The attribute called `PK` has the employee ID, which is prefixed by the letter `e`. The hash sign (#) is used as a separator between the entity type identifier (`e`) and the actual employee ID. The `SK` is an overloaded attribute, and has either current title, previous title, or the keyword `root`, which denotes the primary item for the employee that holds most of their important attributes. The `GSI_1_PK` attribute includes the title or the name of the employee. The re-use of a given global secondary index for multiple entity types such as employees, employee locations, and employee titles lets us simplify our management of the DynamoDB table because we only need to monitor and pay for one global secondary index as opposed to three separate indexes."
+        },
+        {
+          "kind": "image",
+          "alt": "Sample design for the Employees table using the GSI overloading pattern",
+          "src": "lab-images/employeestablenew.png"
+        }
+      ]
+    },
+    {
+      "id": "ex4-step1",
+      "title": "Step 1 - Create the employees table for global secondary index key overloading",
+      "source": "content/design-patterns/ex4gsioverload/Step1.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Run the following AWS CLI command to create the `employees` table."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb create-table --table-name employees \\\n--attribute-definitions AttributeName=PK,AttributeType=S AttributeName=SK,AttributeType=S \\\nAttributeName=GSI_1_PK,AttributeType=S AttributeName=GSI_1_SK,AttributeType=S \\\n--key-schema AttributeName=PK,KeyType=HASH AttributeName=SK,KeyType=RANGE \\\n--provisioned-throughput ReadCapacityUnits=100,WriteCapacityUnits=100 \\\n--tags Key=workshop-design-patterns,Value=targeted-for-cleanup \\\n--global-secondary-indexes \"IndexName=GSI_1,\\\nKeySchema=[{AttributeName=GSI_1_PK,KeyType=HASH},{AttributeName=GSI_1_SK,KeyType=RANGE}],\\\nProjection={ProjectionType=ALL},\\\nProvisionedThroughput={ReadCapacityUnits=100,WriteCapacityUnits=100}\""
+        },
+        {
+          "kind": "md",
+          "text": "Run the following command to wait until the table becomes active."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb wait table-exists --table-name employees"
+        },
+        {
+          "kind": "md",
+          "text": "Let's take a closer look at the `create-table` command. You are creating a table named `employees`. The partition key on the table is `PK` and it holds the employee ID. The sort key is `SK`, which contains a derived value that you choose in the Python script. (We'll revisit this shortly.) You will create a global secondary index on this table and name it `GSI_1`; This will be an overloaded global secondary index. The partition key on the global secondary index is `GSI_1_PK`, and holds the same value as the sort key `SK` on the base table. The `GSI_1` sort key value is `name`, and its attribute name is `GSI_1_SK`.\n\n#### Table: `employees`\n\n- Key schema: HASH, RANGE (partition and sort key)\n- Table read capacity units (RCUs) = 100\n- Table write capacity units (WCUs)  = 100\n- Global secondary index:\n  - GSI_1 (100 RCUs, 100 WCUs) - Allows for querying by host IP address.\n\n\n\n| Attribute Name (Type)        | Special Attribute?           | Attribute Use Case          | Sample Attribute Value  |\n| ------------- |:-------------:|:-------------:| -----:|\n| PK (STRING)      | Partition Key | Employee ID  | `e#129`  |\n| SK (STRING)      | Sort key | Derived value  | `root`, `state#MI`  |\n| GSI_1_PK (STRING)      | GSI_1 partition key | Derived value  | `root`, `state#MI` |\n| GSI_1_SK (STRING)      | GSI_1 sort key | Employee name  | `Christine Milsted`  |"
+        }
+      ]
+    },
+    {
+      "id": "ex4-step2",
+      "title": "Step 2 - Load data into the new table",
+      "source": "content/design-patterns/ex4gsioverload/Step2.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now, execute a script that loads the data from the file named `./employees.csv` into the table named `employees`."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python load_employees.py employees ./data/employees.csv"
+        },
+        {
+          "kind": "md",
+          "text": "The sample `employees.csv` record looks like the following:"
+        },
+        {
+          "kind": "code",
+          "lang": "csv",
+          "text": "1000,Nanine Denacamp,Programmer Analyst,Development,San Francisco,CA,1981-09-30,2014-06-01,Senior Database Administrator,2014-01-25"
+        },
+        {
+          "kind": "md",
+          "text": "When you ingest this data into the table, you concatenate some of the attributes, such as `city_dept` (example: San Francisco\\:Development) because you have an access pattern in the query that takes advantage of this concatenated attribute. The `SK` attribute is also a derived attribute. The concatenation is handled in the Python script, which assembles the record and then executes a `put_item()` to write the record to the table.\n\nOutput:"
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "$ python load_employees.py employees ./data/employees.csv\nemployee count: 100 in 3.7393667697906494\nemployee count: 200 in 3.7162938117980957\n...\nemployee count: 900 in 3.6725080013275146\nemployee count: 1000 in 3.6174678802490234\nRowCount: 1000, Total seconds: 36.70457601547241"
+        },
+        {
+          "kind": "md",
+          "text": "The output confirms that 1000 items have been inserted to the table."
+        }
+      ]
+    },
+    {
+      "id": "ex4-step3",
+      "title": "Step 3 - Query the employees table using the global secondary index with overloaded attributes",
+      "source": "content/design-patterns/ex4gsioverload/Step3.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You can query all the employees based in Washington state (WA) in the United States by running the following `query_employees.py` script, which includes code to query a table by using global secondary index overloading."
+        },
+        {
+          "kind": "code",
+          "lang": "py",
+          "text": "if attribute == 'name':\n    ke = Key('GSI_1_PK').eq('root') & Key('GSI_1_SK').eq(value)\nelse:\n    ke = Key('GSI_1_PK').eq(attribute + \"#\" + value)\n\nresponse = table.query(\n    IndexName='GSI_1',\n    KeyConditionExpression=ke\n    )"
+        },
+        {
+          "kind": "md",
+          "text": "Run the following python script to retrieve the employees based in Washington state (WA)."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_employees.py employees state 'WA'"
+        },
+        {
+          "kind": "md",
+          "text": "The script should give you output that looks like the following."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "List of employees with WA in the attribute state:\n    Employee name: Alice Beilby - hire date: 2014-12-03\n    Employee name: Alla Absalom - hire date: 2015-06-25\n    Employee name: Alvan Heliar - hire date: 2016-05-15\n    Employee name: Anders Galtone - hire date: 2015-12-22\n    Employee name: Ashil Hutchin - hire date: 2015-02-11\n  ...\n  Employee name: Sula Prattin - hire date: 2014-01-11\n    Employee name: Vittoria Edelman - hire date: 2014-10-01\n    Employee name: Willie McCuthais - hire date: 2015-05-27\nTotal of employees: 46. Execution time: 0.13477110862731934 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "You can try a different US state by changing the last parameter of the command. The following command queries all employees based in Texas."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_employees.py employees state 'TX'"
+        },
+        {
+          "kind": "expand",
+          "header": "If you want to query other states, click here to open the list of US states with some data in the table",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "|     |     |     |     |     |\n| --- | --- | --- | --- | --- |\n| AZ  | CA  | CO  | IL  | IN  |\n| MA  | MD  | MI  | NC  | NY  |\n| OR  | PA  | TN  | TX  | WA  |"
+            }
+          ]
+        },
+        {
+          "kind": "md",
+          "text": "<!-- **The list of US states with some data in the sample data is: AZ, CA, CO, IL, IN, MA, MD, MI, NC, NY, OR, PA, TN, TX, and WA.** -->\n\nUsing the same query, you can query the employees by job title. Run the following command as an example."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_employees.py employees current_title 'Software Engineer'"
+        },
+        {
+          "kind": "md",
+          "text": "The preceding command will give you the following results."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": " List of employees with Software Engineer in the attribute current_title:\n    Employee name: Alice Beilby - hire date: 2014-11-03\n    Employee name: Anetta Byrne - hire date: 2017-03-15\n    Employee name: Ardis Panting - hire date: 2015-08-06\n    Employee name: Chris Randals - hire date: 2016-10-27\n    Employee name: Constantine Barendtsen - hire date: 2016-06-10\n    Employee name: Eudora Janton - hire date: 2015-01-05\n    Employee name: Florella Allsep - hire date: 2015-03-31\n    Employee name: Horatius Trangmar - hire date: 2013-10-21\n    Employee name: Korey Daugherty - hire date: 2016-11-03\n    Employee name: Lenka Luquet - hire date: 2014-10-01\n    Employee name: Leonora Hyland - hire date: 2016-06-14\n    Employee name: Lucretia Ruffell - hire date: 2015-07-04\n    Employee name: Malcolm Adiscot - hire date: 2014-04-17\n    Employee name: Melodie Sebire - hire date: 2013-08-27\n    Employee name: Menard Ogborn - hire date: 2014-06-27\n    Employee name: Merwyn Petters - hire date: 2014-06-19\n    Employee name: Niels Buston - hire date: 2014-10-30\n    Employee name: Noelani Studde - hire date: 2015-03-30\nTotal of employees: 18. Execution time: 0.11937260627746582 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "You also can try a different title, as shown in the following python command."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_employees.py employees current_title 'IT Support Manager'"
+        },
+        {
+          "kind": "expand",
+          "header": "If you want to know the list of all the available titles, click here!",
+          "blocks": [
+            {
+              "kind": "md",
+              "text": "|                                          |                               |                                    |                                    |                                         |                                 |\n| ---------------------------------------- | ----------------------------- | ---------------------------------- | ---------------------------------- | --------------------------------------- | ------------------------------- |\n| Application Developer                    | Application Support Analyst   | Applications Engineer              | Associate Developer                | Chief Technology Officer (CTO)          | Chief Information Officer (CIO) |\n| Computer and Information Systems Manager | Computer Systems Manager      | Customer Support Administrator     | Customer Support Specialist        | Data Center Support Specialist          | Data Quality Manager            |\n| Database Administrator                   | Desktop Support Manager       | Desktop Support Specialist         | Developer                          | Director of Technology                  | Front End Developer             |\n| Help Desk Specialist                     | Help Desk Technician          | Information Technology Coordinator | Information Technology Director    | Information Technology Manager          | IT Support Manager              |\n| IT Support Specialist                    | IT Systems Administrator      | Java Developer                     | Junior Software Engineer           | Management Information Systems Director | .NET Developer                  |\n| Network Architect                        | Network Engineer              | Network Systems Administrator      | Programmer                         | Programmer Analyst                      | Security Specialist             |\n| Senior Applications Engineer             | Senior Database Administrator | Senior Network Architect           | Senior Network Engineer            | Senior Network System Administrator     | Senior Programmer               |\n| Senior Programmer Analyst                | Senior Security Specialist    | Senior Software Engineer           | Senior Support Specialist          | Senior System Administrator             | Senior System Analyst           |\n| Senior System Architect                  | Senior System Designer        | Senior Systems Analyst             | Senior Systems Software Engineer   | Senior Web Administrator                | Senior Web Developer            |\n| Software Architect                       | Software Developer            | Software Engineer                  | Software Quality Assurance Analyst | Support Specialist                      | Systems Administrator           |\n| Systems Analyst                          | System Architect              | Systems Designer                   | Systems Software Engineer          | Technical Operations Officer            | Technical Support Engineer      |\n| Technical Support Specialist             | Technical Specialist          | Telecommunications Specialist      | Web Administrator                  | Web Developer                           | Webmaster                       |"
+            }
+          ]
+        },
+        {
+          "kind": "md",
+          "text": "<!-- **The list of available titles is:** Application Developer,Application Support Analyst,Applications Engineer,Associate Developer,Chief Technology Officer (CTO) ,Chief Information Officer (CIO) ,Computer and Information Systems Manager,Computer Systems Manager,Customer Support Administrator,Customer Support Specialist,Data Center Support Specialist,Data Quality Manager,Database Administrator,Desktop Support Manager,Desktop Support Specialist,Developer,Director of Technology,Front End Developer,Help Desk Specialist,Help Desk Technician,Information Technology Coordinator,Information Technology Director,Information Technology Manager,IT Support Manager,IT Support Specialist,IT Systems Administrator,Java Developer,Junior Software Engineer,Management Information Systems Director,.NET Developer,Network Architect,Network Engineer,Network Systems Administrator,Programmer,Programmer Analyst,Security Specialist,Senior Applications Engineer,Senior Database Administrator,Senior Network Architect,Senior Network Engineer,Senior Network System Administrator,Senior Programmer,Senior Programmer Analyst,Senior Security Specialist,Senior Software Engineer,Senior Support Specialist,Senior System Administrator,Senior System Analyst,Senior System Architect,Senior System Designer,Senior Systems Analyst,Senior Systems Software Engineer,Senior Web Administrator,Senior Web Developer,Software Architect,Software Developer,Software Engineer,Software Quality Assurance Analyst,Support Specialist,Systems Administrator,Systems Analyst,System Architect,Systems Designer,Systems Software Engineer,Technical Operations Officer,Technical Support Engineer,Technical Support Specialist,Technical Specialist,Telecommunications Specialist,Web Administrator,Web Developer,Webmaster -->\n\nUsing the same query with one change, you can query the employees by name, as shown in the following command."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_employees.py employees name 'Dale Marlin'"
+        },
+        {
+          "kind": "md",
+          "text": "The preceding command should give you the following result."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": " List of employees with Dale Marlin in the attribute name:\n    Employee name: Dale Marlin - hire date: 2014-10-19\nTotal of employees: 1. Execution time: 0.1274700164794922 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "#### Summary\n\nCongratulations, you have completed this exercise and demonstrated how the global secondary index key overloading design can support multiple access patterns. Use this pattern to fit different entity types in the same DynamoDB table and retain the ability to query the data on different partition keys with global secondary indexes. In the next exercise, you will learn about Sparse Global Secondary Indexes!"
+        }
+      ]
+    },
+    {
+      "id": "ex5",
+      "title": "Exercise 5: Sparse Global Secondary Indexes",
+      "source": "content/design-patterns/ex5sparse/index.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You can use a sparse global secondary index to locate table items that have an uncommon attribute. To do this, you take advantage of the fact that table items that do not contain global secondary index attribute(s) are not indexed at all.\n\nSuch a query for table items with an uncommon attribute can be efficient because the number of items in the index is significantly lower than the number of items in the table. In addition, the fewer table attributes you project into the index, the fewer write and read capacity units you consume from the index."
+        }
+      ]
+    },
+    {
+      "id": "ex5-step1",
+      "title": "Step 1 - Add a new global secondary index to the employees table",
+      "source": "content/design-patterns/ex5sparse/Step1.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Add a new global secondary index that uses the `is_manager` attribute as the global secondary index partition key, which is stored under the attribute named `GSI_2_PK`. Employee job titles are stored under `GSI_2_SK`.\n\nRun the following AWS CLI command."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-table --table-name employees \\\n--attribute-definitions AttributeName=GSI_2_PK,AttributeType=S AttributeName=GSI_2_SK,AttributeType=S \\\n--global-secondary-index-updates file://gsi_manager.json"
+        },
+        {
+          "kind": "md",
+          "text": "Wait until the global secondary index has been created. This takes approximately 5 minutes.\n\nCheck output of the following command. If \"`IndexStatus`\": is \"`CREATING`\" you will have to wait until \"`IndexStatus`\" is \"`ACTIVE`\" before continuing to the next step."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb describe-table --table-name employees --query \"Table.GlobalSecondaryIndexes[].IndexStatus\""
+        },
+        {
+          "kind": "md",
+          "text": "The output will initially look like the following."
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "[\n   \"CREATING\", \n   \"ACTIVE\"\n]"
+        },
+        {
+          "kind": "md",
+          "text": "You also can script the command to run every 2 seconds using `watch`."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "# Watch checks every 2 seconds by default\nwatch -n 2 \"aws dynamodb describe-table --table-name employees --query \\\"Table.GlobalSecondaryIndexes[].IndexStatus\\\"\""
+        },
+        {
+          "kind": "md",
+          "text": "Press **Ctrl + C** to end `watch` after the global secondary index has been created.\n\nWait until the new index is `ACTIVE` before proceeding."
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "[\n   \"ACTIVE\",\n   \"ACTIVE\"\n]"
+        },
+        {
+          "kind": "note",
+          "text": "Do not continue until the `IndexStatus` is `ACTIVE` on both indexes. Querying the index before it is `ACTIVE` will result in a failed query."
+        }
+      ]
+    },
+    {
+      "id": "ex5-step2",
+      "title": "Step 2 - Scan the employees table to find managers without using the sparse global secondary index",
+      "source": "content/design-patterns/ex5sparse/Step2.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "The sparse index pattern cuts the haystack representing your data down into a smaller pile so that your searches on the index, with either the `Scan` or `Query` API, are more efficient. Instead of combing through all the data in the DynamoDB base table, you can create a sparse index to hold a fraction of your information for easy querying and searching. To learn the definition of a [DynamoDB sparse index please review our best practices documentation](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-indexes-general-sparse-indexes.html).\n\nTo start, scan the table to find all the managers without using the global secondary index. The throughput consumed will give us a baseline for comparison later in the exercise. In this case, you need to use a filter expression to return only the items where the attribute is_manager is equal to 1, as shown in the following code example."
+        },
+        {
+          "kind": "code",
+          "lang": "py",
+          "text": "fe = \"is_manager = :f\"\neav = {\":f\": \"1\"}\nresponse = table.scan(\n  FilterExpression=fe,\n  ExpressionAttributeValues=eav,\n  Limit=pageSize\n)"
+        },
+        {
+          "kind": "md",
+          "text": "Run the following python script to find all managers without using the global secondary index."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python scan_for_managers.py employees 100"
+        },
+        {
+          "kind": "md",
+          "text": "**Parameters:**\n\n1. Table name = `employees`\n1. Page size = `100` (this is size of the pagination for the scan).\n\nThe following output includes the scanned count and the execution time."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "Managers count: 84. # of records scanned: 4000. Execution time: 0.596132993698 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "Review the number of items scanned to return the values. The value of the number of records scanned in the above sample output, 4000, should match the number in your script's output. If you receive an error or inconsistency, ensure you completed Step 1 in this exercise and both indexes are `ACTIVE`. Try changing the page size to a larger number such as 1000. The execution time will decrease because there are fewer round trips to DynamoDB. A `Scan` API call can return up to 1MB of data at a time."
+        }
+      ]
+    },
+    {
+      "id": "ex5-step3",
+      "title": "Step 3 - Scan the employees table to find managers by using the sparse global secondary index",
+      "source": "content/design-patterns/ex5sparse/Step3.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now, scan the new global secondary index `GSI_2` on the `employees` table.  In using our new sparse index we expect that we'll consume read capacity for fewer items.  We'll use the sparse index as a very effective filter to improve efficiency for this access pattern."
+        },
+        {
+          "kind": "code",
+          "lang": "py",
+          "text": "response = table.scan(\n  Limit=pageSize,\n  IndexName='GSI_2'\n)"
+        },
+        {
+          "kind": "md",
+          "text": "Run the following AWS CLI command to execute this scan using the sparse index."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python scan_for_managers_gsi.py employees 100"
+        },
+        {
+          "kind": "md",
+          "text": "**Parameters:**\n1. Table name = `employees`\n1. Page size = `100` (this is size of the pagination for the scan).\n\nThe following output includes the scanned count and the execution time."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "Number of managers: 84. # of records scanned: 84. Execution time: 0.287754058838 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "Observe the scanned count and execution time using the sparse index.  How does this compare to the result achieved from the Scan of the base table in Step 2? The sparse index has less data and is more efficient."
+        }
+      ]
+    },
+    {
+      "id": "ex6",
+      "title": "Exercise 6: Composite Keys",
+      "source": "content/design-patterns/ex6compos/index.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Carefully choosing the sort key attribute is important because it can significantly improve the selectivity of the items retrieved by a query. Let's say you need to create an application to query the employees by geographic location (state and city) and by department. You have the attributes: `state`, `city`, and `dept`. You can create a global secondary index that will combine these attributes to allow queries by location/dept. In DynamoDB you can query the items using a combination of the partition key and the sort key. In this case, your query criteria need to use more than two attributes, so you will create a composite-key structure that allows you to query with more than two attributes.\n\nPreviously (Exercise 4, Step 1) you ran commands to create the `employees` table and load it with sample records. One of the attributes in this data is called `state`, that stores two-letter state abbreviations for US states. In addition, the attribute value of state is prefixed with `state#` and stored under the attribute name `GSI_3_PK`. The script also created the attribute city_dept which represents a composite attribute using the `city` and `dept` attributes delimited by a # between the values. The attribute value uses the format `city#dept` (for example `Seattle#Development`). This attribute value is duplicated and stored under the `GSI_3_SK` key.\n\n\n#### GSI_3\n\n| Attribute Name (Type)        | Special Attribute?           | Attribute Use Case          | Sample Attribute Value  |\n| ------------- |:-------------:|:-------------:| -----:|\n| `GSI_3_PK` (STRING)      | GSI_3 partition key | The state of the employee  | `state#WA`  |\n| `GSI_3_SK` (STRING)      | GSI_3 sort key | The city and department of the employee, concatenated  | `Seattle#Development`  |\n\n\n**Note**: Though you’re making a new global secondary index for this query, you can still overload this global secondary index in the future. Global secondary index overloading gives you the flexibility to put different entity types in the same index (for example, employees and buildings). To support future growth, the `GSI_3` partition key is suffixed with the entity type, which allows you to insert rows in the same global secondary index later without comingling data."
+        }
+      ]
+    },
+    {
+      "id": "ex6-step1",
+      "title": "Step 1 - Create a new global secondary index for City-Department",
+      "source": "content/design-patterns/ex6compos/Step1.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Run the following command to create a new global secondary index called `GSI_3`:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb update-table --table-name employees \\\n--attribute-definitions AttributeName=GSI_3_PK,AttributeType=S AttributeName=GSI_3_SK,AttributeType=S \\\n--global-secondary-index-updates file://gsi_city_dept.json"
+        },
+        {
+          "kind": "md",
+          "text": "You have to wait until the index has been created before proceeding.\n\nNotice that the following command shows the global secondary index's status as `CREATING`."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb describe-table --table-name employees --query \"Table.GlobalSecondaryIndexes[].IndexStatus\""
+        },
+        {
+          "kind": "md",
+          "text": "The output looks similar to the following. The order of the table statuses may be different."
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "[\n   \"ACTIVE\",\n   \"ACTIVE\",\n   \"CREATING\"\n]"
+        },
+        {
+          "kind": "md",
+          "text": "You can script this command to run every two seconds by using `watch`,\nso that you can more easily see when the table status has changed to `ACTIVE`."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "# Watch checks every two seconds by default\nwatch -n 2 \"aws dynamodb describe-table --table-name employees --query \\\"Table.GlobalSecondaryIndexes[].IndexStatus\\\"\""
+        },
+        {
+          "kind": "md",
+          "text": "_Use Ctrl + C to end `watch` after the global secondary index has been created._\n\nWait until the new index is ACTIVE before proceeding."
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "[\n   \"ACTIVE\",\n   \"ACTIVE\",\n   \"ACTIVE\"\n]"
+        },
+        {
+          "kind": "md",
+          "text": "Now you can use the new global secondary index to query the table. You must to use the partition key, and you can use the sort key (but it is optional).\n\nFor the sort key, you can use the `begins_with` expression to query\nstarting with the left-most attribute of the composite key.\nAs a result, you can query all employees in a city or in a specific department in a city.\n\nThe `KeyConditionExpression` looks like the following."
+        },
+        {
+          "kind": "code",
+          "lang": "py",
+          "text": "Key('GSI_3_PK').eq(\"state#{}\".format('TX')) & Key('GSI_3_SK').begins_with('Austin')"
+        },
+        {
+          "kind": "note",
+          "text": "Wait until the `IndexStatus` is `ACTIVE` on all indexes before continuing. If you try to query a GSI but it is not finished creating, you will receive an error."
+        }
+      ]
+    },
+    {
+      "id": "ex6-step2",
+      "title": "Step 2 - Query all the employees from a state",
+      "source": "content/design-patterns/ex6compos/Step2.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You can use the new global secondary index to query the table. If you use only the state, the query does not use the sort key attribute. However, if the query has a value for the second parameter, the code uses the `GSI_3_SK` attribute of the global secondary index, which holds the same value as the `city_dept` attribute, to query all the values that begin with the parameter value.\n\nThe following screenshot shows using composite key attributes to query by city and department."
+        },
+        {
+          "kind": "image",
+          "alt": "Using Composite key attributes to query by city and department",
+          "src": "lab-images/employees-GSI3.png"
+        },
+        {
+          "kind": "md",
+          "text": "We can perform this same query in a Python script. This snippet shows how a script can take two input parameters (shown as value1 and value2) and craft a query against the GSI_3 global secondary index."
+        },
+        {
+          "kind": "code",
+          "lang": "py",
+          "text": "if value2 == \"-\":\n  ke = Key('GSI_3_PK').eq(\"state#{}\".format(value1))\nelse:\n  ke = Key('GSI_3_PK').eq(\"state#{}\".format(value1)) & Key('GSI_3_SK').begins_with(value2)\n\nresponse = table.query(\n  IndexName='GSI_3',\n  KeyConditionExpression=ke\n  )"
+        },
+        {
+          "kind": "md",
+          "text": "Run the following Python script to query global secondary index `GSI_3` for all employees in the state of Texas."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_city_dept.py employees TX"
+        },
+        {
+          "kind": "md",
+          "text": "The result should look similar to the following."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "List of employees . State: TX\n    Name: Bree Gershom. City: Austin. Dept: Development\n    Name: Lida Flescher. City: Austin. Dept: Development\n    Name: Tristam Mole. City: Austin. Dept: Development\n    Name: Malinde Spellman. City: Austin. Dept: Development\n    Name: Giovanni Goutcher. City: Austin. Dept: Development\n  ...\n  Name: Cullie Sheehy. City: San Antonio. Dept: Support\n  Name: Ari Wilstead. City: San Antonio. Dept: Support\n  Name: Odella Kringe. City: San Antonio. Dept: Support\nTotal of employees: 197. Execution time: 0.238062143326 seconds"
+        }
+      ]
+    },
+    {
+      "id": "ex6-step3",
+      "title": "Step 3 - Query all the employees of a city",
+      "source": "content/design-patterns/ex6compos/Step3.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You have a new global secondary index that you can use for querying employees by city. Run the following Python command to list all employees by department in Dallas, Texas."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_city_dept.py employees TX --citydept Dallas"
+        },
+        {
+          "kind": "md",
+          "text": "The result should look like the following."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "List of employees . State: TX\n    Name: Grayce Duligal. City: Dallas. Dept: Development\n    Name: Jere Vaughn. City: Dallas. Dept: Development\n    Name: Valeria Gilliatt. City: Dallas. Dept: Development\n  ...\n  Name: Brittani Hunn. City: Dallas. Dept: Support\n    Name: Oby Peniello. City: Dallas. Dept: Support\nTotal of employees: 47. Execution time: 0.21702003479 seconds"
+        }
+      ]
+    },
+    {
+      "id": "ex6-step4",
+      "title": "Step 4 - Querying all the employees of a city and a specific department",
+      "source": "content/design-patterns/ex6compos/Step4.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "You also can use the global secondary index to query employees by state. Run the following Python script to list all employees in the Operation department in Dallas, Texas."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_city_dept.py employees TX --citydept 'Dallas#Op'"
+        },
+        {
+          "kind": "md",
+          "text": "Output:"
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "List of employees . State: TX\n    Name: Brady Marvel. City: Dallas. Dept: Operation\n    Name: Emmye Fletcher. City: Dallas. Dept: Operation\n    Name: Audra Leahey. City: Dallas. Dept: Operation\n    Name: Waneta Parminter. City: Dallas. Dept: Operation\n    Name: Lizbeth Proudler. City: Dallas. Dept: Operation\n    Name: Arlan Cummings. City: Dallas. Dept: Operation\n    Name: Bone Ruggs. City: Dallas. Dept: Operation\n    Name: Karlis Prisk. City: Dallas. Dept: Operation\n    Name: Marve Bignold. City: Dallas. Dept: Operation\nTotal of employees: 9. Execution time: 0.174154996872 seconds"
+        },
+        {
+          "kind": "md",
+          "text": "In this exercise, we created a global secondary index to query additional attributes. Data can now be retrieved using the City and Department fields."
+        }
+      ]
+    },
+    {
+      "id": "ex7",
+      "title": "Exercise 7: Adjacency Lists",
+      "source": "content/design-patterns/ex7adjlists/index.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "When different entities of an application have a [many-to-many relationship](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-adjacency-graphs.html) between them, it is easier to model the relationship as an adjacency list. In this model, all top-level entities (synonymous with nodes in the graph model) are represented as the partition key. Any relationship with other entities (edges in a graph) are represented as an item within the partition by setting the value of the sort key to the target entity ID (target node).\n\nThis example uses an `InvoiceAndBills` table to demonstrate this design pattern. In this scenario, a customer can have multiple invoices, so there is a 1-to-many relationship between a customer ID and an invoice ID. An invoice contains many bills, and a bill can be broken up and associated with multiple invoices. So there is a many-to-many relationship between invoice ID and bill ID. The partition key attribute is either an invoice ID, bill ID, or customer ID.\n\nYou will model the table to execute the following queries:\n- Using the invoice ID, retrieve the top-level invoice details, customer, and associated bill details.\n- Retrieve all invoice IDs for a customer.\n- Using the bill ID, retrieve the top-level bill details and the associated invoice details.\n\n\n#### Table: `InvoiceAndBills`\n- Key schema: HASH, RANGE (partition and sort key)\n- Table read capacity units (RCUs) = 100\n- Table write capacity units (WCUS) = 100\n- Global secondary index (GSI):\n\t- GSI_1 (100 RCUs, 100 WCUs) - Allows for reverse lookup to the related entity.\n\n\n| Attribute Name (Type)        | Special Attribute?           | Attribute Use Case          | Sample Attribute Value  |\n| ------------- |:-------------:|:-------------:| -----:|\n| PK (STRING)      | Partition key | Holds the ID of the entity, either a bill, invoice, or customer  | *B#3392* or *I#506* or *C#1317*  |\n| SK (STRING)      | Sort key, GSI_1 partition key | Holds the related ID: either a bill, invoice, or customer  | *B#1721* or *C#506* or *I#1317*  |"
+        }
+      ]
+    },
+    {
+      "id": "ex7-step1",
+      "title": "Step 1 - Create and load the the InvoiceandBilling table",
+      "source": "content/design-patterns/ex7adjlists/Step1.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Run the AWS CLI command to create the table named `InvoiceAndBilling` and create a GSI named `GSI_1` which is partitioned on `SK` attribute of the parent table:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb create-table --table-name InvoiceAndBills \\\n--attribute-definitions AttributeName=PK,AttributeType=S AttributeName=SK,AttributeType=S \\\n--key-schema AttributeName=PK,KeyType=HASH AttributeName=SK,KeyType=RANGE \\\n--provisioned-throughput ReadCapacityUnits=100,WriteCapacityUnits=100 \\\n--tags Key=workshop-design-patterns,Value=targeted-for-cleanup \\\n--global-secondary-indexes \"IndexName=GSI_1,\\\nKeySchema=[{AttributeName=SK,KeyType=HASH}],\\\nProjection={ProjectionType=ALL},\\\nProvisionedThroughput={ReadCapacityUnits=100,WriteCapacityUnits=100}\""
+        },
+        {
+          "kind": "md",
+          "text": "Wait until the table becomes active:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws dynamodb wait table-exists --table-name InvoiceAndBills"
+        },
+        {
+          "kind": "md",
+          "text": "Then, load data into the InvoiceAndBills table:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python load_invoice.py InvoiceAndBills ./data/invoice-data.csv"
+        }
+      ]
+    },
+    {
+      "id": "ex7-step3",
+      "title": "Step 3 - Query the table's invoice details",
+      "source": "content/design-patterns/ex7adjlists/Step3.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Run the following script to query the table’s invoice details."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_invoiceandbilling.py InvoiceAndBills 'I#1420'"
+        },
+        {
+          "kind": "md",
+          "text": "Here's a look at the output."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "=========================================================\n Invoice ID:I#1420, BillID:B#2485, BillAmount:$135,986.00 , BillBalance:$28,322,352.00\n\n Invoice ID:I#1420, BillID:B#2823, BillAmount:$592,769.00 , BillBalance:$8,382,270.00\n\n Invoice ID:I#1420, Customer ID:C#1420\n\n Invoice ID:I#1420, InvoiceStatus:Cancelled, InvoiceBalance:$28,458,338.00 , InvoiceDate:10/31/17, InvoiceDueDate:11/20/17\n ========================================================="
+        },
+        {
+          "kind": "md",
+          "text": "Review the invoice details, customer details, and bill details. Notice how the results show the relationships between invoice ID, customer ID, and bill ID entities."
+        }
+      ]
+    },
+    {
+      "id": "ex7-step4",
+      "title": "Step 4 - Query the Customer details and Bill details using the Index",
+      "source": "content/design-patterns/ex7adjlists/Step4.en.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Query using the customer ID, and review the output showing the customer details and the list of related invoices. Notice how the output shows all the invoices associated with the customer."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_index_invoiceandbilling.py InvoiceAndBills 'C#1249'"
+        },
+        {
+          "kind": "md",
+          "text": "Here's a look at the output."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "\n =========================================================\n Invoice ID: I#661, Customer ID: C#1249\n\n\n Invoice ID: I#1249, Customer ID: C#1249\n =========================================================\n"
+        },
+        {
+          "kind": "md",
+          "text": "Now, query using the bill ID, and review the output showing the bill details and the details of the associated invoices. Notice how the output shows all the invoices associated with a specific bill.\n\nRun the following Python script:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "python query_index_invoiceandbilling.py InvoiceAndBills 'B#3392'"
+        },
+        {
+          "kind": "md",
+          "text": "Here's a look at the output."
+        },
+        {
+          "kind": "code",
+          "lang": "txt",
+          "text": "=========================================================\n Invoice ID: I#506, Bill ID: B#3392, BillAmount: $383,572.00 , BillBalance: $5,345,699.00\n\n\n Invoice ID: I#1721, Bill ID: B#3392, BillAmount: $401,844.00 , BillBalance: $25,408,787.00\n\n\n Invoice ID: I#390, Bill ID: B#3392, BillAmount: $581,765.00 , BillBalance: $11,588,362.00\n ========================================================="
+        }
+      ]
+    }
+  ]
+}
