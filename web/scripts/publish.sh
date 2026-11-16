@@ -33,7 +33,11 @@ aws s3 sync dist/assets "s3://$BUCKET/assets" --profile "$PROFILE" --region "$RE
   --delete --cache-control "public, max-age=31536000, immutable"
 # Everything else (the route pages, the CLI bundle, lab images) revalidates.
 aws s3 sync dist "s3://$BUCKET" --profile "$PROFILE" --region "$REGION" \
-  --delete --exclude "assets/*" --cache-control "public, max-age=0, must-revalidate"
+  --delete --exclude "assets/*" --exclude "*.md" --cache-control "public, max-age=0, must-revalidate"
+# The Markdown alternates for agents, with a type S3 cannot guess from the name.
+aws s3 sync dist "s3://$BUCKET" --profile "$PROFILE" --region "$REGION" \
+  --exclude "*" --include "*.md" --content-type "text/markdown; charset=utf-8" \
+  --cache-control "public, max-age=0, must-revalidate"
 
 aws cloudfront create-invalidation --profile "$PROFILE" --distribution-id "$DISTRIBUTION" \
   --paths "/*" --query "Invalidation.Id" --output text

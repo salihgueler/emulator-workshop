@@ -848,7 +848,7 @@
 /* ---------- how it works ---------- */
 
 .how {
-  margin-top: 56px;
+  margin-top: 36px;
 }
 
 .how h2 {
@@ -992,6 +992,111 @@
 .how-steps li::marker {
   font-weight: 750;
   color: var(--violet-deep);
+}
+
+.how-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: var(--violet);
+  color: #fff;
+  font-weight: 650;
+  text-decoration: none;
+  transition: background 160ms var(--ease-out);
+}
+
+.how-more:hover,
+.how-more:focus-visible {
+  background: var(--violet-deep);
+}
+
+.how-more svg {
+  transition: transform 220ms var(--ease-out);
+}
+
+.how-more:hover svg {
+  transform: translateX(3px);
+}
+
+.how + .contents-list {
+  margin-top: 48px;
+}
+
+.how-page {
+  max-width: 980px;
+}
+
+.how-back {
+  display: inline-block;
+  margin-bottom: 20px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--violet-deep);
+  text-decoration: none;
+}
+
+.how-back::before {
+  content: "← ";
+}
+
+.how-article {
+  max-width: none;
+  padding: 36px 40px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.how-article h1 {
+  margin: 0 0 14px;
+  font-size: clamp(2rem, 4vw, 2.6rem);
+  font-weight: 750;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+}
+
+.how-article > p,
+.how-article > ul,
+.how-article > ol {
+  max-width: 68ch;
+}
+
+.how-article :not(pre) > code {
+  font-size: 0.86em;
+  padding: 1px 6px;
+  background: #f1ede6;
+  border-radius: 6px;
+  color: #3b2f22;
+}
+
+.how-article a {
+  color: var(--violet-deep);
+}
+
+.how-article .how-figure {
+  margin: 8px 0 24px;
+  padding: 18px;
+  box-shadow: none;
+  border: 1px solid var(--line);
+}
+
+/* The lab text's list styles must not reach the diagram's own lists. */
+.how-article .how-stages {
+  margin: 0;
+  padding: 0;
+}
+
+.how-article .how-stage {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .how-article {
+    padding: 24px 18px;
+  }
 }
 
 @media (max-width: 900px) {

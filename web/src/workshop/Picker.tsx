@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { HowItWorks } from "./HowItWorks.tsx";
+import { HowItWorksSummary } from "./HowItWorks.tsx";
 import { ArrowRight } from "./icons.tsx";
 import type { Workshop } from "./model.ts";
 import "./workshop.css";
@@ -25,6 +25,7 @@ export function Picker({ workshops }: { workshops: readonly Workshop[] }) {
             <span className="lvl-key">100–300</span> is the lab’s level, from introductory to advanced.
           </p>
         </header>
+        <HowItWorksSummary />
         <ol className="contents-list">
           {workshops.map((w) => {
             const { number, duration } = levelOf(w.level);
@@ -60,7 +61,6 @@ export function Picker({ workshops }: { workshops: readonly Workshop[] }) {
             );
           })}
         </ol>
-        <HowItWorks />
         <footer className="contents-foot">
           AWS Emulator is about 5.3 MB of WebAssembly. The AWS CLI (Python, about 10 MB) loads when you open a workshop.{" "}
           <Link to="/playground">The service playground</Link> calls the emulator from the AWS SDK directly.

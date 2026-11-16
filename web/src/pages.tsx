@@ -1,6 +1,7 @@
 // The components the routes in router.tsx render.
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
+import { HowItWorksArticle } from "./workshop/HowItWorks.tsx";
 import { Picker } from "./workshop/Picker.tsx";
 import { WORKSHOP_BY_ID, WORKSHOPS } from "./workshop/workshops/index.ts";
 
@@ -78,4 +79,9 @@ export function PlaygroundPage() {
       <Playground />
     </Loading>
   );
+}
+
+export function HowItWorksPage() {
+  useTitle(`How it works · ${SITE}`);
+  return <HowItWorksArticle />;
 }

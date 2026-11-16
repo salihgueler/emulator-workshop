@@ -12,6 +12,7 @@ const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
 
 const paths = [
   "playground",
+  "how-it-works",
   ...WORKSHOPS.flatMap((w) => [`workshops/${w.id}`, ...w.pages.slice(1).map((p) => `workshops/${w.id}/${p.id}`)]),
 ];
 

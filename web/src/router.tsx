@@ -3,6 +3,7 @@
 //   /workshops/<workshop>              a workshop, on its first page
 //   /workshops/<workshop>/<page>       a workshop, on one of its lab pages
 //   /playground                        the service playground
+//   /how-it-works                      how the site is built and runs
 //
 // A static host serves a folder's index.html for /folder but usually has no SPA
 // rewrite, so
@@ -11,7 +12,7 @@
 // the emulator and the terminal keep their state; opening another workshop
 // mounts a fresh WorkshopApp, which starts a fresh emulator.
 import { createRootRoute, createRoute, createRouter, notFound, Outlet, redirect } from "@tanstack/react-router";
-import { NotFound, PlaygroundPage, WorkshopList, WorkshopPage } from "./pages.tsx";
+import { HowItWorksPage, NotFound, PlaygroundPage, WorkshopList, WorkshopPage } from "./pages.tsx";
 import { WORKSHOP_BY_ID } from "./workshop/workshops/index.ts";
 
 const rootRoute = createRootRoute({ component: Outlet, notFoundComponent: NotFound });
@@ -49,7 +50,13 @@ const playgroundRoute = createRoute({
   component: PlaygroundPage,
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, workshopRoute, playgroundRoute]);
+const howItWorksRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/how-it-works",
+  component: HowItWorksPage,
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, workshopRoute, playgroundRoute, howItWorksRoute]);
 
 export const router = createRouter({
   routeTree,

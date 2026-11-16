@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && node --no-warnings scripts/route-pages.mjs",
+    "build": "tsc -b && vite build && node --no-warnings scripts/route-pages.mjs && node --no-warnings scripts/agent-files.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
     "wasm": "AR_wasm32_wasip1=\"$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-ar\" RUSTFLAGS=\"--remap-path-prefix=$HOME=/build\" cargo build --manifest-path ../Cargo.toml -p emulator-wasm --target wasm32-wasip1 --release && node scripts/pack-wasm.mjs",

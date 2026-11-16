@@ -1,5 +1,9 @@
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import Markdown from "react-markdown";
 import { ArrowRight } from "./icons.tsx";
+import text from "./how-it-works.md?raw";
+import "./workshop.css";
 
 interface Stage {
   title: string;
@@ -36,56 +40,84 @@ const PHASES: Phase[] = [
   },
 ];
 
-const STEPS: string[] = [
-  "The emulator is AWS Emulator’s own Rust code for DynamoDB, S3, SQS, EventBridge and CloudWatch, plus IAM and STS. A small patch leaves out the parts a browser can’t run, such as network listeners and KMS.",
-  "Cargo compiles the emulator to one WebAssembly module for the wasm32-wasip1 target. The build also packs Pyodide with the real AWS CLI 1.46.3, and Vite builds the React app.",
-  "The output is a folder of static files. Each workshop page gets its own copy of index.html, so a direct link to a lab page works on any static host.",
-  "That folder goes into a private S3 bucket, and CloudFront serves it over HTTPS. No server runs your commands.",
-  "When you open a workshop, your browser downloads the emulator and starts it in a Web Worker. The terminal runs bash in JavaScript, and aws runs the CLI in Python in the same tab. Every request from the CLI or the SDK goes to the emulator in the tab, so no request reaches AWS and you need no account. A reload starts a fresh emulator.",
-];
+/** The marker in how-it-works.md where the page shows the diagram. */
+export const DIAGRAM_MARKER = "<!-- diagram -->";
 
-/** The home page's "How it works" section: a left-to-right diagram, then one paragraph per stage. */
-export function HowItWorks() {
+/** The build-and-deploy diagram, left to right (top to bottom on narrow screens). */
+export function HowItWorksDiagram() {
   const firstNumber = PHASES.map((_, p) => 1 + PHASES.slice(0, p).reduce((n, phase) => n + phase.stages.length, 0));
+  return (
+    <figure className="how-figure">
+      <div className="how-flow">
+        {PHASES.map((phase, p) => (
+          <Fragment key={phase.where}>
+            {p > 0 && <Arrow />}
+            <div className="how-phase">
+              <span className="how-where">{phase.where}</span>
+              <ol className="how-stages" start={firstNumber[p]}>
+                {phase.stages.map((stage, s) => (
+                  <li key={stage.title} className="how-stage">
+                    {s > 0 && <Arrow />}
+                    <span className="how-card">
+                      <span className="how-num" aria-hidden="true">
+                        {firstNumber[p] + s}
+                      </span>
+                      <span className="how-title">{stage.title}</span>
+                      <span className="how-detail">{stage.detail}</span>
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </Fragment>
+        ))}
+      </div>
+      <figcaption className="how-caption">How the site is built, hosted and run.</figcaption>
+    </figure>
+  );
+}
+
+/** The home page's summary: one sentence, the diagram and a link to the full page. */
+export function HowItWorksSummary() {
   return (
     <section className="how" aria-labelledby="how-title">
       <h2 id="how-title">How it works</h2>
       <p className="how-intro">
         This site has no backend. The AWS services that the labs call run in your browser tab, as WebAssembly.
       </p>
-      <figure className="how-figure">
-        <div className="how-flow">
-          {PHASES.map((phase, p) => (
-            <Fragment key={phase.where}>
-              {p > 0 && <Arrow />}
-              <div className="how-phase">
-                <span className="how-where">{phase.where}</span>
-                <ol className="how-stages" start={firstNumber[p]}>
-                  {phase.stages.map((stage, s) => (
-                    <li key={stage.title} className="how-stage">
-                      {s > 0 && <Arrow />}
-                      <span className="how-card">
-                        <span className="how-num" aria-hidden="true">
-                          {firstNumber[p] + s}
-                        </span>
-                        <span className="how-title">{stage.title}</span>
-                        <span className="how-detail">{stage.detail}</span>
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </Fragment>
-          ))}
-        </div>
-        <figcaption className="how-caption">How the site is built, hosted and run.</figcaption>
-      </figure>
-      <ol className="how-steps">
-        {STEPS.map((text) => (
-          <li key={text}>{text}</li>
-        ))}
-      </ol>
+      <HowItWorksDiagram />
+      <Link className="how-more" to="/how-it-works">
+        Learn how it works <ArrowRight />
+      </Link>
     </section>
+  );
+}
+
+/** /how-it-works: the full explanation, from how-it-works.md, with the diagram in its place. */
+export function HowItWorksArticle() {
+  const [before, after = ""] = text.split(DIAGRAM_MARKER);
+  return (
+    <div className="nb-desk">
+      <main className="nb-sheet how-page">
+        <Link className="how-back" to="/">
+          All workshops
+        </Link>
+        <article className="lab-md how-article">
+          <Markdown components={{ a: ExternalLink }}>{before}</Markdown>
+          <HowItWorksDiagram />
+          <Markdown components={{ a: ExternalLink }}>{after}</Markdown>
+        </article>
+      </main>
+    </div>
+  );
+}
+
+function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const external = href?.startsWith("http");
+  return (
+    <a href={href} {...(external ? { target: "_blank", rel: "noreferrer" } : {})}>
+      {children}
+    </a>
   );
 }
 
