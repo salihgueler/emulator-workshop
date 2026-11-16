@@ -1,4 +1,5 @@
 import { Link } from "@tanstack/react-router";
+import { HowItWorks } from "./HowItWorks.tsx";
 import { ArrowRight } from "./icons.tsx";
 import type { Workshop } from "./model.ts";
 import "./workshop.css";
@@ -59,8 +60,9 @@ export function Picker({ workshops }: { workshops: readonly Workshop[] }) {
             );
           })}
         </ol>
+        <HowItWorks />
         <footer className="contents-foot">
-          AWS Emulator is about 3.5 MB of WebAssembly. The AWS CLI (Python, about 10 MB) loads when you open a workshop.{" "}
+          AWS Emulator is about 5.3 MB of WebAssembly. The AWS CLI (Python, about 10 MB) loads when you open a workshop.{" "}
           <Link to="/playground">The service playground</Link> calls the emulator from the AWS SDK directly.
         </footer>
       </main>
