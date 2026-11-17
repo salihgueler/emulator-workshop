@@ -90,7 +90,42 @@ export async function zipArchive(entries: { name: string; bytes: Uint8Array }[])
   return out;
 }
 
-/** Run `zip` with `args` against `fs`. */
+/** The entries of an existing .zip archive (stored or deflated), read from its central
+ * directory. */
+export async function readArchive(bytes: Uint8Array): Promise<{ name: string; bytes: Uint8Array }[]> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let end = bytes.length - 22;
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error("not a zip archive");
+  const count = view.getUint16(end + 10, true);
+  let at = view.getUint32(end + 16, true);
+  const decoder = new TextDecoder();
+  const entries: { name: string; bytes: Uint8Array }[] = [];
+  for (let i = 0; i < count; i++) {
+    if (view.getUint32(at, true) !== 0x02014b50) throw new Error("a broken zip central directory");
+    const method = view.getUint16(at + 10, true);
+    const size = view.getUint32(at + 20, true);
+    const nameLength = view.getUint16(at + 28, true);
+    const extra = view.getUint16(at + 30, true);
+    const comment = view.getUint16(at + 32, true);
+    const local = view.getUint32(at + 42, true);
+    const name = decoder.decode(bytes.subarray(at + 46, at + 46 + nameLength));
+    const dataAt = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+    const data = bytes.subarray(dataAt, dataAt + size);
+    let content: Uint8Array;
+    if (method === 0) content = data.slice();
+    else if (method === 8) {
+      const stream = new Blob([data as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      content = new Uint8Array(await new Response(stream).arrayBuffer());
+    } else throw new Error(`zip method ${method} is not supported`);
+    if (!name.endsWith("/")) entries.push({ name, bytes: content });
+    at += 46 + nameLength + extra + comment;
+  }
+  return entries;
+}
+
+/** Run `zip` with `args` against `fs`. As with Info-ZIP, an archive that already exists is
+ * updated: the files named are added, replacing entries of the same name. */
 export async function runZip(fs: ZipFs, args: string[]): Promise<ZipResult> {
   let recurse = false;
   let quiet = false;
@@ -109,6 +144,14 @@ export async function runZip(fs: ZipFs, args: string[]): Promise<ZipResult> {
   const [archive, ...inputs] = names;
   if (!archive || inputs.length === 0) return { output: "usage: zip [-r] [-q] [-j] archive.zip file|folder ...", status: 16 };
   const target = archive.endsWith(".zip") ? archive : `${archive}.zip`;
+  let existing: { name: string; bytes: Uint8Array }[] = [];
+  if (await fs.isFile(target)) {
+    try {
+      existing = await readArchive(await fs.read(target));
+    } catch (error) {
+      return { output: `zip error: ${target} is not a zip archive this zip can update (${error instanceof Error ? error.message : String(error)})`, status: 3 };
+    }
+  }
   const entries: { name: string; bytes: Uint8Array }[] = [];
   const lines: string[] = [];
   for (const input of inputs) {
@@ -128,10 +171,13 @@ export async function runZip(fs: ZipFs, args: string[]): Promise<ZipResult> {
       if (path === target) continue;
       const name = junk ? path.slice(path.lastIndexOf("/") + 1) : path;
       const bytes = await fs.read(path);
+      const replaced = existing.some((e) => e.name === name);
       entries.push({ name, bytes });
-      lines.push(`  adding: ${name} (deflated)`);
+      lines.push(`  ${replaced ? "updating" : "adding"}: ${name} (deflated)`);
     }
   }
-  await fs.write(target, await zipArchive(entries));
+  const added = new Set(entries.map((e) => e.name));
+  const kept = existing.filter((e) => !added.has(e.name));
+  await fs.write(target, await zipArchive([...kept, ...entries]));
   return { output: quiet ? "" : lines.join("\n"), status: 0 };
 }

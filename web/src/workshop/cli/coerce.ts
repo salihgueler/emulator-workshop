@@ -101,8 +101,7 @@ function coerce(schema: NormalizedSchema, value: unknown, member: string): unkno
   if (schema.isBlobSchema()) {
     if (value instanceof Uint8Array) return value;
     const text = String(value);
-    // `--cli-binary-format raw-in-base64-out`: a blob given as text is that text's bytes.
-    if (rawBlobs) return new TextEncoder().encode(text);
+
     try {
       return base64ToBytes(text);
     } catch {
@@ -165,12 +164,12 @@ export function flagsOf(operation: StaticOperationSchema): Map<string, [string, 
   return flags;
 }
 
-/** Set for one parseCall: whether blob text is raw (`--cli-binary-format raw-in-base64-out`). */
-let rawBlobs = false;
-
 export function parseCall(words: string[], operation: StaticOperationSchema, files: FileSystem): ParsedCall {
+  // As in AWS CLI version 1, which the terminal's real CLI is: a blob parameter given as
+  // text is that text's bytes (`--payload '{"a": 1}'`, `--plaintext hello`), unless
+  // `--cli-binary-format base64` says the text is base64. Blobs inside JSON are base64.
   const format = words.indexOf("--cli-binary-format");
-  rawBlobs = format >= 0 && words[format + 1] === "raw-in-base64-out";
+  const base64Blobs = format >= 0 && words[format + 1] === "base64";
   const flags = flagsOf(operation);
   const input: Record<string, unknown> = {};
   const options: CliOptions = { output: "json", paginate: true };
@@ -192,7 +191,15 @@ export function parseCall(words: string[], operation: StaticOperationSchema, fil
     }
     i = j;
 
-    if (GLOBAL_FLAGS.has(flag) || GLOBAL_WITH_VALUE.has(flag)) continue;
+    if (GLOBAL_FLAGS.has(flag)) {
+      positional.push(...values);
+      continue;
+    }
+    if (GLOBAL_WITH_VALUE.has(flag)) {
+      // One value; words after it are positional (the outfile of `lambda invoke`).
+      positional.push(...values.slice(1));
+      continue;
+    }
     if (flag === "query") options.query = values[0];
     else if (flag === "output") options.output = values[0] === "text" ? "text" : "json";
     else if (flag === "max-items") options.maxItems = Number(values[0]);
@@ -225,7 +232,8 @@ export function parseCall(words: string[], operation: StaticOperationSchema, fil
         input[name] = bytes;
         continue;
       }
-      input[name] = coerce(schema, rawValue(schema, values, flag, files), flag);
+      const value = rawValue(schema, values, flag, files);
+      input[name] = schema.isBlobSchema() && typeof value === "string" && !base64Blobs ? textEncoder.encode(value) : coerce(schema, value, flag);
     }
   }
   return { input, options, positional };

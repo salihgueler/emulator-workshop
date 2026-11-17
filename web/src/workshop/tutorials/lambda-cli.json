@@ -1,0 +1,265 @@
+{
+  "source": "https://github.com/aws-samples/sample-developer-tutorials",
+  "license": "Apache-2.0",
+  "commit": "e56401c964fe15431e0f9c139d9ab88e4f77ce03",
+  "pages": [
+    {
+      "id": "introduction",
+      "title": "Creating your first Lambda function with the AWS CLI",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "This tutorial guides you through creating and testing your first AWS Lambda function using the AWS Command Line Interface (AWS CLI). You'll learn how to create a simple function that calculates the area of a rectangle, test it with sample input, and view the execution results."
+        }
+      ]
+    },
+    {
+      "id": "create-an-iam-role-for-lambda",
+      "title": "Create an IAM role for Lambda",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Before creating a Lambda function, you need to create an IAM role that grants your function permission to access AWS services and resources. In this case, the role will allow your function to write logs to CloudWatch.\n\n**Create a trust policy document**\n\nFirst, create a JSON file that defines the trust relationship for your Lambda role. This policy allows the Lambda service to assume the role."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "cat > trust-policy.json << EOF\n{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Service\": \"lambda.amazonaws.com\"\n      },\n      \"Action\": \"sts:AssumeRole\"\n    }\n  ]\n}\nEOF"
+        },
+        {
+          "kind": "md",
+          "text": "This command creates a file named `trust-policy.json` with the necessary trust policy for Lambda.\n\n**Create the IAM role**\n\nNow, create the IAM role using the trust policy document you just created."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "ROLE_NAME=\"lambda-execution-role-a1b2c3d4\"\nROLE_ARN=$(aws iam create-role \\\n  --role-name \"$ROLE_NAME\" \\\n  --assume-role-policy-document file://trust-policy.json \\\n  --query 'Role.Arn' \\\n  --output text)\n\necho \"Created IAM role: $ROLE_ARN\""
+        },
+        {
+          "kind": "md",
+          "text": "This command creates an IAM role named `lambda-execution-role-a1b2c3d4` and captures its ARN (Amazon Resource Name) in the `ROLE_ARN` variable. The script generates a unique suffix to avoid name collisions.\n\n**Attach permissions to the role**\n\nAttach the `AWSLambdaBasicExecutionRole` managed policy to your role. This policy grants permissions for your Lambda function to write logs to CloudWatch."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws iam attach-role-policy \\\n  --role-name \"$ROLE_NAME\" \\\n  --policy-arn \"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole\""
+        },
+        {
+          "kind": "md",
+          "text": "After attaching the policy, wait a few seconds for the permissions to propagate through the AWS system."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "echo \"Waiting for IAM role to propagate...\"\nsleep 10"
+        }
+      ]
+    },
+    {
+      "id": "create-function-code",
+      "title": "Create function code",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Next, you'll create the code for your Lambda function. You can choose between Node.js or Python for this tutorial.\n\n**For Node.js**\n\nCreate a file named `index.mjs` with the following content:"
+        },
+        {
+          "kind": "code",
+          "lang": "javascript",
+          "text": "export const handler = async (event, context) => {\n  const area = event.length * event.width;\n  console.log(`The area is ${area}`);\n  console.log('CloudWatch log group: ', context.logGroupName);\n  return JSON.stringify({area});\n};"
+        },
+        {
+          "kind": "md",
+          "text": "This Node.js function takes an event object containing `length` and `width` parameters, calculates the area, and returns the result as a JSON string.\n\n**For Python**\n\nCreate a file named `lambda_function.py` with the following content:"
+        },
+        {
+          "kind": "code",
+          "lang": "python",
+          "text": "import json\nimport logging\n\nlogger = logging.getLogger()\nlogger.setLevel(logging.INFO)\n\ndef lambda_handler(event, context):\n    length = event['length']\n    width = event['width']\n    area = calculate_area(length, width)\n    print(f'The area is {area}')\n    logger.info(f'CloudWatch logs group: {context.log_group_name}')\n    return json.dumps({'area': area})\n\ndef calculate_area(length, width):\n    return length * width"
+        },
+        {
+          "kind": "md",
+          "text": "This Python function performs the same calculation as the Node.js version, taking an event object with `length` and `width` parameters and returning the calculated area.\n\n**Create a deployment package**\n\nLambda requires your code to be packaged as a ZIP file. Create a deployment package containing your function code:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "# For Node.js\nzip function.zip index.mjs\n\n# For Python\nzip function.zip lambda_function.py"
+        },
+        {
+          "kind": "md",
+          "text": "This command creates a ZIP file containing your function code."
+        }
+      ]
+    },
+    {
+      "id": "create-a-lambda-function",
+      "title": "Create a Lambda function",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now you'll create the Lambda function using the deployment package and IAM role you created earlier.\n\n**For Node.js**"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "FUNCTION_NAME=\"my-lambda-function-a1b2c3d4\"\naws lambda create-function \\\n  --function-name \"$FUNCTION_NAME\" \\\n  --runtime nodejs22.x \\\n  --handler index.handler \\\n  --role \"$ROLE_ARN\" \\\n  --architectures x86_64 \\\n  --zip-file fileb://function.zip"
+        },
+        {
+          "kind": "md",
+          "text": "**For Python**"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "FUNCTION_NAME=\"my-lambda-function-a1b2c3d4\"\naws lambda create-function \\\n  --function-name \"$FUNCTION_NAME\" \\\n  --runtime python3.13 \\\n  --handler lambda_function.lambda_handler \\\n  --role \"$ROLE_ARN\" \\\n  --architectures x86_64 \\\n  --zip-file fileb://function.zip"
+        },
+        {
+          "kind": "md",
+          "text": "This command creates a Lambda function with the specified runtime, handler, and role. The `--zip-file` parameter specifies the deployment package containing your function code. The script generates a unique suffix for the function name to avoid collisions.\n\nAfter creating the function, wait for it to become `Active` before invoking it. New functions typically become active within a few seconds."
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "echo \"Waiting for Lambda function to become active...\"\nwhile true; do\n  STATE=$(aws lambda get-function-configuration \\\n    --function-name \"$FUNCTION_NAME\" \\\n    --query 'State' \\\n    --output text)\n  if [ \"$STATE\" = \"Active\" ]; then\n    echo \"Function is active.\"\n    break\n  fi\n  echo \"  Current state: $STATE. Checking again in 5 seconds...\"\n  sleep 5\ndone"
+        }
+      ]
+    },
+    {
+      "id": "test-your-lambda-function",
+      "title": "Test your Lambda function",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "Now that your function is created, you can invoke it with a test event.\n\n**Invoke the function**\n\nInvoke your Lambda function with the test event:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws lambda invoke \\\n  --function-name \"$FUNCTION_NAME\" \\\n  --payload '{\"length\": 6, \"width\": 7}' \\\n  --cli-read-timeout 30 \\\n  output.json"
+        },
+        {
+          "kind": "md",
+          "text": "This command invokes your Lambda function with the test event and saves the response to a file named `output.json`.\n\n**View the function response**\n\nExamine the function's response:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "cat output.json"
+        },
+        {
+          "kind": "md",
+          "text": "You should see output similar to:"
+        },
+        {
+          "kind": "code",
+          "lang": "json",
+          "text": "{\"area\": 42}"
+        },
+        {
+          "kind": "md",
+          "text": "This confirms that your function successfully calculated the area of the rectangle (6 × 7 = 42)."
+        }
+      ]
+    },
+    {
+      "id": "view-cloudwatch-logs",
+      "title": "View CloudWatch logs",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "When your Lambda function executes, it generates logs that are sent to CloudWatch Logs. You can view these logs to monitor your function's execution and troubleshoot any issues.\n\n**Get the log group name**\n\nThe log group for your Lambda function follows the naming pattern `/aws/lambda/[function-name]`:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "LOG_GROUP_NAME=\"/aws/lambda/$FUNCTION_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "**List log streams**\n\nList the log streams for your function:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws logs describe-log-streams \\\n  --log-group-name \"$LOG_GROUP_NAME\" \\\n  --order-by LastEventTime \\\n  --descending \\\n  --limit 1"
+        },
+        {
+          "kind": "md",
+          "text": "This command lists the most recent log stream for your function.\n\n**View log events**\n\nView the log events from the most recent log stream:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "LOG_STREAM=$(aws logs describe-log-streams \\\n  --log-group-name \"$LOG_GROUP_NAME\" \\\n  --order-by LastEventTime \\\n  --descending \\\n  --limit 1 \\\n  --query 'logStreams[0].logStreamName' \\\n  --output text)\n\naws logs get-log-events \\\n  --log-group-name \"$LOG_GROUP_NAME\" \\\n  --log-stream-name \"$LOG_STREAM\" \\\n  --query 'events[].message' \\\n  --output text"
+        },
+        {
+          "kind": "md",
+          "text": "The log events will show details about your function's execution, including:\n- The calculated area (42)\n- The CloudWatch log group name\n- Execution metrics like duration and memory usage"
+        }
+      ]
+    },
+    {
+      "id": "clean-up-resources",
+      "title": "Clean up resources",
+      "source": "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+      "blocks": [
+        {
+          "kind": "md",
+          "text": "**Delete the Lambda function**"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws lambda delete-function --function-name \"$FUNCTION_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "This command deletes your Lambda function.\n\n**Delete the CloudWatch log group**"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws logs delete-log-group --log-group-name \"$LOG_GROUP_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "This command deletes the CloudWatch log group associated with your function.\n\n**Delete the IAM role**\n\nFirst, detach the policy from the role:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws iam detach-role-policy \\\n  --role-name \"$ROLE_NAME\" \\\n  --policy-arn \"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole\""
+        },
+        {
+          "kind": "md",
+          "text": "Then delete the role:"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "aws iam delete-role --role-name \"$ROLE_NAME\""
+        },
+        {
+          "kind": "md",
+          "text": "These commands clean up the IAM role you created for your Lambda function.\n\n**Remove temporary files**"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "text": "rm -f function.zip output.json trust-policy.json index.mjs lambda_function.py"
+        },
+        {
+          "kind": "md",
+          "text": "This command removes the temporary files created during this tutorial."
+        }
+      ]
+    }
+  ]
+}

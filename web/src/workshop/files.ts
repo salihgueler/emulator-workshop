@@ -3,7 +3,7 @@
 import { textEncoder, type FileSystem } from "./cli/coerce.ts";
 import type { Workshop } from "./model.ts";
 
-const SOURCES = import.meta.glob(["./data/*.json", "./design-patterns/files/**/*"], {
+const SOURCES = import.meta.glob(["./data/*.json", "./data/lambda-cli/*", "./design-patterns/files/**/*"], {
   query: "?raw",
   import: "default",
   eager: true,
