@@ -44,7 +44,13 @@ createServer(async (req, res) => {
     // Like a static host: /folder and /folder/ serve folder/index.html (the router's route pages).
     const target = (await stat(file)).isDirectory() ? join(file, "index.html") : file;
     const body = await readFile(target);
-    const headers = { "content-type": TYPES[extname(target)] ?? "application/octet-stream" };
+    const headers = {
+      "content-type": TYPES[extname(target)] ?? "application/octet-stream",
+      // Cross-origin isolation, which the full emulator build needs for shared memory.
+      // The live site sends the same two headers from CloudFront.
+      "cross-origin-opener-policy": "same-origin",
+      "cross-origin-embedder-policy": "require-corp",
+    };
     // Optional: a Content-Security-Policy header, to check the page still loads under one.
     if (process.env.SPIKE_CSP) headers["content-security-policy"] = process.env.SPIKE_CSP;
     res.writeHead(200, headers);

@@ -9,6 +9,20 @@ export default defineConfig({
   // path. To host under a sub-path, build with --base /that-path/.
   base: '/',
   worker: { format: 'es' },
+  // Cross-origin isolation for the dev and preview servers, as on the live site: the full
+  // emulator build needs shared memory.
+  server: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
+  },
+  preview: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
+  },
   build: {
     // The AWS SDK clients make the playground chunk larger than Vite's default warning.
     chunkSizeWarningLimit: 800,

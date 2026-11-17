@@ -8,7 +8,7 @@ import type { StaticOperationSchema } from "@smithy/types";
 import jmespath from "jmespath";
 import { ArgError, flagsOf, parseCall, typeName, type CliOptions, type FileSystem } from "./coerce.ts";
 import { runS3 } from "./s3.ts";
-import { SERVICE_BY_CLI, SERVICES, kebab, operationsOf, type SdkModule, type ServiceSpec } from "./services.ts";
+import { kebab, operationsOf, serviceInBuild, servicesInBuild, type SdkModule, type ServiceSpec } from "./services.ts";
 
 export interface RunResult {
   /** Text for the terminal. */
@@ -243,7 +243,7 @@ async function paginate(
 // ---- help -------------------------------------------------------------------------
 
 export function topHelp(): string {
-  const lines = SERVICES.map((s) => `  aws ${s.cli.padEnd(16)} ${s.title}`);
+  const lines = servicesInBuild().map((s) => `  aws ${s.cli.padEnd(16)} ${s.title}`);
   return [
     "This terminal runs AWS CLI commands against AWS Emulator, inside this browser tab.",
     "No AWS account is used. The services in this build:",
@@ -326,18 +326,62 @@ async function takeStream(out: Record<string, unknown>, outfile: string | undefi
   files.set(outfile.replace(/^\.\//, ""), await body.transformToByteArray());
 }
 
+/** The answer to `aws <service>` for a service the loaded emulator build does not serve. */
+export function notInBuild(service: string): RunResult {
+  return fail(
+    `aws ${service}: not in this AWS Emulator build. The services here are: ${servicesInBuild().map((s) => s.cli).join(", ")}, s3. Type help.`,
+    252,
+  );
+}
+
+/** The AWS CLI's `--zip-file fileb://package.zip`, which the Lambda API has no member for:
+ * `create-function` puts it in `Code.ZipFile`, `publish-layer-version` in `Content.ZipFile`,
+ * and `update-function-code` in its own `ZipFile`. */
+const ZIP_FILE_MEMBER: Record<string, string[]> = {
+  "lambda CreateFunction": ["Code", "ZipFile"],
+  "lambda PublishLayerVersion": ["Content", "ZipFile"],
+  "lambda UpdateFunctionCode": ["ZipFile"],
+};
+
+function withoutZipFile(words: string[]): string[] {
+  const at = words.indexOf("--zip-file");
+  return at < 0 ? words : [...words.slice(0, at), ...words.slice(at + 2)];
+}
+
+function applyZipFile(service: string, apiName: string, words: string[], input: Record<string, unknown>, files: FileSystem): void {
+  const at = words.indexOf("--zip-file");
+  if (at < 0) return;
+  const path = ZIP_FILE_MEMBER[`${service} ${apiName}`];
+  if (!path) throw new ArgError("Unknown options: --zip-file. Type the command followed by help to see its parameters.");
+  const value = words[at + 1] ?? "";
+  if (!value.startsWith("fileb://")) throw new ArgError("--zip-file must be a zip file with the fileb:// prefix, e.g. fileb://function.zip");
+  const bytes = files.get(value.slice("fileb://".length).replace(/^\.\//, ""));
+  if (!bytes) throw new ArgError(`Error parsing parameter '--zip-file': Unable to load paramfile ${value}: no such file.`);
+  let target = input;
+  for (const member of path.slice(0, -1)) {
+    target[member] = { ...((target[member] as Record<string, unknown> | undefined) ?? {}) };
+    target = target[member] as Record<string, unknown>;
+  }
+  target[path[path.length - 1]] = bytes;
+}
+
+/** `aws lambda invoke ... outfile`: the AWS CLI writes the function's answer to the outfile
+ * and prints the rest of the response. */
+function takePayload(service: string, apiName: string, out: Record<string, unknown>, outfile: string | undefined, files: FileSystem): void {
+  if (service !== "lambda" || apiName !== "Invoke") return;
+  if (!outfile) throw new ArgError("aws lambda invoke: name the file the answer goes to, e.g. ... response.json");
+  const payload = out.Payload;
+  files.set(outfile.replace(/^\.\//, ""), payload instanceof Uint8Array ? payload : new Uint8Array());
+  delete out.Payload;
+}
+
 export async function runAws(ctx: CliContext, words: string[]): Promise<RunResult> {
   const [service, op, ...rest] = words;
   if (!service || service === "help") return { output: topHelp(), status: 0 };
   if (service === "configure") return configure(op, rest);
   if (service === "s3") return runS3(ctx, words.slice(1));
-  const spec = SERVICE_BY_CLI.get(service);
-  if (!spec) {
-    return fail(
-      `aws ${service}: not in this AWS Emulator build. The services here are: ${SERVICES.map((s) => s.cli).join(", ")}, s3. Type help.`,
-      252,
-    );
-  }
+  const spec = serviceInBuild(service);
+  if (!spec) return notInBuild(service);
   const { client, module } = await clientFor(ctx, spec);
   if (!op || op === "help") return { output: serviceHelp(spec, module), status: 0 };
   if (op === "wait") return runWaiter(ctx, spec, rest);
@@ -349,7 +393,8 @@ export async function runAws(ctx: CliContext, words: string[]): Promise<RunResul
   const operation = module[`${apiName}$`] as StaticOperationSchema;
   if (rest[0] === "help") return { output: operationHelp(spec, cli, operation), status: 0 };
 
-  const { input, options, positional } = parseCall(rest, operation, ctx.files);
+  const { input, options, positional } = parseCall(withoutZipFile(rest), operation, ctx.files);
+  applyZipFile(service, apiName, rest, input, ctx.files);
   const Command = module[`${apiName}Command`] as CommandClass;
   let out: ApiOutput;
   try {
@@ -357,6 +402,7 @@ export async function runAws(ctx: CliContext, words: string[]): Promise<RunResul
       async (i) => {
         const raw = (await client.send(new Command(i))) as Record<string, unknown>;
         await takeStream(raw, positional[0], ctx.files);
+        takePayload(service, apiName, raw, positional[0], ctx.files);
         return plain(raw) as ApiOutput;
       },
       PAGING[`${service} ${apiName}`],

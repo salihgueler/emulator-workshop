@@ -101,6 +101,8 @@ function coerce(schema: NormalizedSchema, value: unknown, member: string): unkno
   if (schema.isBlobSchema()) {
     if (value instanceof Uint8Array) return value;
     const text = String(value);
+    // `--cli-binary-format raw-in-base64-out`: a blob given as text is that text's bytes.
+    if (rawBlobs) return new TextEncoder().encode(text);
     try {
       return base64ToBytes(text);
     } catch {
@@ -163,7 +165,12 @@ export function flagsOf(operation: StaticOperationSchema): Map<string, [string, 
   return flags;
 }
 
+/** Set for one parseCall: whether blob text is raw (`--cli-binary-format raw-in-base64-out`). */
+let rawBlobs = false;
+
 export function parseCall(words: string[], operation: StaticOperationSchema, files: FileSystem): ParsedCall {
+  const format = words.indexOf("--cli-binary-format");
+  rawBlobs = format >= 0 && words[format + 1] === "raw-in-base64-out";
   const flags = flagsOf(operation);
   const input: Record<string, unknown> = {};
   const options: CliOptions = { output: "json", paginate: true };

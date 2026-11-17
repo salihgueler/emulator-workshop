@@ -15,6 +15,8 @@ export interface ServiceSpec {
   load: () => Promise<SdkModule>;
   /** Extra client settings the emulator needs (path-style S3, SQS queue URLs). */
   config?: Record<string, unknown>;
+  /** `full`: served by the full emulator build only. */
+  build?: "full";
 }
 
 export const SERVICES: ServiceSpec[] = [
@@ -69,7 +71,68 @@ export const SERVICES: ServiceSpec[] = [
     clientClass: "STSClient",
     load: () => import("@aws-sdk/client-sts"),
   },
+  // The full build only (src/emulator/modules.ts).
+  {
+    cli: "lambda",
+    title: "AWS Lambda",
+    clientClass: "LambdaClient",
+    load: () => import("@aws-sdk/client-lambda"),
+    build: "full",
+  },
+  {
+    cli: "kms",
+    title: "AWS Key Management Service",
+    clientClass: "KMSClient",
+    load: () => import("@aws-sdk/client-kms"),
+    build: "full",
+  },
+  {
+    cli: "kinesis",
+    title: "Amazon Kinesis Data Streams",
+    clientClass: "KinesisClient",
+    load: () => import("@aws-sdk/client-kinesis"),
+    build: "full",
+  },
+  {
+    cli: "logs",
+    title: "Amazon CloudWatch Logs",
+    clientClass: "CloudWatchLogsClient",
+    load: () => import("@aws-sdk/client-cloudwatch-logs"),
+    build: "full",
+  },
+  {
+    cli: "cognito-idp",
+    title: "Amazon Cognito user pools",
+    clientClass: "CognitoIdentityProviderClient",
+    load: () => import("@aws-sdk/client-cognito-identity-provider"),
+    build: "full",
+  },
+  {
+    cli: "glue",
+    title: "AWS Glue",
+    clientClass: "GlueClient",
+    load: () => import("@aws-sdk/client-glue"),
+    build: "full",
+  },
 ];
+
+/** Which emulator build the terminal talks to; set when a page loads one. */
+let currentBuild: "small" | "full" = "small";
+
+export function setEmulatorBuild(build: "small" | "full"): void {
+  currentBuild = build;
+}
+
+/** The services the loaded emulator build serves. */
+export function servicesInBuild(): ServiceSpec[] {
+  return SERVICES.filter((s) => (s.build ?? "small") === "small" || currentBuild === "full");
+}
+
+/** The spec for `aws <cli>`, or `undefined` when the loaded build does not serve it. */
+export function serviceInBuild(cli: string): ServiceSpec | undefined {
+  const spec = SERVICE_BY_CLI.get(cli);
+  return spec && servicesInBuild().includes(spec) ? spec : undefined;
+}
 
 export const SERVICE_BY_CLI = new Map(SERVICES.map((s) => [s.cli, s]));
 
