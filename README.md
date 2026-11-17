@@ -1,28 +1,54 @@
 # AWS Emulator in the browser
 
-SQS, EventBridge, S3 and DynamoDB from AWS Emulator, compiled to WebAssembly
-(`wasm32-wasip1`) and run in a browser tab. The page calls them with the stock
-AWS SDK for JavaScript v3 through a custom request handler. There is no server:
-the built site is static files.
+AWS Emulator, compiled to WebAssembly and run in a browser tab. The page calls it
+with the stock AWS SDK for JavaScript v3 through a custom request handler, and the
+terminal runs the real AWS CLI against it. There is no server: the built site is
+static files.
 
-## What it cannot do
+## Two builds
+
+| | Small (`npm run wasm`) | Full (`npm run wasm:full`) |
+|---|---|---|
+| Target | `wasm32-wasip1` | `wasm32-wasip1-threads`, `--cfg emulator_full` |
+| Services | SQS, EventBridge, S3, DynamoDB, DynamoDB Streams, CloudWatch, IAM, STS | the same, plus Lambda (Python and Node.js handlers), KMS, Kinesis, CloudWatch Logs, Cognito user pools, Glue |
+| Download | 5.7 MB gzipped | 23.2 MB gzipped |
+| Page needs | any modern browser | cross-origin isolation (COOP and COEP headers), for shared memory |
+
+A workshop picks its build (`build` in its `Workshop`, small by default); the
+playground uses the full build when the page is isolated. A browser downloads only
+the build it runs, once per version (hashed asset, cached for a year).
+
+## What the small build cannot do
 
 - No KMS. Queues, buckets, tables and event buses on a customer managed key are
   accepted without key checks.
-- No Kinesis, Glue or Amazon Cognito, which the emulator's DynamoDB,
-  EventBridge and STS now call into. A DynamoDB Kinesis streaming destination
-  never becomes active, an EventBridge target that is a Glue workflow is not
-  delivered to, and STS verifies no web identity token issued by a Cognito user
-  pool.
-- No CloudWatch Logs. An EventBridge bus with log delivery configured writes
-  no logs, and a DynamoDB table import writes no import log group.
+- No Kinesis, Glue, Amazon Cognito or CloudWatch Logs, which the emulator's
+  DynamoDB, EventBridge and STS call into. A DynamoDB Kinesis streaming
+  destination never becomes active, an EventBridge target that is a Glue
+  workflow is not delivered to, an EventBridge bus with log delivery writes no
+  logs, and STS verifies no web identity token issued by a Cognito user pool.
 - No outbound web identity federation. IAM and STS cannot sign a web identity
   token, because the signing key code needs native crypto.
 - No SQS long polling. A `ReceiveMessage` with `WaitTimeSeconds` above 0 holds
   the emulator worker for the whole wait, so other calls queue behind it.
+- No Lambda.
 - Very deeply nested EventBridge `Detail` JSON is rejected (the parser needs a
   thread, and WASI preview 1 has none).
-- State lives in memory and is gone on reload.
+
+## What the full build cannot do
+
+- No Amazon MQ: its store links a real AMQP network client, so a Lambda event
+  source mapping on an MQ broker is not checked against the broker.
+- A Lambda handler cannot open a stream socket (it is refused), and a Function
+  URL gets no listener of its own. A Function URL still answers through the same
+  request handler as every other call, addressed by its host.
+- No JSONata (Step Functions uses it; Step Functions is not in the build): it
+  needs panics to unwind, and WebAssembly panics abort.
+- Requests are served one at a time: while one waits (a long poll), the next
+  waits behind it. Background work (event source mappings, deliveries, timers)
+  runs between and during requests on the emulator's own threads.
+
+Both builds keep state in memory only: it is gone on reload.
 
 ## Workshops
 
@@ -48,8 +74,8 @@ commands all match gets one in the page list.
   JavaScript port of each one (`web/src/workshop/design-patterns/scripts.ts`)
   that makes the same DynamoDB calls and prints the same lines, and
   `cat <script>.py` shows the original. Exercises 1 to 3 (throttling and
-  capacity measurements), 8 (needs Lambda, which AWS Emulator doesn't
-  implement) and the console tour in exercise 7
+  capacity measurements), 8 (Lambda and DynamoDB Streams triggers; not ported
+  yet, though the full build can now run it) and the console tour in exercise 7
   are left out.
 - `s3-cli`: "Getting started with Amazon S3 using the AWS CLI" from
   [sample-developer-tutorials](https://github.com/aws-samples/sample-developer-tutorials)
@@ -62,6 +88,11 @@ commands all match gets one in the page list.
 - `cloudwatch-dashboard`: "Creating a CloudWatch dashboard with function name as
   a variable" from sample-developer-tutorials (7 commands). Its console parts
   are left out.
+- `lambda-cli`: "Creating your first Lambda function with the AWS CLI" from
+  sample-developer-tutorials (18 commands), on the full build: an execution
+  role, `zip`, `create-function` (Node.js or Python), `invoke`, and the
+  function's logs in CloudWatch Logs. The terminal's `zip` is a real one
+  (`web/src/workshop/cli/zip.ts`).
 
 The two DynamoDB labs come from
 [Hands-on Labs for Amazon DynamoDB](https://github.com/aws-samples/amazon-dynamodb-labs)
@@ -112,7 +143,7 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
   `IndexName`, which the emulator now serves itself; `npm run workshop:e2e`
   covers them. Nested projection paths still answer
   501.
-- `npm run workshop:e2e` runs every command of every workshop in order (124
+- `npm run workshop:e2e` runs every command of every workshop in order (142
   commands), once on the real AWS CLI and once on the built-in one, each
   workshop on a fresh emulator, and lists any `aws` or `python`
   command that has no check beyond its exit status. Then it runs the first lab
@@ -136,38 +167,54 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
 
 ## Build
 
-Needs Rust with the `wasm32-wasip1` target and the `llvm-tools` component
-(`rustup component add llvm-tools`), and Node 20 or newer. `npm run wasm` uses
-its `llvm-ar`, because the archiver macOS ships cannot index the WebAssembly
-objects `ring` compiles from C.
+Needs Rust with the `wasm32-wasip1` and `wasm32-wasip1-threads` targets, Node 20
+or newer, and [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
+(tested with wasi-sdk 34) unpacked somewhere, with `WASI_SDK_PATH` pointing at
+it. Its clang and C library compile the C code in the build (`ring`, QuickJS,
+aws-lc); the compiler macOS ships has no WebAssembly C library.
 
 ```bash
 cd web
 npm install
-npm run wasm    # builds the module and writes src/generated/emulator_wasm.wasm.gz
-npm run cli     # Pyodide and the AWS CLI into public/cli (downloads once, pinned by sha256)
-npm run build   # static site in web/dist
+export WASI_SDK_PATH=~/wasi-sdk-34.0-arm64-macos
+npm run wasm       # small build: src/generated/emulator_wasm.wasm.gz (about 3 min warm)
+npm run wasm:full  # full build: src/generated/emulator_wasm_full.wasm.gz (about 9 min warm)
+npm run cli        # Pyodide and the AWS CLI into public/cli (downloads once, pinned by sha256)
+npm run build      # static site in web/dist
 ```
 
-`npm run wasm` strips the build machine's home directory from panic paths and
-refuses to pack a module that still contains it. The module ships gzipped
-(about 5.7 MB instead of 23.1 MB) because CloudFront compresses only files up to
-10 MB; the worker decompresses it with `DecompressionStream`.
+The build scripts strip the build machine's home directory from panic paths and C
+file names, and refuse to pack a module that still contains it. The modules ship
+gzipped because CloudFront compresses only files up to 10 MB; the worker
+decompresses them with `DecompressionStream`. `wasm-opt -Oz` (Binaryen 133) cuts
+the raw modules by 25% and 13% but the gzipped downloads by under 1%, so the
+build does not run it.
+
+The full build's threads (`web/src/emulator/threads.ts`): each thread the
+emulator starts runs in a Web Worker from a pool started with the module, on one
+shared memory. `thread-spawn` hands a thread to an idle worker through shared
+memory alone, so a thread blocked waiting on another never needs the event loop.
+One thread drives the async runtime for good, so timers and background tasks run
+between requests. `rquickjs-sys` is vendored in `vendor/rquickjs-sys` to add
+bindings for the threads target (see `WASM-THREADS.md` there).
 
 ## Check
 
 ```bash
 cd web
-npm run smoke                                  # Node: the shipped module through the SDK
-npm run workshop:e2e                           # Node: every workshop, then state and shell checks
-npm run serve                                  # loopback only: http://127.0.0.1:4317/
+npm run smoke                                  # Node: the small module through the SDK
+npm run workshop:e2e                           # Node: every workshop on its build, then state and shell checks
+node --no-warnings scripts/full-services.mjs   # Node: the full build's services, background work, Function URL
+node --no-warnings scripts/full-terminal.mjs   # Node: a Lambda lab's workflow in the terminal, both CLIs
+node --no-warnings scripts/lambda-spike.mjs    # Node: Python and Node.js handlers, with SDK calls
+npm run serve                                  # loopback only, with COOP/COEP: http://127.0.0.1:4317/
 ```
 
-The Rust tests in `emulator-wasm/tests/` no longer build natively at v1.0.488:
-a native build of EventBridge links Glue, which links Lambda, and Lambda embeds
-the Smithy models of about 20 services that this repo does not carry. The
-WebAssembly build leaves that link out, and `npm run workshop:e2e` covers the
-same DynamoDB reads.
+`full-services.mjs` and `lambda-spike.mjs` read the module named by `MODULE`
+(default: the small one): `MODULE=src/generated/emulator_wasm_full.wasm.gz`.
+
+The native Rust tests in `emulator-wasm/tests/` have not been run since the
+v1.0.488 update.
 
 ## Deploy
 

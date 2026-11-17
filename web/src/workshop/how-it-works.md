@@ -39,7 +39,7 @@ You can also type your own commands. Any AWS CLI command for the services in the
 - **No CloudWatch Logs.** An EventBridge bus with log delivery writes no logs, and a DynamoDB table import writes no import log group.
 - **No outbound web identity federation.** IAM and STS cannot sign a web identity token, because the signing key code needs native crypto.
 - **No SQS long polling.** A `ReceiveMessage` with `WaitTimeSeconds` above 0 holds the worker for the whole wait, and other calls wait behind it.
-- **No Lambda, and no service outside the build.** Commands for those services answer "not in this build".
+- **Lambda, KMS, Kinesis, CloudWatch Logs, Cognito and Glue need the larger build.** Workshops that use them load a 23 MB build with threads, which needs a cross-origin isolated page. The other workshops load the small build, where commands for those services answer "not in this build".
 - **No saved state.** Everything is in memory and is gone after a reload.
 
 ## How the site is built and deployed
