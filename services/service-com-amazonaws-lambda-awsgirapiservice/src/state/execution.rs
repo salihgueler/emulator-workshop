@@ -96,8 +96,6 @@ pub mod warm_pool;
 
 /// The JavaScript engine one invocation runs in, and everything that bounds and contains
 /// it.
-// WASM SPIKE: no JavaScript engine in the browser build; see `node_wasm.rs`.
-#[cfg_attr(target_family = "wasm", path = "execution/node_wasm.rs")]
 pub mod node;
 
 /// The runtime the handler runs under, in the language the handler is written in.

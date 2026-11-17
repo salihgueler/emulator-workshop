@@ -84,29 +84,46 @@ for (let i = 0; i < 40; i++) {
 }
 
 const handlers = {
-  hello: `
+  hello: { runtime: "python3.13", file: "lambda_function.py", event: { name: "Salih" }, source: `
 import json
 def handler(event, context):
     print("hello from", context.function_name)
     return {"statusCode": 200, "body": json.dumps({"greeting": "Hello, " + event.get("name", "world")})}
-`,
-  boto: `
+` },
+  boto: { runtime: "python3.13", file: "lambda_function.py", event: { id: "42" }, source: `
 import boto3
 def handler(event, context):
     table = boto3.resource("dynamodb").Table("spike")
     table.put_item(Item={"id": event["id"], "note": "written by Lambda"})
     return table.get_item(Key={"id": event["id"]})["Item"]
-`,
+` },
+  node: { runtime: "nodejs22.x", file: "index.mjs", event: { name: "Salih" }, source: `
+export const handler = async (event, context) => {
+  console.log("hello from", context.functionName);
+  return { statusCode: 200, body: JSON.stringify({ greeting: "Hello, " + event.name }) };
 };
+` },
+  nodesdk: { runtime: "nodejs22.x", file: "index.mjs", event: { id: "43" }, source: `
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
+const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+export const handler = async (event) => {
+  await doc.send(new PutCommand({ TableName: "spike", Item: { id: event.id, note: "written by Node" } }));
+  return (await doc.send(new GetCommand({ TableName: "spike", Key: { id: event.id } }))).Item;
+};
+` },
+};
+const only = process.argv.slice(2);
 
 const failures = [];
-for (const [name, source] of Object.entries(handlers)) {
+for (const [name, fn] of Object.entries(handlers)) {
+  if (only.length && !only.includes(name)) continue;
   console.log(`\n== ${name}`);
   t = performance.now();
   const created = call("lambda", "POST", "/2015-03-31/functions", JSON.stringify({
-    FunctionName: `spike-${name}`, Runtime: "python3.13", Role: roleArn,
-    Handler: "lambda_function.handler",
-    Code: { ZipFile: zipOne("lambda_function.py", source).toString("base64") },
+    FunctionName: `spike-${name}`, Runtime: fn.runtime, Role: roleArn,
+    Handler: `${fn.file.split(".")[0]}.handler`,
+    Code: { ZipFile: zipOne(fn.file, fn.source).toString("base64") },
   }), { "content-type": "application/json" });
   if (created.status >= 300) { failures.push(`${name} create: ${created.text}`); console.log(created.text); continue; }
   // A new function is Pending until it settles, as on AWS.
@@ -117,7 +134,7 @@ for (const [name, source] of Object.entries(handlers)) {
     if (state !== "Active") await new Promise((r) => setTimeout(r, 250));
   }
   console.log(`  state: ${state} after ${(performance.now() - t).toFixed(0)} ms`);
-  const event = name === "hello" ? { name: "Salih" } : { id: "42" };
+  const event = fn.event;
   const invoked = call("lambda", "POST", `/2015-03-31/functions/spike-${name}/invocations`, JSON.stringify(event), { "content-type": "application/json", "x-amz-log-type": "Tail" });
   console.log(`  answer: ${invoked.text}`);
   if (invoked.status >= 300) failures.push(`${name}: HTTP ${invoked.status}: ${invoked.text}`);

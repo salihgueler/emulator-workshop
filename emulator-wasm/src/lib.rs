@@ -199,6 +199,21 @@ mod wasi_exports {
         static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
+    extern "C" {
+        fn __wasm_call_ctors();
+    }
+
+    /// The reactor entry point: runs the static constructors of the C code linked in
+    /// (QuickJS, aws-lc) once. Without an `_initialize` export the linker builds a
+    /// "command" module, which runs the constructors before every export call and the
+    /// destructors after it.
+    #[no_mangle]
+    pub extern "C" fn _initialize() {
+        // SAFETY: the linker-generated constructor function, called once by the host
+        // before any other export, which is what it is for.
+        unsafe { __wasm_call_ctors() }
+    }
+
     /// A buffer of `len` bytes for the next request; valid until the next call.
     #[no_mangle]
     pub extern "C" fn input_buffer(len: u32) -> *mut u8 {

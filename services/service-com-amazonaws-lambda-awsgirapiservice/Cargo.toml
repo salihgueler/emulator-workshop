@@ -279,6 +279,8 @@ aws-credential-types = "1"
 # the `open` flags the standard library reads off `os` while being imported
 # (`state::execution::host_posix`) — taken from the C headers rather than written out here.
 libc = "0.2"
+# QuickJS is C; the browser build compiles it with wasi-sdk (see the README).
+rquickjs = { version = "0.14", features = ["loader"] }
 
 # WASM SPIKE: not in the browser build.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -287,7 +289,6 @@ service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
 service-com-amazonaws-ec2-amazonec2 = { workspace = true }
 service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 = { workspace = true }
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
-rquickjs = { version = "0.14", features = ["loader"] }
 nix = { version = "0.31", default-features = false, features = ["resource"] }
 memory-stats = "1"
 hyper = { version = "1", features = ["server", "http1"] }
