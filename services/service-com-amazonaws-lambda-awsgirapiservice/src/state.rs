@@ -295,6 +295,8 @@ pub use file_system_attachment::unreachable_file_system_refusal;
 /// EC2 inventory for a function's configured subnets, and the VPC those subnets resolve to —
 /// lives in [`vpc_interfaces`], beside the authorization above that gates it, and is
 /// re-exported for the same reason: a handler names it as `crate::state::…`.
+// WASM SPIKE: the browser build has no EC2 inventory; see `vpc_interfaces_wasm.rs`.
+#[cfg_attr(target_family = "wasm", path = "state/vpc_interfaces_wasm.rs")]
 pub mod vpc_interfaces;
 pub use vpc_interfaces::{
     place_function_interfaces, reconcile_function_interfaces, release_function_interfaces,
@@ -464,6 +466,8 @@ pub use function_url::{AddressedFunctionUrl, FunctionUrlTarget};
 /// function URL's identity belongs in the HOST a client is handed, because a consumer of a
 /// published endpoint carries a host and supplies the path itself. A SUBMODULE for the same
 /// reason as [`function_url`], re-exported here so a handler names it as `crate::state::…`.
+// WASM SPIKE: no listeners in the browser build; see `function_url_endpoint_wasm.rs`.
+#[cfg_attr(target_family = "wasm", path = "state/function_url_endpoint_wasm.rs")]
 pub mod function_url_endpoint;
 pub use function_url_endpoint::{open_function_url_endpoint, FunctionUrlEndpoint};
 

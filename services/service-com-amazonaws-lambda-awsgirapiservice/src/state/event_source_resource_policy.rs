@@ -21,6 +21,7 @@
 use std::time::SystemTime;
 
 use ::service_com_amazonaws_dynamodb_dynamodb_20120810::state as dynamodb_store;
+#[cfg(not(target_family = "wasm"))]
 use ::service_com_amazonaws_kinesis_kinesis_20131202::state as kinesis_store;
 use ::service_com_amazonaws_sqs_amazonsqs::state as sqs_store;
 
@@ -34,6 +35,8 @@ pub struct SourcePolicies {
     /// The Amazon SQS store, where a queue's `Policy` attribute lives.
     queues: Option<::engine::ServiceState<sqs_store::ComAmazonawsSqsAmazonsqsState>>,
     /// The Amazon Kinesis store, where a data stream's attached policy lives.
+    /// WASM SPIKE: the browser build carries no Kinesis store.
+    #[cfg(not(target_family = "wasm"))]
     streams: Option<
         ::engine::ServiceState<kinesis_store::ComAmazonawsKinesisKinesis20131202State>,
     >,
@@ -51,7 +54,6 @@ impl ::std::fmt::Debug for SourcePolicies {
         formatter
             .debug_struct("SourcePolicies")
             .field("queues", &self.queues.is_some())
-            .field("streams", &self.streams.is_some())
             .field("tables", &self.tables.is_some())
             .finish()
     }
@@ -64,6 +66,7 @@ impl SourcePolicies {
     pub fn of<Eng: Send + Sync + 'static>(engine: &Eng) -> Self {
         Self {
             queues: sqs_store::service_state(engine),
+            #[cfg(not(target_family = "wasm"))]
             streams: kinesis_store::service_state(engine),
             tables: dynamodb_store::service_state(engine),
         }
@@ -98,11 +101,20 @@ impl SourcePolicies {
     /// The policy attached to the Kinesis resource `arn` names, which is read in the Region
     /// that ARN belongs to — a resource lives in one Region's namespace.
     fn stream_policy(&self, arn: &str, now: SystemTime) -> Option<String> {
+        // WASM SPIKE: no Kinesis store in the browser build.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (arn, now);
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
         let region = ::service_common::arn::parse(arn)?.region.to_string();
         let store = self.streams.as_ref()?.lock();
         store
             .resource_policy_by_arn(now, &region, arn)
             .and_then(Clone::clone)
+        }
     }
 
     /// The policy attached to the DynamoDB table stream `arn` names, which the TABLE

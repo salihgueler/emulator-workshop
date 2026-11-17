@@ -158,7 +158,11 @@ pub fn function_sdk_access<Eng: Send + Sync + 'static>(
                 ::service_common::published_data_planes::PublishedPlanes::of(engine),
             )
             .dialing_opened_planes(
+                // WASM SPIKE: no opened data planes in the browser build.
+                #[cfg(not(target_family = "wasm"))]
                 ::service_common::dialable_data_planes::DialablePlanes::of(engine),
+                #[cfg(target_family = "wasm")]
+                None,
             ),
     )
 }

@@ -45,11 +45,13 @@
 
 /// The registry store an image reference is resolved against: Amazon ECR's OWN state
 /// struct, in the shared engine.
+#[cfg(not(target_family = "wasm"))]
 pub type EcrState =
     ::service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::ComAmazonawsEcrAmazonec2containerregistryV20150921State;
 
 /// The ECR store in the SAME shared engine. `None` means the engine carries no such
 /// store — a deployment with no registry to ask, which is evidence of nothing.
+#[cfg(not(target_family = "wasm"))]
 fn ecr_state<Eng: Send + Sync + 'static>(engine: &Eng) -> Option<::engine::ServiceState<EcrState>> {
     ::service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::state::service_state(engine)
 }
@@ -139,6 +141,9 @@ pub fn image_package_digest<Eng: Send + Sync + 'static>(
     // "Lambda needs to pull the image" with its own service principal, which the registry
     // decides over the repository's own policy: an explicit deny there is this service
     // being refused the image rather than the image being wrong.
+    // WASM SPIKE: no Amazon ECR store in the browser build; `resolve_image_source` never
+    // answers `Resolved` there, so this check is native-only.
+    #[cfg(not(target_family = "wasm"))]
     if ::service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::state::registry_pull::service_pull_denied_by_repository_policy(
         engine,
         region,
@@ -211,6 +216,14 @@ pub fn resolve_image_source<Eng: Send + Sync + 'static>(
             return ImageResolution::Unknown;
         }
     }
+    // WASM SPIKE: the browser build carries no Amazon ECR store, so no image shows anything.
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (engine, reference);
+        return ImageResolution::Unknown;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
     let Some(ecr) = ecr_state(engine) else {
         return ImageResolution::Unknown;
     };
@@ -236,6 +249,7 @@ pub fn resolve_image_source<Eng: Send + Sync + 'static>(
             digest,
         },
         None => ImageResolution::Missing,
+    }
     }
 }
 

@@ -2350,6 +2350,12 @@ impl Bounds {
 
 /// How many bytes this PROCESS holds resident, as the host reports it.
 fn resident_bytes() -> u64 {
+    // WASM SPIKE: no process resident size to read in a WASI module.
+    #[cfg(target_family = "wasm")]
+    {
+        return 0;
+    }
+    #[cfg(not(target_family = "wasm"))]
     match ::memory_stats::memory_stats() {
         Some(stats) => u64::try_from(stats.physical_mem).unwrap_or(0),
         None => 0,

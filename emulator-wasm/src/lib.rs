@@ -65,6 +65,10 @@ impl Emulator {
                 engine.clone(),
             ),
         );
+        // WASM SPIKE: Lambda, with Python handlers on RustPython.
+        router.register_service(service_com_amazonaws_lambda_awsgirapiservice::EmulatedService::new(
+            engine.clone(),
+        ));
         router.set_request_authentication(false);
         Self { router }
     }

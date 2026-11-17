@@ -52,6 +52,14 @@ use ::std::time::Duration;
 
 use ::smithy_server_runtime::EmbeddedEmulator;
 
+/// The register of opened data planes a handler's stream socket is dialed against.
+#[cfg(not(target_family = "wasm"))]
+pub type DialablePlanes = ::service_common::dialable_data_planes::DialablePlanes;
+/// WASM SPIKE: the browser build opens no data plane, so there is never a register.
+#[cfg(target_family = "wasm")]
+#[derive(Debug, Clone)]
+pub enum DialablePlanes {}
+
 /// The header an AWS JSON client names the operation it calls in
 /// (`<target prefix>.<OperationName>`).
 const TARGET_HEADER: &str = "x-amz-target";
@@ -1581,7 +1589,7 @@ pub struct AwsAccess {
     /// The data planes this emulator has OPENED and the addresses they answer at, for a
     /// STREAM SOCKET the handler opens itself ([`super::guest_socket`]). `None` where this
     /// emulator vends no such records, and then no address answers at all.
-    dialable: Option<::service_common::dialable_data_planes::DialablePlanes>,
+    dialable: Option<DialablePlanes>,
     /// The base URL this emulator is reached on, which a URL the handler's SDK PRESIGNS has
     /// to lead back to ([`super::presigned_url`]). `None` where the run was given no
     /// endpoint, in which case no URL is signed at all rather than one signed for an address
@@ -1654,7 +1662,7 @@ impl AwsAccess {
     #[must_use]
     pub fn dialing_opened_planes(
         mut self,
-        dialable: Option<::service_common::dialable_data_planes::DialablePlanes>,
+        dialable: Option<DialablePlanes>,
     ) -> Self {
         self.dialable = dialable;
         self
@@ -1663,7 +1671,7 @@ impl AwsAccess {
     /// The records a STREAM SOCKET's destination is resolved against, for the seam that holds
     /// a running handler's connections ([`super::guest_socket`]).
     #[must_use]
-    pub fn dialing(&self) -> Option<::service_common::dialable_data_planes::DialablePlanes> {
+    pub fn dialing(&self) -> Option<DialablePlanes> {
         self.dialable.clone()
     }
 
@@ -1673,6 +1681,39 @@ impl AwsAccess {
     #[must_use]
     pub fn runtime(&self) -> ::tokio::runtime::Handle {
         self.runtime.clone()
+    }
+
+    /// Drive `future` to completion from the run's own thread.
+    ///
+    /// Native: the run is on a thread of its own, so it blocks on the runtime's handle.
+    /// WASM SPIKE: the run is on the runtime's own thread (a WASI module starts no other), and
+    /// tokio refuses to block a thread it is already driving. The call is driven by polling
+    /// it here instead, outside tokio's cooperative budget so a long call is never told to
+    /// yield to a scheduler that cannot run while this thread is held. A call that waits on
+    /// a timer or another task never finishes this way; the in-process calls a handler makes
+    /// do not.
+    fn block<F: ::std::future::Future>(&self, future: F) -> F::Output {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.runtime.block_on(future)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = &self.runtime;
+            let mut context = ::std::task::Context::from_waker(::std::task::Waker::noop());
+            let mut future = ::std::pin::pin!(::tokio::task::unconstrained(future));
+            // Nothing else runs while this thread is held, so a call still pending after a
+            // few polls never finishes; stop instead of freezing the tab.
+            for _ in 0..1_000 {
+                if let ::std::task::Poll::Ready(output) =
+                    ::std::future::Future::poll(future.as_mut(), &mut context)
+                {
+                    return output;
+                }
+                ::std::hint::spin_loop();
+            }
+            panic!("a handler's AWS call waited on something the browser build cannot drive");
+        }
     }
 
     /// The same access, signing a URL the handler asks the SDK to PRESIGN for `endpoint` —
@@ -1709,8 +1750,7 @@ impl AwsAccess {
         body: &str,
         within: Duration,
     ) -> Result<Answer, Refusal> {
-        self.runtime
-            .block_on(self.call_within(service, operation, region, body, within))
+        self.block(self.call_within(service, operation, region, body, within))
     }
 
     /// The SAME call, for a caller that is already on the async runtime — the runtime itself
@@ -1775,8 +1815,7 @@ impl AwsAccess {
         } else {
             &self.region
         };
-        self.runtime
-            .block_on(super::db_auth_token::db_auth_token(
+        self.block(super::db_auth_token::db_auth_token(
                 &self.callback,
                 host,
                 port,
@@ -1886,7 +1925,7 @@ impl AwsAccess {
         let body = ::base64::engine::general_purpose::STANDARD
             .decode(body)
             .map_err(|error| Refusal::NotMade(format!("the request's body is not base64: {error}")))?;
-        self.runtime.block_on(super::guest_http::sent(
+        self.block(super::guest_http::sent(
             &super::guest_http::Sending {
                 callback: &self.callback,
                 default_region: &self.region,
@@ -2212,6 +2251,14 @@ async fn sent(
         (Some(model), true) => {
             let operation = operation.to_string();
             let body = body.clone();
+            // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
+            #[cfg(target_family = "wasm")]
+            {
+                let document = ::serde_json::from_str::<::serde_json::Value>(&body)
+                    .unwrap_or(::serde_json::Value::Null);
+                model.answer_paths(&operation, &document)
+            }
+            #[cfg(not(target_family = "wasm"))]
             ::tokio::task::spawn_blocking(move || {
                 let document = ::serde_json::from_str::<::serde_json::Value>(&body)
                     .unwrap_or(::serde_json::Value::Null);

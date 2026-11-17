@@ -208,6 +208,15 @@ impl Served {
 /// the caller gave up on are [`super::run_invocation`]'s, whichever environment served it.
 #[must_use]
 pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
+    // WASM SPIKE: no environment thread in a WASI module, so every invocation is a cold run
+    // on the caller's own thread and nothing is kept warm.
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = key;
+        return python::run(&served.as_run());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
     let mut served = served;
     // Two attempts at most: only an environment that was already standing can be lost this
     // way, so the second attempt builds one and has nothing to lose.
@@ -248,6 +257,7 @@ pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
         };
     }
     reported("the execution environment did not take the invocation".to_string())
+    }
 }
 
 /// What this module reports for a run that did not happen at all: never a result, only the

@@ -22,6 +22,8 @@ service-com-amazonaws-s3-amazons3 = { workspace = true }
 service-com-amazonaws-dynamodb-dynamodb-20120810 = { workspace = true }
 service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = true }
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# WASM SPIKE: Lambda.
+service-com-amazonaws-lambda-awsgirapiservice = { workspace = true }
 
 serde = { workspace = true }
 base64 = "0.22"

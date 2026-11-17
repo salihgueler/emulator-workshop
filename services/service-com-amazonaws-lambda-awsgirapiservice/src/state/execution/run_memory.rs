@@ -21,6 +21,13 @@ const PAGE_BYTES: u64 = 4_096;
 
 /// How many bytes of memory THIS thread has faulted in, as the host reports it.
 pub(super) fn faulted_bytes() -> u64 {
+    // WASM SPIKE: a WASI module has no per-thread resource usage to read, so a run's memory
+    // reads as 0 and only the interpreter's own limits bound it.
+    #[cfg(target_family = "wasm")]
+    {
+        return 0;
+    }
+    #[cfg(not(target_family = "wasm"))]
     match ::nix::sys::resource::getrusage(::nix::sys::resource::UsageWho::RUSAGE_THREAD) {
         Ok(usage) => {
             let pages = usage.minor_page_faults().saturating_add(usage.major_page_faults());

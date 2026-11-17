@@ -256,12 +256,21 @@ pub fn absent_event_source_message<Eng: Send + Sync + 'static>(
     engine: &Eng,
     event_source_arn: &str,
 ) -> Option<&'static str> {
+    // WASM SPIKE: the browser build carries no Amazon MQ store, which is evidence of nothing.
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (engine, event_source_arn);
+        return None;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
     use ::service_com_amazonaws_mq_mq as mq;
 
     let name = named_broker(event_source_arn)?;
     let brokers = mq::state::service_state(engine)?;
     let brokers = brokers.lock();
     brokers.broker_by_name(name).is_none().then_some(ABSENT_BROKER_MESSAGE)
+    }
 }
 
 /// The NAME of the Amazon MQ broker `event_source_arn` names — the first segment of the

@@ -96,6 +96,8 @@ pub mod warm_pool;
 
 /// The JavaScript engine one invocation runs in, and everything that bounds and contains
 /// it.
+// WASM SPIKE: no JavaScript engine in the browser build; see `node_wasm.rs`.
+#[cfg_attr(target_family = "wasm", path = "execution/node_wasm.rs")]
 pub mod node;
 
 /// The runtime the handler runs under, in the language the handler is written in.
@@ -122,6 +124,8 @@ pub mod guest_tls;
 
 /// The STREAM sockets of that same socket interface, and the connections the host holds for
 /// them: one TCP connection per socket, to a data-plane listener this emulator opened.
+// WASM SPIKE: no sockets in the browser build; see `guest_socket_wasm.rs`.
+#[cfg_attr(target_family = "wasm", path = "execution/guest_socket_wasm.rs")]
 pub mod guest_socket;
 
 /// The waiting interface of that same standard library — the `select` module a handler, or a
@@ -831,10 +835,7 @@ pub async fn run_invocation(
         // another's invocation.
         tenant_id: invocation.tenant_id.clone(),
     };
-    let spawned = ::std::thread::Builder::new()
-        .name("lambda-invocation".to_string())
-        .stack_size(RUN_STACK_BYTES)
-        .spawn(move || {
+    let job = move || {
             // The two claims this run holds for as long as its own memory is live, moved
             // ONTO this thread so they go back when the thread ends rather than when the
             // caller stops waiting: its share of the run envelope, and its place in the
@@ -889,7 +890,19 @@ pub async fn run_invocation(
                 }),
             };
             let _ = sender.send(finished);
-        });
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let spawned = ::std::thread::Builder::new()
+        .name("lambda-invocation".to_string())
+        .stack_size(RUN_STACK_BYTES)
+        .spawn(job);
+    // WASM SPIKE: a WASI module starts no thread, so the run happens on the caller's own
+    // thread, and the answer is in the channel before the wait below begins.
+    #[cfg(target_family = "wasm")]
+    let spawned: ::std::io::Result<()> = {
+        job();
+        Ok(())
+    };
     if let Err(error) = spawned {
         return Err(Unrunnable::Internal(format!(
             "the invocation thread could not be started: {error}"
