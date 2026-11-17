@@ -113,7 +113,7 @@ cron = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
 service-com-amazonaws-kms-trentservice = { workspace = true }
 service-com-amazonaws-glue-awsglue = { workspace = true }

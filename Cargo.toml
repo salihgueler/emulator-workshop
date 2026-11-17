@@ -24,6 +24,7 @@ exclude = [
     "vendor/build-support",
     "vendor/emulator-telemetry",
     "vendor/emulator-paths",
+    "vendor/rquickjs-sys",
 ]
 resolver = "2"
 
@@ -47,6 +48,8 @@ strip = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `emulator_full`: the browser build with every service (web/scripts/build-wasm.sh --full).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(emulator_full)'] }
 
 [workspace.dependencies]
 service-com-amazonaws-account-account = { path = "services/service-com-amazonaws-account-account" }
@@ -113,3 +116,9 @@ aws-sigv4 = { version = "1", features = ["http1"] }
 aws-credential-types = "1"
 nix = { version = "0.31", features = ["signal"] }
 automod = "1.0.17"
+
+# rquickjs-sys 0.14.0 (MIT) with one file added: bindings for wasm32-wasip1-threads, a copy of
+# its wasm32-wasip1 bindings (same 32-bit WASI ABI). The crate picks its bindings by target
+# name and ships none for the threads target. See vendor/rquickjs-sys/WASM-THREADS.md.
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

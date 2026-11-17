@@ -77,7 +77,7 @@
 
 use std::collections::HashMap;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 
 /// The KMS operation a read that serves an SSE-KMS object's bytes performs on its key.
@@ -167,12 +167,12 @@ pub fn decrypt_key_state_relay<Eng: Send + Sync + 'static>(
         return None;
     }
     let key_id = object.encryption.kms_key_id.as_deref()?;
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS store in the browser build.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store in the browser build.
     {
         let _ = (engine, region, key_id);
         None
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let kms = kms_store::service_state(engine)?;
     let store = kms.lock();
@@ -285,12 +285,12 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
     object: EncryptedObject<'_>,
     operation: &str,
 ) -> Option<String> {
-    #[cfg(target_family = "wasm")] // WASM SPIKE: the browser build mounts no KMS.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: the browser build mounts no KMS.
     {
         let _ = (engine, ctx, region, object, operation);
         None
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     if !object.encryption.uses_kms() {
         return None;
@@ -465,12 +465,12 @@ pub fn write_key<Eng: Send + Sync + 'static>(
     if !encryption.uses_kms() {
         return WriteKey::Unasked;
     }
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS service to ask.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS service to ask.
     {
         let _ = (engine, region);
         WriteKey::Unasked
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let Some(kms) = kms_store::service_state(engine) else {
         return WriteKey::Unasked;
@@ -520,12 +520,12 @@ pub fn resolves_an_owned_key<Eng: Send + Sync + 'static>(
     region: &str,
     reference: &str,
 ) -> bool {
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS store, nothing contradicts it.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store, nothing contradicts it.
     {
         let _ = (engine, region, reference);
         true
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let Some(kms) = kms_store::service_state(engine) else {
         return true;
@@ -543,7 +543,7 @@ pub fn resolves_an_owned_key<Eng: Send + Sync + 'static>(
 /// material — with `KMSInvalidStateException` ([`KMS_INVALID_STATE_CODE`]), which is the same
 /// split KMS's own data-key handler makes. The sentence is KMS's for the state the key is
 /// actually in, whichever of the two it is.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn unusable(key: &kms_store::Cmk) -> Relay {
     let disabled = key.key_state == kms_store::KEY_STATE_DISABLED;
     Relay {
@@ -563,7 +563,7 @@ fn unusable(key: &kms_store::Cmk) -> Relay {
 
 /// The relay for a reference this endpoint holds no key for, worded by KMS for the form the
 /// reference took.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn not_found(region: &str, reference: &str) -> Relay {
     Relay {
         code: KMS_NOT_FOUND_CODE,
@@ -583,7 +583,7 @@ fn not_found(region: &str, reference: &str) -> Relay {
 /// credential and the account the record is kept to). Every other read is the principal of the
 /// credential it presents, which is KMS's own resolution
 /// ([`kms_store::authorization::caller`]).
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn caller<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,

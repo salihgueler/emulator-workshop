@@ -7,9 +7,16 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { gzipSync, constants } from "node:zlib";
 
-const source = new URL("../../target/wasm32-wasip1/release/emulator_wasm.wasm", import.meta.url);
+const full = process.argv.includes("--full");
+const source = new URL(
+  full
+    ? "../../target/full/wasm32-wasip1-threads/release/emulator_wasm.wasm"
+    : "../../target/wasm32-wasip1/release/emulator_wasm.wasm",
+  import.meta.url,
+);
 const outDir = new URL("../src/generated/", import.meta.url);
-const out = new URL("emulator_wasm.wasm.gz", outDir);
+const name = full ? "emulator_wasm_full.wasm.gz" : "emulator_wasm.wasm.gz";
+const out = new URL(name, outDir);
 
 const wasm = await readFile(source);
 const home = Buffer.from(homedir());
@@ -22,4 +29,4 @@ const gz = gzipSync(wasm, { level: constants.Z_BEST_COMPRESSION });
 await mkdir(outDir, { recursive: true });
 await writeFile(out, gz);
 const mb = (n) => (n / 1024 / 1024).toFixed(1);
-console.log(`packed ${mb(wasm.length)} MB -> ${mb(gz.length)} MB gzip at src/generated/emulator_wasm.wasm.gz`);
+console.log(`packed ${mb(wasm.length)} MB -> ${mb(gz.length)} MB gzip at src/generated/${name}`);

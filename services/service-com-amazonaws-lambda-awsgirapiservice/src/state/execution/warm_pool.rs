@@ -210,12 +210,12 @@ impl Served {
 pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
     // WASM SPIKE: no environment thread in a WASI module, so every invocation is a cold run
     // on the caller's own thread and nothing is kept warm.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(emulator_full)))]
     {
         let _ = key;
         return python::run(&served.as_run());
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let mut served = served;
     // Two attempts at most: only an environment that was already standing can be lost this

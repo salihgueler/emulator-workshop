@@ -39,14 +39,14 @@
 //! this service's own store held. The work under it is one map lookup, and no
 //! KMS operation reads this service's store.
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 
 /// The KMS action a service performs to learn whether it may use a key at all:
 /// `DescribeKey` "provides detailed information about a KMS key"
 /// (`smithy_query(query="doc",shape="DescribeKey")` on the KMS model) and is the
 /// read that resolves a key identifier and nothing else.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 const KEY_RESOLUTION_ACTION: &str = "DescribeKey";
 
 /// `Some(message)` when KMS resolves no key for `encryption`'s `kmsKeyArn` at
@@ -73,12 +73,12 @@ pub fn refusal<Eng: Send + Sync + 'static>(
     // the stored form already holds to: a configuration without one names no
     // key for KMS to answer about.
     let identifier = encryption.kms_key_arn.as_deref()?;
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS store in the browser build.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store in the browser build.
     {
         let _ = (engine, region, principal, identifier);
         None
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let kms = kms_store::service_state(engine)?;
     let resolved = matches!(kms.lock().resolve(region, identifier), kms_store::KeyRef::Found(_));

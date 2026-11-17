@@ -2613,15 +2613,15 @@ pub type MetricSeriesKey =
 /// operation of the Glue model serves — so the delivery reaches that store
 /// directly, the way this service's own metrics reach CloudWatch's
 /// ([`count_rule_metric`]).
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub type GlueState = ::service_com_amazonaws_glue_awsglue::ComAmazonawsGlueAwsglueState;
 
 /// WASM SPIKE: a store type nothing can hold, standing in for Glue's.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub enum GlueState {}
 
 /// WASM SPIKE: the browser build mounts no Glue.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn glue_state<Eng: Send + Sync + 'static>(
     _engine: &Eng,
 ) -> Option<::engine::ServiceState<GlueState>> {
@@ -2631,7 +2631,7 @@ pub fn glue_state<Eng: Send + Sync + 'static>(
 /// The Glue store in the SAME shared engine, which is where a workflow and its
 /// triggers live. `None` means the engine carries no such store — a deployment
 /// with no Glue to deliver to, which is evidence of nothing.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn glue_state<Eng: Send + Sync + 'static>(
     engine: &Eng,
 ) -> Option<::engine::ServiceState<GlueState>> {

@@ -1,8 +1,7 @@
 // WASM SPIKE: create and invoke a Python Lambda function in the shipped module, in Node.
 // Run: node --no-warnings scripts/lambda-spike.mjs
-import { readFile } from "node:fs/promises";
 import { deflateRawSync, crc32 } from "node:zlib";
-import { instantiateCore, readModuleBytes } from "../src/emulator/core.ts";
+import { loadCore } from "./node-core.mjs";
 
 /** A one-file .zip archive (deflate), enough for a deployment package. */
 function zipOne(name, text) {
@@ -38,11 +37,9 @@ function zipOne(name, text) {
   return Buffer.concat([local, nameBytes, packed, central, nameBytes, end]);
 }
 
-const gz = await readFile(new URL("../src/generated/emulator_wasm.wasm.gz", import.meta.url));
 let t = performance.now();
-const { bytes } = await readModuleBytes(new Response(gz));
-const core = await instantiateCore(bytes);
-console.log(`module: ${(gz.length / 1048576).toFixed(1)} MB gzip, ${(bytes.byteLength / 1048576).toFixed(1)} MB raw, ready in ${(performance.now() - t).toFixed(0)} ms`);
+const { core, gzBytes, rawBytes, threads } = await loadCore(process.env.MODULE);
+console.log(`module: ${(gzBytes / 1048576).toFixed(1)} MB gzip, ${(rawBytes / 1048576).toFixed(1)} MB raw, ${threads} thread workers, ready in ${(performance.now() - t).toFixed(0)} ms`);
 
 const auth = (service) => ({
   authorization: `AWS4-HMAC-SHA256 Credential=AKIDINTAB/20260101/us-east-1/${service}/aws4_request, SignedHeaders=host;x-amz-date, Signature=00`,
@@ -121,7 +118,7 @@ for (const [name, fn] of Object.entries(handlers)) {
   console.log(`\n== ${name}`);
   t = performance.now();
   const created = call("lambda", "POST", "/2015-03-31/functions", JSON.stringify({
-    FunctionName: `spike-${name}`, Runtime: fn.runtime, Role: roleArn,
+    FunctionName: `spike-${name}`, Runtime: fn.runtime, Role: roleArn, Timeout: Number(process.env.FN_TIMEOUT ?? 3),
     Handler: `${fn.file.split(".")[0]}.handler`,
     Code: { ZipFile: zipOne(fn.file, fn.source).toString("base64") },
   }), { "content-type": "application/json" });
@@ -135,6 +132,10 @@ for (const [name, fn] of Object.entries(handlers)) {
   }
   console.log(`  state: ${state} after ${(performance.now() - t).toFixed(0)} ms`);
   const event = fn.event;
+  for (let warm = 1; warm <= Number(process.env.REPEAT ?? 0); warm++) {
+    const again = call("lambda", "POST", `/2015-03-31/functions/spike-${name}/invocations`, JSON.stringify(event), { "content-type": "application/json" });
+    console.log(`  repeat ${warm}: ${again.status} ${again.text.slice(0, 80)}`);
+  }
   const invoked = call("lambda", "POST", `/2015-03-31/functions/spike-${name}/invocations`, JSON.stringify(event), { "content-type": "application/json", "x-amz-log-type": "Tail" });
   console.log(`  answer: ${invoked.text}`);
   if (invoked.status >= 300) failures.push(`${name}: HTTP ${invoked.status}: ${invoked.text}`);

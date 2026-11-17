@@ -65,10 +65,32 @@ impl Emulator {
                 engine.clone(),
             ),
         );
-        // WASM SPIKE: Lambda, with Python handlers on RustPython.
-        router.register_service(service_com_amazonaws_lambda_awsgirapiservice::EmulatedService::new(
-            engine.clone(),
-        ));
+        // The full build: Lambda, and the services the site's services link to.
+        #[cfg(emulator_full)]
+        {
+            router.register_service(
+                service_com_amazonaws_lambda_awsgirapiservice::EmulatedService::new(engine.clone()),
+            );
+            router.register_service(service_com_amazonaws_kms_trentservice::EmulatedService::new(
+                engine.clone(),
+            ));
+            router.register_service(
+                service_com_amazonaws_kinesis_kinesis_20131202::EmulatedService::new(engine.clone()),
+            );
+            router.register_service(
+                service_com_amazonaws_cloudwatchlogs_logs_20140328::EmulatedService::new(
+                    engine.clone(),
+                ),
+            );
+            router.register_service(
+                service_com_amazonaws_cognitoidentityprovider_awscognitoidentityproviderservice::EmulatedService::new(
+                    engine.clone(),
+                ),
+            );
+            router.register_service(service_com_amazonaws_glue_awsglue::EmulatedService::new(
+                engine.clone(),
+            ));
+        }
         router.set_request_authentication(false);
         Self { router }
     }
@@ -132,7 +154,7 @@ struct WireResponse {
 /// WASI exports need, since a WASI module has no event loop of its own.
 pub struct BlockingEmulator {
     emulator: Emulator,
-    runtime: tokio::runtime::Runtime,
+    runtime: std::sync::Arc<tokio::runtime::Runtime>,
 }
 
 impl Default for BlockingEmulator {
@@ -147,9 +169,34 @@ impl BlockingEmulator {
             .enable_time()
             .build()
             .expect("a current-thread runtime builds");
+        let runtime = std::sync::Arc::new(runtime);
+        // The full build has threads: one of them drives the runtime for good, so its timers
+        // fire and the tasks services spawn (event source pollers, deliveries, settling
+        // resources) run between requests too, and a thread blocked on the runtime's handle
+        // (a Lambda handler's SDK call) is woken by them. Requests are then served through the
+        // handle; on a current-thread runtime only `Runtime::block_on` drives the timers.
+        #[cfg(any(emulator_full, not(target_family = "wasm")))]
+        {
+            let driver = std::sync::Arc::clone(&runtime);
+            std::thread::Builder::new()
+                .name("emulator-runtime".to_string())
+                .spawn(move || driver.block_on(std::future::pending::<()>()))
+                .expect("the runtime thread starts");
+        }
         Self {
             emulator: Emulator::new(),
             runtime,
+        }
+    }
+
+    fn run<F: std::future::Future>(&self, future: F) -> F::Output {
+        #[cfg(any(emulator_full, not(target_family = "wasm")))]
+        {
+            self.runtime.handle().block_on(future)
+        }
+        #[cfg(not(any(emulator_full, not(target_family = "wasm"))))]
+        {
+            self.runtime.block_on(future)
         }
     }
 
@@ -162,8 +209,7 @@ impl BlockingEmulator {
             Ok(req) => match b64.decode(req.body.as_bytes()) {
                 Ok(body) => {
                     let headers: Vec<(String, String)> = req.headers.into_iter().collect();
-                    self.runtime
-                        .block_on(self.emulator.dispatch(&req.method, &req.uri, &headers, body))
+                    self.run(self.emulator.dispatch(&req.method, &req.uri, &headers, body))
                 }
                 Err(e) => Err(format!("body is not base64: {e}")),
             },

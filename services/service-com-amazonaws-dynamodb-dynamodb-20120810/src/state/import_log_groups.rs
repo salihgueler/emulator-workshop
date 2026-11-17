@@ -20,7 +20,7 @@
 
 use super::*;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE: CloudWatch Logs is not in the browser build.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: CloudWatch Logs is not in the browser build.
 use ::service_com_amazonaws_cloudwatchlogs_logs_20140328::state as logs;
 
 /// The log group DynamoDB reports every import task's errors in.
@@ -44,7 +44,7 @@ pub const IMPORT_LOG_GROUP_NAME: &str = "/aws-dynamodb/imports";
 ///
 /// WASM SPIKE: the browser build holds no CloudWatch Logs store, which is the "store this
 /// engine does not hold" case above.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn import_log_group<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _region: &str,
@@ -53,7 +53,7 @@ pub fn import_log_group<Eng: Send + Sync + 'static>(
     None
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 pub fn import_log_group<Eng: Send + Sync + 'static>(
     engine: &Eng,
     region: &str,

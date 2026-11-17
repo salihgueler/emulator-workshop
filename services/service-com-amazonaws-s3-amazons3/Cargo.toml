@@ -107,7 +107,7 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
 service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 service-com-amazonaws-kms-trentservice = { workspace = true }
 
 [build-dependencies]

@@ -506,11 +506,11 @@ pub async fn deliver<Eng: Send + Sync + 'static>(
 }
 
 /// The deliveries of one pipeline, as CloudWatch Logs reports them.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 type LogGroupDelivery =
     ::service_com_amazonaws_cloudwatchlogs_logs_20140328::state::LogGroupDelivery;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn log_group_deliveries<Eng: Send + Sync + 'static>(
     engine: &Eng,
     bus_arn: &str,
@@ -522,7 +522,7 @@ fn log_group_deliveries<Eng: Send + Sync + 'static>(
 }
 
 /// WASM SPIKE: the fields of CloudWatch Logs' delivery record this module reads.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 struct LogGroupDelivery {
     delivery_id: String,
     log_group: String,
@@ -531,7 +531,7 @@ struct LogGroupDelivery {
 
 /// WASM SPIKE: the browser build holds no CloudWatch Logs store, so no bus has a
 /// log delivery pipeline.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 fn log_group_deliveries<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _bus_arn: &str,

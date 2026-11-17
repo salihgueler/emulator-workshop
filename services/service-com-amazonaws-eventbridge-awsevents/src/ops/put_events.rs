@@ -903,7 +903,7 @@ const KMS_ENCRYPTION_EXCEPTION: &str = "KMSEncryptionException";
 /// service's guard and released, and the KMS guard is taken here and released
 /// before anything is routed.
 /// WASM SPIKE: the browser build mounts no KMS, so no bus key is refused.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 fn bus_key_refusals<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _region: &str,
@@ -912,7 +912,7 @@ fn bus_key_refusals<Eng: Send + Sync + 'static>(
     ::std::collections::BTreeMap::new()
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn bus_key_refusals<Eng: Send + Sync + 'static>(
     engine: &Eng,
     region: &str,
@@ -2339,12 +2339,12 @@ fn notify_workflow(
             "this emulator carries no Glue store to deliver the event to".to_string(),
         );
     };
-    #[cfg(target_family = "wasm")] // WASM SPIKE: `glue_state` is always `None` here.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: `glue_state` is always `None` here.
     {
         let _ = (glue, region, name);
         unreachable!("the browser build mounts no Glue store")
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     use ::service_com_amazonaws_glue_awsglue::state::{messages, WorkflowEventDelivery};
     // The guard is held for the handover alone, which is one counted event and at
@@ -3661,7 +3661,7 @@ fn target_key_refusal_message(service: &str, status: u16, code: &str) -> String 
     )
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn kms_unauthorized_resource_message(principal: &str, operation: &str) -> String {
     ::service_com_amazonaws_kms_trentservice::state::unauthorized_resource_message(
         principal, operation,
@@ -3670,7 +3670,7 @@ fn kms_unauthorized_resource_message(principal: &str, operation: &str) -> String
 
 /// WASM SPIKE: never reached (no KMS store, so no target key is refused), but worded as
 /// KMS words it.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 fn kms_unauthorized_resource_message(principal: &str, operation: &str) -> String {
     format!(
         "{principal} is not authorized to perform: kms:{operation} on this resource because \

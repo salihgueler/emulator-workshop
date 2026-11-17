@@ -295,8 +295,6 @@ pub use file_system_attachment::unreachable_file_system_refusal;
 /// EC2 inventory for a function's configured subnets, and the VPC those subnets resolve to —
 /// lives in [`vpc_interfaces`], beside the authorization above that gates it, and is
 /// re-exported for the same reason: a handler names it as `crate::state::…`.
-// WASM SPIKE: the browser build has no EC2 inventory; see `vpc_interfaces_wasm.rs`.
-#[cfg_attr(target_family = "wasm", path = "state/vpc_interfaces_wasm.rs")]
 pub mod vpc_interfaces;
 pub use vpc_interfaces::{
     place_function_interfaces, reconcile_function_interfaces, release_function_interfaces,

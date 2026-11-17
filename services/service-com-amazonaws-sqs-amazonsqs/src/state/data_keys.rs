@@ -60,7 +60,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 use ::service_common::on_behalf_of_calls::{record_on_behalf_of, OnBehalfOfCall};
 
@@ -265,7 +265,7 @@ pub fn data_key_for_send<Eng: Send + Sync + 'static>(
 /// one KMS's `Decrypt` opens, and the key is recorded as used for a cryptographic operation
 /// exactly as that call records it.
 /// WASM SPIKE: the browser build mounts no KMS, which is the "no KMS service to ask" case.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 fn generate_data_key<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -276,7 +276,7 @@ fn generate_data_key<Eng: Send + Sync + 'static>(
     Ok(None)
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn generate_data_key<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -350,7 +350,7 @@ fn generate_data_key<Eng: Send + Sync + 'static>(
 /// state a caller can reach, so it is reported to the operator rather than turned into a
 /// refusal of a call that was allowed.
 /// WASM SPIKE: with no KMS mounted, no message carries a sealed data key to open.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn open_message_data_keys<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -360,7 +360,7 @@ pub fn open_message_data_keys<Eng: Send + Sync + 'static>(
 ) {
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn open_message_data_keys<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,

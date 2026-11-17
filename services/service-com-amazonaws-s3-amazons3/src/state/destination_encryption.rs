@@ -32,9 +32,9 @@
 //! alias is materialised, so a validation decided here leaves every later caller seeing exactly
 //! what it would have seen.
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state::authorization as kms_authorization;
 
 /// The KMS operations sealing ONE message under a customer managed key performs: the data key
@@ -44,7 +44,7 @@ use ::service_com_amazonaws_kms_trentservice::state::authorization as kms_author
 ///
 /// Spelled without KMS's own `kms:` namespace, which is the form
 /// [`kms_authorization::RequestedUse`] takes the operation in.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 const SEALING_OPERATIONS: &[&str] = &["GenerateDataKey", "Decrypt"];
 
 /// Why the key `master_key_id` names — the one the destination seals its messages under —
@@ -75,7 +75,7 @@ pub fn unsealable_notification<Eng: Send + Sync + 'static>(
     if master_key_id.is_empty() {
         return None;
     }
-    #[cfg(target_family = "wasm")] // WASM SPIKE: the browser build mounts no KMS.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: the browser build mounts no KMS.
     {
         let _ = (engine, region, namespace, principal, source_arn);
         ::tracing::warn!(
@@ -85,7 +85,7 @@ pub fn unsealable_notification<Eng: Send + Sync + 'static>(
         );
         None
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let Some(kms) = kms_store::service_state(engine) else {
         // Visible to an operator: a lookup nothing answered lets the destination through, so

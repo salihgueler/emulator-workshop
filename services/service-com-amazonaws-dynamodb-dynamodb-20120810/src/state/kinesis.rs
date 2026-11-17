@@ -47,7 +47,7 @@ pub fn kinesis_precision_unchanged(
 /// emulator, since no Kinesis operation reaches into this store — and this caller does not
 /// need to. The work under that lock is one walk over the region's streams, bounded by the
 /// registry's own quota.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE: Kinesis is not in the browser build.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: Kinesis is not in the browser build.
 pub fn kinesis_stream_exists<Eng: Send + Sync + 'static>(
     engine: &Eng,
     region: &str,
@@ -65,7 +65,7 @@ pub fn kinesis_stream_exists<Eng: Send + Sync + 'static>(
 }
 
 /// WASM SPIKE: the browser build holds no Kinesis store, so no stream ARN resolves.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn kinesis_stream_exists<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _region: &str,

@@ -57,23 +57,23 @@ service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
 # encrypts and decrypts a catalog object's data key with, over the in-process callback
 # into this same emulator (no network client feature is enabled: the transport is the
 # emulator's own).
-aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The Amazon S3 client a column statistics task run reads the objects behind a table's
 # `StorageDescriptor.Location` through, over the in-process callback into this same
 # emulator (no network client feature is enabled: the transport is the emulator's own, so
 # no socket is opened and no host is resolved).
-aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The AWS SDK for EventBridge, driven over the in-process callback into this same emulator:
 # a Glue job run that comes to rest is published onto the account's default event bus as a
 # `Glue Job State Change` event (`state::job_run_events`), through the ONE in-process
 # EventBridge client `service_common::eventbridge_client` builds. Only the generated client
 # is needed — the emulator supplies the transport, so no network client feature is enabled.
-aws-sdk-eventbridge = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-eventbridge = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The Lake Formation client the Data Catalog's read paths consult the permissions held on
 # a database through, over the in-process callback into this same emulator: Lake Formation
 # owns those grants, so they are read from it rather than kept a second time here (no
 # network client feature is enabled: the transport is the emulator's own).
-aws-sdk-lakeformation = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-lakeformation = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The glob patterns a crawler's `S3Target$Exclusions` are written in, matched against each
 # object's path relative to the target — `**`, `{a,b}` and character classes included — by
 # the globset crate rather than by a hand-rolled matcher.

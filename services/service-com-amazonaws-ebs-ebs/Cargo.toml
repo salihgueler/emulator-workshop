@@ -35,7 +35,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 # `StartSnapshot` resolves the `KmsKeyArn` it is given through the KMS endpoint of this
 # same emulator, over the in-process transport the operation callback hands out.
-aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The request identifier a relayed dependent-service refusal names, for an answer that
 # carried none of its own.
 uuid = { version = "1", features = ["v4"] }

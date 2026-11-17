@@ -71,9 +71,9 @@ use std::collections::{BTreeMap, HashMap};
 
 // WASM SPIKE: KMS (aws-lc-rs) is not built for wasm, so the browser build takes
 // the module's existing "no KMS mounted beside SQS" path for every queue key.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use ::service_common::iam_authorization::{self as iam, Decision};
 
 use crate::ops::types::InvalidAttributeName;
@@ -352,7 +352,7 @@ pub fn authorize_queue_key<Eng: Send + Sync + 'static>(
 /// mounted beside this service). See the module docs for the rule.
 ///
 /// WASM SPIKE: the browser build mounts no KMS, so it takes the "nothing answered" path.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -369,7 +369,7 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     Ok(master_key_id.to_string())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -500,7 +500,7 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
 
 /// Which document withholds `action` on the key from `caller`, as the reason clause the
 /// refusal states, or `None` when the key lets the call through.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 fn withheld_by(
     key: &KeySnapshot,
     caller: &Caller,
@@ -557,7 +557,7 @@ fn withheld_by(
 
 /// Everything a KMS access decision is made about the key itself, taken out of the KMS
 /// store so the decision is made without its lock held.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 #[derive(Debug, Clone)]
 struct KeySnapshot {
     /// The key's ARN: the resource a policy statement's `Resource` names, and what a
@@ -580,7 +580,7 @@ struct KeySnapshot {
     policy: String,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 impl KeySnapshot {
     fn of(key: &kms_store::Cmk) -> Self {
         Self {
@@ -612,6 +612,6 @@ impl KeySnapshot {
 /// sources every service in this tree that authorizes reads — STS's own caller resolver for
 /// a session credential, the IAM store's access key map for a long-term key, and the
 /// account's own published credential for a key neither holds.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use super::authorization::{caller, Caller};
 

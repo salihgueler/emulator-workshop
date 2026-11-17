@@ -1693,11 +1693,11 @@ impl AwsAccess {
     /// a timer or another task never finishes this way; the in-process calls a handler makes
     /// do not.
     fn block<F: ::std::future::Future>(&self, future: F) -> F::Output {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
         {
             self.runtime.block_on(future)
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(emulator_full)))]
         {
             let _ = &self.runtime;
             let mut context = ::std::task::Context::from_waker(::std::task::Waker::noop());
@@ -2252,13 +2252,13 @@ async fn sent(
             let operation = operation.to_string();
             let body = body.clone();
             // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(emulator_full)))]
             {
                 let document = ::serde_json::from_str::<::serde_json::Value>(&body)
                     .unwrap_or(::serde_json::Value::Null);
                 model.answer_paths(&operation, &document)
             }
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
             ::tokio::task::spawn_blocking(move || {
                 let document = ::serde_json::from_str::<::serde_json::Value>(&body)
                     .unwrap_or(::serde_json::Value::Null);

@@ -889,14 +889,14 @@ pub async fn run_invocation(
             };
             let _ = sender.send(finished);
     };
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     let spawned = ::std::thread::Builder::new()
         .name("lambda-invocation".to_string())
         .stack_size(RUN_STACK_BYTES)
         .spawn(job);
     // WASM SPIKE: a WASI module starts no thread, so the run happens on the caller's own
     // thread, and the answer is in the channel before the wait below begins.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(emulator_full)))]
     let spawned: ::std::io::Result<()> = {
         job();
         Ok(())

@@ -459,7 +459,7 @@ pub fn registered_issuer<Eng: Send + Sync + 'static>(engine: &Eng, issuer: &str)
 /// session registry's lock is not held when a token is resolved. Nothing in the user-pool
 /// service reads this service's state, so that order is the only one taken.
 #[must_use]
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn published_key_set<Eng: Send + Sync + 'static>(
     engine: &Eng,
     issuer: &str,
@@ -479,7 +479,7 @@ pub fn published_key_set<Eng: Send + Sync + 'static>(
 /// WASM SPIKE: the browser build mounts no Cognito user pools, so no issuer's key set is
 /// published in this process.
 #[must_use]
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn published_key_set<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _issuer: &str,

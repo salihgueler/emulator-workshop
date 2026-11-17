@@ -56,12 +56,12 @@ const TOKEN_HEADER_TYPE: &str = "JWT";
 
 /// The modulus size an RSA key pair is generated at: 2048 bits, the width
 /// RSASSA-PKCS1-v1_5 with SHA-256 is used at and the smallest a JOSE verifier accepts.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE: aws-lc-rs is native only.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: aws-lc-rs is native only.
 const RSA_KEY_SIZE: ::aws_lc_rs::rsa::KeySize = ::aws_lc_rs::rsa::KeySize::Rsa2048;
 
 /// The private half of one signing key, behind an [`::std::sync::Arc`] because neither key
 /// pair type is clonable and the record an issuer holds its keys in is.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 #[derive(Clone)]
 enum PrivateKey {
     /// The RSA key pair [`RS256`] signs with.
@@ -72,7 +72,7 @@ enum PrivateKey {
 
 /// WASM SPIKE: the browser build has no crypto library to generate a key pair with, so
 /// no key exists ([`SigningKey::generate`] answers `None`).
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 #[derive(Clone)]
 enum PrivateKey {}
 
@@ -116,12 +116,12 @@ impl SigningKey {
     /// an issuer's keys when the issuer is created and never per request.
     #[must_use]
     pub fn generate(algorithm: &str) -> Option<Self> {
-        #[cfg(target_family = "wasm")] // WASM SPIKE: no key pair can be generated here.
+        #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no key pair can be generated here.
         {
             let _ = algorithm;
             None
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
         match algorithm {
             RS256 => Self::generate_rsa(),
             ES384 => Self::generate_ecdsa(),
@@ -130,7 +130,7 @@ impl SigningKey {
     }
 
     /// The RSA half of [`Self::generate`].
-    #[cfg(not(target_family = "wasm"))] // WASM SPIKE
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
     fn generate_rsa() -> Option<Self> {
         use ::aws_lc_rs::encoding::AsDer as _;
 
@@ -153,7 +153,7 @@ impl SigningKey {
     }
 
     /// The elliptic-curve half of [`Self::generate`].
-    #[cfg(not(target_family = "wasm"))] // WASM SPIKE
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
     fn generate_ecdsa() -> Option<Self> {
         use ::aws_lc_rs::signature::KeyPair as _;
 
@@ -231,12 +231,12 @@ impl SigningKey {
     /// rather than one carrying bytes that are not a signature.
     #[must_use]
     pub fn sign(&self, signing_input: &[u8]) -> Option<Vec<u8>> {
-        #[cfg(target_family = "wasm")] // WASM SPIKE: `PrivateKey` has no values here.
+        #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: `PrivateKey` has no values here.
         {
             let _ = signing_input;
             match self.private {}
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
         {
         let random = ::aws_lc_rs::rand::SystemRandom::new();
         match &self.private {
@@ -311,7 +311,7 @@ pub fn key_set<'k>(keys: impl IntoIterator<Item = &'k SigningKey>) -> ::serde_js
 /// `RSAPrivateKey`, which carries the public modulus and exponent beside the private ones —
 /// so the published parameters are read out of the key the issuer holds rather than kept a
 /// second time beside it.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn rsa_public_components(private_key_pkcs8: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let pkcs8 = ::pkcs8::PrivateKeyInfo::try_from(private_key_pkcs8).ok()?;
     let key = <::pkcs1::RsaPrivateKey as ::pkcs1::der::Decode>::from_der(pkcs8.private_key).ok()?;

@@ -17,9 +17,9 @@
 //! with nothing else changed and the two services cannot disagree about what a
 //! key policy says.
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state::authorization as kms_authorization;
 
 /// The attribute Amazon SNS and Amazon SQS both report an encrypted resource's
@@ -38,7 +38,7 @@ const GENERATE_DATA_KEY_OPERATION: &str = "GenerateDataKey";
 /// The KMS store in the SAME shared engine, which is where the key a target is
 /// encrypted with lives. `None` means the engine carries no such store — a
 /// deployment with no KMS to ask, which is evidence of nothing.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn kms_state<Eng: Send + Sync + 'static>(
     engine: &Eng,
 ) -> Option<::engine::ServiceState<KmsState>> {
@@ -46,7 +46,7 @@ pub fn kms_state<Eng: Send + Sync + 'static>(
 }
 
 /// WASM SPIKE: the browser build mounts no KMS, so there is never a store to ask.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn kms_state<Eng: Send + Sync + 'static>(
     _engine: &Eng,
 ) -> Option<::engine::ServiceState<KmsState>> {
@@ -55,11 +55,11 @@ pub fn kms_state<Eng: Send + Sync + 'static>(
 
 /// The KMS store, as its own service's state struct — the one `CreateKey` and
 /// `PutKeyPolicy` write.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub type KmsState = ::service_com_amazonaws_kms_trentservice::ComAmazonawsKmsTrentserviceState;
 
 /// WASM SPIKE: a store type nothing can hold, standing in for KMS's.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub enum KmsState {}
 
 /// Whether the key `identifier` names withholds `kms:GenerateDataKey` from this
@@ -102,12 +102,12 @@ pub fn generate_data_key_denied(
         );
         return false;
     };
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS store can be mounted.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store can be mounted.
     {
         let _ = (kms, region, identifier, resource_arn, via_service);
         false
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let caller =
         kms_authorization::Caller::service_principal(super::SERVICE_PRINCIPAL, resource_arn);

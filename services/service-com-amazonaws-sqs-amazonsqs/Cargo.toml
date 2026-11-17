@@ -53,7 +53,7 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true 
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
 
 # WASM SPIKE: KMS needs aws-lc-rs, so it is mounted only on native targets.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 service-com-amazonaws-kms-trentservice = { workspace = true }
 
 [build-dependencies]

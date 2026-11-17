@@ -106,7 +106,7 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true 
 service-com-amazonaws-account-account = { workspace = true }
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
 service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
 service-com-amazonaws-kms-trentservice = { workspace = true }

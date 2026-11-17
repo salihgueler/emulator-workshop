@@ -291,7 +291,7 @@ pub mod acm_certificate_key_material;
 /// The TLS server a service that TERMINATES a connection under an ACM certificate answers
 /// a handshake with: the key each certificate's material loads as, and the selection among
 /// several of them by the server name the `ClientHello` asked for.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE: rustls with aws-lc-rs is native only.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: rustls with aws-lc-rs; the small build has no C crypto.
 pub mod acm_certificate_termination;
 /// The inventory of which Active Directory directories the account holds, written by the
 /// AWS Directory Service control plane — which creates and deletes them — and read by the
@@ -401,7 +401,7 @@ pub mod published_data_planes;
 /// answers at — recorded by the service that opened the resource's listener, and read by a
 /// client of this emulator that was handed one of those addresses, so the connection it opens
 /// is a pipe to that plane's own handler rather than a socket.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab.
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab yet.
 pub mod dialable_data_planes;
 /// The ONE rendering of a `restJson1` timestamp whose model declares the `date-time` form,
 /// for every service of that class — which the generated member schemas drop, so without it
@@ -464,7 +464,7 @@ pub mod injected_api_faults;
 /// first byte that tells a TLS record from a request in the clear, and the replay of that
 /// byte to whoever reads the stream next — for every service that serves one announced
 /// address over both schemes.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab yet.
 pub mod in_band_tls;
 /// The ONE reading of whether an in-process call to another emulated service reached that
 /// service at all, rather than being refused by the front door for a request no mounted
@@ -544,7 +544,7 @@ pub mod openid_discovery;
 /// The ONE bounded evaluation of a caller-written JSONata expression, for every service
 /// whose API carries one — so the ceilings that confine an engine evaluating a caller's
 /// text are stated, and met, in one place rather than per service.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: needs panic = "unwind"; no service in the build uses it.
 pub mod jsonata;
 /// The ONE bounded, session-local POSIX/bash shell session every service that has to
 /// PERFORM caller-supplied shell text drives — a build's command lines, a container's

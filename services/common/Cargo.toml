@@ -221,7 +221,7 @@ bytes = { workspace = true }
 cron = "0.15"
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 aws-lc-rs = "1"
 rustls = { workspace = true }
 rustls-pemfile = "2"

@@ -12,7 +12,8 @@
     "cli": "node scripts/pack-cli.mjs",
     "smoke": "node --no-warnings scripts/smoke.mjs",
     "serve": "node scripts/serve.mjs",
-    "workshop:e2e": "node --no-warnings scripts/workshop-e2e.mjs"
+    "workshop:e2e": "node --no-warnings scripts/workshop-e2e.mjs",
+    "wasm:full": "scripts/build-wasm.sh --full && node scripts/pack-wasm.mjs --full"
   },
   "dependencies": {
     "@aws-sdk/client-cloudwatch": "3.1169.0",

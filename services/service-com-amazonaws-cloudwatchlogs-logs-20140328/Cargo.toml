@@ -81,19 +81,19 @@ aws-sdk-lambda = { version = "1", default-features = false }
 # `CreateExportTask` resolves the S3 bucket its `destination` names against the object
 # store, over the same in-process callback, with the `HeadBucket` this client generates, and
 # the task's worker writes the exported log data there with `PutObject`.
-aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # A log group's `kmsKeyId` may only be associated when the KEY's own policy lets CloudWatch
 # Logs use it for that group, which is read from KMS with the `GetKeyPolicy` this client
 # generates, over the same in-process callback.
-aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # `PutDeliverySource` resolves the resource its `resourceArn` names where the owning service
 # holds it; for a CloudFront distribution that is the `GetDistribution` this client generates,
 # driven over the same in-process callback.
-aws-sdk-cloudfront = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-cloudfront = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # `CreateImportTask` imports from a CloudTrail Lake event data store, so it resolves the
 # source its `importSourceArn` names where CloudTrail holds it, with the `GetEventDataStore`
 # this client generates, over the same in-process callback.
-aws-sdk-cloudtrail = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-cloudtrail = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # A syslog configuration ingests through a VPC endpoint, and VPC endpoints are Amazon EC2's
 # records: the `vpcEndpointId` a `PutSyslogConfiguration` carries is resolved against that
 # service over the same in-process callback, with the `DescribeVpcEndpoints` this client
