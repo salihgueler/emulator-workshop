@@ -15,8 +15,15 @@
 //! service's own `AWS/Logs` metric data — and is evaluated against the Contributor
 //! Insights rules collecting from the log group
 //! (`service_com_amazonaws_cloudwatch_graniteserviceversion20100801::state::insight_rules`).
+//! Each stored event is also STREAMED to every open Live Tail session tailing its log group
+//! whose selection admits it ([`crate::state::live_tail`]), which is what makes a session
+//! carry the events ingested while it was open and only those.
 //! Each accepted batch also publishes what the log group took IN — the count of the stored
 //! events and their uncompressed bytes — as the service's own `AWS/Logs` metric data.
+//! A stored event the log group's DATA PROTECTION POLICY finds sensitive data in is stored
+//! with that data masked ([`crate::state::data_protection`]) AND recorded as an audit finding
+//! in the log group the policy's Audit action names as its findings destination
+//! ([`crate::state::audit_findings`]) — the two halves of one policy, on one ingestion.
 //! This is the ONLY file to touch for this operation.
 //!
 //! THE INGESTION WINDOW is per event, not per batch: an event more than
@@ -341,7 +348,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // step ([`PutLogEvents::ingest`]) and the guard is gone by the time the deliveries
         // it resolved are handed over below: a lock guard must not be held across an
         // in-process call into another service.
-        let (output, deliveries) = self.ingest(&input)?;
+        let (output, deliveries) = self.ingest(&input, &region)?;
         // A stored event is also what a SUBSCRIPTION FILTER of this log group delivers:
         // "you can subscribe to a real-time stream of log events ingested through
         // PutLogEvents and have them delivered to a specific destination"
@@ -362,6 +369,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
     fn ingest(
         &self,
         input: &PutLogEventsInput,
+        region: &str,
     ) -> Result<
         (
             PutLogEventsOutput,
@@ -369,17 +377,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
         ),
         PutLogEventsError,
     > {
-        // Two input members are deliberately accepted and not stored:
-        // * `sequenceToken` — the model states it "is now ignored in PutLogEvents
-        //   actions", which are "accepted and never return InvalidSequenceTokenException
-        //   or DataAlreadyAcceptedException even if the sequence token is not valid".
-        // * `entity` — the entity associated with the events. Nothing this emulator
-        //   serves can observe it: no implemented operation returns an entity, and the
-        //   operations that would (the application-signals surface) are still 501. It is
-        //   accepted without a `rejectedEntityInfo`, which the model reserves for a
-        //   REJECTED entity ("Only returned when the entity is rejected"), and storing it
-        //   belongs with the operation that reads it back.
-        let _ = (&input.sequence_token, &input.entity);
+        // One input member is deliberately accepted and not stored: `sequenceToken`, which
+        // the model states "is now ignored in PutLogEvents actions", which are "accepted and
+        // never return InvalidSequenceTokenException or DataAlreadyAcceptedException even if
+        // the sequence token is not valid".
+        let _ = &input.sequence_token;
+        // The request's `entity` is telemetry metadata about what produced the events rather
+        // than part of them, so it is READ here and never stored: an entity this service
+        // cannot read costs the batch nothing and is reported back as the rejection it is
+        // ([`crate::state::entity_rejection`]), and one it can read adds no member to the
+        // response. Storing it belongs with the operation that reads it back, and none of
+        // this service's does.
+        let rejected_entity_info = crate::state::entity_rejection::rejection(input.entity.as_ref());
 
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
             PutLogEventsError::from(PutLogEventsErrorModeled::ServiceUnavailableException(
@@ -421,6 +430,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             }
             Some(group) => group.retention_in_days,
         };
+        // The customer managed key this group is associated with RIGHT NOW, which is the key
+        // the events of this batch are encrypted under: `AssociateKmsKey` binds a key to the
+        // data a group takes in from then on and re-keys nothing already stored, so the
+        // binding belongs to each event this call stores
+        // ([`crate::state::event_key_access`]) rather than to the group.
+        let ingest_kms_key_id = store
+            .log_groups
+            .get(&input.log_group_name)
+            .and_then(|group| group.kms_key_id.clone());
         // Whether this group's Embedded Metric Format events publish metrics is a question
         // about the ACCOUNT's metric extraction policies and this group, answered here —
         // before anything is written — so the answer is the one that held when the batch
@@ -447,6 +465,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             .log_groups
             .get(&input.log_group_name)
             .map(|group| store.data_protection_identifiers_for(group))
+            .unwrap_or_default();
+        // The Audit half of the same policies: the log groups their Audit action sends
+        // findings to, and the ARN of the group whose events are being audited — both read
+        // here, under the guard the identifiers were read through, so an ingestion is audited
+        // to the destinations the group was configured with when it arrived.
+        let findings_destinations = store
+            .log_groups
+            .get(&input.log_group_name)
+            .map(|group| store.audit_findings_destinations_for(group))
+            .unwrap_or_default();
+        let audited_group_arn = store
+            .log_groups
+            .get(&input.log_group_name)
+            .map(|group| group.log_group_arn.clone())
             .unwrap_or_default();
 
         // The documented batch constraints, which bound what one request may store:
@@ -551,20 +583,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
         // consumes nothing, so it leaves no trace a reader could observe.
         let mut batch: Vec<crate::state::StoredEvent> =
             Vec::with_capacity(input.log_events.len());
+        // The findings the audited events owe, one per stored event the policies found
+        // sensitive data in. Collected here because the detection that decides the masked
+        // version is the SAME detection the Audit half records, so the message is scanned
+        // once.
+        let mut findings: Vec<String> = Vec::new();
         for (event, admission) in input.log_events.iter().zip(&admissions) {
             if *admission != Admission::Accepted {
                 continue;
             }
+            let found = crate::state::data_protection::detected(&event.message, &data_identifiers);
+            if !findings_destinations.is_empty() {
+                findings.extend(crate::state::audit_findings::finding(
+                    &audited_group_arn,
+                    ingestion_time,
+                    &found,
+                ));
+            }
             let ingestion_seq = store.take_ingestion_seq();
             batch.push(crate::state::StoredEvent {
                 timestamp: event.timestamp,
-                masked_message: crate::state::data_protection::masked(
+                masked_message: crate::state::data_protection::masked_where(
                     &event.message,
-                    &data_identifiers,
+                    &found,
                 ),
                 message: event.message.clone(),
                 ingestion_time,
                 ingestion_seq,
+                ingest_kms_key_id: ingest_kms_key_id.clone(),
             });
         }
         let accepted_any = !batch.is_empty();
@@ -589,6 +635,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
         // arrived. The deliveries themselves are made below, with no guard held.
         let deliveries = crate::state::subscription_delivery::deliveries(
             &store,
+            &input.log_group_name,
+            &input.log_stream_name,
+            &batch,
+        );
+
+        // An event this batch stores is also what an OPEN LIVE TAIL SESSION over this log
+        // group streams: `StartLiveTail` "returns a stream of log events that have been
+        // recently ingested in the log groups", so the batch is offered to the sessions
+        // tailing the group here — under the same guard it is stored through, so the
+        // sessions it reaches are the ones that were open when it was ingested — and each
+        // session buffers the events its own selection admits.
+        crate::state::live_tail::publish(
+            &mut store,
             &input.log_group_name,
             &input.log_stream_name,
             &batch,
@@ -644,6 +703,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             .saturating_add(added_bytes)
             .saturating_sub(discarded_bytes)
             .max(0);
+
+        // The AUDIT half of the group's data protection policies: each detection this batch
+        // made is delivered as a finding into the log group the policy's Audit action names,
+        // under the same guard the events were stored through, so the findings of an
+        // ingestion are in the store by the time the call answers. Written after the source
+        // stream is settled, so the borrow of the audited group has ended.
+        crate::state::audit_findings::deliver(
+            &mut store,
+            region,
+            &input.log_group_name,
+            &findings_destinations,
+            &findings,
+            ingestion_time,
+        );
 
         // The metric store is written with no log-store guard held, so the two services'
         // stores are never locked at once.
@@ -708,7 +781,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             PutLogEventsOutput {
                 next_sequence_token: Some(next_sequence_token),
                 rejected_log_events_info,
-                rejected_entity_info: None,
+                rejected_entity_info,
             },
             deliveries,
         ))

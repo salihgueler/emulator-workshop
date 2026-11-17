@@ -32,6 +32,15 @@
 //!   `IteratorAge` ([`crate::state::metrics`]) — so a batch that sat in the
 //!   shard while the mapping was paused meters that whole wait, and a batch read as its
 //!   records arrive meters almost nothing.
+//! * THE CRITERIA DECIDE WHICH RECORDS ARE HANDED OVER. `FilterCriteria` is "an object that
+//!   defines the filter criteria that determine whether Lambda should process an event", so
+//!   of the records a pass read off a shard exactly those at least one of the mapping's
+//!   patterns matches are handed to the function ([`admitted_of`]); a record none of them
+//!   matches is not handed to any invocation. Such a record is still READ, and the poller
+//!   itself is what accounts for it, so the shard's position moves past it exactly as it
+//!   moves past a record an invocation processed — which is what lets the records behind one
+//!   the criteria reject be delivered — and a batch they reject every record of is a pass
+//!   that made no invocation at all.
 //! * A BATCH IS CHECKPOINTED PAST ONLY ONCE DELIVERED. An invocation that did not succeed
 //!   leaves the cursor where it was, so the same batch is read again — "The default value
 //!   is infinite (-1). When set to infinite (-1), failed records are retried until the
@@ -40,6 +49,33 @@
 //!   for its function's report of which records of the batch failed is checkpointed past
 //!   only the records at the head of the batch that report leaves out, so the first record
 //!   it names is where the next read starts (see [`super::batch_item_failures`]).
+//! * THE RETRIES A MAPPING ALLOWS ARE SPENT ON ONE BATCH. "Discard records after the
+//!   specified number of retries" (`MaximumRetryAttempts`): a mapping that states a finite
+//!   count gets the first attempt plus that many at one batch, and once they are spent the
+//!   shard is read on from PAST those records — so the records behind a batch its function
+//!   cannot process are still delivered. The count is a fact about the batch, and about the
+//!   attempts the FUNCTION answered for: a pass that could not invoke it at all spends none
+//!   of the allowance, and a shard that has moved on starts the count again. Between two
+//!   attempts at one batch the wait GROWS
+//!   ([`undelivered_backoff`]), so a function that keeps failing is not invoked at the rate
+//!   a healthy mapping polls.
+//! * A BATCH ITS FUNCTION ERRORED ON IS SPLIT WHERE THE MAPPING ASKS. "If the function
+//!   returns an error, split the batch in two before retrying"
+//!   (`BisectBatchOnFunctionError`): a mapping that asks for it attempts half of that batch
+//!   next, and halves again while the half it attempts is errored on too, down to the single
+//!   record — so the records of a batch its function can process are processed and the
+//!   record it cannot is attempted, and given up on, on its own
+//!   ([`PollerWork::bisect`]). Each half is a batch of its own, so it gets the mapping's own
+//!   allowance of attempts. A report that fails the WHOLE batch is such an error; one that
+//!   names a suffix of it has already said which records to read again, and is read again as
+//!   it stands.
+//! * THE BATCH A MAPPING GAVE UP ON IS RECORDED WHERE IT SAYS. The records a mapping
+//!   discards are gone from its function's reach, so the only thing a client can still learn
+//!   about them is what its `DestinationConfig$OnFailure` names: where it names a
+//!   destination, one record describing that batch — not its payloads — is written there
+//!   ([`failure_destination`]), and that write is made as the function's execution role like
+//!   every other call this poller makes, so a destination whose write the policies in force
+//!   on that role withhold receives nothing.
 //!
 //! * NOTHING IS READ FOR A FUNCTION THAT CANNOT BE INVOKED. "Lambda reads items from the
 //!   event source and invokes the function" (`CreateEventSourceMapping`), so a mapping
@@ -51,6 +87,18 @@
 //!   ([`super::event_source_authorization`]) — the records stay in the shard until the grant
 //!   is in place, which is the same question the call that WIRED the pair together was
 //!   refused for, and again the rule [`crate::state::sqs_poller`] holds a queue mapping to.
+//! * ONE SHARD IS PROCESSED AS MANY BATCHES AT ONCE AS THE MAPPING ASKS FOR.
+//!   `ParallelizationFactor` is "the number of batches to process from each shard
+//!   concurrently", so a pass takes that many batches off ONE shard and hands them to the
+//!   function TOGETHER ([`in_flight_batches_per_shard`]): the invocations really are in
+//!   flight at the same instant, which is the only way the setting is observable. A mapping
+//!   configuring none processes the one batch per shard it always did. Concurrency is not
+//!   allowed to reorder what a client may rely on: the records of one partition key are
+//!   handed over in ONE of those batches, in shard order ([`concurrent_batches`]), so only
+//!   records of different keys are in flight beside each other. The shard still has ONE
+//!   position, so it reads on from past the run of records at the head of what the pass read
+//!   that the pass handled — a record a batch did not take, or one its invocation did not
+//!   process, is where the next read starts.
 //!
 //! Each pass reads what the shard holds and hands it over at once, so a mapping that
 //! configures a `MaximumBatchingWindowInSeconds` above the stream default of 0 is not
@@ -64,6 +112,7 @@
 //! emulator does not serve itself, and a record is consumed only through the data plane a
 //! client would consume it through.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
@@ -75,8 +124,13 @@ use super::{
 
 /// How a DynamoDB table's stream is listed, read and handed over.
 pub mod dynamodb_stream;
+/// What a batch whose retries are spent is recorded as, and where that record goes.
+pub mod failure_destination;
 /// How a Kinesis data stream is listed, read and handed over.
 pub mod kinesis_stream;
+/// What a mapping's `FilterCriteria` admit of one batch, and what each record is matched as.
+mod record_filter;
+use record_filter::admitted_of;
 
 /// How long the poller waits before looking at an idle shard again. Short enough that a
 /// record put on the stream is delivered promptly, long enough not to spin.
@@ -101,6 +155,16 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 /// at the rate a healthy mapping polls.
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// The longest the poller waits between two attempts at a batch its FUNCTION did not
+/// process, which the wait grows towards by doubling ([`undelivered_backoff`]).
+///
+/// An EMULATOR bound, not an AWS number: what AWS states is that such a batch is retried
+/// until it is processed, it expires, or the mapping's `MaximumRetryAttempts` is spent, with
+/// the wait between attempts growing. The ceiling is chosen so a function that keeps failing
+/// is attempted at a minute scale rather than at the rate a healthy mapping polls, and so a
+/// function that starts succeeding again is still tried within a minute.
+const MAX_UNDELIVERED_BACKOFF: Duration = Duration::from_secs(60);
+
 /// How often a mapping that keeps failing says so: the first failure, and every this many
 /// after it, so one broken mapping cannot fill the log.
 const FAILURE_LOG_INTERVAL: u32 = 20;
@@ -115,9 +179,57 @@ const FAILURE_LOG_INTERVAL: u32 = 20;
 /// record.
 const MAX_RECORDS_PER_BATCH: i32 = 1_000;
 
+/// The most records this emulator reads for ONE shard in one pass, whatever `BatchSize` and
+/// `ParallelizationFactor` come to together ([`read_window`]).
+///
+/// This is the EMULATOR's bound, like [`MAX_RECORDS_PER_BATCH`] and for the same reason: every
+/// record a pass read is held in memory until the batches it routed them to have been handed
+/// over. A mapping whose two settings multiply past it reads fewer batches at once, which is
+/// less concurrency and never a dropped record.
+const MAX_RECORDS_PER_PASS: usize = 1_000;
+
 /// The most pages of a stream's shard listing one pass walks, so a stream cannot keep the
 /// poller in its shard listing.
 const MAX_SHARD_PAGES: usize = 10;
+
+/// The batches of ONE shard a mapping that configures no `ParallelizationFactor` has in
+/// flight: the one batch per shard this poller has always handed over per pass.
+const ONE_BATCH_PER_SHARD: usize = 1;
+
+/// The range `ParallelizationFactor` admits, from the member's own
+/// `@range(min: 1, max: 10)`: the value is read inside it however it got into the store.
+const MIN_PARALLELIZATION_FACTOR: i32 = 1;
+/// See [`MIN_PARALLELIZATION_FACTOR`].
+const MAX_PARALLELIZATION_FACTOR: i32 = 10;
+
+/// How many batches of ONE shard a mapping may have in flight at one instant, which is how
+/// many invocations of its function a pass over that shard hands over concurrently.
+///
+/// "(Kinesis and DynamoDB Streams only) The number of batches to process from each shard
+/// concurrently" (`ParallelizationFactor`) is what a mapping configuring one asks for: that
+/// many batches are read off the shard and handed over together, read inside the range the
+/// member admits ([`MIN_PARALLELIZATION_FACTOR`]). A mapping configuring none keeps this
+/// poller's own cadence of [`ONE_BATCH_PER_SHARD`], which is what it has always handed over
+/// per pass.
+///
+/// Two further bounds hold whatever a mapping configures, because neither is the mapping's
+/// to raise — the function's own reservation and the runs this process can hold at once —
+/// and they are the same two a queue source's concurrency is held to, so both sources read
+/// them in one place ([`super::sqs_poller::batches_in_flight`]).
+///
+/// Never zero: a pass always hands over the one batch it would have handed over anyway.
+pub(crate) fn in_flight_batches_per_shard(
+    parallelization_factor: Option<i32>,
+    reserved_concurrent_executions: Option<i32>,
+) -> usize {
+    let Some(configured) = parallelization_factor else {
+        return ONE_BATCH_PER_SHARD;
+    };
+    super::sqs_poller::batches_in_flight(
+        configured.clamp(MIN_PARALLELIZATION_FACTOR, MAX_PARALLELIZATION_FACTOR),
+        reserved_concurrent_executions,
+    )
+}
 
 /// Start the in-process poller for the event source mapping `uuid` names, if one is not
 /// already running for it.
@@ -232,6 +344,7 @@ impl Drop for PollerClaim {
 /// are handed to a function as different documents — built by the module that read it, so
 /// everything the poller itself does (metering the batch, delivering it, checkpointing past
 /// what was processed) is the one rule for both sources.
+#[derive(Clone)]
 struct ShardRecord {
     /// "the sequence number of the data record in the shard": how a report of this source
     /// names one record, and what the mapping's cursor reads on from.
@@ -264,9 +377,26 @@ struct ShardSourcedMapping {
     /// How many records one batch holds at most, from `BatchSize`, clamped to what this
     /// emulator reads in one go ([`MAX_RECORDS_PER_BATCH`]).
     batch_size: i32,
+    /// How many batches of ONE shard the mapping has in flight at once, from
+    /// `ParallelizationFactor` ([`in_flight_batches_per_shard`]).
+    in_flight_batches: usize,
+    /// The patterns the mapping's `FilterCriteria` carry, which decide which records of a
+    /// batch the function is invoked with ([`admitted_of`]); empty for a mapping carrying no
+    /// criteria, which admits every record.
+    filters: Vec<String>,
     /// Whether the mapping's `FunctionResponseTypes` asks for the function's report of which
     /// records of the batch failed to be read (see [`super::batch_item_failures`]).
     reports_batch_item_failures: bool,
+    /// How many attempts one batch of this mapping gets before its records are discarded,
+    /// from `MaximumRetryAttempts`; `None` for the infinite default
+    /// ([`attempts_allowed`]).
+    attempts_allowed: Option<u32>,
+    /// Whether the mapping's `BisectBatchOnFunctionError` asks for a batch its function
+    /// errored on to be SPLIT IN TWO before it is attempted again ([`PollerWork::bisect`]).
+    bisects_on_function_error: bool,
+    /// The destination the mapping's `DestinationConfig$OnFailure` names, when it names one:
+    /// where the record of a discarded batch is written ([`failure_destination`]).
+    on_failure_destination: Option<String>,
     /// Where the mapping reads next in each shard it has already read from.
     cursors: BTreeMap<String, ShardCursor>,
     /// Where it reads a shard it has not read from yet.
@@ -298,7 +428,46 @@ enum Outcome {
     Idle,
     /// A call failed, or an invocation did not succeed, for at least one shard. That
     /// shard was not checkpointed past, so its records are read again.
-    Failed(String),
+    Failed {
+        /// What went wrong, for the one log line a failing mapping writes.
+        detail: String,
+        /// Whether what failed was the FUNCTION's processing of a batch that was read and
+        /// handed over, rather than a read or a call this pass could not make. The two are
+        /// retried on different ladders: a batch whose function keeps failing is a property
+        /// of that batch, so the wait between attempts at it grows by doubling
+        /// ([`undelivered_backoff`]), while a pass that could not act at all keeps looking
+        /// at the interval a mapping waiting on a resource looks at ([`retry_backoff`]).
+        undelivered: bool,
+    },
+}
+
+/// What ONE attempt at one batch came to.
+struct Attempt {
+    /// The records of the batch the attempt PROCESSED, in the order the batch holds them.
+    processed: Vec<String>,
+    /// What the invocation itself answered, and `None` when no invocation was made at all.
+    answered: Option<Answered>,
+    /// Why the attempt processed no record of the batch, when it processed none.
+    failure: Option<String>,
+}
+
+/// What one invocation of the mapped function reported about the batch it was handed.
+///
+/// Every member is the invocation's own answer (`InvocationResponse`), kept because the
+/// record of a DISCARDED batch reports what the last attempt at it came to
+/// ([`failure_destination`]).
+pub(crate) struct Answered {
+    /// `StatusCode`: "The HTTP status code is in the 200 range for a successful request."
+    pub(crate) status_code: Option<i32>,
+    /// `ExecutedVersion`: "The version of the function that executed."
+    pub(crate) executed_version: Option<String>,
+    /// `FunctionError`: "If present, indicates that an error occurred during function
+    /// execution."
+    pub(crate) function_error: Option<String>,
+    /// The id of the invocation request this answer answers, as the answer carried it.
+    pub(crate) request_id: Option<String>,
+    /// `Payload`: "The response from the function, or an error object."
+    pub(crate) payload: Option<Vec<u8>>,
 }
 
 /// Poll one mapping until it is gone.
@@ -314,7 +483,7 @@ async fn poll_mapping(
     let uuid = claim.uuid.clone();
     // A handle of its own, so the store can be locked while the claim is borrowed.
     let state = ::engine::ServiceState::clone(&claim.state);
-    let mut clients = Clients::default();
+    let mut work = PollerWork::default();
     let mut failures = 0u32;
     loop {
         let pass = {
@@ -363,7 +532,7 @@ async fn poll_mapping(
                 }
                 match move_batches(
                     callback,
-                    &mut clients,
+                    &mut work,
                     &state,
                     &metrics,
                     &policies,
@@ -377,7 +546,10 @@ async fn poll_mapping(
                         failures = 0;
                         ::tokio::time::sleep(POLL_INTERVAL).await;
                     }
-                    Outcome::Failed(detail) => {
+                    Outcome::Failed {
+                        detail,
+                        undelivered,
+                    } => {
                         failures = failures.saturating_add(1);
                         if failures == 1 || failures.is_multiple_of(FAILURE_LOG_INTERVAL) {
                             ::tracing::warn!(
@@ -389,7 +561,12 @@ async fn poll_mapping(
                                  it tries again"
                             );
                         }
-                        ::tokio::time::sleep(retry_backoff(failures)).await;
+                        let waiting = if undelivered {
+                            undelivered_backoff(failures)
+                        } else {
+                            retry_backoff(failures)
+                        };
+                        ::tokio::time::sleep(waiting).await;
                     }
                 }
             }
@@ -426,6 +603,137 @@ fn retry_backoff(failures: u32) -> Duration {
     RETRY_BACKOFF
         .saturating_mul(failures.max(1))
         .min(MAX_RETRY_BACKOFF)
+}
+
+/// How long to wait after `failures` consecutive attempts at a batch the FUNCTION did not
+/// process: it DOUBLES with each of them, capped at [`MAX_UNDELIVERED_BACKOFF`].
+///
+/// "When set to infinite (-1), failed records are retried until the record expires"
+/// (`MaximumRetryAttempts`), so such a batch is attempted again however many times it has
+/// already failed — but the wait between two attempts grows with them, so a function that
+/// keeps failing one batch is not invoked at the rate a healthy mapping polls and the
+/// failures it reports do not grow without bound over the span a caller watches them.
+fn undelivered_backoff(failures: u32) -> Duration {
+    let doubling = 1u32.checked_shl(failures.saturating_sub(1).min(u32::BITS - 1));
+    match doubling {
+        Some(factor) => RETRY_BACKOFF
+            .saturating_mul(factor)
+            .min(MAX_UNDELIVERED_BACKOFF),
+        // Past what a doubling fits in: the wait has long since reached its ceiling.
+        None => MAX_UNDELIVERED_BACKOFF,
+    }
+}
+
+/// The WORKING state one poller task carries from pass to pass: how it reaches the rest of
+/// this emulator, and what it has already tried.
+///
+/// It belongs to the task rather than to the store because every part of it is a fact about
+/// the attempts THIS poller has made, not one a caller reads off the mapping.
+#[derive(Default)]
+struct PollerWork {
+    /// The clients this data plane reaches the other services of this emulator through, built
+    /// on first use and then reused.
+    clients: Clients,
+    /// How many attempts the batch at the head of each shard has had, keyed by shard id, so
+    /// the mapping's `MaximumRetryAttempts` is spent on ONE batch. Bounded by the shards of
+    /// the one stream this poller reads, and an entry is given up as soon as its shard moves
+    /// on.
+    attempts: BTreeMap<String, BatchAttempts>,
+    /// How many records the next batch of a shard holds while a batch its function errored
+    /// on is being SPLIT, keyed by shard id ([`BisectedBatch`]). Bounded and given up like
+    /// [`Self::attempts`], and empty for a mapping that does not ask for the split.
+    bisected: BTreeMap<String, BisectedBatch>,
+}
+
+/// How many records one batch of ONE shard holds while the mapping is splitting a batch its
+/// function errored on, and which batch that is.
+///
+/// "BisectBatchOnFunctionError – If the function returns an error, split the batch in two
+/// before retrying": the split is a fact about the batch the error was answered for, so it
+/// is keyed by the position that batch starts at and is given up as soon as the shard has
+/// moved on — a batch read from a moved position is a different batch and is read at the
+/// mapping's own `BatchSize` again.
+#[derive(Debug)]
+struct BisectedBatch {
+    /// The sequence number of the first record of the batch that was split, which is the
+    /// position the shard is still at.
+    head: String,
+    /// How many records each half of it holds.
+    half: usize,
+}
+
+impl PollerWork {
+    /// How many records one batch read at `head` of `shard` holds: the `configured` size, or
+    /// the half a batch the function errored on was split into, while the shard is still at
+    /// that batch's own position.
+    fn batch_limit(&self, shard: &str, head: &str, configured: usize) -> usize {
+        match self.bisected.get(shard) {
+            Some(held) if held.head == head => held.half.clamp(1, configured.max(1)),
+            _ => configured,
+        }
+    }
+
+    /// Record that the batch of `held` records at `head` of `shard` is to be SPLIT before it
+    /// is attempted again, and answer how many records each half holds.
+    ///
+    /// A split batch is a DIFFERENT batch — it holds other records than the one the error was
+    /// answered for — so the attempts the mapping allows one batch start again for it.
+    /// `MaximumRetryAttempts` is spent on a batch ("Discard records after the specified number
+    /// of retries"), and the halves are not that batch; reading the allowance as one spent
+    /// across a batch and the halves it is split into would make the setting a mapping
+    /// enabled do nothing at all wherever it allows no retry, and would leave the one record
+    /// its function cannot process neither isolated nor recorded at its failure destination —
+    /// which is what splitting the batch is for. So a mapping that allows no retry still
+    /// attempts each half once, and the record that survives the halving is the one that is
+    /// discarded and recorded, rather than the whole batch it arrived in.
+    fn bisect(&mut self, shard: &str, head: &str, held: usize) -> usize {
+        let half = held.div_ceil(2).max(1);
+        self.bisected.insert(
+            shard.to_string(),
+            BisectedBatch {
+                head: head.to_string(),
+                half,
+            },
+        );
+        self.attempts.remove(shard);
+        half
+    }
+
+    /// The shard has MOVED ON, so neither the attempts spent on the batch it was at nor the
+    /// split that batch was being read in says anything about what it reads next.
+    fn moved_on(&mut self, shard: &str) {
+        self.attempts.remove(shard);
+        self.bisected.remove(shard);
+    }
+}
+
+/// How many consecutive attempts the batch at the head of ONE shard has had, and which batch
+/// those attempts were at.
+///
+/// `MaximumRetryAttempts` is spent on a BATCH — "Discard records after the specified number
+/// of retries" — so the count belongs to the records the attempts were made with and starts
+/// again once the shard has moved on to others.
+#[derive(Debug)]
+struct BatchAttempts {
+    /// The sequence number of the FIRST record of the batch, which is the position the shard
+    /// is still at: a batch read from a moved position is a different batch.
+    head: String,
+    /// How many attempts at that batch have been made, the first one included.
+    made: u32,
+}
+
+/// How many attempts one batch of a mapping carrying `maximum_retry_attempts` gets: the
+/// first attempt plus the retries that member allows.
+///
+/// `None` is "as many as it takes": "Discard records after the specified number of retries.
+/// The default value is infinite (-1). When set to infinite (-1), failed records are retried
+/// until the record expires" (`MaximumRetryAttempts`), which is what a mapping carrying no
+/// value and one carrying the infinite default both ask for.
+fn attempts_allowed(maximum_retry_attempts: Option<i32>) -> Option<u32> {
+    // A negative value is the infinite default; every other value the member's own range
+    // admits is a count of retries.
+    let retries = u32::try_from(maximum_retry_attempts?).ok()?;
+    Some(retries.saturating_add(1))
 }
 
 /// What the poller does next for the mapping it claims, releasing its claim when the
@@ -513,58 +821,100 @@ fn run_of(
         function_name: mapping.function_name.clone(),
         invoke_identity_arn,
         batch_size: mapping.batch_size.clamp(1, MAX_RECORDS_PER_BATCH),
+        // "The number of batches to process from each shard concurrently", held to what the
+        // function's own concurrency admits ([`in_flight_batches_per_shard`]).
+        in_flight_batches: in_flight_batches_per_shard(
+            mapping.parallelization_factor,
+            store
+                .functions
+                .get(&mapping.function_name)
+                .and_then(|function| function.reserved_concurrent_executions),
+        ),
+        filters: super::event_source_filter::patterns_of(mapping.filter_criteria.as_ref()),
         reports_batch_item_failures: super::reports_batch_item_failures(
             &mapping.function_response_types,
+        ),
+        attempts_allowed: attempts_allowed(mapping.maximum_retry_attempts),
+        // "If the function returns an error, split the batch in two before retrying"
+        // (`BisectBatchOnFunctionError`), for a mapping that asks for it.
+        bisects_on_function_error: mapping.bisect_batch_on_function_error.unwrap_or(false),
+        on_failure_destination: failure_destination::on_failure_destination(
+            mapping.destination_config.as_ref(),
         ),
         cursors: mapping.shard_cursors.clone(),
         initial_cursor: mapping.initial_shard_cursor(),
     })
 }
 
-/// Read one batch from each shard of the mapped stream and hand each to the function.
+/// Read what each shard of the mapped stream holds and hand it to the function.
 ///
-/// Each shard is read on its own — "Process multiple batches from each shard"
-/// (`ParallelizationFactor`) is per shard, and a shard's position is its own — so a batch
-/// one shard could not deliver does not stop the others from being read on this pass.
+/// Each shard is read on its own — a shard's position is its own — so a batch one shard
+/// could not deliver does not stop the others from being read on this pass. What ONE shard
+/// yields is as many batches as the mapping may have in flight for it, "the number of
+/// batches to process from each shard concurrently" (`ParallelizationFactor`): they are read
+/// one after another from the position the shard is at ([`read_window`]) and handed to the
+/// function TOGETHER ([`concurrent_batches`]), so a mapping configured for several of them
+/// really has several invocations running at the same instant.
 ///
-/// Every batch read is metered before it is handed over, because the age it meters is a
+/// Every batch read is metered before anything is handed over, because the age it meters is a
 /// property of the READ: it is how long the newest record of the batch had been in the
 /// shard at the instant Lambda took it off, whatever the invocation then comes to.
+///
+/// `work` carries this poller's own working state: the clients this data plane reaches the
+/// rest of the emulator through, and how many attempts the batch at the head of each shard
+/// has already had — so a batch the function keeps failing is discarded once the mapping's
+/// `MaximumRetryAttempts` is spent on it ([`failed_attempt`]), and the record of the batch it
+/// gave up on is written where the mapping says ([`failure_destination`]).
 async fn move_batches(
     callback: &smithy_server_runtime::EmbeddedEmulator,
-    clients: &mut Clients,
+    work: &mut PollerWork,
     state: &::engine::ServiceState<ComAmazonawsLambdaAwsgirapiserviceState>,
     metrics: &FunctionMetrics,
     policies: &PolicyStores,
     uuid: &str,
     run: &ShardSourcedMapping,
 ) -> Outcome {
-    let shards = match shard_ids(callback, clients, run).await {
-        Ok(shards) => shards,
-        Err(detail) => return Outcome::Failed(detail),
+    let listed = match shard_ids(callback, &mut work.clients, run).await {
+        Ok(listed) => listed,
+        Err(detail) => {
+            return Outcome::Failed {
+                detail,
+                undelivered: false,
+            }
+        }
     };
     let mut delivered = false;
     let mut failure: Option<String> = None;
-    for shard in shards {
+    // The criteria this pass decides each record it reads by, read once for the pass rather
+    // than per shard: the patterns are the mapping's and do not change while it runs.
+    let criteria = super::event_source_filter::Filters::of(uuid, &run.filters);
+    // Whether what failed was the FUNCTION's processing of a batch this pass handed over,
+    // rather than something the pass could not do at all (see [`Outcome::Failed`]).
+    let mut undelivered = false;
+    for shard in &listed.shards {
+        let shard = shard.as_str();
         let cursor = run
             .cursors
-            .get(&shard)
+            .get(shard)
             .cloned()
             .unwrap_or_else(|| run.initial_cursor.clone());
-        let records = match read_batch(callback, clients, run, &shard, &cursor).await {
+        let read = match read_window(callback, &mut work.clients, run, shard, &cursor).await {
             // "If the shard has been closed, the shard iterator can't return more data":
             // such a shard has no position left to read from.
             Ok(None) => continue,
-            Ok(Some(records)) => records,
+            Ok(Some(read)) => read,
             Err(detail) => {
                 failure = Some(detail);
                 continue;
             }
         };
-        let Some(last) = records.last() else {
+        // The records the pass read off this shard, in the order the shard holds them: the
+        // batches it read, one after the other.
+        let records: Vec<ShardRecord> = read.concat();
+        if records.is_empty() {
             continue;
-        };
-        // The grant is asked about once more now that the batch is in hand, because the
+        }
+        // The grant is asked about once more now that the records are in hand, because the
         // policies in force on the role decide this pass at the instant it acts rather than
         // at the instant it started: a grant taken away while this pass was reading means
         // nothing is handed over, nothing is metered and the shard's position does not move,
@@ -573,86 +923,491 @@ async fn move_batches(
             failure = Some(detail);
             continue;
         }
-        // Every record of the batch, by the identifier a report of this source names one by:
+        // Every record read, by the identifier a report of this source names one by:
         // "the sequence number of the data record in the shard".
         let sequence_numbers: Vec<String> = records
             .iter()
             .map(|record| record.sequence_number.clone())
             .collect();
-        metrics.publish_iterator_age(
-            &run.function_name,
-            iterator_age_millis(last.arrived_at.as_ref(), SystemTime::now()),
-        );
-        let payload = batch_event(&records);
-        match hand_over_batch(callback, clients, run, &payload, &sequence_numbers).await {
-            Ok(processed) => {
-                // The mapping reads on from past the records the attempt processed, and the
-                // attempt is reported as what the mapping last came to. A shard has ONE
-                // position, so what it reads on from is the run of records at the head of
-                // the batch the attempt processed: the first record its function reported it
-                // did not process is where the next read starts, whatever the report says
-                // about the records behind that one.
-                match checkpointed_through(&sequence_numbers, &processed) {
-                    Some(sequence_number) => {
-                        checkpoint(
-                            state,
-                            uuid,
-                            run,
-                            &shard,
-                            Some(sequence_number),
-                            super::LAST_PROCESSING_RESULT_OK,
-                        );
-                        delivered = true;
-                    }
-                    None => {
-                        // The report named the batch's own first record, so the cursor stays
-                        // where it was and the whole batch is read again: an attempt that
-                        // moved the shard's position not at all is one that did not process
-                        // the batch, which is what it reports and what the poller backs off
-                        // after.
-                        checkpoint(
-                            state,
-                            uuid,
-                            run,
-                            &shard,
-                            None,
-                            super::LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
-                        );
-                        failure = Some(format!(
-                            "{} reported the first record of the batch it was handed as one \
-                             it did not process, so {shard} reads the same batch again",
-                            run.function_arn
-                        ));
-                    }
-                }
-            }
-            Err(detail) => {
-                // Not delivered: the cursor stays where it was, so this batch is read
-                // again, and the failed attempt is what the mapping last came to. Each
-                // shard is read on its own, so the other shards of the stream are still
-                // read on this pass.
-                checkpoint(
-                    state,
-                    uuid,
-                    run,
-                    &shard,
-                    None,
-                    super::LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+        // The position the shard is at, which is the record the batch at its head starts
+        // with: what the attempts spent on that batch, and a split of it, are keyed by.
+        let position: &str = sequence_numbers.first().map_or("", String::as_str);
+        // One age per BATCH read, because the age is a property of that read: a pass that
+        // took several batches off one shard meters each of them.
+        for batch in &read {
+            if let Some(last) = batch.last() {
+                metrics.publish_iterator_age(
+                    &run.function_name,
+                    iterator_age_millis(last.arrived_at.as_ref(), SystemTime::now()),
                 );
-                failure = Some(detail);
             }
         }
+        // What the mapping's criteria admit of what was read, decided before anything is
+        // handed over: a record no pattern matches is not handed to the function at all, and
+        // the shard still reads on past it ([`admitted_of`]).
+        let admitted = admitted_of(&criteria, run, &records);
+        let Some(invoking) = admitted.invoking() else {
+            // The criteria admitted nothing of what was read, so there is no invocation to
+            // make for it: the pass handled it all by discarding what the filter rejected,
+            // which is a pass that came to no problem, and the shard reads on from past
+            // those records so the ones behind them are delivered.
+            checkpoint(
+                state,
+                uuid,
+                run,
+                shard,
+                sequence_numbers.last().cloned(),
+                super::LAST_PROCESSING_RESULT_OK,
+            );
+            work.moved_on(shard);
+            delivered = true;
+            continue;
+        };
+        // The batches of this shard that are in flight together, each holding at most the
+        // records one batch of this mapping holds — which is the half its function's error
+        // split the batch at this position into, while one is being split
+        // ([`PollerWork::batch_limit`]).
+        let batches = concurrent_batches(
+            invoking,
+            &grouping_keys(run, listed.partition_key_attribute.as_deref(), invoking),
+            run.in_flight_batches,
+            work.batch_limit(shard, position, batch_records(run)),
+        );
+        // What each of them is handed over as, and the records it is the function's report
+        // about ([`super::batch_item_failures`]): a function can only report about the
+        // records it was HANDED.
+        let handing: Vec<(Value, Vec<String>)> = batches
+            .iter()
+            .map(|batch| {
+                (
+                    batch_event(batch),
+                    batch
+                        .iter()
+                        .map(|record| record.sequence_number.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        // The client every attempt of this pass is made through, resolved ONCE: the
+        // invocations below are in flight together, so none of them may hold the working
+        // state the client is built on.
+        let client = work.clients.lambda(callback, &run.region).clone();
+        // CONCURRENTLY: each batch this shard yielded is handed to the function while the
+        // others are, which is what `ParallelizationFactor` asks for.
+        let attempt = merged_attempt(
+            ::futures_util::future::join_all(
+                handing
+                    .iter()
+                    .map(|(payload, invoked)| hand_over_batch(&client, run, payload, invoked)),
+            )
+            .await,
+        );
+        // The mapping reads on from past the records the pass processed, and the attempt at
+        // the head of what it read is reported as what the mapping last came to. A shard has
+        // ONE position, so what it reads on from is the run of records at the head that were
+        // processed: the first record its function reported it did not process — or one no
+        // batch of this pass took — is where the next read starts, whatever became of the
+        // records behind that one. A record the criteria REJECTED is consumed by the pass
+        // itself, so it counts as handled for that position.
+        let through = attempt
+            .failure
+            .is_none()
+            .then(|| {
+                checkpointed_through(&sequence_numbers, &admitted.handled(&attempt.processed))
+            })
+            .flatten();
+        if let Some(sequence_number) = through {
+            checkpoint(
+                state,
+                uuid,
+                run,
+                shard,
+                Some(sequence_number),
+                super::LAST_PROCESSING_RESULT_OK,
+            );
+            // The shard has moved on, so the attempts the batch it was at had are spent on
+            // nothing further, and a split it was being read in is over: the next batch
+            // starts its own count at the mapping's own `BatchSize`.
+            work.moved_on(shard);
+            delivered = true;
+            continue;
+        }
+        // Nothing at the head was processed: the cursor stays where it was, so those records
+        // are read again — until the mapping's `MaximumRetryAttempts` is spent on them — and
+        // the failed attempt is what the mapping last came to. Each shard is read on its own,
+        // so the other shards of the stream are still read on this pass.
+        let detail = attempt.failure.clone().unwrap_or_else(|| {
+            format!(
+                "{} reported the first record of the batch it was handed as one it did not \
+                 process",
+                run.function_arn
+            )
+        });
+        // The batch the attempts are spent on, and whose records are given up on once they
+        // are: the one holding the shard's own next record, which is the batch the position
+        // waits on.
+        let given_up = batches.first().map_or(&[][..], Vec::as_slice);
+        let given_up_sequence_numbers = handing
+            .first()
+            .map_or(&[][..], |(_, invoked)| invoked.as_slice());
+        // "BisectBatchOnFunctionError – If the function returns an error, split the batch in
+        // two before retrying": a mapping that asks for it attempts HALF of the batch its
+        // function answered the error for next, and halves again while the half it attempts
+        // is answered with one too, down to the single record — so the records of a batch its
+        // function can process are processed, and the record it cannot is attempted on its
+        // own. Only an ANSWERED failure of the whole batch splits it: a pass that could not
+        // invoke the function at all learnt nothing about the records, and a function that
+        // reported a SUFFIX of the batch as failed has already said which records to read
+        // again, so what it reported is read again as it stands
+        // ([`super::batch_item_failures`]).
+        if run.bisects_on_function_error
+            && attempt.failure.is_some()
+            && attempt.answered.is_some()
+            && given_up_sequence_numbers.len() > 1
+        {
+            let half = work.bisect(shard, position, given_up_sequence_numbers.len());
+            checkpoint(
+                state,
+                uuid,
+                run,
+                shard,
+                None,
+                super::LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+            );
+            failure = Some(format!(
+                "{detail}, so {shard} is read again in batches of {half} record(s)"
+            ));
+            undelivered = true;
+            continue;
+        }
+        // Where the shard reads on from once that batch is given up on: past the run of
+        // records at the head that are accounted for — what this pass handled, plus the
+        // records of the batch it gave up on — so a record no batch of this pass was handed
+        // is never read past.
+        let accounted: Vec<String> = admitted
+            .handled(&attempt.processed)
+            .into_iter()
+            .chain(given_up_sequence_numbers.iter().cloned())
+            .collect();
+        let failed = failed_attempt(
+            state,
+            uuid,
+            run,
+            shard,
+            &GivenUpBatch {
+                sequence_numbers: given_up_sequence_numbers,
+                discarded_through: checkpointed_through(&sequence_numbers, &accounted).as_deref(),
+                // An invocation that was not made at all is no attempt at these records
+                // ([`failed_attempt`]).
+                reached_function: attempt.answered.is_some(),
+            },
+            &mut work.attempts,
+            detail,
+        );
+        if let Some(attempts) = failed.discarded {
+            // The batch is gone from the shard's reach, so a split it was being read in is
+            // over too: the records behind it are read at the mapping's own `BatchSize`.
+            work.bisected.remove(shard);
+            // The records are gone from the function's reach, so the only thing a client can
+            // still learn about them is what the mapping's own failure destination says.
+            failure_destination::discard_batch(
+                callback,
+                &mut work.clients,
+                policies,
+                &failure_destination::FailedBatch {
+                    run,
+                    shard,
+                    // The batch the mapping gave up on is the one it HANDED OVER: a record
+                    // its criteria rejected was never the function's to process, and one no
+                    // batch of this pass took was never handed over at all.
+                    records: given_up,
+                    attempts,
+                    answered: attempt.answered.as_ref(),
+                },
+            )
+            .await;
+        }
+        failure = Some(failed.detail);
+        undelivered = true;
     }
     match failure {
-        Some(detail) => Outcome::Failed(detail),
+        Some(detail) => Outcome::Failed {
+            detail,
+            undelivered,
+        },
         None if delivered => Outcome::Delivered,
         None => Outcome::Idle,
     }
 }
 
+/// How many records ONE batch of this mapping holds at most, as a count of records.
+fn batch_records(run: &ShardSourcedMapping) -> usize {
+    usize::try_from(run.batch_size).unwrap_or(ONE_BATCH_PER_SHARD).max(1)
+}
+
+/// Read what one pass takes off `shard`: the batches the mapping may have in flight for one
+/// shard ([`in_flight_batches_per_shard`]), each read at the position the one before it
+/// ended at, in the order the shard holds them.
+///
+/// `None` for a shard that has no position left to read from. Reading stops early at the
+/// first batch the shard did not fill, because a shard that handed over less than a batch
+/// has nothing more waiting — so a mapping with no backlog reads exactly the one batch a
+/// serial pass would, and one draining a backlog reads as many as it may hand over at once.
+/// It also stops once the pass holds [`MAX_RECORDS_PER_PASS`] records, so what one pass holds
+/// in memory is bounded whatever `BatchSize` and `ParallelizationFactor` come to together.
+async fn read_window(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    clients: &mut Clients,
+    run: &ShardSourcedMapping,
+    shard: &str,
+    cursor: &ShardCursor,
+) -> Result<Option<Vec<Vec<ShardRecord>>>, String> {
+    let mut read: Vec<Vec<ShardRecord>> = Vec::new();
+    let mut held = 0usize;
+    let mut at = cursor.clone();
+    for _ in 0..run.in_flight_batches.max(ONE_BATCH_PER_SHARD) {
+        let Some(batch) = read_batch(callback, clients, run, shard, &at).await? else {
+            // "If the shard has been closed, the shard iterator can't return more data":
+            // such a shard has no position left to read from.
+            return Ok((!read.is_empty()).then_some(read));
+        };
+        let Some(last) = batch.last() else {
+            break;
+        };
+        at = ShardCursor::AfterSequenceNumber(last.sequence_number.clone());
+        let filled = batch.len() >= batch_records(run);
+        held = held.saturating_add(batch.len());
+        read.push(batch);
+        if !filled || held >= MAX_RECORDS_PER_PASS {
+            break;
+        }
+    }
+    Ok(Some(read))
+}
+
+/// The partition key of each of `records`, in the same order — what decides which of a pass's
+/// concurrent batches each record is handed over in ([`concurrent_batches`]).
+fn grouping_keys(
+    run: &ShardSourcedMapping,
+    partition_key_attribute: Option<&str>,
+    records: &[ShardRecord],
+) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| match run.source {
+            ShardSource::Kinesis => kinesis_stream::partition_key(&record.envelope),
+            ShardSource::DynamoDbStream => {
+                dynamodb_stream::partition_key(&record.envelope, partition_key_attribute)
+            }
+        })
+        .collect()
+}
+
+/// Route `records` — what one pass read off ONE shard and its criteria admitted, in shard
+/// order, each with its partition key in `keys` — to the batches the mapping has in flight
+/// for that shard.
+///
+/// `ParallelizationFactor` is "the number of batches to process from each shard
+/// concurrently", so `lanes` is how many batches may be in flight and `batch_size` is how
+/// many records one of them holds. The routing is what keeps concurrency from reordering
+/// anything a client may rely on: the records of ONE partition key all go to the SAME batch,
+/// in shard order, so two records of one key are never in flight beside each other, while
+/// records of different keys are. A key is given the next batch in turn as it first appears,
+/// so the keys a pass read are spread over the batches rather than crowding one of them.
+///
+/// A record that would overflow its batch ends the routing: it and everything behind it are
+/// left for a later pass, so a record is never handed over ahead of one the shard holds
+/// before it. The answer holds no empty batch, and for a mapping with one batch in flight it
+/// is exactly the one batch the pass read.
+fn concurrent_batches(
+    records: &[ShardRecord],
+    keys: &[String],
+    lanes: usize,
+    batch_size: usize,
+) -> Vec<Vec<ShardRecord>> {
+    let lanes = lanes.max(ONE_BATCH_PER_SHARD);
+    let mut batches: Vec<Vec<ShardRecord>> = vec![Vec::new(); lanes];
+    let mut routed: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut taken = 0usize;
+    for (record, key) in records.iter().zip(keys) {
+        let next = taken % lanes;
+        let lane = *routed.entry(key.as_str()).or_insert_with(|| {
+            taken = taken.saturating_add(1);
+            next
+        });
+        if batches[lane].len() >= batch_size.max(1) {
+            break;
+        }
+        batches[lane].push(record.clone());
+    }
+    batches.retain(|batch| !batch.is_empty());
+    batches
+}
+
+/// What the batches one pass had in flight for ONE shard came to, as the shard's own
+/// position is decided from.
+///
+/// The records PROCESSED are every record any of those batches processed, since each of them
+/// reports about the records it was handed. What the pass came to is the attempt on the batch
+/// holding the shard's own next record — the first of what it read — because that is the
+/// attempt the shard's position waits on: records behind a batch that did not process its
+/// own are read again whatever the other batches came to.
+fn merged_attempt(attempts: Vec<Attempt>) -> Attempt {
+    let processed: Vec<String> = attempts
+        .iter()
+        .flat_map(|attempt| attempt.processed.iter().cloned())
+        .collect();
+    match attempts.into_iter().next() {
+        Some(head) => Attempt {
+            processed,
+            answered: head.answered,
+            failure: head.failure,
+        },
+        None => Attempt {
+            processed,
+            answered: None,
+            failure: None,
+        },
+    }
+}
+
+/// Record one FAILED attempt at the batch `sequence_numbers` names on `shard`, and answer
+/// what the attempt came to for the one log line a failing mapping writes.
+///
+/// What the attempt came to is reported as the mapping's `LastProcessingResult` either way.
+/// The cursor stays where it was — so the same batch is read again — until the mapping has
+/// spent on this batch every attempt it allows: "Discard records after the specified number
+/// of retries" (`MaximumRetryAttempts`), at which point the shard is read on from
+/// `discarded_through` — as far past the batch as the records ACCOUNTED FOR reach — so the
+/// records behind the ones that were discarded are delivered, and one no batch of the pass
+/// was handed is not read past. A mapping carrying the infinite default discards nothing and
+/// keeps trying ([`attempts_allowed`]).
+///
+/// What the allowance counts is an attempt the batch was MADE WITH: the member is the maximum
+/// number of times Lambda retries when the FUNCTION returns an error, and that does not apply
+/// to a service error or a throttle where the batch never reached the function. So a pass that
+/// could not invoke the function at all (`reached_function` false) spends none of the
+/// allowance and discards nothing — the records stay in the shard for the pass that follows,
+/// exactly as they do while a read is withheld — and only a batch the function answered for
+/// counts against it.
+fn failed_attempt(
+    state: &::engine::ServiceState<ComAmazonawsLambdaAwsgirapiserviceState>,
+    uuid: &str,
+    run: &ShardSourcedMapping,
+    shard: &str,
+    batch: &GivenUpBatch<'_>,
+    attempts: &mut BTreeMap<String, BatchAttempts>,
+    detail: String,
+) -> FailedAttempt {
+    let sequence_numbers = batch.sequence_numbers;
+    let Some(head) = sequence_numbers.first() else {
+        return FailedAttempt {
+            detail,
+            discarded: None,
+        };
+    };
+    if !batch.reached_function {
+        checkpoint(
+            state,
+            uuid,
+            run,
+            shard,
+            None,
+            super::LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+        );
+        return FailedAttempt {
+            detail: format!(
+                "{detail}; the batch never reached the function, so it is no attempt at those \
+                 records and {shard} reads them again"
+            ),
+            discarded: None,
+        };
+    }
+    let made = match attempts.get_mut(shard) {
+        // The shard is still at the position this batch was read from, so this is one more
+        // attempt at the SAME batch.
+        Some(held) if &held.head == head => {
+            held.made = held.made.saturating_add(1);
+            held.made
+        }
+        // A batch read from a position the shard has since moved to is a different batch,
+        // which gets the mapping's whole allowance of its own.
+        _ => {
+            attempts.insert(
+                shard.to_string(),
+                BatchAttempts {
+                    head: head.clone(),
+                    made: 1,
+                },
+            );
+            1
+        }
+    };
+    let discarded = run.attempts_allowed.is_some_and(|allowed| made >= allowed);
+    if discarded {
+        attempts.remove(shard);
+    }
+    checkpoint(
+        state,
+        uuid,
+        run,
+        shard,
+        discarded
+            .then(|| batch.discarded_through.map(str::to_string))
+            .flatten(),
+        super::LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+    );
+    if discarded {
+        return FailedAttempt {
+            detail: format!(
+                "{detail}, and the mapping allows {made} attempt(s) at a batch, so the {} \
+                 record(s) of this one were discarded and {shard} reads on past them",
+                sequence_numbers.len()
+            ),
+            discarded: Some(made),
+        };
+    }
+    FailedAttempt {
+        detail: format!("{detail}, so {shard} reads the same batch again"),
+        discarded: None,
+    }
+}
+
+/// The batch one failed attempt of a pass was at, as [`failed_attempt`] accounts for it: the
+/// records it held, and where the shard reads on from once the mapping gives them up.
+struct GivenUpBatch<'pass> {
+    /// The records of the batch the attempt was at, by sequence number, in the order the
+    /// shard holds them.
+    sequence_numbers: &'pass [String],
+    /// Where the shard reads on from once this batch is discarded: as far past it as the
+    /// records the pass accounted for reach, and `None` when that is nowhere, which leaves
+    /// the position where it was.
+    discarded_through: Option<&'pass str>,
+    /// Whether the batch REACHED the function — whether an invocation was made with it at
+    /// all — which is what decides whether this failure is one of the attempts the mapping
+    /// allows the batch ([`failed_attempt`]).
+    reached_function: bool,
+}
+
+/// What one failed attempt at a batch came to: the sentence it is logged with, and — when
+/// this attempt was the last one the mapping allows that batch — how many attempts the
+/// discarded batch had in all.
+///
+/// The count travels because the record of a discarded batch reports it
+/// ([`failure_destination`]); a batch that is to be attempted again carries none, and is
+/// recorded nowhere.
+struct FailedAttempt {
+    /// Why the attempt did not process the batch, and what became of the batch.
+    detail: String,
+    /// The attempts the batch had, for the batch that was DISCARDED; `None` for one the
+    /// mapping will attempt again.
+    discarded: Option<u32>,
+}
+
 /// The event ONE batch is handed over as: "Lambda reads items from the event source and
 /// invokes the function", and what it invokes the function with carries one envelope per
-/// record read, under `Records`, in the order the shard holds them.
+/// record HANDED OVER, under `Records`, in the order the shard holds them — so a record the
+/// mapping's criteria rejected is in no invocation at all ([`admitted_of`]).
 ///
 /// Each envelope is the one the record's own source built for it ([`ShardRecord::envelope`]),
 /// so this composition is the one part of the hand-over that is the same for every source.
@@ -665,18 +1420,34 @@ fn batch_event(records: &[ShardRecord]) -> Value {
     })
 }
 
-/// Every open and closed shard of the mapped stream, in the order the stream reports them
-/// — through the listing the source's own data plane publishes.
+/// Every open and closed shard of the mapped stream, in the order the stream reports them,
+/// and how the records of one shard are grouped into the concurrent batches of a pass —
+/// through the listing the source's own data plane publishes.
 async fn shard_ids(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     clients: &mut Clients,
     run: &ShardSourcedMapping,
-) -> Result<Vec<String>, String> {
+) -> Result<StreamShards, String> {
     match run.source {
         ShardSource::Kinesis => kinesis_stream::shard_ids(callback, clients, run).await,
         ShardSource::DynamoDbStream => dynamodb_stream::shard_ids(callback, clients, run).await,
     }
 }
+
+/// What a stream's own listing says about reading it: its shards, and the attribute a record
+/// of it carries its partition key under for the sources that report one apart from the
+/// record.
+pub(super) struct StreamShards {
+    /// Every open and closed shard, in the order the stream reports them.
+    pub(super) shards: Vec<String>,
+    /// The attribute of a record's key that is the PARTITION key of the item it changed, for
+    /// a source whose records carry the whole key: a DynamoDB table's stream reports the key
+    /// schema of the table it is on, whose `HASH` element names that attribute. `None` for a
+    /// source whose record carries its partition key directly (a Kinesis record does), and
+    /// for a listing that reported no key schema to read it from.
+    pub(super) partition_key_attribute: Option<String>,
+}
+
 
 /// The records one batch holds: what `shard` has at `cursor`, up to the mapping's batch
 /// size, each already rendered as the envelope its own source hands a record over as.
@@ -751,22 +1522,54 @@ fn iterator_age_millis(
 /// its function's report of which of them failed to be read, which is what
 /// `FunctionResponseTypes` says (see [`super::batch_item_failures`]).
 async fn hand_over_batch(
-    callback: &smithy_server_runtime::EmbeddedEmulator,
-    clients: &mut Clients,
+    client: &::aws_sdk_lambda::Client,
     run: &ShardSourcedMapping,
     payload: &Value,
     sequence_numbers: &[String],
-) -> Result<Vec<String>, String> {
-    let answered = invoke_function(callback, clients, run, payload).await?;
-    if !run.reports_batch_item_failures {
-        return Ok(sequence_numbers.to_vec());
+) -> Attempt {
+    let answered = match invoke_function(client, run, payload).await {
+        Ok(answered) => answered,
+        // The invocation was not made at all, so there is nothing it answered.
+        Err(detail) => {
+            return Attempt {
+                processed: Vec::new(),
+                answered: None,
+                failure: Some(detail),
+            }
+        }
+    };
+    // "If present, indicates that an error occurred during function execution"
+    // (`InvocationResponse$FunctionError`): the batch was not processed, so it is not
+    // checkpointed past.
+    if let Some(failure) = answered.function_error.as_deref() {
+        let detail = format!("{} answered a {failure} error for the batch", run.function_arn);
+        return Attempt {
+            processed: Vec::new(),
+            answered: Some(answered),
+            failure: Some(detail),
+        };
     }
-    match super::read_batch_item_failures(answered.as_deref(), sequence_numbers) {
-        super::BatchReport::WholeBatchFailed(detail) => Err(format!(
-            "{} reported no record of the batch as processed: {detail}",
-            run.function_arn
-        )),
-        report => Ok(super::processed_records(&report, sequence_numbers).unwrap_or_default()),
+    if !run.reports_batch_item_failures {
+        return Attempt {
+            processed: sequence_numbers.to_vec(),
+            answered: Some(answered),
+            failure: None,
+        };
+    }
+    match super::read_batch_item_failures(answered.payload.as_deref(), sequence_numbers) {
+        super::BatchReport::WholeBatchFailed(detail) => Attempt {
+            processed: Vec::new(),
+            answered: Some(answered),
+            failure: Some(format!(
+                "{} reported no record of the batch as processed: {detail}",
+                run.function_arn
+            )),
+        },
+        report => Attempt {
+            processed: super::processed_records(&report, sequence_numbers).unwrap_or_default(),
+            answered: Some(answered),
+            failure: None,
+        },
     }
 }
 
@@ -788,15 +1591,13 @@ fn checkpointed_through(sequence_numbers: &[String], processed: &[String]) -> Op
 }
 
 /// Hand one batch to the function, synchronously, as a stream event source's invocation is,
-/// and answer with the response document it returned.
+/// and answer with everything the invocation reported about it.
 async fn invoke_function(
-    callback: &smithy_server_runtime::EmbeddedEmulator,
-    clients: &mut Clients,
+    client: &::aws_sdk_lambda::Client,
     run: &ShardSourcedMapping,
     payload: &Value,
-) -> Result<Option<Vec<u8>>, String> {
-    let answer = clients
-        .lambda(callback, &run.region)
+) -> Result<Answered, String> {
+    let answer = client
         .invoke()
         .function_name(&run.function_arn)
         .payload(::aws_sdk_lambda::primitives::Blob::new(
@@ -811,18 +1612,20 @@ async fn invoke_function(
                 ::aws_smithy_types::error::display::DisplayErrorContext(&error)
             )
         })?;
-    // "If present, indicates that an error occurred during function execution"
-    // (`InvocationResponse$FunctionError`): the batch was not processed, so it is not
-    // checkpointed past.
-    if let Some(failure) = answer.function_error.as_deref() {
-        return Err(format!(
-            "{} answered a {failure} error for the batch",
-            run.function_arn
-        ));
-    }
-    // "The response from the function, or an error object" (`InvocationResponse$Payload`):
-    // the document a mapping that reads a batch item failure report reads it out of.
-    Ok(answer.payload.map(::aws_smithy_types::Blob::into_inner))
+    Ok(Answered {
+        // "The HTTP status code is in the 200 range for a successful request"
+        // (`InvocationResponse$StatusCode`).
+        status_code: Some(answer.status_code),
+        // "The version of the function that executed"
+        // (`InvocationResponse$ExecutedVersion`).
+        executed_version: answer.executed_version.clone(),
+        function_error: answer.function_error.clone(),
+        request_id: ::aws_types::request_id::RequestId::request_id(&answer).map(str::to_string),
+        // "The response from the function, or an error object"
+        // (`InvocationResponse$Payload`): the document a mapping that reads a batch item
+        // failure report reads it out of.
+        payload: answer.payload.map(::aws_smithy_types::Blob::into_inner),
+    })
 }
 
 /// The clients this data plane reaches the other services of this emulator through, built
@@ -838,6 +1641,11 @@ pub(crate) struct Clients {
     kinesis: Option<(String, ::aws_sdk_kinesis::Client)>,
     dynamodbstreams: Option<(String, ::aws_sdk_dynamodbstreams::Client)>,
     lambda: Option<(String, ::aws_sdk_lambda::Client)>,
+    /// The two destination services the record of a discarded batch is written through
+    /// ([`failure_destination`]).
+    sqs: Option<(String, ::aws_sdk_sqs::Client)>,
+    /// See [`Self::sqs`].
+    sns: Option<(String, ::aws_sdk_sns::Client)>,
 }
 
 /// Build each client the same way: over the in-process callback into this same emulator,
@@ -892,6 +1700,8 @@ impl Clients {
     callback_client!(kinesis, aws_sdk_kinesis, "kinesis");
     callback_client!(dynamodbstreams, aws_sdk_dynamodbstreams, "streams.dynamodb");
     callback_client!(lambda, aws_sdk_lambda, "lambda");
+    callback_client!(sqs, aws_sdk_sqs, "sqs");
+    callback_client!(sns, aws_sdk_sns, "sns");
 }
 
 #[cfg(test)]
@@ -899,6 +1709,146 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{batch_event, checkpointed_through, iterator_age_millis, ShardRecord};
+
+    /// A record carrying `sequence_number`, as the poller routes one.
+    fn record(sequence_number: &str) -> ShardRecord {
+        ShardRecord {
+            sequence_number: sequence_number.to_string(),
+            arrived_at: None,
+            envelope: ::serde_json::json!({ "eventID": sequence_number }),
+        }
+    }
+
+    /// RULE: `ParallelizationFactor` is how many batches of one shard a mapping has in
+    /// flight, held to what the function's own reservation and this process's run capacity
+    /// admit; a mapping configuring none has one.
+    ///
+    /// The rows differ along what the rule generalises over: the value configured (none, each
+    /// end of the published range, one inside it, and values outside it either way), and what
+    /// the function reserves.
+    #[test]
+    fn the_batches_one_shard_yields_are_what_the_mapping_configures() {
+        let host = i64::from(crate::state::execution::MAX_CONCURRENT_RUNS);
+        // (case, `ParallelizationFactor`, `ReservedConcurrentExecutions`, the batches)
+        let rows: Vec<(&str, Option<i32>, Option<i32>, usize)> = vec![
+            ("none-configured", None, None, 1),
+            ("the-published-minimum", Some(1), None, 1),
+            ("inside-the-published-range", Some(4), None, 4),
+            (
+                "the-published-maximum",
+                Some(10),
+                None,
+                usize::try_from(host.min(10)).unwrap_or(1),
+            ),
+            ("below-the-published-range", Some(0), None, 1),
+            (
+                "above-the-published-range",
+                Some(1_000),
+                None,
+                usize::try_from(host.min(10)).unwrap_or(1),
+            ),
+            ("a-reservation-below-it", Some(6), Some(2), 2),
+            ("a-reservation-above-it", Some(2), Some(50), 2),
+            ("a-reservation-of-none", Some(3), Some(0), 1),
+        ];
+        for (case, configured, reserved, expected) in rows {
+            let actual = super::in_flight_batches_per_shard(configured, reserved);
+            assert_eq!(
+                actual, expected,
+                "case {case:?}: a mapping configuring {configured:?} with a reservation of \
+                 {reserved:?} must have {expected} batch(es) of one shard in flight, got \
+                 {actual}"
+            );
+        }
+    }
+
+    /// RULE: the records one pass read off a shard are routed to the batches the mapping has
+    /// in flight — the records of ONE partition key to the SAME batch, in shard order, each
+    /// batch holding at most the mapping's `BatchSize` — and a record that would overflow its
+    /// batch, and everything behind it, is left for a later pass.
+    ///
+    /// The rows differ along what the rule generalises over: how many batches may be in
+    /// flight, how large one is, how many keys the records carry and how they are spread over
+    /// them.
+    #[test]
+    fn the_records_of_one_key_are_routed_to_one_batch() {
+        // One row: its case, the (sequence number, partition key) of each record read, how
+        // many batches may be in flight, how large one is, and the batches the records must be
+        // routed to, each by the sequence numbers it holds.
+        type Row<'row> = (
+            &'row str,
+            Vec<(&'row str, &'row str)>,
+            usize,
+            usize,
+            Vec<Vec<&'row str>>,
+        );
+        let rows: Vec<Row<'_>> = vec![
+            (
+                "one batch in flight takes the whole read",
+                vec![("1", "a"), ("2", "b"), ("3", "c")],
+                1,
+                3,
+                vec![vec!["1", "2", "3"]],
+            ),
+            (
+                "two batches over records of two keys",
+                vec![("1", "a"), ("2", "b"), ("3", "a"), ("4", "b")],
+                2,
+                2,
+                vec![vec!["1", "3"], vec!["2", "4"]],
+            ),
+            (
+                "the keys are spread over the batches in turn",
+                vec![("1", "a"), ("2", "b"), ("3", "c"), ("4", "d")],
+                2,
+                1,
+                vec![vec!["1"], vec!["2"]],
+            ),
+            (
+                "records of one key alone fill one batch",
+                vec![("1", "a"), ("2", "a"), ("3", "a")],
+                3,
+                1,
+                vec![vec!["1"]],
+            ),
+            (
+                "more batches in flight than keys read",
+                vec![("1", "a"), ("2", "b")],
+                4,
+                10,
+                vec![vec!["1"], vec!["2"]],
+            ),
+            (
+                "a batch that fills ends the routing",
+                vec![("1", "a"), ("2", "a"), ("3", "b")],
+                2,
+                1,
+                vec![vec!["1"]],
+            ),
+        ];
+        for (case, read, lanes, batch_size, expected) in rows {
+            let records: Vec<ShardRecord> = read
+                .iter()
+                .map(|(sequence_number, _)| record(sequence_number))
+                .collect();
+            let keys: Vec<String> = read.iter().map(|(_, key)| (*key).to_string()).collect();
+            let batches = super::concurrent_batches(&records, &keys, lanes, batch_size);
+            let routed: Vec<Vec<String>> = batches
+                .iter()
+                .map(|batch| {
+                    batch
+                        .iter()
+                        .map(|record| record.sequence_number.clone())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                routed, expected,
+                "case {case:?}: {read:?} read into {lanes} batch(es) of {batch_size} must be \
+                 routed to {expected:?}, got {routed:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_shard_reads_on_from_the_processed_run_at_the_head_of_the_batch() {

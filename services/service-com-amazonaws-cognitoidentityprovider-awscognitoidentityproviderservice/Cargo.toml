@@ -66,12 +66,6 @@ tracing = { workspace = true }
 # `rsa` crate, whose timing advisories (RUSTSEC-2023-0071, GHSA-4grx-2x9w-596c)
 # this repository's dependency audit blocks.
 aws-lc-rs = "1"
-# Reads the PKCS#8 structure `aws-lc-rs` encodes a private key as, to take the
-# PKCS#1 `RSAPrivateKey` out of it (`src/state/tokens.rs`).
-pkcs8 = "0.10"
-# The PKCS#1 `RSAPrivateKey`, which carries the modulus and public exponent a
-# pool's published JWK renders (RFC 7518 §6.3.1).
-pkcs1 = "0.7"
 # HMAC-SHA256 for the app client `SecretHash` verification
 # (`src/state/pool_resources.rs`).
 ring = "0.17"
@@ -98,6 +92,18 @@ data-encoding = "2"
 # to be byte-identical to the one the app shows, so it comes from a library of that
 # algorithm rather than from an implementation of it here.
 totp-lite = "2.0"
+# Reads the CSV file a user import job was handed (`src/state/user_import.rs`): the
+# delimited-text reader this workspace already parses CSV with, so a quoted field or an
+# embedded separator is read the way every other reader of that format reads it.
+csv = "1.3"
+# `url`: reads the scheme and the host of a redirect URL an app client registers
+# (`src/state/client_preconditions.rs`), the way every other reader of a URL in this
+# tree does, rather than scanning the authority by hand.
+url = "2"
+# `ipnet`: reads the CIDR notation a pool's threat-protection address exceptions are
+# "displayed and set in" and decides whether a request's address lies in one of those
+# blocks (`src/state/risk_exceptions.rs`).
+ipnet = "2"
 # The validity window rcgen stamps on that certificate is the one the model documents
 # for an issued signing certificate, so the two instants are converted from the pool's
 # `SystemTime`s into the date-time type rcgen takes.

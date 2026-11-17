@@ -17,14 +17,15 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 emulator-paths = { path = "../emulator-paths", package = "aws-emulator-emulator-paths", version = "*" }
 
-# WASM SPIKE: the HTTPS sender, SQLite outbox and config parser are native only.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-rusqlite = { version = ">=0.37, <0.42", features = ["bundled"] }
-toml = "0.9"
-
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+# WASM SPIKE: not in the browser build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusqlite = { version = ">=0.37, <0.43", features = ["bundled"] }
+toml = "0.9"
+

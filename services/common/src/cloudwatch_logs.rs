@@ -18,17 +18,48 @@
 //! the envelope its own API refuses with (the status, the error shape and which member the
 //! refusal is keyed by).
 //!
-//! Beside the NAME, this module holds the two things a service that WRITES into a group
+//! Beside the NAME, this module holds the three things a service that WRITES into a group
 //! needs: the reading of a log group's own ARN, which is how a caller names the destination
-//! it is pointing a service at ([`log_group_of_arn`]), and the vended-logs write itself
-//! ([`delivered`]) — the one path a service delivering records on the account's behalf puts
-//! them in the group through.
+//! it is pointing a service at ([`log_group_of_arn`]), whether CloudWatch Logs holds the
+//! group a destination names at all ([`log_group_is_absent`]), and the vended-logs write
+//! itself ([`delivered`]) — the one path a service delivering records on the account's
+//! behalf puts them in the group through.
+//!
+//! The write comes in the two forms a destination comes in. A group the delivering service
+//! publishes under its OWN name (an API Gateway stage's execution log group) is one it
+//! provisions, so [`delivered`] creates it; a destination the service was merely POINTED AT
+//! (a stage's access-log `destinationArn`) is a group of the account's, so
+//! [`delivered_into_held_group`] writes into the group CloudWatch Logs already holds and
+//! creates none — a destination that is not there loses the records and stays absent.
+//!
+//! A group of the first kind is PUBLISHED rather than merely written to, so it exists from the
+//! moment the configuration that turns its log on is accepted, before any record is written
+//! into it: [`provisioned`] is that creation on its own, and a client reads such a group — or
+//! attaches a retention policy or a subscription filter to it — without waiting for the first
+//! delivery.
+//!
+//! Whichever form it takes, the write goes in through CloudWatch Logs' OWN ingest path
+//! (`PutLogEvents`) rather than into that service's store: a delivered record is an
+//! ingestion into the destination group, so it is subject to every consumer that group is
+//! configured with — its metric filters, its subscription filters, its data protection
+//! policy, the Insights rules collecting from it and its own ingestion metrics — exactly as
+//! a record a client put there is. A deliverer whose records already carry the instants they
+//! report delivers them at those instants ([`delivered_stamped_over`]).
 //!
 //! `service-com-amazonaws-mediapackage-mediapackage` still carries its own copy of this
 //! reading (`state::is_log_group_name`), inlined before this module existed and pinned by
 //! that service's own refusal suite; it is to be MIGRATED onto this one rather than copied
-//! again, exactly as the claim-rule copies this crate lists are. Nothing new should restate
-//! the rule — call this module.
+//! again, exactly as the claim-rule copies this crate lists are. The same holds for the two
+//! copies of the EXISTENCE reading [`log_group_is_absent`] now states: `log_group_is_absent`
+//! in `service-com-amazonaws-ivschat-amazoninteractivevideoservicechat/src/state/log_destinations.rs`
+//! and the variant in
+//! `service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice/src/ops/set_log_delivery_configuration/log_destinations.rs`,
+//! each to be migrated in the change that owns its service — and for the two copies of the
+//! BATCH SPLIT [`delivered_stamped_over`] now states, in
+//! `service-com-amazonaws-rum-rum/src/state/cw_log_delivery.rs` and
+//! `service-com-amazonaws-fis-faultinjectionsimulator/src/state/experiment_logs.rs`, each of
+//! which splits its own delivery against its own copy of `PutLogEvents`' published bounds.
+//! Nothing new should restate any of it — call this module.
 
 /// The shortest log group name CloudWatch Logs holds — so the empty string names no group.
 pub const MIN_LOG_GROUP_NAME_CHARS: usize = 1;
@@ -130,15 +161,63 @@ pub fn log_group_of_arn(arn: &str) -> Option<&str> {
     is_log_group_name(name).then_some(name)
 }
 
+/// Whether CloudWatch Logs ANSWERED that `region` holds no log group under `name`.
+///
+/// A service POINTED at a log group it is to deliver into has to resolve that group where
+/// CloudWatch Logs holds it before it stores the destination, or it leaves an operator
+/// believing a trail exists where no record is ever written. The question is put with
+/// `DescribeLogGroups`, whose `logGroupIdentifiers` names groups "by name or ARN": an answer
+/// carrying no group of exactly that name is CloudWatch Logs saying the group is not there.
+///
+/// `false` — establish nothing — for every answer that is NOT that one: an emulator
+/// assembled with no CloudWatch Logs to ask, and an answer that could not be read. A
+/// refusal has to be grounded in what the owning service said, which is the rule every
+/// cross-service pre-condition in this tree follows.
+///
+/// The hop is the in-process callback into this same emulator ([`logs_client`]), so nothing
+/// here opens a socket or leaves the process. Call it with NO state guard held — it awaits.
+pub async fn log_group_is_absent(
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    name: &str,
+) -> bool {
+    match logs_client(ctx.callback(), region)
+        .describe_log_groups()
+        .log_group_identifiers(name)
+        .send()
+        .await
+    {
+        Ok(answer) => !answer
+            .log_groups()
+            .iter()
+            .any(|group| group.log_group_name() == Some(name)),
+        Err(error) => {
+            // Not CloudWatch Logs reporting what it holds, so this establishes nothing about
+            // the group — and it is worth a warning, because an emulator with no CloudWatch
+            // Logs mounted to ask is one where the pre-condition cannot be decided. The
+            // caller's own value is rendered in its escaped `Debug` form, so a name carrying
+            // a newline cannot forge a log line.
+            ::tracing::warn!(
+                log_group = ?name,
+                detail = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
+                "the log group a destination names could not be resolved in this emulator's \
+                 CloudWatch Logs"
+            );
+            false
+        }
+    }
+}
+
 /// Write one log event per entry of `records` into `log_group`, in the stream `log_stream`.
 ///
 /// The VENDED-LOGS write: a service delivering records on the account's behalf — an API
-/// Gateway stage's access log, the record a WAFv2 web ACL logs about a request it decided —
+/// Gateway stage's execution log, the record a WAFv2 web ACL logs about a request it decided —
 /// writes them here, once, so no two of them deliver differently. The group and the stream
-/// are created first, because a service was POINTED at that destination and provisions it,
-/// and a group or stream already there is the one it has been writing to; each record is one
+/// are created first, because the group is one the delivering service publishes itself, and a
+/// group or stream already there is the one it has been writing to; each record is one
 /// log event stamped with the instant it is delivered, which is what keeps it inside
-/// CloudWatch Logs' ingestion window.
+/// CloudWatch Logs' ingestion window. A destination the service was POINTED AT instead is
+/// delivered to by [`delivered_into_held_group`], which creates no group.
 ///
 /// The write goes over the in-process transport into the CloudWatch Logs this emulator
 /// mounts, so a delivered record and `GetLogEvents` / `FilterLogEvents` cannot disagree
@@ -173,30 +252,202 @@ pub async fn delivered_over(
     log_stream: &str,
     records: &[String],
 ) -> bool {
-    if records.is_empty() {
-        return true;
-    }
-    let client = logs_client(callback, region);
+    write(callback, region, log_group, log_stream, records, true).await
+}
+
+/// [`delivered_over`] for records that each carry the instant it OBSERVED, rather than the
+/// instant they are handed over.
+///
+/// A deliverer whose records are already stamped — the history events of a workflow
+/// execution, each written as its own step happened — delivers them at those instants, so a
+/// consumer of the group reads each record in the period it belongs to instead of in the
+/// period the delivery happened to be made in. Everything else is the same write
+/// ([`delivered_over`]): the group and the stream are created, and the events go in through
+/// CloudWatch Logs' own ingest path.
+///
+/// `events` are `(instant in epoch milliseconds, record)` pairs, in any order: they are
+/// delivered oldest first, because "the log events in the batch must be in chronological
+/// order by their timestamp" (`PutLogEvents`).
+pub async fn delivered_stamped_over(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+    log_stream: &str,
+    events: &[(i64, String)],
+) -> bool {
+    let stamped: Vec<(i64, &str)> = events
+        .iter()
+        .map(|(at, record)| (*at, record.as_str()))
+        .collect();
+    write_events(callback, region, log_group, log_stream, &stamped, true).await
+}
+
+/// [`delivered`] into a destination the service delivering is POINTED AT rather than one it
+/// publishes itself: the records go into the log group CloudWatch Logs already holds under
+/// that name, and no group is created.
+///
+/// A destination named by a caller — an API Gateway stage's `accessLogSettings`
+/// `destinationArn` — is a group of the ACCOUNT's, created by whoever owns it, so a
+/// delivering service writes into it and does not bring it into existence: a destination
+/// naming a group that is not there loses the records and leaves the account holding no such
+/// group, which is what a client reading the destination back sees. The stream inside an
+/// existing group is still created, because the stream is the delivering service's own
+/// ([`delivered`]).
+///
+/// `true` once the records are in the group, `false` when they could not be written —
+/// including the absent destination, which never fails the request the caller has already
+/// been answered. Call it with NO state guard held — it awaits.
+pub async fn delivered_into_held_group(
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    log_group: &str,
+    log_stream: &str,
+    records: &[String],
+) -> bool {
+    delivered_into_held_group_over(ctx.callback(), region, log_group, log_stream, records).await
+}
+
+/// [`delivered_into_held_group`] for a deliverer that holds the in-process transport ITSELF
+/// rather than a request's context, as [`delivered_over`] is for [`delivered`].
+pub async fn delivered_into_held_group_over(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+    log_stream: &str,
+    records: &[String],
+) -> bool {
+    write(callback, region, log_group, log_stream, records, false).await
+}
+
+/// The one vended-logs write both forms above are: the records as log events in
+/// `log_stream` of `log_group`, each stamped with the instant it is delivered.
+///
+/// `provisions_group` is the ONE difference between them — whether the group itself is
+/// created when CloudWatch Logs does not hold it — so a destination the delivering service
+/// publishes under its own name and one it was merely pointed at cannot otherwise be
+/// delivered to differently.
+async fn write(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+    log_stream: &str,
+    records: &[String],
+    provisions_group: bool,
+) -> bool {
+    let at = epoch_millis(::std::time::SystemTime::now());
+    let events: Vec<(i64, &str)> = records
+        .iter()
+        .map(|record| (at, record.as_str()))
+        .collect();
+    write_events(callback, region, log_group, log_stream, &events, provisions_group).await
+}
+
+/// The most log events ONE `PutLogEvents` request may carry. Source: that operation's own
+/// documentation — "the maximum number of log events in a batch is 10,000".
+const MAX_BATCH_EVENTS: usize = 10_000;
+
+/// The most one `PutLogEvents` request may weigh. Source: "the maximum batch size is
+/// 1,048,576 bytes. This size is calculated as the sum of all event messages in UTF-8, plus
+/// 26 bytes for each log event".
+const MAX_BATCH_BYTES: usize = 1_048_576;
+
+/// The per-event overhead that accounting rule charges; see [`MAX_BATCH_BYTES`].
+const EVENT_OVERHEAD_BYTES: usize = 26;
+
+/// The longest span one `PutLogEvents` request's events may cover. Source: "the time span
+/// in a single batch cannot exceed 24 hours. Otherwise, the operation fails".
+const MAX_BATCH_SPAN_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Bring the log group a delivering service publishes under its OWN name into existence,
+/// with no record delivered into it.
+///
+/// A group of the delivering service's own is one it PUBLISHES, so it exists from the moment
+/// the configuration that turns its log on is accepted rather than from the first record
+/// written into it: a client reads such a group to confirm the log is on, and attaches a
+/// retention policy or a subscription filter to it, before anything has been logged. The
+/// records themselves go in through [`delivered`], which creates the group too, so a group
+/// provisioned here and one created by the first delivery are the same group.
+///
+/// `true` once CloudWatch Logs holds the group — including a group it already held, which is
+/// the group this service has been writing to — and `false` when it could not be created.
+/// Creating it is best effort, as every vended-logs write is: the configuration the caller is
+/// being answered for is not failed by it. Call it with NO state guard held — it awaits.
+pub async fn provisioned(
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    log_group: &str,
+) -> bool {
+    provisioned_over(ctx.callback(), region, log_group).await
+}
+
+/// [`provisioned`] for a deliverer that holds the in-process transport ITSELF rather than a
+/// request's context, as [`delivered_over`] is for [`delivered`].
+pub async fn provisioned_over(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+) -> bool {
+    created_group(&logs_client(callback, region), log_group).await
+}
+
+/// Create `log_group` where CloudWatch Logs does not hold it, which is what a group the
+/// delivering service publishes under its own name needs before anything is written to it.
+///
+/// A group already there is the one this service has been writing to, so that answer is this
+/// one: `true` means CloudWatch Logs holds the group now.
+async fn created_group(client: &::aws_sdk_cloudwatchlogs::Client, log_group: &str) -> bool {
     match client
         .create_log_group()
         .log_group_name(log_group)
         .send()
         .await
     {
-        Ok(_) => {}
+        Ok(_) => true,
         Err(error)
             if error
                 .as_service_error()
-                .is_some_and(|service| service.is_resource_already_exists_exception()) => {}
+                .is_some_and(|service| service.is_resource_already_exists_exception()) =>
+        {
+            true
+        }
         Err(error) => {
             ::tracing::warn!(
                 log_group = %log_group,
                 error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
-                "the vended-logs destination could not be created, so these records are not \
-                 delivered"
+                "the vended-logs log group this service publishes could not be created"
             );
-            return false;
+            false
         }
+    }
+}
+
+/// [`write`] for records that carry their own instants, which is what both forms end in.
+///
+/// The events are delivered in CHRONOLOGICAL order and in requests inside the three bounds
+/// `PutLogEvents` publishes for one batch ([`MAX_BATCH_EVENTS`], [`MAX_BATCH_BYTES`],
+/// [`MAX_BATCH_SPAN_MS`]), so a deliverer handing over more than one request's worth of
+/// records delivers all of them rather than having the whole batch refused for its size.
+async fn write_events(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+    log_stream: &str,
+    events: &[(i64, &str)],
+    provisions_group: bool,
+) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let client = logs_client(callback, region);
+    if provisions_group && !created_group(&client, log_group).await {
+        // The group this service publishes is not there and could not be created, so these
+        // records have nowhere to go.
+        ::tracing::warn!(
+            log_group = %log_group,
+            "the vended-logs destination could not be created, so these records are not \
+             delivered"
+        );
+        return false;
     }
     match client
         .create_log_stream()
@@ -210,6 +461,22 @@ pub async fn delivered_over(
             if error
                 .as_service_error()
                 .is_some_and(|service| service.is_resource_already_exists_exception()) => {}
+        Err(error)
+            if error
+                .as_service_error()
+                .is_some_and(|service| service.is_resource_not_found_exception()) =>
+        {
+            // CloudWatch Logs holds no group of that name, and this delivery creates none:
+            // the destination it was pointed at is not there, so the records are lost and
+            // the account still holds no such group.
+            ::tracing::warn!(
+                log_group = %log_group,
+                log_stream = %log_stream,
+                "the vended-logs destination log group does not exist, so these records are \
+                 not delivered"
+            );
+            return false;
+        }
         Err(error) => {
             ::tracing::warn!(
                 log_group = %log_group,
@@ -221,36 +488,76 @@ pub async fn delivered_over(
             return false;
         }
     }
-    let at = epoch_millis(::std::time::SystemTime::now());
-    let events: Vec<::aws_sdk_cloudwatchlogs::types::InputLogEvent> = records
-        .iter()
-        .filter_map(|record| {
-            ::aws_sdk_cloudwatchlogs::types::InputLogEvent::builder()
-                .timestamp(at)
-                .message(record)
-                .build()
-                .ok()
-        })
-        .collect();
-    let count = events.len();
-    if let Err(error) = client
-        .put_log_events()
-        .log_group_name(log_group)
-        .log_stream_name(log_stream)
-        .set_log_events(Some(events))
-        .send()
-        .await
-    {
-        ::tracing::warn!(
-            log_group = %log_group,
-            log_stream = %log_stream,
-            records = count,
-            error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
-            "these records could not be delivered to CloudWatch Logs"
-        );
-        return false;
+    // Oldest first, keeping the order the deliverer handed records of one instant over in:
+    // a batch out of chronological order is refused whole.
+    let mut ordered: Vec<(i64, &str)> = events.to_vec();
+    ordered.sort_by_key(|(at, _)| *at);
+    let mut delivered = true;
+    for batch in batches(&ordered) {
+        let inputs: Vec<::aws_sdk_cloudwatchlogs::types::InputLogEvent> = batch
+            .iter()
+            .filter_map(|(at, record)| {
+                ::aws_sdk_cloudwatchlogs::types::InputLogEvent::builder()
+                    .timestamp(*at)
+                    .message(*record)
+                    .build()
+                    .ok()
+            })
+            .collect();
+        let count = inputs.len();
+        if let Err(error) = client
+            .put_log_events()
+            .log_group_name(log_group)
+            .log_stream_name(log_stream)
+            .set_log_events(Some(inputs))
+            .send()
+            .await
+        {
+            ::tracing::warn!(
+                log_group = %log_group,
+                log_stream = %log_stream,
+                records = count,
+                error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
+                "these records could not be delivered to CloudWatch Logs"
+            );
+            delivered = false;
+        }
     }
-    true
+    delivered
+}
+
+/// `ordered` split into the runs one `PutLogEvents` request carries: at most
+/// [`MAX_BATCH_EVENTS`] events, weighing at most [`MAX_BATCH_BYTES`] between them and
+/// covering at most [`MAX_BATCH_SPAN_MS`].
+///
+/// A single record past the batch weight is its own batch rather than being dropped here:
+/// what CloudWatch Logs does with an event over its own per-event limit is that service's to
+/// answer, and this is only the split.
+fn batches<'r>(ordered: &[(i64, &'r str)]) -> Vec<Vec<(i64, &'r str)>> {
+    let mut batches: Vec<Vec<(i64, &str)>> = Vec::new();
+    let mut batch: Vec<(i64, &str)> = Vec::new();
+    let mut bytes: usize = 0;
+    let mut opened_at: i64 = 0;
+    for event in ordered {
+        let weight = event.1.len().saturating_add(EVENT_OVERHEAD_BYTES);
+        let full = !batch.is_empty()
+            && (batch.len() >= MAX_BATCH_EVENTS
+                || bytes.saturating_add(weight) > MAX_BATCH_BYTES
+                || event.0.saturating_sub(opened_at) > MAX_BATCH_SPAN_MS);
+        if full {
+            batches.push(::std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        if batch.is_empty() {
+            opened_at = event.0;
+        }
+        batch.push(*event);
+        bytes = bytes.saturating_add(weight);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 /// A CloudWatch Logs client over the in-process callback into this same emulator.
@@ -384,6 +691,94 @@ mod tests {
                 acceptable,
                 "case {length} characters: expected acceptable={acceptable}, got {}",
                 is_log_group_name(&name)
+            );
+        }
+    }
+
+    /// One row of the split table: what it is about, the records handed over, and how many
+    /// requests the published bounds make of them.
+    struct Split {
+        case: &'static str,
+        events: Vec<(i64, String)>,
+        requests: usize,
+    }
+
+    #[test]
+    fn a_delivery_is_split_into_requests_inside_both_published_batch_bounds() {
+        let kilobyte = "m".repeat(1_024);
+        let rows: Vec<Split> = vec![
+            Split {
+                case: "one record is one request",
+                events: vec![(1, "one".to_string())],
+                requests: 1,
+            },
+            Split {
+                case: "a delivery inside both bounds is one request",
+                events: (0..100).map(|index| (index, kilobyte.clone())).collect(),
+                requests: 1,
+            },
+            Split {
+                case: "a delivery past the event count is split by it",
+                events: (0..(MAX_BATCH_EVENTS as i64 + 1))
+                    .map(|index| (index, "m".to_string()))
+                    .collect(),
+                requests: 2,
+            },
+            Split {
+                case: "a delivery past the batch weight is split by it",
+                events: (0..2_048).map(|index| (index, kilobyte.clone())).collect(),
+                requests: 3,
+            },
+            Split {
+                case: "a record heavier than one batch is its own request",
+                events: vec![
+                    (1, "m".repeat(MAX_BATCH_BYTES + 1)),
+                    (2, "after".to_string()),
+                ],
+                requests: 2,
+            },
+            Split {
+                case: "a delivery spanning more than one batch's span is split by it",
+                events: vec![
+                    (0, "first".to_string()),
+                    (MAX_BATCH_SPAN_MS, "at the bound".to_string()),
+                    (MAX_BATCH_SPAN_MS + 1, "past it".to_string()),
+                ],
+                requests: 2,
+            },
+        ];
+        for row in rows {
+            let case = row.case;
+            let expected = row.requests;
+            let ordered: Vec<(i64, &str)> = row
+                .events
+                .iter()
+                .map(|(at, record)| (*at, record.as_str()))
+                .collect();
+            let split = batches(&ordered);
+            assert_eq!(
+                split.len(),
+                expected,
+                "case {case:?}: expected {expected} request(s), got {}",
+                split.len()
+            );
+            for batch in &split {
+                assert!(
+                    batch.len() <= MAX_BATCH_EVENTS,
+                    "case {case:?}: a request carries at most {MAX_BATCH_EVENTS} events, got {}",
+                    batch.len()
+                );
+            }
+            // Every record is delivered exactly once, in the order it was handed over.
+            let regrouped: Vec<(i64, &str)> = split
+                .iter()
+                .flat_map(|batch| batch.iter().copied())
+                .collect();
+            assert_eq!(
+                regrouped, ordered,
+                "case {case:?}: expected every record once and in order, got {} of {}",
+                regrouped.len(),
+                ordered.len()
             );
         }
     }

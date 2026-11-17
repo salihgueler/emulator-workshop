@@ -68,7 +68,10 @@
 //! ([`crate::state::ComAmazonawsIamAwsidentitymanagementv20100508State::access_key_is_usable`]);
 //! this file only reaches it ahead of dispatch, through [`Service::override_operation`]
 //! — the one seam that sees a whole request before the modelled walk deserializes,
-//! validates and dispatches it.
+//! validates and dispatches it. The rule itself, the sentence and the pre-dispatch refusal
+//! are the tree's one copy ([`::service_common::unusable_credential`]), because every
+//! service a withdrawn credential can be presented to refuses it alike; what is this
+//! service's own is the records it answers from and the code it states the refusal with.
 //!
 //! ## Wording a request authentication refused
 //!
@@ -97,17 +100,26 @@
 pub mod management_events;
 mod refusal_clauses;
 
-use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse};
-use aws_smithy_schema_server::{ProtocolError, Violation, ViolationKind};
+use aws_smithy_runtime_api::http::Request as RtRequest;
+use aws_smithy_schema_server::{Violation, ViolationKind};
 use service_common::authentication_refusal::{
     AuthenticationRefusalDefinition, StatedAuthenticationRefusal,
 };
+// The tree's ONE pre-dispatch refusal of a request presenting a credential the account
+// holds and will not accept: the rule, the sentence and the renderer, which this service
+// reaches with its own unknown-credential code. Rendered through the service's own refusal
+// channel — the same path the framework's authentication refusal takes — so the envelope,
+// the status (403) and the `<Code>` a client branches on are the ones every other refusal
+// from this service carries.
+use service_common::unusable_credential::UnusableCredential;
+// The shared naming of the two documents every OIDC issuer this emulator serves publishes,
+// which the route reading below answers with.
+use service_common::openid_discovery::WellKnownDocument;
 use service_common::query_error_envelope::{
     RequestIdEnvelopeDefinition, RequestIdEnvelopeOperation,
 };
 use smithy_server_runtime::{
-    http, BoxFuture, ErasedOperation, ErasedServiceDefinition, OperationContext, Refusal, Refused,
-    Service,
+    http, ErasedOperation, ErasedServiceDefinition, Refusal, Refused, Service,
 };
 use std::sync::Arc;
 
@@ -270,13 +282,6 @@ fn stated_refusal(violations: &[Violation]) -> Option<Refused> {
 /// answers an unresolvable credential with.
 const UNUSABLE_CREDENTIAL_CODE: &str = "InvalidClientTokenId";
 
-/// How AWS words that refusal: a fixed sentence carrying nothing from the request, so a
-/// caller presenting a credential the service will not accept learns nothing about the
-/// credential or about this account. The wording of a credential failure is one rule for
-/// every emulated service, so it is read from the module that owns it.
-const UNUSABLE_CREDENTIAL_MESSAGE: &str =
-    ::service_common::authentication_refusal::UNRESOLVED_CREDENTIAL_MESSAGE;
-
 /// The two codes this service answers a request the emulator's authentication layer refused
 /// with (see [`::service_common::authentication_refusal`], which owns the rule and the
 /// sentences): the `awsQuery` unknown-credential code — the same one the deactivated-key
@@ -287,55 +292,19 @@ const AUTHENTICATION_REFUSAL: StatedAuthenticationRefusal = StatedAuthentication
     signature_mismatch: "SignatureDoesNotMatch",
 };
 
-/// Answers a request that presented a credential this account will not accept, as a
-/// pre-dispatch operation.
+/// The issuer segment and the document `uri` addresses, and `None` for every other path.
 ///
-/// Rendered through the service's own refusal channel — the same path the framework's
-/// authentication refusal takes — so the envelope, the status (403) and the `<Code>` a
-/// client branches on are the ones every other refusal from this service carries.
-struct UnusableCredential;
-
-impl ErasedOperation for UnusableCredential {
-    fn run<'r>(
-        &'r self,
-        svc: &'r dyn Service,
-        req: &'r RtRequest,
-        ctx: &'r OperationContext<'r>,
-    ) -> BoxFuture<'r, RtResponse> {
-        // The refusal is reached from the credential alone: nothing of the request's
-        // body or metadata is read, and nothing is written — the request is handed to
-        // the renderer only so the refusal closes the envelope of the protocol this
-        // request is served in.
-        let _ = ctx;
-        Box::pin(async move {
-            svc.definition().refusal_response(
-                ProtocolError::Unauthenticated {
-                    code: UNUSABLE_CREDENTIAL_CODE,
-                    message: UNUSABLE_CREDENTIAL_MESSAGE,
-                },
-                None,
-                req,
-            )
-        })
-    }
-}
-
-/// The access key id `req` presented, or `None` for a request carrying no SigV4
-/// `Authorization` header at all.
-///
-/// Read through the framework's ONE parser of that header
-/// (`emulator_server::extract_akid`, which every handler in this crate resolves a
-/// nameless caller through). That parser takes an `http::HeaderMap`, which this
-/// pre-dispatch seam is not handed — it sees the runtime-API request — so the one
-/// header it reads is lifted into a map rather than the parse being written again here.
-fn presented_access_key_id(req: &RtRequest) -> Option<String> {
-    let authorization = req.headers().get(http::header::AUTHORIZATION.as_str())?;
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        http::HeaderValue::from_str(authorization).ok()?,
-    );
-    Some(::engine::extract_akid(&headers))
+/// The shared reading of such a path ([`::service_common::openid_discovery::well_known_route`]),
+/// asked with this service's own answer for whether a segment has the FORM it mints an
+/// issuer in — so a path of the same shape addressed to another mounted service is not
+/// claimed here. WHICH account holds that issuer is decided by the store when the document
+/// is served, so a request addressed to an issuer form this emulator mints is answered by
+/// this service rather than falling through to the router's "no service claimed this"
+/// refusal.
+fn issuer_document_route(uri: &str) -> Option<(&str, WellKnownDocument)> {
+    ::service_common::openid_discovery::well_known_route(uri, &|segment| {
+        crate::state::is_issuer_identifier_segment(segment)
+    })
 }
 
 /// The `com-amazonaws-iam-awsidentitymanagementv20100508` emulated service: the generated [`ServiceDefinition`] plus
@@ -386,30 +355,28 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 AUTHENTICATION_REFUSAL,
             )),
             engine,
-            unusable_credential: UnusableCredential,
+            unusable_credential: UnusableCredential::stated_as(UNUSABLE_CREDENTIAL_CODE),
             envelope: RequestIdEnvelopeOperation,
         }
     }
 
-    /// Whether `req` presented an access key this account holds and will not accept —
-    /// one whose stored `Status` is not `Active` (see the module docs).
+    /// This service's pre-dispatch refusal for `req`, or `None` when the credential it
+    /// presents is one this account accepts — one whose stored `Status` is `Active` (see
+    /// the module docs).
     ///
-    /// A request that names no modelled operation is left alone: there is nothing to
-    /// serve it with, and the routing failure is the answer it gets. A store this
-    /// process cannot reach holds no key status either, so such a request is admitted
-    /// and the handler reports the unreachable store as the modelled server error.
+    /// The decision is the shared one; what this service supplies is the account's own
+    /// answer for the presented key. A store this process cannot reach holds no key status
+    /// either, so such a request is admitted and the handler reports the unreachable store
+    /// as the modelled server error.
     ///
     /// A READ: it takes the store's lock to look one key up and writes nothing, so a
     /// refused request changes nothing a later caller sees.
-    fn presents_an_unusable_credential(&self, req: &RtRequest) -> bool {
-        if self.definition().protocol().routing_key(req).is_err() {
-            return false;
-        }
-        let Some(access_key_id) = presented_access_key_id(req) else {
-            return false;
-        };
-        crate::state::service_state(&*self.engine)
-            .is_some_and(|state| !state.lock().access_key_is_usable(&access_key_id))
+    fn unusable_credential_refusal(&self, req: &RtRequest) -> Option<&dyn ErasedOperation> {
+        self.unusable_credential
+            .refusal_for(req, self.definition().protocol(), |access_key_id| {
+                crate::state::service_state(&*self.engine)
+                    .is_none_or(|state| state.lock().access_key_is_usable(access_key_id))
+            })
     }
 }
 
@@ -446,7 +413,17 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             Some(key) if key == self.entry.identity().signing_name() => {
                 claims_modeled_path(parts, WIRE_PATH_SEGMENTS)
             }
-            _ => false,
+            // The two documents an account's outbound web identity ISSUER publishes are
+            // fetched by whatever relying party holds a token vended against that issuer,
+            // or bootstraps from its discovery document: anonymously, with no credential
+            // scope and no `Action` to name this service by, and at the endpoint the issuer
+            // itself announces. A GET of exactly those paths is therefore claimed here, so
+            // each document resolves where this account announced it instead of reaching no
+            // service at all.
+            _ => {
+                parts.method == http::Method::GET
+                    && issuer_document_route(&parts.uri.to_string()).is_some()
+            }
         }
     }
 
@@ -468,8 +445,8 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // The request's auth schemes are unaffected: the router reads them off the
         // MODELLED operation the routing key names, so this changes nothing about which
         // requests must be signed.
-        if self.presents_an_unusable_credential(req) {
-            return Some(&self.unusable_credential);
+        if let Some(refusal) = self.unusable_credential_refusal(req) {
+            return Some(refusal);
         }
         // Every other request this model serves goes through the `awsQuery` envelope
         // wrapper, which resolves the operation from the SAME routing table the router
@@ -513,8 +490,49 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // default for this service's envelope (query -> 400 InvalidAction text/xml,
         // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501). Return `Some(resp)` to
         // word that routing failure in your own envelope instead.
-        let _ = req;
-        None
+        //
+        // An account's outbound web identity ISSUER publishes two documents this service's
+        // model does not describe: its JSON Web Key Set, which every verifier of a token
+        // vended against the issuer fetches to check that token's signature under the key
+        // its `kid` names, and its OpenID Connect discovery document, which a relying party
+        // reads the issuer and the location of that key set from. Both carry only PUBLIC
+        // values and are served unauthenticated, which is what this seam gives: the router
+        // consults it before it authenticates anything, so an anonymous GET reaches each
+        // document the way it does at a real issuer.
+        //
+        // The documents are served whatever the feature FLAG stands at, because a disable
+        // "does not affect tokens that were issued before the feature was disabled": a
+        // verifier of such a token still has to find the key that signed it. An account
+        // that never enabled the feature holds no issuer at all, so a request addressed to
+        // one is answered as the issuer that does not exist rather than left to the
+        // router's "no service claimed this request" refusal.
+        if req.method() != "GET" {
+            return None;
+        }
+        let (segment, document) = issuer_document_route(req.uri())?;
+        let state = crate::state::service_state(&*self.engine)?;
+        let rendered = {
+            // A pure READ: no key is generated here and nothing is written.
+            let store = state.lock();
+            let held = store
+                .outbound_web_identity_federation
+                .as_ref()
+                .filter(|held| held.issuer_identifier.ends_with(segment));
+            let Some(held) = held else {
+                let refusal = ::serde_json::json!({
+                    "message": crate::state::outbound_federation_disabled_message(),
+                });
+                return ::service_common::openid_discovery::json_response(
+                    404,
+                    &refusal.to_string(),
+                );
+            };
+            match document {
+                WellKnownDocument::KeySet => held.jwks(),
+                WellKnownDocument::OpenIdConfiguration => held.openid_configuration(),
+            }
+        };
+        ::service_common::openid_discovery::json_response(200, &rendered.to_string())
     }
 
     fn override_framework_error(

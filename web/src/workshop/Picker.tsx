@@ -62,7 +62,7 @@ export function Picker({ workshops }: { workshops: readonly Workshop[] }) {
           })}
         </ol>
         <footer className="contents-foot">
-          AWS Emulator is about 5.3 MB of WebAssembly. The AWS CLI (Python, about 10 MB) loads when you open a workshop.{" "}
+          AWS Emulator is about 5.7 MB of WebAssembly. The AWS CLI (Python, about 10 MB) loads when you open a workshop.{" "}
           <Link to="/playground">The service playground</Link> calls the emulator from the AWS SDK directly.
         </footer>
       </main>

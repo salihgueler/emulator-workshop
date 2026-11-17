@@ -5,6 +5,26 @@
 
 use super::*;
 
+/// One alphabet per character class a password policy can require — uppercase,
+/// lowercase, a digit and a symbol (`PasswordPolicyType.RequireUppercase` /
+/// `RequireLowercase` / `RequireNumbers` / `RequireSymbols`, this service's model) —
+/// so a password drawing one character from each satisfies every combination of
+/// those requirements ([`UserPool::generated_temporary_password`]).
+///
+/// The symbols are drawn from the printable, non-alphanumeric characters a policy
+/// counts as symbols; none of them is whitespace, which `PasswordType` forbids.
+const PASSWORD_CLASS_ALPHABETS: [&[u8]; 4] = [
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    b"abcdefghijklmnopqrstuvwxyz",
+    b"0123456789",
+    b"!#$%&*+-=?@^_~",
+];
+
+/// The longest password there is: `PasswordType` is `len 0..256` (this service's model), so
+/// a generated one is never built longer than that however long a stored policy asks for
+/// ([`UserPool::generated_temporary_password`]).
+const MAX_PASSWORD_LENGTH: usize = 256;
+
 /// One stored user pool, with the app clients and users it owns.
 #[derive(Debug, Clone)]
 pub struct UserPool {
@@ -45,6 +65,17 @@ pub struct UserPool {
     pub key_configuration: KeyConfigurationType,
     /// The issuer this pool's tokens carry ([`effective_issuer_configuration`]).
     pub issuer_configuration: IssuerConfigurationType,
+    /// The ENDPOINT of this emulator this pool publishes its token issuer on
+    /// ([`UserPool::issuer`]), as the `host[:port]` a client dials — `None` for a
+    /// pool created through a client that resolves AWS's own hostnames on an
+    /// emulator that is served on no port at all, which is the one caller that can
+    /// reach the regional host the issuer's documented form names.
+    ///
+    /// Settled by the create ([`issuer_endpoint_authority`]) and never rewritten by
+    /// a read, because the `iss` claim of a token is what a verifier compares
+    /// against the issuer it was configured with: a pool announces ONE issuer for
+    /// its whole life, however each later caller addresses this emulator.
+    pub issuer_endpoint: Option<String>,
     pub acr_configuration: Option<HashMap<String, AcrLevelConfigType>>,
     pub sms_authentication_message: Option<String>,
     /// This pool's TOTP MFA configuration: "Settings for time-based one-time
@@ -276,38 +307,65 @@ fn sign_in_name_shape_message(username_attributes: &[String]) -> Option<String> 
     }
 }
 
-/// The user-pool endpoint a request is SERVED on, as a URL: the endpoint the
-/// request REACHED this service at ([`serves_pool`]), and the published regional
-/// endpoint for a request that reached none this emulator serves the pool at.
+/// The DNS zone this service's endpoints and token issuers are published in.
+const ENDPOINT_DNS_SUFFIX: &str = "amazonaws.com";
+
+/// The label an `UPDATED` issuer's host carries in front of this service's
+/// endpoint prefix: "updated issuers have the format of
+/// `https://issuer-cognito-idp.[region].amazonaws.com/[userPoolId]`"
+/// (`IssuerConfigurationType.Type` in this service's model).
+const UPDATED_ISSUER_HOST_LABEL_PREFIX: &str = "issuer-";
+
+/// The HOST a user pool of `region` publishes its token issuer on, for a pool
+/// configured with the issuer type `issuer_type`.
 ///
-/// A pool's tokens are verified against the endpoint that minted them: the `iss`
-/// claim is the discovery root a verifier fetches `<iss>/.well-known/jwks.json`
-/// from and the issuer it compares against the one it configured from its own
-/// endpoint for this service. So the endpoint a token names has to be the one
-/// the caller is already talking to, which is the host its request addressed —
-/// read with the shared reading of how a request addresses a service
-/// (`service_common::data_plane_addressing`), so no value a host is not shaped
-/// like reaches a token claim.
-pub fn served_endpoint(parts: &::http::request::Parts, region: &str) -> String {
-    served_endpoint_of(
-        &parts.uri.to_string(),
-        parts
-            .headers
-            .get(::http::header::HOST)
-            .and_then(|value| value.to_str().ok()),
-        region,
-    )
+/// An issuer is hosted in the POOL's own Region and names this service: "the
+/// issuer URL is hosted in the user pool's region and provides OIDC endpoints
+/// specific to that region. Original issuers have the format of
+/// `https://cognito-idp.[region].amazonaws.com/[userPoolId]`", while an
+/// `UPDATED` pool's issuer carries the further host label
+/// ([`UPDATED_ISSUER_HOST_LABEL_PREFIX`]) "where region is the primary Amazon
+/// Web Services Region of your user pool" (`IssuerConfigurationType.Type` in
+/// this service's model). A type this service does not know is hosted where the
+/// default one is ([`DEFAULT_ISSUER_TYPE`]), since a pool's tokens always carry
+/// one issuer.
+fn issuer_host(region: &str, issuer_type: &str) -> String {
+    if issuer_type == UPDATED_ISSUER_TYPE {
+        format!(
+            "{UPDATED_ISSUER_HOST_LABEL_PREFIX}{SIGNING_NAME}.{region}.{ENDPOINT_DNS_SUFFIX}"
+        )
+    } else {
+        published_endpoint_host(region)
+    }
 }
 
-/// [`served_endpoint`] for a request read as its `uri` and its `Host` header:
-/// the same rule, for a caller that holds those two values rather than a whole
-/// set of request parts (the non-modelled document routes this service serves).
-pub fn served_endpoint_of(uri: &str, host_header: Option<&str>, region: &str) -> String {
-    let addressed = ::service_common::data_plane_addressing::addressed_host(uri, host_header);
-    let host = addressed
-        .filter(|host| serves_pool(region, host))
-        .unwrap_or_else(|| published_endpoint_host(region));
-    format!("https://{host}")
+/// The address a pool created by the request being served publishes its token
+/// ISSUER on: the `host[:port]` of THIS emulator, since the issuer is a URL a
+/// relying party fetches later — a verifier reads the key set from
+/// `<iss>/.well-known/jwks.json` — and an address this emulator announces has to
+/// lead back to this emulator.
+///
+/// It is the endpoint the request itself reached when that endpoint is the
+/// emulator's own ([`::service_common::data_plane_addressing::reached_emulator_endpoint`]),
+/// which is a client that resolves nothing else; otherwise the one address this
+/// process answers on
+/// ([`::service_common::data_plane_addressing::served_endpoint_authority`]), so a
+/// pool minted by an in-process call of another service publishes an address that
+/// service's caller can reach too. `None` only for an emulator served on no port
+/// at all, where there is no address to publish and the pool falls back to the
+/// regional host its documented form names ([`issuer_host`]).
+///
+/// Both readings are the workspace's shared ones
+/// ([`::service_common::data_plane_addressing::reached_emulator_endpoint_of_parts`] and
+/// [`::service_common::data_plane_addressing::served_endpoint_authority`]), so this service
+/// writes no second rule for which host is the emulator's own.
+#[must_use]
+pub fn issuer_endpoint_authority(
+    parts: &::http::request::Parts,
+    served_base: &str,
+) -> Option<String> {
+    ::service_common::data_plane_addressing::reached_emulator_endpoint_of_parts(parts)
+        .or_else(|| ::service_common::data_plane_addressing::served_endpoint_authority(served_base))
 }
 
 /// Whether `issuer` is a token issuer of the user pool `pool_id` of `region` —
@@ -316,13 +374,13 @@ pub fn served_endpoint_of(uri: &str, host_header: Option<&str>, region: &str) ->
 /// policy store's user-pool identity source, an identity pool's login, a
 /// web-identity federation).
 ///
-/// A pool is served on every endpoint its callers reach it at and issues on the
-/// one each of them used ([`served_endpoint`]), so it answers for one issuer per
-/// endpoint rather than for a single URL: `issuer` names the pool when its whole
-/// path is that pool's id and its authority is an endpoint this emulator serves
-/// that pool at ([`serves_pool`]). Everything else is a FOREIGN issuer, which
-/// names this pool no more than it names any other — and what proves a token is
-/// the pool's own remains its signature against the key set the pool publishes.
+/// `issuer` names the pool when its whole path is that pool's id and its
+/// authority is one a pool of that Region publishes an issuer on
+/// ([`issuer_host`]) or an address this emulator is reached at ([`serves_pool`]),
+/// which is what a verifier configured from this emulator's own endpoint holds.
+/// Everything else is a FOREIGN issuer, which names this pool no more than it
+/// names any other — and what proves a token is the pool's own remains its
+/// signature against the key set the pool publishes.
 pub fn is_pool_issuer(region: &str, pool_id: &str, issuer: &str) -> bool {
     let Some((origin, named)) = issuer.trim().trim_end_matches('/').rsplit_once('/') else {
         return false;
@@ -339,17 +397,19 @@ pub fn is_pool_issuer(region: &str, pool_id: &str, issuer: &str) -> bool {
     serves_pool(region, authority)
 }
 
-/// Whether `authority` is an address this emulator serves a pool of `region` at:
-/// that region's published user-pool endpoint, or a host-shaped address naming
-/// NO service, which is how the emulator's own endpoint is addressed — an
-/// operator binds it wherever they like and a client on this machine resolves
-/// nothing else.
+/// Whether `authority` is an address a pool of `region` answers at: a host a
+/// pool of that Region publishes an issuer on ([`issuer_host`], one per issuer
+/// type), or a host-shaped address naming NO service, which is how the
+/// emulator's own endpoint is addressed — an operator binds it wherever they
+/// like and a client on this machine resolves nothing else.
 ///
 /// An authority naming a DIFFERENT service's endpoint — including this service's
 /// endpoint in another region, where the pool does not live — is served by that
 /// service and not by this pool.
 fn serves_pool(region: &str, authority: &str) -> bool {
-    authority == published_endpoint_host(region)
+    ISSUER_TYPE_VALUES
+        .iter()
+        .any(|issuer_type| authority == issuer_host(region, issuer_type))
         || (::service_common::data_plane_addressing::is_host_shaped(authority)
             && !::service_common::data_plane_addressing::names_a_service(authority))
 }
@@ -357,30 +417,70 @@ fn serves_pool(region: &str, authority: &str) -> bool {
 /// This service's published endpoint host in `region`, the address a client that
 /// resolves AWS's own hostnames reaches a pool of that region at.
 fn published_endpoint_host(region: &str) -> String {
-    format!("{SIGNING_NAME}.{region}.amazonaws.com")
+    format!("{SIGNING_NAME}.{region}.{ENDPOINT_DNS_SUFFIX}")
 }
 
 impl UserPool {
-    /// The token issuer for this pool on `endpoint`: the user-pool endpoint the
-    /// pool is served on ([`served_endpoint`]) with this pool's id appended.
-    pub fn issuer(&self, endpoint: &str) -> String {
-        format!("{endpoint}/{}", self.id)
+    /// The issuer type this pool's tokens are issued under: the one it is
+    /// configured with ([`effective_issuer_configuration`], which materialises
+    /// one for every pool), and [`DEFAULT_ISSUER_TYPE`] for a configuration
+    /// naming none.
+    pub fn issuer_type(&self) -> &str {
+        self.issuer_configuration
+            .r#type
+            .as_deref()
+            .unwrap_or(DEFAULT_ISSUER_TYPE)
+    }
+
+    /// This pool's TOKEN ISSUER: the address this pool publishes on, with this
+    /// pool's id as the whole path.
+    ///
+    /// The issuer is a URL the holder of a token FETCHES — it is the discovery
+    /// root a verifier reads `<iss>/.well-known/jwks.json` from (Amazon Cognito
+    /// Developer Guide, "Verifying a JSON web token") — so it names the endpoint of
+    /// THIS emulator the pool was created through ([`UserPool::issuer_endpoint`]),
+    /// which is the only address a client of this emulator resolves. The pool's own
+    /// endpoint is published at `/<UserPoolId>/.well-known/<document>`
+    /// (`crate::service`), so the locator a token leads a verifier to is a route
+    /// this emulator answers.
+    ///
+    /// A pool created by a client that resolves AWS's own hostnames, on an emulator
+    /// served on no port at all, has no address of this emulator to publish and
+    /// announces the documented regional form instead — the regional user-pool
+    /// issuer of the type it is configured with ([`issuer_host`]):
+    /// `https://cognito-idp.<region>.amazonaws.com/<UserPoolId>` for a pool issuing
+    /// the original way.
+    ///
+    /// Either way it is rendered from what the pool STORES, so one pool announces
+    /// ONE issuer however its later callers address this emulator: the `iss` claim
+    /// of a token is what a verifier compares against the issuer it was configured
+    /// with.
+    pub fn issuer(&self) -> String {
+        match self.issuer_endpoint.as_deref() {
+            Some(authority) => format!("https://{authority}/{}", self.id),
+            None => format!(
+                "https://{}/{}",
+                issuer_host(&self.region, self.issuer_type()),
+                self.id
+            ),
+        }
     }
 
     /// Where this pool publishes the key set its tokens are verified against:
     /// `<issuer>/.well-known/jwks.json`, the location the token's `iss` claim
     /// leads a verifier to (Amazon Cognito Developer Guide, "Verifying a JSON
-    /// web token").
-    pub fn jwks_uri(&self, endpoint: &str) -> String {
-        format!("{}/{JWKS_DOCUMENT_PATH}", self.issuer(endpoint))
+    /// web token") — built by the shared locator every OIDC issuer this emulator serves
+    /// publishes its key set at ([`::service_common::openid_discovery::jwks_uri`]).
+    pub fn jwks_uri(&self) -> String {
+        ::service_common::openid_discovery::jwks_uri(&self.issuer())
     }
 
     /// Whether `issuer` is a token issuer OF THIS POOL — the question a verifier
     /// holding a token asks to find the pool whose key set verifies it.
     ///
-    /// A pool issues on the endpoint each of its callers reaches it at, so one
-    /// pool answers for one issuer per endpoint rather than for a single URL;
-    /// [`is_pool_issuer`] is that reading.
+    /// [`is_pool_issuer`] is that reading: the pool's own issuer names it, and so
+    /// does the same pool addressed at an endpoint of this emulator, which is
+    /// what a verifier configured from this emulator's endpoint holds.
     pub fn publishes_issuer(&self, issuer: &str) -> bool {
         is_pool_issuer(&self.region, &self.id, issuer)
     }
@@ -416,7 +516,7 @@ impl UserPool {
     ///
     /// A pure read: it renders the stored keys and changes nothing.
     pub fn jwks(&self) -> serde_json::Value {
-        serde_json::json!({ "keys": self.signing_keys.to_jwks_entries() })
+        self.signing_keys.to_key_set()
     }
 
     /// This pool with a freshly minted id, and the ARN that id implies. Used
@@ -681,6 +781,32 @@ impl UserPool {
             .collect()
     }
 
+    /// The names of this pool's groups `user` belongs to as a TOKEN CLAIM carries
+    /// them: ordered by ascending `Precedence`, which is the order the group
+    /// claim's own precedence rule states.
+    ///
+    /// `CreateGroup`'s `Precedence` (this service's model): "Zero is the highest
+    /// precedence value. Groups with lower `Precedence` values take precedence
+    /// over groups with higher or null `Precedence` values", and the claim is what
+    /// that precedence is read out of — "Amazon Cognito ID tokens have a
+    /// `cognito:preferred_role` claim that presents the highest-precedence group
+    /// that a user belongs to. Both ID and access tokens also contain a
+    /// `cognito:groups` claim" — so the list is ordered by precedence, best first,
+    /// with a group that states none behind every group that states one
+    /// ([`precedence_rank`]). The sort is STABLE, so groups tied at one precedence
+    /// keep the stored (name) order [`UserPool::user_group_names`] reports them in
+    /// and a second sign-in renders the same list.
+    pub fn user_group_claim_names(&self, user: &User) -> Vec<String> {
+        let mut ranked: Vec<(PrecedenceRank, String)> = user
+            .groups
+            .iter()
+            .filter_map(|name| self.groups.get(name))
+            .map(|group| (precedence_rank(group.precedence), group.group_name.clone()))
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, name)| name).collect()
+    }
+
     /// The role claims this pool's groups put in `user`'s identity token: every role its
     /// groups grant, best precedence first, and the ONE role the best-precedence group
     /// prefers where the groups name it unambiguously.
@@ -883,6 +1009,37 @@ impl UserPool {
         Duration::from_secs(u64::try_from(days).unwrap_or(0).saturating_mul(24 * 60 * 60))
     }
 
+    /// A temporary password this pool issues ITSELF, for an invitation whose request
+    /// submitted none: "if you don't specify a value, Amazon Cognito generates one for
+    /// you" (`AdminCreateUser.TemporaryPassword`).
+    ///
+    /// What it generates satisfies the policy a SUBMITTED temporary password is held to
+    /// ([`Self::check_password`]) — one character of each class a policy can require,
+    /// then alphanumeric filler up to the length it requires — so the credential the
+    /// invitation carries is one its holder can actually sign in with, and it carries no
+    /// whitespace, which `PasswordType` (`^[\S]+$`) forbids.
+    ///
+    /// The length is CLAMPED to what a password may be: `PasswordType` is `len 0..256`, so
+    /// no stored policy can ask this to build a longer one.
+    #[must_use]
+    pub fn generated_temporary_password(&self) -> String {
+        let required_length = usize::try_from(
+            self.password_policy()
+                .minimum_length
+                .unwrap_or(DEFAULT_PASSWORD_MIN_LENGTH),
+        )
+        .unwrap_or(0)
+        .min(MAX_PASSWORD_LENGTH);
+        let mut password = String::new();
+        for alphabet in PASSWORD_CLASS_ALPHABETS {
+            password.push_str(&random_from_alphabet(alphabet, 1));
+        }
+        password.push_str(&random_alphanumeric_token(
+            required_length.saturating_sub(password.chars().count()),
+        ));
+        password
+    }
+
     /// Whether this pool's schema declares the attribute `name` — a standard
     /// attribute every pool carries, or an entry its own schema holds. An
     /// attribute a pool does not declare cannot hold a value.
@@ -1039,11 +1196,27 @@ impl UserPool {
             .mfa_setting_list
             .iter()
             .any(|setting| setting == SMS_MFA_SETTING);
+        // A mechanism qualifies only while this pool can SEND the message it
+        // delivers over. An SMS message is sent through the Amazon SNS caller the
+        // pool's `SmsConfiguration` names — "user pool configuration for delivery
+        // of SMS messages with Amazon Simple Notification Service"
+        // (`SmsConfigurationType` in this service's model) — so a pool that
+        // stores none has no SMS delivery path at all, and the mechanism that
+        // texts a reset code does not qualify however verified the user's number
+        // is. The pool then falls through to the next mechanism by priority,
+        // exactly as it does for a number that is this user's second sign-in
+        // factor, and a user with no other qualifying mechanism has no
+        // destination at all. It is the same coupling a pool that verifies
+        // `phone_number` itself is held to
+        // ([`crate::state::sms_configuration_missing_for_auto_verification`]),
+        // asked here because no configuration forbids naming the mechanism
+        // without the delivery path.
+        let delivers_sms = self.delivers_sms();
         mechanisms
             .iter()
             .filter_map(|(_, name)| recovered_attribute(name))
             .filter(|attribute| {
-                !(sms_mfa_activated && *attribute == SMS_RECOVERED_ATTRIBUTE)
+                *attribute != SMS_RECOVERED_ATTRIBUTE || (delivers_sms && !sms_mfa_activated)
             })
             .find_map(|attribute| {
                 user.verified_destination_of(attribute)
@@ -1053,6 +1226,18 @@ impl UserPool {
                     })
             })
             .unwrap_or(RecoveryDestination::None)
+    }
+
+    /// Whether this pool can send an SMS message at all.
+    ///
+    /// A text message leaves the pool through the caller its `SmsConfiguration`
+    /// names — the Amazon SNS caller role or the Amazon Web Services End User
+    /// Messaging configuration — which is the ONE reading of that question
+    /// ([`names_an_sms_caller`]). A pool whose configuration names neither, and a
+    /// pool that stores no configuration at all, have nobody to send through, so
+    /// nothing they would deliver by SMS can be delivered.
+    pub fn delivers_sms(&self) -> bool {
+        names_an_sms_caller(self.sms_configuration.as_ref())
     }
 
     /// Whether `factor` is a first authentication factor this pool admits:
@@ -1068,17 +1253,25 @@ impl UserPool {
             .is_some_and(|factors| factors.iter().any(|allowed| allowed == factor))
     }
 
-    /// The `AuthFactorType` values `user` can authenticate with in a choice-based
+    /// The `AuthFactorType` values `user` is CONFIGURED for in a choice-based
     /// (`USER_AUTH`) sign-in of this pool, in [`AUTH_FACTOR_ORDER`].
     ///
-    /// A factor is available to the user when this pool offers it as a first
-    /// authentication factor and the user holds what that factor needs
-    /// ([`UserPool::offers_first_auth_factor`]), or when the user has it available
-    /// as an MFA factor ([`UserPool::offers_mfa_auth_factor`]) — "EMAIL_OTP,
-    /// SMS_OTP, and WEB_AUTHN can be used as either a first authentication factor
-    /// or an MFA factor" (`ConfiguredUserAuthFactors` in this service's model). A
-    /// factor neither half offers is not one the user can sign in with, so it is
-    /// not reported.
+    /// A factor is reported when the USER is set up to present it as a first
+    /// authentication factor ([`User::configures_auth_factor`]) or has it
+    /// available as an MFA factor ([`UserPool::offers_mfa_auth_factor`]) —
+    /// "EMAIL_OTP, SMS_OTP, and WEB_AUTHN can be used as either a first
+    /// authentication factor or an MFA factor" (`ConfiguredUserAuthFactors` in
+    /// this service's model). A factor the user is set up for neither way is not
+    /// one it has configured at all, so it is not reported.
+    ///
+    /// What the POOL admits as a first authentication factor
+    /// (`SignInPolicyType.AllowedFirstAuthFactors`,
+    /// [`UserPool::allows_first_auth_factor`]) does not narrow the report: this
+    /// member reports the factors configured FOR THE USER, and the sign-in policy
+    /// is read where a factor is actually presented. The passkey factor is the one
+    /// the USER itself holds a switch over, so a user that deactivated passkey MFA
+    /// is reported without it whatever this pool's passkey configuration says
+    /// ([`User::configures_auth_factor`]).
     ///
     /// A PURE read, computed from the stored pool and the stored user.
     pub fn configured_user_auth_factors(&self, user: &User) -> Vec<String> {
@@ -1086,33 +1279,10 @@ impl UserPool {
             .iter()
             .copied()
             .filter(|factor| {
-                self.offers_first_auth_factor(user, factor)
-                    || self.offers_mfa_auth_factor(user, factor)
+                user.configures_auth_factor(factor) || self.offers_mfa_auth_factor(user, factor)
             })
             .map(str::to_string)
             .collect()
-    }
-
-    /// Whether `user` can present `factor` as the FIRST authentication factor of a
-    /// choice-based sign-in of this pool.
-    ///
-    /// The pool has to admit the factor ([`UserPool::allows_first_auth_factor`])
-    /// AND the user has to hold what presenting it needs: a stored password, a
-    /// verified address a one-time password can be delivered to, or a registered
-    /// passkey. `SOFTWARE_TOKEN` "can only be used as an MFA factor"
-    /// (`ConfiguredUserAuthFactors` in this service's model), so no sign-in policy
-    /// entry makes it a first factor.
-    pub fn offers_first_auth_factor(&self, user: &User, factor: &str) -> bool {
-        if !self.allows_first_auth_factor(factor) {
-            return false;
-        }
-        match factor {
-            PASSWORD_AUTH_FACTOR => user.password.is_some(),
-            EMAIL_OTP_AUTH_FACTOR => user.verified_destination_of("email").is_some(),
-            SMS_OTP_AUTH_FACTOR => user.verified_destination_of("phone_number").is_some(),
-            WEB_AUTHN_AUTH_FACTOR => !user.web_authn_credentials.is_empty(),
-            _ => false,
-        }
     }
 
     /// Whether `user` can present `factor` as an MFA factor of a choice-based

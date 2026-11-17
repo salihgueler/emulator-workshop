@@ -139,7 +139,8 @@
 //!   [`unanchored_keeping_inner_anchors`] for the services whose refusals quote an
 //!   expression that anchors its own BRANCHES as the model declares it,
 //!   [`unanchored_at_the_close`] for the services whose refusals drop only the anchor that
-//!   CLOSES the expression, and
+//!   CLOSES the expression, [`unanchored_at_the_open`] for the services whose refusals drop
+//!   only the anchor that OPENS it, and
 //!   [`whole_value_expression`] for the services whose refusals quote the expression the
 //!   WHOLE value must match, deciding the two ends independently) — LANDED here,
 //!   while ~26 service crates still carry their own inlined copy
@@ -958,6 +959,32 @@ pub fn quoted_echo_up_to(value: &str, max_echo: usize) -> ::std::borrow::Cow<'_,
     ))
 }
 
+/// One clause's ECHO, elided at `max_echo` bytes with `marker` standing for the rest —
+/// `<prefix><marker>` — for a service whose recorded clauses mark an elision WITHOUT naming
+/// the submitted byte count.
+///
+/// [`echo_held_to`] is the rendering to reach for first, and the one most services are
+/// recorded stating: it keeps the `... [<n> bytes]` marker the framework's own walk writes,
+/// so a caller still reads how much it sent. A service whose recordings show a different
+/// marker states it HERE rather than open-coding the prefix walk, so there is one
+/// character-boundary-safe elision in the tree ([`char_prefix`]) however a service marks it.
+///
+/// The prefix is `max_echo` bytes of the ECHO as handed in, on a character boundary. An echo
+/// the framework already elided therefore keeps that elision's own marker inside the prefix
+/// when it falls there, which is the honest reading: the bytes past `max_echo` are gone
+/// either way, and only the marker a service states is this function's business.
+#[must_use]
+pub fn echo_elided_with<'e>(
+    echo: &'e str,
+    max_echo: usize,
+    marker: &str,
+) -> ::std::borrow::Cow<'e, str> {
+    if echo.len() <= max_echo {
+        return ::std::borrow::Cow::Borrowed(echo);
+    }
+    ::std::borrow::Cow::Owned(format!("{}{marker}", char_prefix(echo, max_echo)))
+}
+
 /// One clause's ECHO — the value itself, or an elision of it ([`quoted_echo_up_to`], or the
 /// framework's own rendering, which has the same shape) — stated in at most `max_echo`
 /// bytes.
@@ -997,7 +1024,14 @@ pub fn echo_held_to(echo: &str, max_echo: usize) -> ::std::borrow::Cow<'_, str> 
 /// `... [<n> bytes]` at the very end — and it is read as one only when the count it names is
 /// larger than the text before it, which is what makes it an elision of something longer
 /// rather than a value that happens to end in those characters.
-fn named_byte_count(echo: &str) -> Option<usize> {
+///
+/// `pub` for the same reason [`crate::validation_message::list_item_count`] is: a service
+/// that reads a stored echo to learn something about the VALUE behind it — how long the
+/// caller's value was, which only an unelided echo still carries — has to tell an elision
+/// from a value that merely ends in those characters, and two services cannot disagree
+/// about which is which.
+#[must_use]
+pub fn named_byte_count(echo: &str) -> Option<usize> {
     let digits = echo.strip_suffix(" bytes]")?;
     let at = digits.rfind("... [")?;
     let named: usize = digits[at + "... [".len()..].parse().ok()?;
@@ -1654,6 +1688,55 @@ pub fn unanchored_at_the_close(regex: &str) -> String {
     }
 }
 
+/// [`unanchored`] at the OTHER end: the expression as the model declares it, less the `^`
+/// that OPENS it — the mirror of [`unanchored_at_the_close`], for the services whose
+/// refusals quote an expression that keeps its closing `$`.
+///
+/// Same reading of an anchor as its siblings, and the same single purpose: a Smithy
+/// `@pattern` is a FIND, so the `^` a model writes at the very start of the expression is how
+/// it makes the match total THERE rather than part of the grammar a caller has to satisfy,
+/// while everything else the model wrote — its trailing `$`, and every anchor it writes
+/// around its own branches — is quoted as declared. An expression that opens with no anchor
+/// is quoted verbatim.
+///
+/// Which of the renderings a service states is part of its validation-message dialect (the
+/// module docs above), so this is one more dialect rather than a change to any of them.
+#[must_use]
+pub fn unanchored_at_the_open(regex: &str) -> String {
+    match regex.strip_prefix('^') {
+        Some(inner) => inner.to_string(),
+        None => regex.to_string(),
+    }
+}
+
+/// [`unanchored_at_the_open`] for the EXPRESSIONS a service publishes that way, and the
+/// model's own text for every other — the opt-in mirror of
+/// [`unanchored_unless_published_as_declared`]'s opt-out list.
+///
+/// A service's `@pattern` clause quotes the expression that service publishes for the member's
+/// SHAPE, and one API can publish both forms: the expression without its opening anchor for one
+/// shape, and the model's text, anchors included, for another. Which of the two a shape is
+/// published with cannot be read off the text, because both are spelled `^…$` in the model, so
+/// it is reference data about the shape: `published_unanchored_at_the_open` is the service's
+/// list of the expressions it publishes without that anchor, keyed by the EXPRESSION, since
+/// what is published belongs to the shape and so holds for every member targeting it — in any
+/// operation, in whatever binding carried the value, and inside the constraint set stated at a
+/// collection of them.
+///
+/// THE HOME for that keying, so a service recorded stating both forms keeps only its own rows.
+/// The DROP is [`unanchored_at_the_open`]'s, called rather than restated, and the CHECK is
+/// always the model's pattern as written.
+#[must_use]
+pub fn unanchored_at_the_open_where_published(
+    regex: &str,
+    published_unanchored_at_the_open: &[&str],
+) -> String {
+    if published_unanchored_at_the_open.contains(&regex) {
+        return unanchored_at_the_open(regex);
+    }
+    regex.to_string()
+}
+
 /// The expression the WHOLE value must match, for the services whose refusals quote a
 /// `@pattern` that way — one more dialect beside the renderings above, sharing their
 /// reading of an anchor and differing in what it does with an end the model leaves open.
@@ -1732,6 +1815,124 @@ fn opened(body: &str, at_start: bool, at_end: bool) -> String {
         expression.push_str(ANY_RUN);
     }
     expression
+}
+
+/// Whether `regex` ANCHORS ITS OWN ENDS: every alternative it offers at its top level —
+/// each read through a group that wraps it, since a model wraps an alternation, or a branch
+/// of one, to keep it together — begins with `^` and ends with an unescaped `$`.
+///
+/// The one fact every rendering above decides an expression's ends on, published here
+/// because a service's own dialect needs it too: an expression that already pins both ends
+/// of each of its branches (`(^a$|^b$)`) describes the whole value on its own, so the
+/// `^`/`$` a model writes AROUND it is that model's wrapping rather than part of what a
+/// refusal advertises. An expression carrying an anchor that pins neither end (`a$b`) is not
+/// one of those, which is why this asks about the ends rather than about the mere presence
+/// of an anchor.
+#[must_use]
+pub fn anchors_its_own_ends(regex: &str) -> bool {
+    top_level_alternatives(inside_a_wrapping_group(regex))
+        .iter()
+        .all(|branch| pins_both_ends(inside_a_wrapping_group(branch)))
+}
+
+/// Whether `branch` opens with a `^` and closes with an unescaped `$`, with something
+/// between them or nothing at all (`^$`, the empty-string branch, pins both ends too).
+fn pins_both_ends(branch: &str) -> bool {
+    branch.starts_with('^')
+        && branch.len() > 1
+        && branch
+            .strip_suffix('$')
+            .is_some_and(|without| !ends_with_escape(without))
+}
+
+/// `regex` read through every group that wraps the WHOLE expression — `(^a$|^b$)` is the
+/// alternation `^a$|^b$`, and a non-capturing group's `?:` is read through with it.
+fn inside_a_wrapping_group(regex: &str) -> &str {
+    let mut inner = regex;
+    while let Some(unwrapped) = inside_one_wrapping_group(inner) {
+        inner = unwrapped;
+    }
+    inner
+}
+
+/// `regex` without the ONE group that wraps the whole expression, or `None` when its first
+/// character is not a group's `(` that closes at its last.
+fn inside_one_wrapping_group(regex: &str) -> Option<&str> {
+    let body = regex.strip_prefix('(')?;
+    let inner = body.strip_suffix(')')?;
+    // A `\)` is a literal parenthesis, and a `)` that closes a group OPENED inside the body
+    // is not this one's: `(a)(b)` is two groups, not one wrapping `a)(b`.
+    if ends_with_escape(inner) || !balanced(inner) {
+        return None;
+    }
+    Some(inner.strip_prefix("?:").unwrap_or(inner))
+}
+
+/// Whether `text`'s own groups are balanced — no `)` without a `(` before it, and none left
+/// open at the end — read the way [`regex_syntax`] reads an expression.
+fn balanced(text: &str) -> bool {
+    let mut depth = 0_i32;
+    let mut escaped = false;
+    let mut in_class: Option<usize> = None;
+    for character in text.chars() {
+        if escaped {
+            escaped = false;
+            in_class = in_class.map(|seen| seen + 1);
+            continue;
+        }
+        match (character, in_class) {
+            ('\\', _) => escaped = true,
+            ('^', Some(0)) => {}
+            (']', Some(0)) => in_class = Some(1),
+            (']', Some(_)) => in_class = None,
+            (_, Some(seen)) => in_class = Some(seen + 1),
+            ('[', None) => in_class = Some(0),
+            ('(', None) => depth += 1,
+            (')', None) => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// `text` split at the `|`s that separate the branches of the WHOLE expression: those
+/// neither inside a group nor inside a character class, where a `|` is the literal
+/// character — the same reading [`regex_syntax`] applies.
+fn top_level_alternatives(text: &str) -> Vec<&str> {
+    let mut branches = Vec::new();
+    let mut start = 0_usize;
+    let mut escaped = false;
+    let mut in_class: Option<usize> = None;
+    let mut depth = 0_usize;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            in_class = in_class.map(|seen| seen + 1);
+            continue;
+        }
+        match (character, in_class) {
+            ('\\', _) => escaped = true,
+            ('^', Some(0)) => {}
+            (']', Some(0)) => in_class = Some(1),
+            (']', Some(_)) => in_class = None,
+            (_, Some(seen)) => in_class = Some(seen + 1),
+            ('[', None) => in_class = Some(0),
+            ('(', None) => depth += 1,
+            (')', None) => depth = depth.saturating_sub(1),
+            ('|', None) if depth == 0 => {
+                branches.push(&text[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    branches.push(&text[start..]);
+    branches
 }
 
 /// Whether `text` alternates at its TOP level — a `|` that is not inside a group and not
@@ -3382,6 +3583,50 @@ mod tests {
         );
     }
 
+    /// RULE: an echo elided with a marker of the service's own keeps at most the bound in
+    /// bytes, ends on a character boundary, and ends with that marker — and a value inside
+    /// the bound is borrowed back unchanged, whatever the marker.
+    #[test]
+    fn an_echo_elided_with_a_marker_is_bounded_and_character_safe() {
+        const MARKER: &str = " ...";
+        // Rows differ along the value's length relative to the bound, its encoding, and the
+        // bound itself.
+        let rows: [(&str, String, usize); 5] = [
+            ("a value well inside the bound", "bob".to_string(), 64),
+            ("a value exactly at the bound", "v".repeat(64), 64),
+            ("a value one byte past the bound", "v".repeat(65), 64),
+            ("a value many times the bound", "v".repeat(5000), 64),
+            (
+                "a multibyte value whose boundary is inside the bound",
+                "€".repeat(100),
+                64,
+            ),
+        ];
+        for (case, value, bound) in rows {
+            let shown = super::echo_elided_with(&value, bound, MARKER);
+            if value.len() <= bound {
+                assert_eq!(
+                    shown, value,
+                    "case {case:?}: expected the value unchanged, got {shown:?}"
+                );
+                continue;
+            }
+            let prefix = shown
+                .strip_suffix(MARKER)
+                .unwrap_or_else(|| panic!("case {case:?}: expected the marker, got {shown:?}"));
+            assert!(
+                prefix.len() <= bound && value.starts_with(prefix),
+                "case {case:?}: expected a bounded prefix of the value, got {prefix:?}"
+            );
+            assert!(
+                value.is_char_boundary(prefix.len()),
+                "case {case:?}: expected the prefix to end on a character boundary, got {} \
+                 bytes",
+                prefix.len()
+            );
+        }
+    }
+
     /// RULE: a stored echo is the submitted value's elision when it is that value, or a
     /// proper prefix of it followed by the marker naming the value's byte count.
     #[test]
@@ -4477,6 +4722,136 @@ mod tests {
             assert_eq!(
                 actual, stated,
                 "case {case:?}: expected unanchored_at_the_close {stated:?}, got {actual:?}"
+            );
+        }
+    }
+
+    /// RULE: [`super::unanchored_at_the_open`] states the expression as the model declares
+    /// it, less the `^` that opens it — so the closing `$` and every anchor the expression
+    /// writes around its own branches stay, and an expression that opens with no anchor is
+    /// quoted verbatim.
+    ///
+    /// The rows span the forms the two ends take (both anchored, start only, end only,
+    /// neither), the alternations whose branches carry anchors of their own, an expression
+    /// whose body opens with an escape, and the one the Network Firewall pagination token
+    /// publishes.
+    #[test]
+    fn the_opening_anchor_rendering_drops_only_the_expressions_first_anchor() {
+        // (case, the model's pattern, what `unanchored_at_the_open` states)
+        let rows: [(&str, &str, &str); 8] = [
+            ("a plain whole-value pattern", "^[0-9]{12}$", "[0-9]{12}$"),
+            ("anchored at the start only", "^abc", "abc"),
+            ("anchored at the end only", "abc$", "abc$"),
+            ("no anchors at all", "[0-9]+", "[0-9]+"),
+            ("branches anchored individually", "^a$|^b$", "a$|^b$"),
+            (
+                "branches anchored inside their own groups",
+                "(^a$)|(^b$)",
+                "(^a$)|(^b$)",
+            ),
+            // The pagination token of `com.amazonaws.networkfirewall#PaginationToken`,
+            // whose refusals quote the expression without its opening anchor.
+            (
+                "a pagination token's character class",
+                r"^[0-9A-Za-z:\/+=]+$",
+                r"[0-9A-Za-z:\/+=]+$",
+            ),
+            (
+                "a body opening with an escape",
+                r"^\d{4}-\d{2}$",
+                r"\d{4}-\d{2}$",
+            ),
+        ];
+
+        for (case, pattern, stated) in rows {
+            let actual = super::unanchored_at_the_open(pattern);
+            assert_eq!(
+                actual, stated,
+                "case {case:?}: expected unanchored_at_the_open {stated:?}, got {actual:?}"
+            );
+        }
+    }
+
+    /// RULE: [`super::unanchored_at_the_open_where_published`] drops that anchor for the
+    /// expressions a service names and quotes every other as the model declares it.
+    ///
+    /// The rows span a named expression, an expression the list does not name, a named one
+    /// that carries no opening anchor to drop, and the empty list.
+    #[test]
+    fn only_a_published_expression_loses_its_opening_anchor() {
+        let published = [r"^[0-9A-Za-z:\/+=]+$", "abc"];
+        // (case, the model's pattern, the list, what is stated)
+        let rows: [(&str, &str, &[&str], &str); 4] = [
+            (
+                "a published expression",
+                r"^[0-9A-Za-z:\/+=]+$",
+                &published,
+                r"[0-9A-Za-z:\/+=]+$",
+            ),
+            (
+                "an expression the list does not name",
+                "^vpc-[0-9a-f]+$",
+                &published,
+                "^vpc-[0-9a-f]+$",
+            ),
+            ("a published expression with no anchor", "abc", &published, "abc"),
+            (
+                "nothing published at all",
+                r"^[0-9A-Za-z:\/+=]+$",
+                &[],
+                r"^[0-9A-Za-z:\/+=]+$",
+            ),
+        ];
+
+        for (case, pattern, published, stated) in rows {
+            let actual = super::unanchored_at_the_open_where_published(pattern, published);
+            assert_eq!(
+                actual, stated,
+                "case {case:?}: expected {stated:?}, got {actual:?}"
+            );
+        }
+    }
+
+    /// RULE: [`super::anchors_its_own_ends`] reports whether EVERY alternative an expression
+    /// offers at its top level — read through a group that wraps the whole expression —
+    /// pins both of its own ends with a `^` and an unescaped `$`.
+    ///
+    /// The rows span the forms such an expression takes (branches anchored inside one
+    /// wrapping group, anchored without one, a single anchored branch, an anchored empty
+    /// branch), the forms that pin only one end or neither, an anchor that pins no end at
+    /// all, and the constructs that can hide a `|` or an anchor: a group, a character class,
+    /// a negated class, a class whose first member is a literal bracket, and an escape.
+    #[test]
+    fn an_expression_that_pins_both_of_its_own_ends_is_reported_as_such() {
+        // (case, the expression, whether it anchors its own ends)
+        let rows: [(&str, &str, bool); 14] = [
+            // The `DeploymentStrategyId` shape: an alternation of whole-value branches,
+            // kept together by one wrapping group.
+            (
+                "branches anchored inside one wrapping group",
+                r"(^[a-z0-9]{4,7}$|^AppConfig\.[A-Za-z0-9]{9,40}$)",
+                true,
+            ),
+            ("branches anchored with no wrapping group", r"^a$|^b$", true),
+            ("branches anchored inside their own groups", r"(^a$)|(^b$)", true),
+            ("one branch, anchored at both ends", r"^[a-z]+$", true),
+            ("an anchored empty branch beside another", r"^$|^arn:aws.*$", true),
+            ("a branch anchored at the start only", r"^a$|^b", false),
+            ("anchored at the start only", r"^arn:aws.*", false),
+            ("anchored at the end only", r"[0-9]{12}$", false),
+            ("an interior dollar that pins neither end", r"a$b", false),
+            ("no anchor at all", r"[a-zA-Z0-9_-]{1,64}", false),
+            ("a wrapping group around an unanchored branch", r"((arn):[a-z]+)", false),
+            ("two groups, neither wrapping the whole", r"(^a$)(^b$)", false),
+            ("a caret that negates a class", r"[^0-9]", false),
+            ("a trailing escaped dollar", r"^cost\$", false),
+        ];
+
+        for (case, expression, anchors) in rows {
+            let actual = super::anchors_its_own_ends(expression);
+            assert_eq!(
+                actual, anchors,
+                "case {case:?}: expected anchors_its_own_ends {anchors}, got {actual}"
             );
         }
     }

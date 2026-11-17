@@ -17,6 +17,34 @@ use std::time::SystemTime;
 mod iceberg;
 pub use iceberg::*;
 
+/// The tables an Amazon Web Services service creates in a table bucket on the
+/// account's behalf, and the one place such a table is written.
+mod service_managed;
+pub use service_managed::*;
+
+/// The maintenance jobs that run on a table: which run, the schedule each runs
+/// under, and the status a read of them reports.
+mod maintenance_jobs;
+pub use maintenance_jobs::*;
+
+/// Whether the calling principal's own identity-based IAM policies allow the
+/// action a request asks for. Named rather than glob-imported, so a handler
+/// reads `crate::state::authorization::refusal(..)` and the gate is visible at
+/// the call site.
+pub mod authorization;
+
+/// Whether KMS resolves the customer managed key an encryption configuration
+/// names for the caller. Named rather than glob-imported, for the same reason
+/// as [`authorization`]: a handler reads
+/// `crate::state::kms_key_access::refusal(..)` and the gate is visible at the
+/// call site.
+pub mod kms_key_access;
+
+/// The tagging rules: which resource a `resourceArn` addresses, and which tag
+/// keys this service accepts.
+mod tagging;
+pub use tagging::*;
+
 /// The region a table bucket's ARN carries when the request carries no
 /// parseable SigV4 credential scope to name one.
 pub const DEFAULT_REGION: &str = "us-east-1";
@@ -257,6 +285,22 @@ pub const DEFAULT_BUCKET_ENCRYPTION: BucketEncryption = BucketEncryption {
 /// asked for nothing", not "nothing protects this bucket".
 pub fn effective_bucket_encryption(stored: Option<&BucketEncryption>) -> BucketEncryption {
     stored.cloned().unwrap_or(DEFAULT_BUCKET_ENCRYPTION)
+}
+
+/// The encryption a table is actually protected by: the configuration stored
+/// for the table itself, else the default encryption of the table bucket that
+/// holds it ([`effective_bucket_encryption`]).
+///
+/// A table is ALWAYS encrypted, so a read reports an algorithm whether or not a
+/// configuration of its own was ever set on it: a table whose record carries
+/// `None` named no encryption, which is what the bucket's default encryption
+/// configuration is for, and a bucket that carries none of its own is protected
+/// by [`DEFAULT_BUCKET_ENCRYPTION`].
+pub fn effective_table_encryption(
+    table: Option<&BucketEncryption>,
+    table_bucket: Option<&BucketEncryption>,
+) -> BucketEncryption {
+    effective_bucket_encryption(table.or(table_bucket))
 }
 
 /// The stored form of a table bucket's metrics configuration.
@@ -896,11 +940,24 @@ pub struct TableBucket {
     /// read or a delete of a bucket that has none is refused rather than
     /// answered with a default.
     pub replication: Option<ReplicationConfiguration>,
+    /// The bucket's resource-based policy document, `None` until a put sets one
+    /// on it: a table bucket carries no policy until a caller attaches one, so
+    /// a read of a bucket that has none is refused rather than answered with an
+    /// empty document, and a delete of one that has none is the no-op its
+    /// `@idempotent` trait describes. Held in the one layout an attached policy
+    /// document is reported in (`service_common::iam_policy::canonical_document`,
+    /// applied by the put), so every read answers the same text.
+    pub policy: Option<String>,
     /// The maintenance configurations a put has set on this bucket, keyed by
     /// the task each settles. A task with no entry runs under the service's own
     /// defaults, which [`effective_bucket_maintenance`] is where it is reported
     /// from.
     pub maintenance: BTreeMap<TableBucketMaintenanceType, TableBucketMaintenance>,
+    /// The schedule each of this bucket's maintenance tasks runs under, keyed
+    /// by the task, written by the put that turns a task on or off. A task with
+    /// no entry has run under its default status since the bucket was created,
+    /// which [`bucket_task_schedule`] is where it is resolved from.
+    pub maintenance_schedules: BTreeMap<TableBucketMaintenanceType, MaintenanceSchedule>,
     pub tags: BTreeMap<String, String>,
     /// The namespaces resident in this bucket, keyed by namespace name, so a
     /// list has one stable order to page over.
@@ -926,13 +983,16 @@ pub struct Namespace {
 
 /// A table, as this emulator stores it.
 ///
-/// `encryption` is `None` when the create named none, for the same reason as on
-/// [`TableBucket`]: which default applies belongs to the operation that reports
-/// it, so what is persisted is what the caller asked for. `storage_class` is
-/// different — a table is created IN a storage class, so the create settles it
-/// (the request's own, else the bucket's default at that moment) and persists
-/// the result, which is why a later change to the bucket's default moves no
-/// table that already exists. `metadata_location` is `Some` only once a metadata
+/// `encryption` and `storage_class` are settled by the CREATE and persisted: a
+/// table is created encrypted and in a storage class, with the configuration the
+/// request named, else the bucket's default at that moment, else the service
+/// default — which is why a later change to the bucket's default is the default
+/// for the tables created after it and touches no table that already exists.
+/// Either is `None` only on a record that carries none of its own, the tables an
+/// Amazon Web Services service creates on the account's behalf, which are
+/// protected and stored the way their bucket is
+/// ([`effective_table_encryption`], [`effective_table_storage_class`]).
+/// `metadata_location` is `Some` only once a metadata
 /// file exists for the
 /// table — the create writes one when the request carries table metadata, and
 /// `UpdateTableMetadataLocation` is what moves it afterwards.
@@ -941,6 +1001,12 @@ pub struct Table {
     pub name: String,
     pub table_arn: String,
     pub table_type: TableType,
+    /// The service that manages the table (`GetTable$managedByService`), set only on the
+    /// tables an Amazon Web Services service created in the bucket on the account's behalf
+    /// ([`ComAmazonawsS3tablesS3tablebucketsState::create_service_managed_table`]). A table
+    /// a caller created through `CreateTable` is managed by no service, so it stays `None`
+    /// for the life of the record.
+    pub managed_by_service: Option<String>,
     pub namespace: Vec<String>,
     pub namespace_id: String,
     pub table_bucket_id: String,
@@ -959,7 +1025,12 @@ pub struct Table {
     pub created_at: SystemTime,
     pub created_by: String,
     pub modified_at: SystemTime,
-    pub modified_by: String,
+    /// The account that last MODIFIED the table, `None` on a table nothing has
+    /// modified since it was created: a table's modification is recorded when
+    /// one happens, so a reader can tell a table that has been changed from one
+    /// that still stands as created. Every handler that changes a table writes
+    /// it ([`Table::record_modification`]).
+    pub modified_by: Option<String>,
     pub owner_account_id: String,
     pub encryption: Option<BucketEncryption>,
     pub storage_class: Option<StorageClass>,
@@ -972,7 +1043,22 @@ pub struct Table {
     /// defaults, which [`effective_table_maintenance`] is where it is reported
     /// from — so what is persisted here is what a caller asked for.
     pub maintenance: BTreeMap<TableMaintenanceType, TableMaintenance>,
+    /// The schedule each of this table's maintenance tasks runs under, keyed by
+    /// the task, written by the put that turns a task on or off. A task with no
+    /// entry has run under its default status since the table was created,
+    /// which [`table_task_schedule`] is where it is resolved from.
+    pub maintenance_schedules: BTreeMap<TableMaintenanceType, MaintenanceSchedule>,
     pub tags: BTreeMap<String, String>,
+}
+
+impl Table {
+    /// Record that `account` modified this table `at`: the one place a table's
+    /// modification bookkeeping is written, so every handler that changes a
+    /// table leaves the same two facts behind it.
+    pub fn record_modification(&mut self, account: String, at: SystemTime) {
+        self.modified_at = at;
+        self.modified_by = Some(account);
+    }
 }
 
 /// Where a table lives: the index entry a `tableARN` resolves to, so the
@@ -1302,6 +1388,29 @@ pub fn metadata_location(warehouse_location: &str, version: u32, metadata_id: &s
     format!("{warehouse_location}/metadata/{version:05}-{metadata_id}.metadata.json")
 }
 
+/// The file names an Apache Iceberg table's metadata file may carry, as
+/// `UpdateTableMetadataLocation` documents them: the metadata document itself,
+/// or the same document Gzip-compressed.
+pub const ICEBERG_METADATA_SUFFIXES: [&str; 2] = [".metadata.json", ".metadata.json.gz"];
+
+/// Whether `location` can be where the metadata file of an Apache Iceberg table
+/// whose warehouse is `warehouse_location` lives.
+///
+/// The rule `UpdateTableMetadataLocation` documents, restated structurally: a
+/// metadata location is an S3 URI UNDER the table's warehouse location — the
+/// table's own files live there and nowhere else — and, the table being an
+/// Iceberg one, it names a metadata file ([`ICEBERG_METADATA_SUFFIXES`]).
+pub fn is_iceberg_metadata_location(location: &str, warehouse_location: &str) -> bool {
+    location
+        .strip_prefix(warehouse_location)
+        .and_then(|under| under.strip_prefix('/'))
+        .is_some_and(|under| {
+            ICEBERG_METADATA_SUFFIXES
+                .iter()
+                .any(|suffix| under.ends_with(suffix))
+        })
+}
+
 /// How this service states a table bucket name it will not accept.
 ///
 /// FIXED text: it names the CLASS of the failure and takes nothing from the
@@ -1367,6 +1476,35 @@ pub const INVALID_TABLE_BUCKET_ARN_MESSAGE: &str = "The specified table bucket A
 /// and it says "bucket" rather than "table bucket".
 pub const BUCKET_NOT_FOUND_MESSAGE: &str = "The specified bucket does not exist.";
 
+/// How this service states a table bucket that has no resource-based policy:
+/// the `NotFoundException` (HTTP 404) the bucket policy operations model. FIXED
+/// text — it names the CLASS of the failure (there is no such policy) and takes
+/// nothing from the request, as [`BUCKET_NOT_FOUND_MESSAGE`] does for the
+/// bucket itself.
+pub const BUCKET_POLICY_NOT_FOUND_MESSAGE: &str = "The specified bucket policy does not exist.";
+
+/// How this service states a resource-based policy document it will not attach:
+/// text that is not a resource policy at all (not JSON, no statement, a
+/// statement naming no principal, action or effect). FIXED text, as
+/// [`INVALID_TABLE_BUCKET_NAME_MESSAGE`]: it names the CLASS of the failure and
+/// quotes nothing of the document back.
+///
+/// This service's OWN phrase, in the form its other invalid-input sentences
+/// take: no recorded response of this emulator's corpus exercises a malformed
+/// policy on the bucket-policy put, so there is no AWS wording to reproduce for
+/// the class, and the shared policy grammar
+/// (`service_common::iam_policy::PolicyDefect`) deliberately leaves the sentence
+/// to the service that refuses the document.
+pub const INVALID_RESOURCE_POLICY_MESSAGE: &str = "The specified resource policy is not valid.";
+
+/// How this service states a `GetTable` request that addresses a table by
+/// neither of the two whole forms the operation offers — the table's own ARN
+/// alone, or the table bucket ARN, the namespace and the table name together.
+/// FIXED text: it names both forms and takes nothing from the request.
+pub const TABLE_ADDRESSING_MESSAGE: &str = "Invalid input: Must provide either table arn alone OR \
+                                           all of (table bucket arn, namespace, table name) \
+                                           together";
+
 /// How this service states a table bucket that has no metrics configuration:
 /// the `NotFoundException` (HTTP 404) the metrics operations model. FIXED
 /// text — it names the CLASS of the failure (there is no such configuration)
@@ -1382,6 +1520,20 @@ pub const METRICS_CONFIGURATION_NOT_FOUND_MESSAGE: &str = "No such metric config
 /// the CLASS of the failure and takes nothing from the request.
 pub const REPLICATION_CONFIGURATION_NOT_FOUND_MESSAGE: &str =
     "The specified replication configuration does not exist.";
+
+/// How this service states a table bucket that has no encryption configuration
+/// of its OWN to act on: the `NotFoundException` (HTTP 404) the encryption
+/// operations model. FIXED text, as
+/// [`REPLICATION_CONFIGURATION_NOT_FOUND_MESSAGE`] — it names the CLASS of the
+/// failure (there is no such configuration) and takes nothing from the request
+/// or from state.
+///
+/// A bucket nothing was ever put on is protected by
+/// [`DEFAULT_BUCKET_ENCRYPTION`], which is the service's own default rather
+/// than a configuration the bucket holds: there is nothing of the bucket's to
+/// remove, which is the class this sentence states.
+pub const ENCRYPTION_CONFIGURATION_NOT_FOUND_MESSAGE: &str =
+    "The specified encryption configuration does not exist.";
 
 /// How this service states a namespace the addressed table bucket does not
 /// hold: the `NotFoundException` (HTTP 404) the namespace and table operations
@@ -1403,8 +1555,10 @@ pub const BUCKET_NOT_EMPTY_MESSAGE: &str = "The bucket that you tried to delete 
 
 /// How this service states a delete of a namespace that still holds tables,
 /// the namespace-level counterpart of [`BUCKET_NOT_EMPTY_MESSAGE`]: the same
-/// fixed form, naming the resource by its class noun and taking nothing from
-/// the request.
+/// client request error the model's `BadRequestException` (HTTP 400) names —
+/// emptying the namespace, not retrying, is what makes the delete possible —
+/// stated in the same fixed form, naming the resource by its class noun and
+/// taking nothing from the request.
 pub const NAMESPACE_NOT_EMPTY_MESSAGE: &str =
     "The namespace that you tried to delete is not empty.";
 
@@ -1451,6 +1605,22 @@ pub const INVALID_RESOURCE_ARN_MESSAGE: &str = "The specified resourceArn is not
 /// neither echoes the value nor lists the formats this service does accept.
 pub const INVALID_OPEN_TABLE_FORMAT_MESSAGE: &str = "The specified open table format is not valid";
 
+/// How this service states a server-side encryption algorithm it will not
+/// encrypt under — the `sseAlgorithm` member of every `encryptionConfiguration`,
+/// which the model targets at the `SSEAlgorithm` enum. FIXED text, as
+/// [`INVALID_OPEN_TABLE_FORMAT_MESSAGE`]: it names the CLASS of the failure and
+/// neither echoes the value nor lists the algorithms this service does accept.
+pub const INVALID_SSE_ALGORITHM_MESSAGE: &str = "The specified SSE algorithm is invalid.";
+
+/// How this service states a KMS key it cannot encrypt under — the `kmsKeyArn`
+/// member of every `encryptionConfiguration`, which the model bounds and
+/// patterns. FIXED text: the form it quotes is the key ARN's SHAPE, with a
+/// placeholder for each of its variable parts, so the sentence is the same
+/// whatever key the request named and nothing of that key appears in it.
+pub const INVALID_KMS_KEY_ARN_MESSAGE: &str =
+    "The specified KMS key ARN is invalid. Only key ARN format \
+     'arn:<partition>:kms:<region>:<account-id>:key/<key-id>' is supported.";
+
 /// How this service states a compaction strategy that orders a table's records
 /// by its sort order, asked for on a table whose metadata carries no sort
 /// order: the client request error the model's `BadRequestException` (HTTP 400)
@@ -1469,6 +1639,103 @@ pub const COMPACTION_SORT_ORDER_REQUIRED_MESSAGE: &str =
 /// applies. FIXED text — it names the CLASS of the failure and takes nothing
 /// from the request, as [`INVALID_TABLE_BUCKET_NAME_MESSAGE`] does for a name.
 pub const INVALID_METADATA_MESSAGE: &str = "The specified metadata is not valid";
+
+/// How this service states a metadata location it will not accept: one that is
+/// not under the table's warehouse location, or that does not name a metadata
+/// file of the table's open table format — the two rules
+/// `UpdateTableMetadataLocation` documents for the member. FIXED text — it names
+/// the CLASS of the failure and takes neither the location nor the warehouse
+/// from the request, as [`INVALID_METADATA_MESSAGE`] does for a metadata
+/// document.
+pub const INVALID_METADATA_LOCATION_MESSAGE: &str =
+    "The specified metadata location is not valid.";
+
+/// How this service states a maintenance put that carries no configuration
+/// value at all — the `value` member the model makes `@required` on both
+/// maintenance puts. FIXED text: it names the member by WHAT it is and takes
+/// nothing from the request.
+pub const MAINTENANCE_VALUE_MISSING_MESSAGE: &str =
+    "The table maintenance configuration value is not specified.";
+
+/// How this service states a value outside the positive-integer range the model
+/// bounds a counted member of a configuration at (`PositiveInteger`,
+/// `@range(1, 2147483647)`): the member names ITSELF, under the name the wire
+/// carries it by, and the requirement is that range stated in words.
+///
+/// `member` is a member name of the model, taken from the path of the violation
+/// the boundary reported, so nothing of the request reaches the sentence.
+pub fn invalid_positive_integer_message(member: &str) -> String {
+    format!("The specified {member} is invalid. Value must be a positive integer.")
+}
+
+/// The smallest and largest file size S3 Tables compacts a table towards, in MB.
+///
+/// The model bounds `IcebergCompactionSettings.targetFileSizeMB` only as a
+/// `PositiveInteger` (`@range(1..2147483647)`), so this window is the SERVICE's
+/// own: the recorded refusal of a size outside it states both of these bounds,
+/// which is where they come from, and [`invalid_compaction_file_size_message`]
+/// is the one sentence that quotes them.
+pub const COMPACTION_TARGET_FILE_SIZE_MIN_MB: i32 = 64;
+pub const COMPACTION_TARGET_FILE_SIZE_MAX_MB: i32 = 512;
+
+/// Whether `target_file_size_mb` is a file size S3 Tables compacts towards: one
+/// inside the window above.
+pub fn compaction_file_size_is_supported(target_file_size_mb: i32) -> bool {
+    (COMPACTION_TARGET_FILE_SIZE_MIN_MB..=COMPACTION_TARGET_FILE_SIZE_MAX_MB)
+        .contains(&target_file_size_mb)
+}
+
+/// How this service states a compaction file size outside the window it
+/// compacts towards.
+///
+/// The sentence names the window's two bounds and takes NOTHING from the
+/// request — the numbers are this service's constants, interpolated from the
+/// constants above so the sentence cannot state a window other than the one
+/// that is enforced.
+pub fn invalid_compaction_file_size_message() -> String {
+    format!(
+        "The specified compaction file size is invalid. Minimum value: \
+         {COMPACTION_TARGET_FILE_SIZE_MIN_MB} MB, maximum value: \
+         {COMPACTION_TARGET_FILE_SIZE_MAX_MB} MB."
+    )
+}
+
+/// How this service states a compaction strategy that names none of the ones S3
+/// Tables compacts under — the `strategy` member of an `icebergCompaction`
+/// maintenance setting, which the model targets at the
+/// `IcebergCompactionStrategy` enum. FIXED text, as
+/// [`INVALID_OPEN_TABLE_FORMAT_MESSAGE`]: it names the member class and neither
+/// echoes the value nor lists the strategies this service does compact under.
+pub const INVALID_COMPACTION_STRATEGY_MESSAGE: &str =
+    "The compaction strategy specified is not valid.";
+
+/// How this service states a status that is neither of the two a configuration's
+/// `status` member takes: the members the model targets at `MaintenanceStatus`
+/// (a maintenance configuration's) and at `TableRecordExpirationStatus` (a record
+/// expiration configuration's), each an enum of `enabled` and `disabled`
+/// (`smithy_query(query="shape",
+/// shape="MaintenanceStatus,TableRecordExpirationStatus")`). FIXED text, as
+/// [`INVALID_OPEN_TABLE_FORMAT_MESSAGE`]: it names the member and the two values
+/// it takes, and echoes nothing of the request.
+pub const INVALID_CONFIGURATION_STATUS_MESSAGE: &str =
+    "The specified status is invalid. Value must be either 'enabled' or 'disabled.'";
+
+/// How this service states a maintenance type that names no maintenance task of
+/// the resource the request addresses — the `type` label of the maintenance
+/// puts, which the model targets at `TableMaintenanceType` for a table's tasks
+/// and at `TableBucketMaintenanceType` for a table bucket's.
+///
+/// The prefix is FIXED and the type is the one the request's path carried, so a
+/// caller reads back which of its own words named no task. The echo is quoted to
+/// the ceiling every clause of this workspace quotes a submitted value to
+/// ([`::service_common::validation::quoted_echo`]), so no refusal is sized by
+/// the request.
+pub fn invalid_maintenance_type_message(addressed: &str) -> String {
+    format!(
+        "Invalid table maintenance type: {addressed}",
+        addressed = ::service_common::validation::quoted_echo(addressed)
+    )
+}
 
 /// How this service states a request body it cannot read into the operation's
 /// modelled input at all — a member carrying a value of a JSON type the model

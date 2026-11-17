@@ -340,27 +340,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::OBJECT_LOCK_CONFIGURATION_MISSING_MESSAGE,
             ));
         }
-        // A delete marker is a version with no object behind it, so there is nothing to
-        // place a retention on: 405, the status S3 answers an object-level call on a marker
-        // with, as `HeadObject` already answers it for the same cause.
-        if version_id.is_some_and(|named| {
-            bucket
-                .stored_version(&input.key, named)
-                .is_some_and(|held| held.as_delete_marker().is_some())
-        }) {
-            return Err(crate::scaffolded::Scaffolded::method_not_allowed(
+        // A delete marker has no object behind it to carry a retention: 405, the status S3
+        // answers an object-level call on a marker with, as `HeadObject` already answers it
+        // for the same cause — naming the marker in the refusal's two headers (see
+        // `crate::service::wire`'s delete-marker note).
+        if let Some(marker) =
+            version_id.and_then(|named| bucket.delete_marker_version(&input.key, named))
+        {
+            return Err(crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
                 RETENTION_WRITE_METHOD,
-                crate::state::DELETE_MARKER_RESOURCE_TYPE,
+                marker,
             ));
         }
         let Some(object) = bucket.addressed_object(&input.key, version_id) else {
             return Err(no_such_object(version_id));
         };
-        // The version this write places the retention on: the id the store holds for the
-        // address resolved just above, and none for a version that has none (the current
-        // object of a bucket whose versioning was never enabled, and the null version of a
-        // suspended one). Read before the write, which changes no version's id.
-        let acted_on = object.version_id.clone();
+        // The version this write places the retention on: the id the store minted for the
+        // address resolved just above, and `null` for the version a bucket that carries a
+        // versioning configuration stored while its status was not `Enabled`
+        // ([`crate::state::Bucket::reported_version_id`]) — none at all for a bucket whose
+        // versioning was never set. Read before the write, which changes no version's id.
+        let acted_on = bucket.reported_version_id(object.version_id.as_deref());
         // The retention IN FORCE on the addressed version, read out here so the judgement
         // below works over an owned value and the store is free to be written through.
         // A retention whose date has passed has expired and restricts nothing.

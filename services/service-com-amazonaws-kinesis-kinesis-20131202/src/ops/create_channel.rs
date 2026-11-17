@@ -14,6 +14,18 @@
 //! region already holds a channel under is refused with the modelled `ResourceInUseException`
 //! and leaves the stored channel untouched.
 //!
+//! A STREAMING TABLE destination is a promise about another service: "Amazon Kinesis Data
+//! Streams creates this table in the specified table bucket"
+//! (`S3TablesConfiguration$TableName`), so the create provisions each configured table in S3
+//! Tables — marked as managed by this service — as it stores the channel
+//! ([`crate::state::provision_streaming_tables`]).
+//!
+//! The `ServiceExecutionRoleARN` is resolved against this account's IAM records
+//! SYNCHRONOUSLY, before any channel state is written and before anything the request says
+//! about the streams it names is judged: a channel delivers AS that role, so a role this
+//! service cannot assume ([`crate::state::service_execution_role_is_unassumable`]) is
+//! refused with the modelled `ValidationException` leaving no channel behind.
+//!
 //! The `EncryptionConfiguration` is judged SYNCHRONOUSLY, before any channel state is
 //! written: a channel delivers under its `ServiceExecutionRoleARN`, so the key policy KMS
 //! holds and — where that policy delegates to the account — the role's own IAM policies have
@@ -324,22 +336,41 @@ fn s3_tables_description(
 /// The destination the create names, or the modelled refusal for a request that names none
 /// or both: "You must specify either S3DestinationConfiguration or
 /// S3TablesDestinationConfiguration, but not both" (`CreateChannel`).
+///
+/// That is a rule about the REQUEST, so it is carried by the error the service answers for
+/// an input it validates before it provisions anything ([`validation`]), with the fixed
+/// sentence it states for the rule. So is the `OutputKeyTemplate` a general purpose bucket
+/// destination may carry: the template "is used to construct the Amazon S3 object key for
+/// delivered objects" (`S3StorageConfiguration$OutputKeyTemplate`), so one that renders no
+/// such key — consecutive periods, a period-only segment, a leading separator — is refused
+/// before any channel is written, with the sentence the one reading of that template states
+/// ([`crate::state::channel_delivery::output_key_template_refusal`]).
 fn destination(input: &CreateChannelInput) -> Result<Destination, CreateChannelError> {
     match (
         input.s3_destination_configuration.as_ref(),
         input.s3_tables_destination_configuration.as_ref(),
     ) {
-        (Some(s3), None) => Ok(Destination {
-            kind: crate::state::CHANNEL_DESTINATION_S3,
-            s3: Some(s3_description(s3)),
-            s3_tables: None,
-        }),
+        (Some(s3), None) => {
+            if let Some(refusal) = s3
+                .storage_configuration
+                .output_key_template
+                .as_deref()
+                .and_then(crate::state::channel_delivery::output_key_template_refusal)
+            {
+                return Err(validation(refusal));
+            }
+            Ok(Destination {
+                kind: crate::state::CHANNEL_DESTINATION_S3,
+                s3: Some(s3_description(s3)),
+                s3_tables: None,
+            })
+        }
         (None, Some(tables)) => Ok(Destination {
             kind: crate::state::CHANNEL_DESTINATION_S3_TABLES,
             s3: None,
             s3_tables: Some(s3_tables_description(tables)),
         }),
-        _ => Err(invalid_argument(
+        _ => Err(validation(
             crate::state::CHANNEL_DESTINATION_REQUIRED_MESSAGE.to_string(),
         )),
     }
@@ -440,7 +471,7 @@ fn channel_streams(
         }
         if stream.stream_mode != crate::state::STREAM_MODE_ON_DEMAND {
             return Err(validation(crate::state::stream_not_on_demand_message(
-                stream_arn,
+                &stream.name,
                 &stream.stream_mode,
             )));
         }
@@ -480,8 +511,9 @@ fn channel_streams(
 /// way. The whole write lives here so the caller holds the store's lock for exactly this
 /// long, which is what serialises two overlapping creates of one name: exactly one of them
 /// inserts a record and the other is told the name is taken.
-fn create_channel(
+fn create_channel<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     store: &mut crate::state::ComAmazonawsKinesisKinesis20131202State,
+    engine: &Eng,
     region: &str,
     now: ::std::time::SystemTime,
     input: &CreateChannelInput,
@@ -523,6 +555,19 @@ fn create_channel(
 
     let streams = channel_streams(store, region, now, input, destination.kind)?;
 
+    // The destination half of provisioning: a streaming table destination promises a table
+    // in S3 Tables ("Amazon Kinesis Data Streams creates this table in the specified table
+    // bucket", `S3TablesConfiguration$TableName`), so that table is created here, once every
+    // refusal this request could earn has been taken — a create that is refused provisions
+    // nothing.
+    if let Some(tables) = input.s3_tables_destination_configuration.as_ref() {
+        crate::state::provision_streaming_tables(
+            engine,
+            &tables.s3_tables_configuration_list,
+            now,
+        );
+    }
+
     let id = crate::state::channel_id(region, &input.channel_name, now);
     let channel = crate::state::Channel {
         name: input.channel_name.clone(),
@@ -550,6 +595,11 @@ fn create_channel(
         // A resource-based policy is `PutResourcePolicy`'s to attach, so a channel this call
         // has just minted carries none.
         policy: None,
+        // A channel this call has just minted has delivered nothing yet, so its delivery
+        // starts at the records that arrive from now on and owes no back-off
+        // ([`crate::state::channel_delivery`]).
+        delivered: ::std::collections::BTreeMap::new(),
+        delivery_retry_at: None,
     };
 
     let description = channel.to_description(now);
@@ -604,22 +654,53 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let now = ::std::time::SystemTime::now();
 
-        // The KMS half of the create, judged BEFORE anything is written and outside the
-        // store's lock (no guard is held across an await): "the service checks the
+        // What the request says ON ITS OWN is judged FIRST — before either resolution below
+        // and before the store is read at all — so a create that is wrong in two ways is
+        // refused for its own fault whatever this account's IAM, KMS or channel store happen
+        // to hold. The write below re-decides these from the same two readers, which is what
+        // keeps the refusal it answers and the one answered here identical.
+        if let Some(refusal) = destination(&input).err().or_else(|| {
+            input
+                .encryption_configuration
+                .as_ref()
+                .and_then(encryption_refusal)
+        }) {
+            audit(&akid, &region, "refused");
+            return Err(refusal);
+        }
+
+        // The IAM half of the create, judged before anything is written and outside the
+        // store's lock (no guard is held across an await): a channel delivers AS its
+        // `ServiceExecutionRoleARN`, so a role this service cannot assume is one it could
+        // never deliver under, whatever state the streams the request names happen to be in
+        // ([`crate::state::service_execution_role_is_unassumable`], which refuses only what
+        // IAM ANSWERED).
+        if crate::state::service_execution_role_is_unassumable(
+            ctx,
+            &region,
+            &input.service_execution_role_arn,
+        )
+        .await
+        {
+            audit(&akid, &region, "refused");
+            return Err(validation(
+                crate::state::UNASSUMABLE_SERVICE_EXECUTION_ROLE_MESSAGE.to_string(),
+            ));
+        }
+
+        // The KMS half of the create, judged the same way: "the service checks the
         // EncryptionConfiguration.KeyId synchronously with the ServiceExecutionRoleARN", so
-        // a configuration whose role could never use its key creates no channel at all. The
-        // refusals that are decided from the REQUEST and the STORE alone are the write
-        // below's, so a create that is wrong in two ways is still refused for the request's
-        // own fault first.
+        // a configuration whose role could never use its key creates no channel at all. It
+        // follows the assume above, because a role this service cannot take on at all is one
+        // no key policy decides anything further about.
         if let Some(configuration) = input.encryption_configuration.as_ref() {
-            if encryption_refusal(configuration).is_none()
-                && crate::state::role_cannot_use_key(
-                    ctx,
-                    &region,
-                    &configuration.key_id,
-                    &input.service_execution_role_arn,
-                )
-                .await
+            if crate::state::role_cannot_use_key(
+                ctx,
+                &region,
+                &configuration.key_id,
+                &input.service_execution_role_arn,
+            )
+            .await
             {
                 audit(&akid, &region, "refused");
                 return Err(validation(
@@ -628,10 +709,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        let created = create_channel(&mut state.lock(), &region, now, &input);
+        let created = create_channel(&mut state.lock(), &*self.engine, &region, now, &input);
         match created {
             Ok(channel_description) => {
                 audit(&akid, &region, "created");
+                // A channel "reads records from the specified stream and writes them to"
+                // its destination (`CreateChannel`), which nothing a client calls does: the
+                // delivery runs on a task of this process, started here with the store's
+                // lock already released and the channel already stored, so the task's first
+                // wake-up sees it ([`crate::state::channel_delivery`]).
+                crate::state::channel_delivery::drive_delivery_clock(
+                    &self.engine,
+                    ctx.callback(),
+                );
                 // "Upon receiving the request, Amazon Kinesis Data Streams returns
                 // immediately with the channel in the CREATING state" (`CreateChannel`).
                 Ok(CreateChannelOutput {

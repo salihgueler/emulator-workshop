@@ -23,9 +23,11 @@
 //! as a failed action, and changes nothing about what the caller is told.
 //!
 //! The topic is a resource of another service, so executing the action is a cross-service
-//! request: the target topic's own resource policy is evaluated for the service principal
-//! this service acts as ([`publish_refusal`]) before anything is published, and an explicit
-//! deny of the publish suppresses it — the action is then recorded as failed, with the
+//! request: the documents in force on the target topic — its own access policy, and the key
+//! policy of the customer managed key an encrypted topic seals its messages under — are
+//! evaluated for the service principal this service acts as
+//! ([`sns_topic_authorization::publish_refusal`]) before anything is published, and a grant
+//! either of them withholds suppresses it — the action is then recorded as failed, with the
 //! authorization failure, and no subscriber of that topic is notified.
 //!
 //! Asynchronous also means NOBODY NEED CALL AGAIN: a client that publishes a datapoint or
@@ -38,13 +40,15 @@
 //! was already due, and what is due NEXT is exactly what the client is no longer here to ask
 //! for.
 //!
-//! Three action kinds are executed from here, because each is an operation of another service
+//! Four action kinds are executed from here, because each is an operation of another service
 //! this emulator serves: an SNS topic ARN, which receives the notification, an EC2 INSTANCE
 //! action ([`ec2_instance_actions`]), which is the EC2 operation it names performed on the
-//! instance the alarm watches, and a LAMBDA FUNCTION ([`lambda_actions`]), which is invoked
-//! with the transition. Every other action kind an alarm may carry (an Auto Scaling policy, an
-//! SSM OpsItem) needs its own invocation path, which is not implemented in this emulator: such
-//! an action is logged and NOTHING is invented for it — no history item claiming it ran.
+//! instance the alarm watches, a LAMBDA FUNCTION ([`lambda_actions`]), which is invoked with
+//! the transition, and a SYSTEMS MANAGER OPSITEM ([`ssm_ops_item_actions`]), for which
+//! OpsCenter opens a work item about the transition. Every other action kind an alarm may carry
+//! (an Auto Scaling policy) needs its own invocation path, which is not implemented in this
+//! emulator: such an action is logged and NOTHING is invented for it — no history item claiming
+//! it ran.
 //!
 //! A transition also publishes an EVENT that is no action of the alarm's at all: CloudWatch
 //! puts every change of an alarm's state onto the account's default event bus
@@ -52,6 +56,11 @@
 //! publication is owed by the TRANSITION rather than by the action list, so it is made for
 //! every transition this settles — including one of an alarm that carries no action, one whose
 //! actions are disabled or suppressed, and one a mute rule mutes.
+//!
+//! The same settle publishes the other event an alarm owes that bus: the CONFIGURATION change a
+//! write to the alarm makes ([`super::alarm_configuration_events`]). It is queued by the
+//! handler that made the write and published here, with no lock held, for the same reason a
+//! state change is.
 
 use ::serde_json::{Map, Value};
 
@@ -70,30 +79,22 @@ pub mod lambda_actions;
 /// The event every alarm state transition publishes onto the account's default event bus, and
 /// the document a Lambda alarm action is handed.
 pub mod state_change_events;
+
+/// The Systems Manager OpsItem actions an alarm action list may carry, and the work item
+/// executing one opens.
+pub mod ssm_ops_item_actions;
+
+/// Whether the SNS topic an alarm action names takes the notification at all: the documents in
+/// force on that topic, and what they say about this service's publish.
+pub mod sns_topic_authorization;
+
 /// The ARN namespace of Amazon SNS, whose topics are the action kind this module delivers to.
 const SNS_ARN_NAMESPACE: &str = "sns";
 
 /// The service principal this service executes an alarm action as: the identity a target
-/// topic's own policy decides the publish for.
-const CLOUDWATCH_SERVICE_PRINCIPAL: &str = "cloudwatch.amazonaws.com";
-
-/// The IAM action publishing a notification to a topic performs on that topic, spelled the
-/// way Amazon SNS names its own actions in a topic policy (an action name is matched
-/// case-insensitively, so the spelling decides only the wording of a refusal).
-const PUBLISH_ACTION: &str = "SNS:Publish";
-
-/// The topic attribute carrying a topic's access policy, as `GetTopicAttributes` reports it.
-const POLICY_ATTRIBUTE: &str = "Policy";
-
-/// The condition key naming the resource a cross-service request came FROM — the alarm whose
-/// transition fired the action — which is what a topic policy may scope a statement by.
-const SOURCE_ARN_CONDITION_KEY: &str = "aws:SourceArn";
-
-/// The condition key naming the ACCOUNT that resource belongs to.
-const SOURCE_ACCOUNT_CONDITION_KEY: &str = "aws:SourceAccount";
-
-/// The same account under the key a topic's own generated policy uses for it.
-const SOURCE_OWNER_CONDITION_KEY: &str = "aws:SourceOwner";
+/// topic's own policy decides the publish for, and the one a KEY's own policy decides this
+/// service's use of that key for ([`super::dataset_kms_key`]).
+pub(crate) const CLOUDWATCH_SERVICE_PRINCIPAL: &str = "cloudwatch.amazonaws.com";
 
 /// The most characters an SNS `Subject` may carry: "Subjects must be ASCII text that begins
 /// with a letter, number, or punctuation mark; must not include line breaks or control
@@ -140,6 +141,10 @@ pub struct AlarmNotification {
     pub subject: Option<String>,
     /// The notification document, as published.
     pub message: String,
+    /// WHY the alarm moved, as the alarm itself reports it (`MetricAlarm$StateReason`): the
+    /// explanation an action that describes the transition carries, as the OpsItem a Systems
+    /// Manager action opens does ([`ssm_ops_item_actions`]). `None` for an alarm carrying none.
+    pub state_reason: Option<String>,
     /// The transition itself, as the event every state change publishes onto the account's
     /// default event bus reports it ([`state_change_events`]) and as a Lambda alarm action's
     /// function is handed it. It is owed by the transition rather than by [`Self::actions`], so
@@ -235,6 +240,68 @@ impl AlarmNotification {
                 ("TriggeringChildren", triggering_children(children)),
             ],
             state_change: state_change_events::AlarmStateChange::of_composite_transition(
+                alarm, previous, at_secs,
+            )?,
+        }
+        .build()
+    }
+
+    /// The record a LOG alarm's transition to its current state owes. Same rule, same envelope:
+    /// the alarm's own three action lists, selected by the state it moved to.
+    ///
+    /// A log alarm reports WHAT it evaluated the way its own configuration states it — the log
+    /// groups the query read, the query string, the aggregation the values were folded by — and
+    /// the EXECUTION whose aggregate decided the transition, which is the run CloudWatch Logs
+    /// reports in that query's own trigger history: a consumer of the notification can resolve
+    /// the run the state rests on from it.
+    #[must_use]
+    pub fn of_log_transition(
+        alarm: &crate::ops::types::LogAlarm,
+        execution_id: &str,
+        previous: &super::AlarmStateSnapshot,
+        at_secs: f64,
+    ) -> Option<Self> {
+        let query = alarm.scheduled_query_configuration.as_ref();
+        Transition {
+            name: alarm.alarm_name.as_deref()?,
+            kind: super::ALARM_TYPE_LOG,
+            arn: alarm.alarm_arn.as_deref(),
+            description: alarm.alarm_description.as_deref(),
+            actions_enabled: alarm.actions_enabled.unwrap_or(true),
+            ok_actions: alarm.ok_actions.as_deref(),
+            alarm_actions: alarm.alarm_actions.as_deref(),
+            insufficient_data_actions: alarm.insufficient_data_actions.as_deref(),
+            configuration_updated_secs: alarm
+                .alarm_configuration_updated_timestamp
+                .as_ref()
+                .map(super::from_timestamp),
+            new_state_value: alarm.state_value.as_deref()?,
+            new_state_reason: alarm.state_reason.as_deref(),
+            old_state_value: previous.state_value.as_deref(),
+            at_secs,
+            // A log alarm watches a query over log groups rather than a metric, so it is
+            // dimensioned by nothing and monitors no instance of its own.
+            instance_id: None,
+            detail: vec![
+                (
+                    "LogGroups",
+                    string_list(
+                        query.and_then(|query| query.log_group_identifiers.as_deref()),
+                    ),
+                ),
+                (
+                    "QueryString",
+                    query.map_or(Value::Null, |query| Value::from(query.query_string.clone())),
+                ),
+                (
+                    "AggregationExpression",
+                    query.map_or(Value::Null, |query| {
+                        Value::from(query.aggregation_expression.clone())
+                    }),
+                ),
+                ("QueryExecutionId", Value::from(execution_id)),
+            ],
+            state_change: state_change_events::AlarmStateChange::of_log_transition(
                 alarm, previous, at_secs,
             )?,
         }
@@ -368,6 +435,7 @@ impl Transition<'_> {
             new_state_value: self.new_state_value.to_string(),
             actions,
             instance_id: self.instance_id.map(str::to_string),
+            state_reason: self.new_state_reason.map(str::to_string),
             subject,
             message: Value::Object(document).to_string(),
             state_change: self.state_change,
@@ -389,7 +457,8 @@ impl Transition<'_> {
 /// may hold (`ResourceList` is modelled `@length 0..5`, its members `@length 1..1024`) and
 /// each carrying one bounded document (`StateReason` `@length 0..1023`, `StateReasonData`
 /// `@length 0..4000`), so the PRODUCT of the fan-out is capped and not just each factor of
-/// it. The authorization read an action owes ([`publish_refusal`]) is made at most once per
+/// it. The authorization read an action owes ([`sns_topic_authorization::publish_refusal`]) is
+/// made at most once per
 /// (topic, alarm) pair per request, so it is bounded by that same budget. What the budget does
 /// not reach stays queued, within
 /// [`super::alarm_evaluation::MAX_PENDING_NOTIFICATIONS`], for the next call that settles —
@@ -414,7 +483,12 @@ async fn settle<Eng: Send + Sync + 'static>(
         return;
     };
     let now = super::now_secs();
-    let owed = {
+    // The scheduled query executions this store's LOG alarms owe are made FIRST, because each
+    // one is a cross-service run that cannot happen under the store's guard: what the runs
+    // produce is recorded and folded into those alarms' states, so the transitions they cause
+    // are queued by the time this settle takes the queue below.
+    super::log_alarm_evaluation::scheduled_runs::settle_log_alarms(engine, callback).await;
+    let (owed, configured) = {
         // The evaluation pass is CPU-bound and runs under the store's lock, so it is moved
         // off the async worker: the runtime keeps serving every other request while it runs,
         // and this request's own deadline has an await point to land on when it returns. The
@@ -431,9 +505,22 @@ async fn settle<Eng: Send + Sync + 'static>(
             // references it, so the composite alarms are evaluated after it, in the same pass
             // and out of the same budget.
             store.evaluate_composite_alarms(now, &mut budget);
-            store.take_pending_notifications(MAX_NOTIFICATIONS_PER_REQUEST)
+            (
+                store.take_pending_notifications(MAX_NOTIFICATIONS_PER_REQUEST),
+                store.take_pending_configuration_changes(
+                    super::alarm_configuration_events::MAX_CONFIGURATION_CHANGES_PER_REQUEST,
+                ),
+            )
         })
     };
+
+    // The CONFIGURATION changes the alarm writes of this store have made go out here, beside
+    // the state changes below: both are events this service owes the bus about one of its
+    // alarms, so one settle publishes both and neither waits for the other's work.
+    if !configured.is_empty() {
+        super::alarm_configuration_events::publish(callback, &configured).await;
+    }
+
     if owed.is_empty() {
         return;
     }
@@ -476,6 +563,23 @@ async fn settle<Eng: Send + Sync + 'static>(
                 record_action(&state, &notification, action, failure.as_deref(), now);
                 continue;
             }
+            // A SYSTEMS MANAGER OPSITEM action is not a message to a target either: it is the
+            // work item OpsCenter opens about the transition, at the severity and in the
+            // category the action's own ARN names ([`ssm_ops_item_actions`]).
+            if ssm_ops_item_actions::of_action_arn(action).is_some() {
+                let failure =
+                    ssm_ops_item_actions::execute(callback, action, &notification).await;
+                if let Some(failure) = failure.as_deref() {
+                    ::tracing::warn!(
+                        alarm = %notification.alarm_name,
+                        action = %action,
+                        error = %failure,
+                        "an alarm action could not be executed"
+                    );
+                }
+                record_action(&state, &notification, action, failure.as_deref(), now);
+                continue;
+            }
             // A LAMBDA function action is an invocation of that function with the transition,
             // decided by the function's own resource-based policy ([`lambda_actions`]).
             if lambda_actions::of_action_arn(action).is_some() {
@@ -496,9 +600,9 @@ async fn settle<Eng: Send + Sync + 'static>(
                 ::tracing::warn!(
                     alarm = %notification.alarm_name,
                     action = %action,
-                    "this alarm action is neither an EC2 instance action, a Lambda function \
-                     nor an SNS topic in a Region this emulator can reach; no other action \
-                     kind is executed here"
+                    "this alarm action is neither an EC2 instance action, a Lambda function, \
+                     a Systems Manager OpsItem nor an SNS topic in a Region this emulator can \
+                     reach; no other action kind is executed here"
                 );
                 continue;
             };
@@ -518,8 +622,14 @@ async fn settle<Eng: Send + Sync + 'static>(
             {
                 Some(held) => held.refusal.clone(),
                 None => {
-                    let refusal =
-                        publish_refusal(client, action, notification.alarm_arn.as_deref()).await;
+                    let refusal = sns_topic_authorization::publish_refusal(
+                        callback,
+                        client,
+                        region,
+                        action,
+                        notification.alarm_arn.as_deref(),
+                    )
+                    .await;
                     decided.push(Decided {
                         topic: action.clone(),
                         alarm_arn: notification.alarm_arn.clone(),
@@ -590,7 +700,8 @@ fn record_action(
 /// One authorization decision taken in this pass, remembered so the same question is not
 /// asked twice while it settles several notifications.
 ///
-/// The question is a (topic, firing alarm) pair rather than a topic: [`publish_refusal`] puts
+/// The question is a (topic, firing alarm) pair rather than a topic:
+/// [`sns_topic_authorization::publish_refusal`] puts
 /// the alarm's own ARN and account in the request context, so a policy statement scoped to one
 /// alarm decides only that alarm's publishes.
 struct Decided {
@@ -772,6 +883,10 @@ fn next_due_or_release(
                 .values()
                 .map(|stored| stored.evaluation_due_secs),
         )
+        // A LOG alarm is driven by the executions of its own scheduled query rather than by a
+        // fold over stored datapoints, so the instant its next RUN is owed is what the clock
+        // waits for on its behalf.
+        .chain(store.next_log_alarm_run_due_secs())
         .min_by(f64::total_cmp);
     if due.is_none() {
         release_alarm_clock(store, generation);
@@ -808,18 +923,47 @@ where
         )
 }
 
-/// The history item recording ONE action execution: what was executed, for which state, and
-/// whether it succeeded.
+/// The one-line summary of ONE action execution: the outcome, the action that was executed,
+/// and — where the action's own ARN does not say WHAT it was executed against — the resource it
+/// acted on.
+///
+/// Most action kinds are a message handed to the target the ARN names (an SNS topic, a Lambda
+/// function), so naming the ARN says both what ran and where it went. An EC2 INSTANCE action's
+/// ARN names an OPERATION and no resource at all (`arn:aws:automate:<region>:ec2:<verb>`,
+/// [`ec2_instance_actions`]): the instance it is performed on comes from the alarm's own metric
+/// identity ([`ec2_instance_actions::watched_instance_id`]), so a summary carrying the ARN
+/// alone accounts for an execution without saying which instance was stopped, rebooted or
+/// terminated — a client reading the history of an account whose alarms each watch an instance
+/// of their own could not attribute any of it. So the summary of such an action names that
+/// instance beside the ARN, quoted the way an instance id is quoted wherever it is named back
+/// (EC2's own `The instance ID 'i-…' does not exist`), and it is named whether the operation
+/// succeeded or failed: what the record accounts for is the instance the action was ATTEMPTED
+/// against. The id comes from the alarm's stored dimension, never from the request that
+/// materialised the transition.
+///
+/// An EC2 instance action on an alarm whose metric names no instance acted on nothing
+/// ([`ec2_instance_actions::execute`] records that as the failure it is), so there is no
+/// instance to name and the summary is the ARN alone.
+fn action_summary(action: &str, instance_id: Option<&str>, failure: Option<&str>) -> String {
+    let outcome = match failure {
+        None => "Successfully executed action",
+        Some(_) => "Failed to execute action",
+    };
+    match ec2_instance_actions::of_action_arn(action).and(instance_id) {
+        Some(instance_id) => format!("{outcome} {action} on instance '{instance_id}'"),
+        None => format!("{outcome} {action}"),
+    }
+}
+
+/// The history item recording ONE action execution: what was executed, against what, for which
+/// state, and whether it succeeded.
 fn action_history_item(
     notification: &AlarmNotification,
     action: &str,
     failure: Option<&str>,
     now_secs: f64,
 ) -> AlarmHistoryItem {
-    let summary = match failure {
-        None => format!("Successfully executed action {action}"),
-        Some(_) => format!("Failed to execute action {action}"),
-    };
+    let summary = action_summary(action, notification.instance_id.as_deref(), failure);
     let mut document = Map::new();
     document.insert("version".to_string(), Value::from(NOTIFICATION_VERSION));
     document.insert(
@@ -855,7 +999,9 @@ fn action_history_item(
     // alarm's own configuration drives, so it is the part dropped when the whole document
     // would not fit. Each form is rendered at most once, because the document carries the
     // notification itself and is the largest thing this item holds.
-    let published = if ec2_instance_actions::of_action_arn(action).is_some() {
+    let published = if ec2_instance_actions::of_action_arn(action).is_some()
+        || ssm_ops_item_actions::of_action_arn(action).is_some()
+    {
         None
     } else if lambda_actions::of_action_arn(action).is_some() {
         Some(notification.state_change.lambda_payload().to_string())
@@ -885,92 +1031,6 @@ fn action_history_item(
         history_summary: Some(bounded(summary)),
         history_data: Some(history_data),
         alarm_contributor_attributes: None,
-    }
-}
-
-/// The authorization failure the topic `topic_arn` refuses this alarm action with, or `None`
-/// when its own access policy does not refuse the publish.
-///
-/// A topic is a resource of another service, and this service reaches it as the service
-/// principal [`CLOUDWATCH_SERVICE_PRINCIPAL`] rather than as the topic's owner, so executing
-/// the action asks the ordinary IAM question — may this principal perform this action on this
-/// resource? — which is answered by the shared evaluation of policy documents over the topic's
-/// `Policy` attribute as the topic itself reports it, rather than by a reading of its own.
-///
-/// What refuses the publish is an EXPLICIT deny of it for that principal: an explicit deny is
-/// the one decision a resource policy takes that nothing else can override, and it refuses
-/// whatever else the policy allows. A policy that merely states no grant for the principal
-/// refuses nothing here, because this cross-service publish is one the topic's own account
-/// asked for by configuring the alarm action — the grant for it does not have to be written
-/// into the topic's policy, which is why an alarm action to a topic whose policy never
-/// mentions this principal is executed. That is deliberately narrower than the reading the
-/// SNS side applies to its own deliveries, where a subscribed queue receives nothing unless its
-/// policy ALLOWS the send: a subscription is a grant the queue's owner has to write, while an
-/// alarm action is one the topic's own owner configured on the alarm.
-///
-/// The request carries the keys such a policy scopes its statements by — the alarm's own ARN
-/// and the account it belongs to — so a statement conditioned on them is decided rather than
-/// left undecided.
-async fn publish_refusal(
-    client: &::aws_sdk_sns::Client,
-    topic_arn: &str,
-    alarm_arn: Option<&str>,
-) -> Option<String> {
-    // A topic this call could not read states nothing that could refuse the publish; the
-    // publish itself then answers for it, and a topic that does not exist refuses it with its
-    // own fault, which is the error the action is recorded with.
-    let policy = topic_policy(client, topic_arn).await?;
-    let principals = [CLOUDWATCH_SERVICE_PRINCIPAL.to_string()];
-    let mut context: Vec<(String, String)> = Vec::new();
-    if let Some(alarm_arn) = alarm_arn {
-        context.push((SOURCE_ARN_CONDITION_KEY.to_string(), alarm_arn.to_string()));
-        if let Some(account) = ::service_common::arn::parse(alarm_arn).map(|arn| arn.account) {
-            context.push((
-                SOURCE_ACCOUNT_CONDITION_KEY.to_string(),
-                account.to_string(),
-            ));
-            context.push((SOURCE_OWNER_CONDITION_KEY.to_string(), account.to_string()));
-        }
-    }
-    let request =
-        ::service_common::iam_authorization::Request::new(PUBLISH_ACTION, topic_arn, &principals)
-            .with_context(&context);
-    let stated = ::service_common::iam_authorization::resource_decision(&policy, &request);
-    if stated != ::service_common::iam_authorization::Decision::Denied {
-        return None;
-    }
-    // The authorization decision, in the sentence AWS words an authorization failure in: who
-    // was refused, what action was asked for, which resource it was asked for, and what
-    // refused it.
-    Some(format!(
-        "User: {CLOUDWATCH_SERVICE_PRINCIPAL} is not authorized to perform: {PUBLISH_ACTION} on \
-         resource: {topic_arn} with an explicit deny in a resource-based policy"
-    ))
-}
-
-/// The `Policy` the topic `topic_arn` reports, or `None` when it reports none at all — which
-/// includes a topic this call could not read, where there is nothing to decide and the publish
-/// itself answers.
-async fn topic_policy(client: &::aws_sdk_sns::Client, topic_arn: &str) -> Option<String> {
-    let answered = client
-        .get_topic_attributes()
-        .topic_arn(topic_arn)
-        .send()
-        .await;
-    match answered {
-        Ok(answer) => answer
-            .attributes()
-            .and_then(|attributes| attributes.get(POLICY_ATTRIBUTE))
-            .cloned(),
-        Err(error) => {
-            ::tracing::warn!(
-                topic = %topic_arn,
-                error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
-                "this alarm action's topic could not be read, so its access policy is not \
-                 applied here and the publish answers for it"
-            );
-            None
-        }
     }
 }
 
@@ -1230,12 +1290,22 @@ pub(super) fn bounded(summary: String) -> String {
     /// The modelled maximum length of `AlarmHistoryItem$HistorySummary`.
     const MAX_HISTORY_SUMMARY_LEN: usize = 255;
 
-    if summary.len() <= MAX_HISTORY_SUMMARY_LEN {
-        return summary;
+    bounded_to(summary, MAX_HISTORY_SUMMARY_LEN)
+}
+
+/// `value` inside `max` BYTES, cut at a character boundary rather than inside one.
+///
+/// The ONE cut this module makes: a history summary names an action ARN longer than its own
+/// bound ([`bounded`]), and the description a Systems Manager action hands that service carries
+/// an alarm's name and its state reason inside that member's own bound
+/// ([`ssm_ops_item_actions`]) — same rule, so one reading of it.
+pub(super) fn bounded_to(value: String, max: usize) -> String {
+    if value.len() <= max {
+        return value;
     }
-    summary
+    value
         .char_indices()
-        .take_while(|(index, character)| index + character.len_utf8() <= MAX_HISTORY_SUMMARY_LEN)
+        .take_while(|(index, character)| index + character.len_utf8() <= max)
         .map(|(_, character)| character)
         .collect()
 }

@@ -125,7 +125,24 @@ pub fn reached_endpoint_host(
 ) -> String {
     addressed_host(uri, host_header)
         .filter(|host| is_host_shaped(host))
-        .unwrap_or_else(|| format!("{endpoint_prefix}.{region}.amazonaws.com"))
+        .unwrap_or_else(|| service_endpoint_host(endpoint_prefix, region))
+}
+
+/// The DNS name of a service's REGIONAL endpoint: the service's own `endpointPrefix`, the
+/// region, and the zone AWS publishes its endpoints in (`AWS_ENDPOINT_DNS_SUFFIXES`' first
+/// entry, the commercial partition's `dnsSuffix` — the partition every ARN this emulator
+/// mints names).
+///
+/// The ENDPOINT IDENTITY of a service in a region, which is what a service states when it
+/// names the endpoint a request addressed (a health report about that endpoint) or
+/// advertises the endpoint of a region to a client that discovers it: both carry the
+/// service and the region, which is what lets a caller tell one region's endpoint from
+/// another's. It is NOT a reading of where this emulator is reached — that is
+/// [`emulator_endpoint_authority`] and [`reached_endpoint_host`], and an address a caller
+/// must dial is built from those.
+#[must_use]
+pub fn service_endpoint_host(endpoint_prefix: &str, region: &str) -> String {
+    format!("{endpoint_prefix}.{region}.amazonaws.com")
 }
 
 /// The `host:port` a URL addresses one of the EMULATOR'S OWN listeners by — the address
@@ -168,6 +185,48 @@ pub fn emulator_endpoint_authority(
     ctx: &::smithy_server_runtime::OperationContext<'_>,
 ) -> String {
     url_authority(ctx.endpoint().as_str()).to_string()
+}
+
+/// The DNS zone a resolver answers with the LOOPBACK interface — the interface the core
+/// binds its listeners on unless the operator names another address — which RFC 6761
+/// reserves `localhost` and every name under it for.
+///
+/// The zone a service names an endpoint of its own in when the address this emulator is
+/// reached at names no zone ([`announced_zone_of_authority`]).
+pub const LOOPBACK_ZONE: &str = "localhost";
+
+/// The DNS zone this emulator may ANNOUNCE a name of its own in, read off the `host[:port]`
+/// it is reached at: that host's own name, or [`LOOPBACK_ZONE`] when the host is an IP
+/// ADDRESS (which names no zone, and names the interface that zone resolves to), names no
+/// labels at all, or is a host AWS publishes its OWN endpoints at
+/// ([`addresses_an_aws_endpoint`]) — which is not this emulator's zone to announce in.
+///
+/// A name a service hands a client is a name the client RESOLVES and then dials, so it has
+/// to lead back to this emulator: a name in a zone AWS serves resolves nowhere near this
+/// process or, worse, to genuine AWS infrastructure, so announcing one sends the client out
+/// of the emulated environment carrying the credentials it is holding.
+///
+/// Services still carrying their own copy of this reading, to be MIGRATED onto this function
+/// (it postdates them):
+/// `services/service-com-amazonaws-vpclattice-mercurycontrolplane/src/state/announced_dns.rs`.
+/// Nothing new inlines it again — call this module.
+#[must_use]
+pub fn announced_zone_of_authority(authority: &str) -> String {
+    let host = host_only(authority)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        // An IPv6 host may carry a zone id, which is part of no DNS name.
+        .split('%')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || addresses_an_aws_endpoint(&host)
+    {
+        return LOOPBACK_ZONE.to_string();
+    }
+    host
 }
 
 /// The `host[:port]` this emulator is SERVED at, read off the base URL
@@ -238,6 +297,27 @@ pub fn host_port_authority(host: &str, port: u16) -> String {
 pub fn reached_emulator_endpoint(uri: &str, host_header: Option<&str>) -> Option<String> {
     let host = addressed_host(uri, host_header)?;
     (is_host_shaped(&host) && !names_a_service(&host)).then_some(host)
+}
+
+/// [`reached_emulator_endpoint`] for the request PARTS a handler is given, which is the
+/// form a service reads it in: the two places a request carries its host — the `Host`
+/// header and an absolute-form URI — are read off `parts` here, so no service repeats that
+/// extraction beside its own call of the reading above.
+///
+/// Services still carrying their own copy of this extraction, to be MIGRATED onto this
+/// function (they predate it):
+/// `services/service-com-amazonaws-mediapackagevod-mediapackagevod/src/state/egress_addressing.rs`
+/// and `services/service-com-amazonaws-acm-certificatemanager/src/state.rs`. Nothing new
+/// inlines it again — call this module.
+#[must_use]
+pub fn reached_emulator_endpoint_of_parts(parts: &::http::request::Parts) -> Option<String> {
+    reached_emulator_endpoint(
+        &parts.uri.to_string(),
+        parts
+            .headers
+            .get(::http::header::HOST)
+            .and_then(|value| value.to_str().ok()),
+    )
 }
 
 /// Whether `host` is a non-empty `host[:port]` written with the characters a hostname, an
@@ -324,9 +404,148 @@ pub fn addresses_an_aws_endpoint(host: &str) -> bool {
         .any(|suffix| host.ends_with(suffix))
 }
 
+/// Whether `host` names the interface this emulator's listeners are BOUND on — the check a
+/// data plane served on a socket of its own applies to a request's `Host`, by the rule a core
+/// HTTP listener applies to its own.
+///
+/// A loopback host passes on the default loopback bind, which is what guards a browser against
+/// DNS rebinding; the operator's own address passes when they bound a routable one; and any
+/// host passes on a wildcard bind (`0.0.0.0`, `::`), where the operator exposed the port
+/// deliberately and no single address names it. A bind this emulator cannot read at all admits
+/// nothing but loopback, so the guard fails CLOSED.
+///
+/// Any userinfo and `:port` are removed first ([`host_only`]), so a request that addressed the
+/// socket's own `host:port` is judged by its host.
+///
+/// Services still carrying their own copy of this reading, to be MIGRATED onto this function
+/// (they predate it): the CodeCommit git endpoint, the CloudFront edge endpoint, the Lambda
+/// endpoint plane, the API Gateway V2 WebSocket endpoint, the AppSync Event API and the Kinesis
+/// Video data plane. Nothing new inlines it again — call this module.
+#[must_use]
+pub fn host_names_the_bound_interface(host: &str) -> bool {
+    let host = host_only(host);
+    if ::emulator_server::is_loopback_host(host) {
+        return true;
+    }
+    let Ok(bound) = ::emulator_server::bind_address_from_env() else {
+        return false;
+    };
+    bound.is_unspecified()
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|named| named == bound)
+}
+
+/// Whether a request target carries a DOT SEGMENT — `.` or `..`, in the clear or
+/// percent-encoded, read through the one decoding of a request path
+/// ([`::smithy_server_runtime::percent_decode`]) so an encoded separator cannot hide one.
+///
+/// The guard a plane served on a RESERVED PATH needs: such a target resolves, for anything
+/// that resolves it, to a path that need not stay under the prefix naming the resource whose
+/// plane must answer — and that prefix is the only thing that says whose configuration the
+/// request is served from. A socket that forwards a client's path under such a prefix
+/// therefore refuses the request itself rather than forwarding it.
+///
+/// Services still carrying their own copy of this reading, to be MIGRATED onto this function
+/// (they predate it): the ELBv2 and API Gateway custom-domain sockets, and the CloudFront
+/// edge endpoint. Nothing new inlines it again — call this module.
+#[must_use]
+pub fn carries_a_dot_segment(request_path: &str) -> bool {
+    ::smithy_server_runtime::percent_decode(request_path)
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+}
+
+/// The `host` and the `port` of the address this emulator is REACHED at, for a resource that
+/// publishes the two as SEPARATE members — a database cluster's `Endpoint` beside its `Port`,
+/// where the host member carries no port of its own, so `host + ":" + port` is the address a
+/// client dials.
+///
+/// Composed from the two readings above, so no service writes a third rule for which address
+/// is this emulator's own: the endpoint a request ADDRESSED when the caller resolves nothing
+/// else ([`reached_emulator_endpoint_of_parts`]), else the one this process is SERVED at
+/// ([`served_endpoint_authority`], the base `OperationContext::endpoint` reports). `None` for
+/// an emulator served on no port that no request addressed directly — an in-process call with
+/// no socket behind it, where there is no address of this process to publish.
+///
+/// An authority that names no port is reported with [`IMPLICIT_HTTPS_PORT`]: this emulator
+/// serves TLS, and an `https` URL without a port is dialled there.
+#[must_use]
+pub fn reached_emulator_host_and_port(
+    parts: &::http::request::Parts,
+    served_base: &str,
+) -> Option<(String, u16)> {
+    let authority = reached_emulator_endpoint_of_parts(parts)
+        .or_else(|| served_endpoint_authority(served_base))?;
+    let host = host_only(&authority).to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let port = addressed_port(Some(authority.as_str()))
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(IMPLICIT_HTTPS_PORT);
+    Some((host, port))
+}
+
+/// The port an authority that names none is dialled on over `https`, which RFC 9110 fixes at
+/// 443 — what [`reached_emulator_host_and_port`] reports for such an address.
+pub const IMPLICIT_HTTPS_PORT: u16 = 443;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_host_naming_the_bound_interface_is_admitted() {
+        // The rows span what the reading generalises over, on the DEFAULT bind every test
+        // runs under (loopback): the loopback literal with and without a port, the loopback
+        // name, a bracketed IPv6 loopback literal, a userinfo-carrying authority, and the
+        // routable hosts a browser could be made to address.
+        let cases: &[(&str, bool)] = &[
+            ("127.0.0.1", true),
+            ("127.0.0.1:9297", true),
+            ("localhost", true),
+            ("localhost:9297", true),
+            ("[::1]:9297", true),
+            ("user@127.0.0.1:9297", true),
+            ("attacker.example.com", false),
+            ("10.0.0.7:9297", false),
+            ("", false),
+        ];
+        for (host, expected) in cases {
+            let admitted = host_names_the_bound_interface(host);
+            assert_eq!(
+                admitted, *expected,
+                "case {host:?}: expected host_names_the_bound_interface {expected}, got \
+                 {admitted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_target_carries_a_dot_segment_however_it_is_spelled() {
+        // The rows span what the reading generalises over: ordinary paths, a dot and a
+        // double-dot segment in the clear, their percent-encoded spellings in either case,
+        // and a segment that merely contains a dot.
+        let cases: &[(&str, bool)] = &[
+            ("/", false),
+            ("/a/b", false),
+            ("/index.html", false),
+            ("/a/./b", true),
+            ("/../b", true),
+            ("/a/%2e%2e/b", true),
+            ("/a/%2E/b", true),
+        ];
+        for (path, expected) in cases {
+            let read = carries_a_dot_segment(path);
+            assert_eq!(
+                read, *expected,
+                "case {path:?}: expected {expected}, got {read}"
+            );
+        }
+    }
 
     #[test]
     fn a_path_splits_into_its_first_segment_and_the_rest() {
@@ -392,6 +611,24 @@ mod tests {
                 *expected,
                 "case ({uri:?}, {header:?}): expected {expected:?}, got {answered:?}"
             );
+            // The same reading off the request PARTS a handler is given, which is where
+            // the two places a request carries its host are read from.
+            let mut request = ::http::Request::builder().uri(*uri);
+            if let Some(header) = header {
+                request = request.header(::http::header::HOST, *header);
+            }
+            let parts = request
+                .body(())
+                .expect("the row is a well-formed request")
+                .into_parts()
+                .0;
+            let from_parts = reached_emulator_endpoint_of_parts(&parts);
+            assert_eq!(
+                from_parts.as_deref(),
+                *expected,
+                "case ({uri:?}, {header:?}) off the parts: expected {expected:?}, got \
+                 {from_parts:?}"
+            );
         }
     }
 
@@ -435,6 +672,71 @@ mod tests {
                 authority.as_deref(),
                 *expected,
                 "case {base:?}: expected {expected:?}, got {authority:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_services_regional_endpoint_names_the_service_and_the_region() {
+        // The rows span what the reading generalises over: the endpoint prefixes of
+        // services whose prefix is their name, one that is not (`logs`), one carrying a
+        // hyphen, and the regions of several partitions — the name is the service's own
+        // prefix, the region, and the zone AWS publishes its endpoints in.
+        let cases: &[(&str, &str, &str)] = &[
+            ("dynamodb", "us-west-2", "dynamodb.us-west-2.amazonaws.com"),
+            ("dynamodb", "us-east-1", "dynamodb.us-east-1.amazonaws.com"),
+            ("logs", "eu-central-1", "logs.eu-central-1.amazonaws.com"),
+            (
+                "elasticbeanstalk",
+                "ap-southeast-2",
+                "elasticbeanstalk.ap-southeast-2.amazonaws.com",
+            ),
+            (
+                "api.ecr",
+                "us-gov-west-1",
+                "api.ecr.us-gov-west-1.amazonaws.com",
+            ),
+        ];
+        for (prefix, region, expected) in cases {
+            let host = service_endpoint_host(prefix, region);
+            assert_eq!(
+                host, *expected,
+                "case ({prefix:?}, {region:?}): expected {expected:?}, got {host:?}"
+            );
+            assert!(
+                addresses_an_aws_endpoint(&host),
+                "case ({prefix:?}, {region:?}): a regional endpoint name sits in a zone AWS \
+                 publishes endpoints in, got {host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_announced_zone_is_one_this_emulator_answers_in() {
+        // The rows span what the reading generalises over: the addresses this emulator is
+        // reached at (an IPv4 literal with and without a port, an IPv6 literal, bracketed
+        // and carrying a zone id, the loopback name), the names an operator serves it at
+        // (one label and several, in either case), a host AWS publishes its own endpoints
+        // at — which is never this emulator's zone — and an authority naming no host.
+        let cases: &[(&str, &str)] = &[
+            ("127.0.0.1:9297", "localhost"),
+            ("127.0.0.1", "localhost"),
+            ("[::1]:9297", "localhost"),
+            ("[fe80::1%eth0]:9297", "localhost"),
+            ("localhost:9297", "localhost"),
+            ("emulator.internal:8443", "emulator.internal"),
+            ("Emulator.Internal", "emulator.internal"),
+            ("emulator", "emulator"),
+            ("dynamodb.us-west-2.amazonaws.com", "localhost"),
+            ("s3.cn-north-1.amazonaws.com.cn:443", "localhost"),
+            ("lambda.us-east-1.api.aws", "localhost"),
+            ("", "localhost"),
+        ];
+        for (authority, expected) in cases {
+            let zone = announced_zone_of_authority(authority);
+            assert_eq!(
+                zone, *expected,
+                "case {authority:?}: expected the zone {expected:?}, got {zone:?}"
             );
         }
     }
@@ -556,6 +858,49 @@ mod tests {
                 *service,
                 "case {host:?}: expected names_a_service {service}, got {}",
                 names_a_service(host)
+            );
+        }
+    }
+
+    /// The base URL a router that is served on no port at all reports.
+    const UNSERVED: &str = ::smithy_server_runtime::UNSERVED_URL_BASE;
+
+    /// One row of the own-address table: the `Host` the request carried, the base the
+    /// router is served at, and the host and port the reading must answer.
+    type OwnAddressRow = (&'static str, &'static str, Option<(&'static str, u16)>);
+
+    #[test]
+    fn the_emulators_own_address_is_read_as_a_host_and_a_port() {
+        // The rows span what the reading generalises over: the loopback literal with and
+        // without a port, the loopback NAME, a bracketed IPv6 literal (whose own colons live
+        // inside its brackets), and a request that addressed one of AWS's own hosts — the
+        // caller that resolves them, so the SERVED base answers instead, or nothing does.
+        let cases: &[OwnAddressRow] = &[
+            ("127.0.0.1:9297", UNSERVED, Some(("127.0.0.1", 9297))),
+            ("127.0.0.1", UNSERVED, Some(("127.0.0.1", IMPLICIT_HTTPS_PORT))),
+            ("localhost:41509", UNSERVED, Some(("localhost", 41509))),
+            ("[::1]:38001", UNSERVED, Some(("[::1]", 38001))),
+            (
+                "rds.us-east-1.amazonaws.com",
+                "https://127.0.0.1:35117",
+                Some(("127.0.0.1", 35117)),
+            ),
+            ("rds.us-east-1.amazonaws.com", UNSERVED, None),
+        ];
+
+        for (host, served_base, expected) in cases {
+            let request = ::http::Request::builder()
+                .uri("/")
+                .header(::http::header::HOST, *host)
+                .body(())
+                .expect("the request builds");
+            let (parts, ()) = request.into_parts();
+            let answered = reached_emulator_host_and_port(&parts, served_base);
+            let expected = expected.map(|(host, port)| (host.to_string(), port));
+            assert_eq!(
+                answered, expected,
+                "case {host:?} served at {served_base:?}: expected {expected:?}, got \
+                 {answered:?}"
             );
         }
     }

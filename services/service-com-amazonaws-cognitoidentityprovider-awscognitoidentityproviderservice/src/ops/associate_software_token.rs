@@ -188,7 +188,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let guard = &mut *state.lock();
         let caller = guard
-            .software_token_caller(input.access_token.as_deref(), input.session.as_deref(), now)
+            .software_token_caller(
+                input.access_token.as_deref(),
+                input.session.as_deref(),
+                // `Session` here is "the session ID from a successful sign-in"
+                // (this operation's member in the model), which every session of
+                // that sign-in's exchange is.
+                crate::state::SESSIONS_OF_A_SIGN_IN,
+                now,
+            )
             .map_err(caller_rejected)?;
         // The key is minted only once the call is known to be for a stored user, by
         // the one component that generates secrets — as the sign-in operations of
@@ -206,7 +214,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // A call the session flow authorized is handed the session that carries the
         // setup forward, and one an access token authorized carries no session at
         // all: the access token is what the verification of this key presents too.
-        let session = guard.continue_software_token_session(&caller, now);
+        let session = guard.continue_software_token_session(
+            &caller,
+            crate::state::SessionIssuer::SoftwareTokenAssociation,
+            now,
+        );
 
         Ok(AssociateSoftwareTokenOutput {
             secret_code: Some(secret_code),
@@ -219,16 +231,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// factor up for.
 ///
 /// Every rejection of a credential itself answers `NotAuthorizedException`, which
-/// "is thrown when a user isn't authorized" (this service's model), while a request
-/// that carries the wrong NUMBER of credentials is refused for the parameters it
-/// carries and one whose pool or user is gone answers for the resource that is
-/// gone. This operation models neither `PasswordResetRequiredException` nor
-/// `UserNotFoundException`, so a user Amazon Cognito is waiting on a new password
-/// from is refused as unauthorized and one its pool no longer holds as a resource
-/// that cannot be found. No message names a stored value.
+/// "is thrown when a user isn't authorized" (this service's model) — and a request
+/// that presents NO credential at all is such a rejection, since the operation "can
+/// [be] authorize[d] ... with either the user's access token, or a session string
+/// from a challenge response" and this one presents neither. A request that names
+/// the user TWICE over is refused for the parameters it carries, and one whose pool
+/// or user is gone answers for the resource that is gone. This operation models
+/// neither `PasswordResetRequiredException` nor `UserNotFoundException`, so a user
+/// Amazon Cognito is waiting on a new password from is refused as unauthorized and
+/// one its pool no longer holds as a resource that cannot be found. No message names
+/// a stored value.
 fn caller_rejected(refusal: crate::state::SoftwareTokenRefusal) -> AssociateSoftwareTokenError {
     match refusal {
-        crate::state::SoftwareTokenRefusal::NotOneCredential => {
+        crate::state::SoftwareTokenRefusal::NoCredential => {
+            not_authorized(crate::state::NO_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE)
+        }
+        crate::state::SoftwareTokenRefusal::BothCredentials => {
             invalid_parameter(crate::state::ONE_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE.to_string())
         }
         crate::state::SoftwareTokenRefusal::AccessToken(rejection) => match rejection {

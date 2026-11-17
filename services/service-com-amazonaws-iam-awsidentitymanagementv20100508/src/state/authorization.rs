@@ -66,7 +66,9 @@
 //!
 //! * the SIGNING principal, resolved here before anything is decided — its friendly name,
 //!   its unique id and its tags (`aws:PrincipalTag/<key>`), read at the instant of the
-//!   call, so retagging the user changes what the same unchanged request decides;
+//!   call, so retagging the user changes what the same unchanged request decides; for a
+//!   role session those tags are the role's own plus the session tags the mint attached
+//!   ([`principal_tags`]);
 //! * the TARGET the request addresses, by the ARN the decision is made against — its tags,
 //!   under both spellings IAM publishes them as (`aws:ResourceTag/<key>` and the
 //!   service-specific `iam:ResourceTag/<key>`), so an ABAC statement comparing a resource
@@ -407,14 +409,44 @@ enum Caller<'a> {
     User(&'a User),
     /// A session of one of the account's roles, resolved from the record the operation
     /// that vended the credential left ([`super::RoleSessionRecord`]): the role whose
-    /// policies the call is judged on, and the session's own name.
+    /// policies the call is judged on, the session's own name, and the tags it was minted
+    /// carrying.
     RoleSession {
         /// The role the session is of.
         role: &'a Role,
         /// The session name the vending call carried, which is what IAM spells into the
         /// session's unique id after the role's own.
         session_name: &'a str,
+        /// The session tags the mint attached, as it submitted them
+        /// ([`super::RoleSessionRecord::tags`]).
+        session_tags: &'a [(String, String)],
     },
+}
+
+/// The tags the principal of a role session holds, as `(key, value)` pairs: the ones the
+/// mint attached to the SESSION, and the ones the ROLE it is a session of carries.
+///
+/// `aws:PrincipalTag/tag-key` is "the tag attached to the principal making the request",
+/// and a request a role session signs is made by a principal that holds both sets: the
+/// role's own tags and the session tags the mint passed, which "you can … use … to control
+/// access to resources" (`AssumeRoleRequest$Tags`). Each value is carried through exactly
+/// as it was stored, so the key holds the text the mint submitted and a `StringEquals`
+/// clause over it compares that text.
+///
+/// One key holds one value, and a session tag is the more specific of the two, so where
+/// both name the same tag the session's value is the one in force — found without case,
+/// since tag keys "are not case sensitive, but case is preserved" (the same member), and
+/// folded over the whole of Unicode because a tag key is spelled with any letter the key's
+/// own pattern admits, not only an ASCII one.
+fn principal_tags(role: &Role, session_tags: &[(String, String)]) -> Vec<(String, String)> {
+    let mut held: Vec<(String, String)> = session_tags.to_vec();
+    for tag in role.tags.iter().flatten() {
+        let folded = tag.key.to_lowercase();
+        if !held.iter().any(|(key, _)| key.to_lowercase() == folded) {
+            held.push((tag.key.clone(), tag.value.clone()));
+        }
+    }
+    held
 }
 
 /// The condition context a request by `caller` against `resource` carries, and the
@@ -437,9 +469,9 @@ enum Caller<'a> {
 /// identifier of the current user", which for an assumed-role session is the role's own id
 /// and the session name after it, and there is no `aws:username` — a session is not a user,
 /// so that key is left undeclared rather than answered as absent. Its principal TAGS are
-/// the role's tags AND the session's, and the session's are not this store's to read, so
-/// that family is left undeclared too: a clause over one of them stays undecided, which
-/// withholds a grant and keeps a refusal.
+/// the role's tags AND the session's ([`principal_tags`]), both of which the account knows
+/// in full — the session's travel with the record the mint left — so that family is
+/// published for a session exactly as it is for a user.
 ///
 /// The principal's and the target's tags are the ones they hold NOW — nothing in the
 /// request carries them — so retagging either side changes what the same unchanged request
@@ -467,12 +499,20 @@ fn request_context(
             }
             published.extend_from_slice(LONG_TERM_CREDENTIAL_ABSENT_KEYS);
         }
-        Caller::RoleSession { role, session_name } => {
+        Caller::RoleSession {
+            role,
+            session_name,
+            session_tags,
+        } => {
             context.push((
                 USER_ID_KEY.to_string(),
                 format!("{}:{session_name}", role.role_id),
             ));
             published.push(USER_ID_KEY);
+            for (key, value) in principal_tags(role, session_tags) {
+                context.push((format!("{PRINCIPAL_TAG_PREFIX}{key}"), value));
+            }
+            published.push(PRINCIPAL_TAG_PREFIX);
         }
     }
     // The tags of the entity the request addresses, under both spellings of the key: one
@@ -716,19 +756,15 @@ fn authorize_request(
         "the policies in force on the caller do not permit this call"
     );
     // AWS's refusal is the sentence that ENDS at the reason, which is what this gate
-    // answers unless the call asked for one of the few actions whose refusal AWS
-    // CONTINUES with the pointer at the request's authorization details
-    // ([`NAMES_AUTHORIZATION_DETAILS`]). For those, the pointer closes a refusal that
-    // WITHHELD a grant — nothing in force allowed the call, the implicit deny — because
-    // that is the refusal reporting an evaluation there are details to read, whether or
-    // not the principal held a document for the evaluation to read: the evaluation ran
-    // either way, and it is the one the pointer names. A refusal explained by an explicit
-    // `Deny` is explained by that statement, which the reason already names, so it ends at
-    // the reason whichever action it refused.
-    let withheld = decided != Decision::Denied
-        && scoped != Decision::Denied
-        && capped != Decision::Denied;
-    if withheld && NAMES_AUTHORIZATION_DETAILS.contains(&action) {
+    // answers unless the call asked for one of the actions whose refusal AWS CONTINUES
+    // with the pointer at the request's authorization details
+    // ([`NAMES_AUTHORIZATION_DETAILS`]). WHICH of the two wordings a refusal carries is a
+    // fact about the ACTION alone: the evaluation whose details the pointer names ran
+    // whatever the decision was, so a refusal explained by an explicit `Deny` carries the
+    // pointer exactly as one that withheld a grant does — recorded behaviour for a
+    // `GetUser` an identity-based statement explicitly denies, whose message carries the
+    // pointer after the explicit-deny reason.
+    if NAMES_AUTHORIZATION_DETAILS.contains(&action) {
         return Err(not_authorized_with_details(
             &principal,
             action,
@@ -740,9 +776,8 @@ fn authorize_request(
     Err(not_authorized(&principal, action, named_as, &reason))
 }
 
-/// The actions whose withheld-grant refusal AWS CONTINUES with the pointer at the
-/// request's authorization details, instead of ending at the reason the decision went that
-/// way.
+/// The actions whose refusal AWS CONTINUES with the pointer at the request's authorization
+/// details, instead of ending at the reason the decision went that way.
 ///
 /// The refusal AWS documents ("Troubleshoot access denied error messages", IAM User Guide)
 /// is the single sentence naming the principal, the action, the resource and why — which
@@ -763,6 +798,7 @@ fn authorize_request(
 const NAMES_AUTHORIZATION_DETAILS: &[&str] = &[
     GENERATE_CREDENTIAL_REPORT,
     GET_CREDENTIAL_REPORT,
+    GET_OUTBOUND_WEB_IDENTITY_FEDERATION_INFO,
     GET_USER,
     // The two reads of what a USER embeds, each recorded answering its withheld call with
     // the pointer — the same wording their role counterparts below are recorded with, which
@@ -770,11 +806,13 @@ const NAMES_AUTHORIZATION_DETAILS: &[&str] = &[
     GET_USER_POLICY,
     LIST_USER_POLICIES,
     LIST_ACCESS_KEYS,
+    LIST_ATTACHED_ROLE_POLICIES,
     LIST_OPEN_ID_CONNECT_PROVIDERS,
     LIST_ROLE_POLICIES,
     LIST_ROLE_TAGS,
     LIST_USER_TAGS,
     PUT_ACCOUNT_PROPERTIES,
+    SET_SECURITY_TOKEN_SERVICE_PREFERENCES,
     TAG_USER,
 ];
 
@@ -872,6 +910,52 @@ pub fn not_authorized(principal: &str, action: &str, named_as: &str, reason: &st
         "User: {principal} is not authorized to perform: {action} on resource: {named_as} \
          {reason}"
     ))
+}
+
+/// The `AccessDenied` text AWS words a call it will not perform for its caller with when
+/// NO evaluation of the policies in force explains it: what the refusal is about — the
+/// principal, the action and the resource — and nothing after it.
+///
+/// A refusal the documents in force explain says which of them withheld the call or which
+/// statement denied it ([`not_authorized`]), because that clause is what the caller has to
+/// fix. This refusal has no such clause to carry: the request addresses a resource this
+/// account cannot resolve to an entity, so no statement could have been about it and no
+/// document withheld anything. Recorded behaviour words it without the reason AND without
+/// the colon after `perform` that the explained sentence carries, which is the tree's
+/// [`::service_common::iam_authorization::not_authorized_to_perform_unpunctuated`] — the
+/// family of these wordings lives there, so this is only the lift into the error channel.
+pub fn not_authorized_without_reason(principal: &str, action: &str, named_as: &str) -> AccessDenied {
+    AccessDenied::new(
+        ::service_common::iam_authorization::not_authorized_to_perform_unpunctuated(
+            principal, action, named_as,
+        ),
+    )
+}
+
+/// The ARN of the principal this request speaks for, as `sts:GetCallerIdentity` reports it
+/// for the credential the request was signed with — what a refusal this service words
+/// itself names as the caller.
+///
+/// The same resolution the gate above makes its decision about ([`signing_principal`]): the
+/// IAM user that holds the long-term key, or the role session the temporary credential was
+/// vended for. EVERY other credential — the long-term pair this emulator publishes at
+/// start, a key id nothing issued, and a session whose role or user the account no longer
+/// holds — resolves to no identity of this account, and STS reports one principal for all
+/// of them: the IAM user that published pair belongs to
+/// ([`::service_common::caller_principal::ambient_user_arn`]). So that is what a refusal
+/// names for them, the identity such a caller reads back for itself rather than an invented
+/// one.
+///
+/// A READ: the store is only consulted.
+pub fn caller_principal_arn(
+    store: &IamState,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+) -> String {
+    let access_key_id = ::engine::extract_akid(&ctx.parts().headers);
+    match signing_principal(store, &access_key_id) {
+        Some(signer) => signer.arn,
+        None => ::service_common::caller_principal::ambient_user_arn(),
+    }
 }
 
 /// Whether the caller has sufficient permissions to cover the asks of the delegation
@@ -1042,6 +1126,7 @@ fn signing_principal<'a>(
             session_name: ::service_common::iam_role::assumed_role_session_name(
                 &session.session_arn,
             )?,
+            session_tags: &session.tags,
         },
         arn: session.session_arn.clone(),
         policies,

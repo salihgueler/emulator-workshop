@@ -389,9 +389,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             cloudwatch: cloudwatch.as_ref(),
             glue: glue.as_ref(),
             kms: kms.as_ref(),
+            events: Some(&state),
         };
         let mut budget = crate::ops::put_events::DeliveryBudget::new();
         let mut clients = crate::ops::put_events::Clients::default();
+        // The messages the QUEUE targets of this replay are handed, sent in
+        // batches once the replayed events have been matched and decided
+        // (`crate::ops::put_events::queue_sends`).
+        let mut sends = crate::ops::put_events::QueueSends::default();
+        // When the events this replay re-publishes are published: a replay
+        // "re-publishes" the archived events onto a bus NOW, so a replayed event
+        // is as old as the replay rather than as old as the archived copy.
+        let republished_at = ::std::time::SystemTime::now();
         let mut deliveries: Vec<crate::state::DeliveredEvent> = Vec::new();
         let mut invocations: Vec<crate::state::TargetInvocation> = Vec::new();
         let mut last_event_time: Option<::std::time::SystemTime> = None;
@@ -424,7 +433,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             for rule in &matched {
                 let rule_arn = crate::state::rule_arn(&region, &destination_bus, &rule.name);
                 for target in &rule.targets {
-                    let Some(outcome) = crate::ops::put_events::deliver(
+                    let outcome = match crate::ops::put_events::deliver(
                         ctx.callback(),
                         &region,
                         &mut clients,
@@ -441,15 +450,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                             // header: `TraceHeader` is a property of the
                             // PUBLICATION, not of the event.
                             trace_header: None,
+                            published: republished_at,
                         },
                         &mut budget,
+                        &mut sends,
                     )
                     .await
-                    else {
+                    {
+                        crate::ops::put_events::Handed::Outcome(outcome) => outcome,
+                        // The destination's own invocation rate has this
+                        // invocation waiting for its slot on a task of its own,
+                        // which records it when it is made.
+                        crate::ops::put_events::Handed::Deferred => continue,
+                        // A queue target's message is waiting for its queue's
+                        // batch, which records it when it is sent (the flush
+                        // below).
+                        crate::ops::put_events::Handed::Held => continue,
                         // The replay's delivery budget is spent: the remaining
                         // targets are not handed anything, and nothing is
                         // recorded for them either.
-                        break 'replay;
+                        crate::ops::put_events::Handed::BudgetSpent => break 'replay,
                     };
                     invocations.push(crate::state::TargetInvocation {
                         event_id: event.event_id.clone(),
@@ -466,6 +486,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // match is counted on the matched rule's `MatchedEvents` and
         // `TriggeredRules` metrics, as a publication through `PutEvents` is.
         crate::state::count_rule_matches(cloudwatch.as_ref(), &deliveries).await;
+
+        // The messages the queue targets of this replay are waiting for go out
+        // now, and what came of each is recorded beside the deliveries made above.
+        crate::ops::put_events::queue_sends::flush(
+            ctx.callback(),
+            &mut clients,
+            &stores,
+            sends,
+            &mut invocations,
+        )
+        .await;
 
         // Back under the lock, briefly: how far the replay got is part of what
         // `DescribeReplay` reports, and the routing and invocation logs are how a

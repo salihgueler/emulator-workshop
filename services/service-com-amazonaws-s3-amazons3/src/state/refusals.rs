@@ -127,6 +127,27 @@ pub const VERSION_ID_ARGUMENT: &str = "versionId";
 /// shaped like a version id ([`version_id_is_well_formed`]).
 pub const INVALID_VERSION_ID_MESSAGE: &str = "Invalid version id specified";
 
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a `versionId` the request
+/// stated with NO text at all.
+///
+/// A parameter stated empty is a different fault from one stated wrong: it names no version
+/// because it names nothing, which S3 says in a sentence of its own rather than in the one
+/// for a token that is not a version id ([`INVALID_VERSION_ID_MESSAGE`]). Fixed text, with
+/// nothing of the request in it — the empty value travels in the envelope's
+/// `<ArgumentValue>`. Chosen through [`invalid_version_id_message`], so every operation that
+/// takes a `versionId` tells the two apart the same way.
+pub const EMPTY_VERSION_ID_MESSAGE: &str = "Version id cannot be the empty string";
+
+/// The sentence S3 refuses `version_id` with: the one for a parameter stated EMPTY
+/// ([`EMPTY_VERSION_ID_MESSAGE`]) and otherwise the one for a token that is not a version id
+/// ([`INVALID_VERSION_ID_MESSAGE`]).
+pub fn invalid_version_id_message(version_id: &str) -> &'static str {
+    match version_id.is_empty() {
+        true => EMPTY_VERSION_ID_MESSAGE,
+        false => INVALID_VERSION_ID_MESSAGE,
+    }
+}
+
 /// The request field a refused `x-amz-copy-source` is reported against — the header every
 /// operation that takes a copy source binds it from
 /// (`smithy_query(query="operation",operation="CopyObject,UploadPartCopy")` reports
@@ -251,6 +272,193 @@ pub fn max_buckets_fault(value: &str) -> Option<MaxBucketsFault> {
 /// read as an integer it cannot parse where S3 serves the request.
 pub fn withholds_max_buckets(value: &str) -> bool {
     value.is_empty() || max_buckets_fault(value).is_some()
+}
+
+/// The request field a refused page bound of OBJECTS is reported against — the query
+/// parameter every object listing binds it from
+/// (`smithy_query(query="operation",operation="ListObjects,ListObjectsV2,ListObjectVersions")`
+/// reports `MaxKeys: {httpQuery: "max-keys"}` for each).
+pub const MAX_KEYS_ARGUMENT: &str = "max-keys";
+
+/// The spelling the V2 listing names that same field by when it refuses a page bound BELOW
+/// the range: recorded behavior, where both the `<ArgumentName>` and the sentence carry the
+/// member's own name rather than the parameter's.
+pub const MAX_KEYS_V2_ARGUMENT: &str = "maxKeys";
+
+/// The bounds a page of objects may be asked for within.
+///
+/// `MaxKeys` publishes no `@range` of its own (`smithy_query(query="shape",shape="MaxKeys")`
+/// is a bare `integer`), so the bound is the one S3 states in its own refusal of a value
+/// outside it: zero up to the largest value that type holds. A larger bound is not refused —
+/// a page carries what the listing caps it at — so the only integer outside this range is a
+/// negative one.
+pub const MAX_KEYS_BOUNDS: ::std::ops::RangeInclusive<i32> = 0..=i32::MAX;
+
+/// Why a `max-keys` value cannot bound a page of objects.
+///
+/// The two faults S3 states different sentences for: a value that is no integer of the
+/// member's own type, and an integer outside [`MAX_KEYS_BOUNDS`]. See [`max_keys_refusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxKeysFault {
+    /// The value is not an integer of the member's type (`abc`, `1.5`, a number past the
+    /// range that type holds), so it names no number of keys.
+    NotAnInteger,
+    /// The value is an integer below [`MAX_KEYS_BOUNDS`].
+    Negative,
+}
+
+/// WHICH object listing a refused page bound arrived on.
+///
+/// S3 serves the legacy bucket listings and the V2 listing on routes of their own
+/// (`GET /{Bucket}`, `GET /{Bucket}?versions` and `GET /{Bucket}?list-type=2`,
+/// `smithy_query(query="operation",operation="ListObjects,ListObjectVersions,ListObjectsV2")`),
+/// and it words a NEGATIVE page bound differently on them — recorded behavior. A value that
+/// is no integer at all is worded the same way on either, because the coercion that rejects
+/// it is in front of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectListing {
+    /// `ListObjects` and `ListObjectVersions`, served on the bucket's own route.
+    Legacy,
+    /// `ListObjectsV2`, served on the route its `list-type` names.
+    V2,
+}
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a negative page bound on a
+/// LEGACY object listing.
+///
+/// Fixed text, naming the parameter and the rule it broke and nothing of the value, which
+/// travels in the envelope's `<ArgumentValue>`.
+pub const NEGATIVE_MAX_KEYS_MESSAGE: &str = "max-keys cannot be negative";
+
+/// The `<ArgumentName>` and the `<Message>` S3 refuses `fault` on `listing` with — the pair a
+/// handler hands [`crate::scaffolded::Scaffolded::invalid_argument`] beside the value as the
+/// request sent it.
+///
+/// Each sentence is fixed text: the one for a value that is no integer says so, and the one
+/// for an integer outside the range states the BOUNDS rather than the value.
+pub fn max_keys_refusal(fault: MaxKeysFault, listing: ObjectListing) -> (&'static str, String) {
+    match (fault, listing) {
+        (MaxKeysFault::NotAnInteger, _) => (
+            MAX_KEYS_ARGUMENT,
+            format!("Provided {MAX_KEYS_ARGUMENT} not an integer or within integer range"),
+        ),
+        (MaxKeysFault::Negative, ObjectListing::Legacy) => {
+            (MAX_KEYS_ARGUMENT, NEGATIVE_MAX_KEYS_MESSAGE.to_string())
+        }
+        (MaxKeysFault::Negative, ObjectListing::V2) => (
+            MAX_KEYS_V2_ARGUMENT,
+            format!(
+                "Argument {MAX_KEYS_V2_ARGUMENT} must be an integer between {} and {}",
+                MAX_KEYS_BOUNDS.start(),
+                MAX_KEYS_BOUNDS.end()
+            ),
+        ),
+    }
+}
+
+/// How `value` fails to bound a page of objects, or `None` for a value that bounds one.
+///
+/// A parameter stated with NO value states no bound at all — `?max-keys=` names no number —
+/// so it is no fault either, exactly as for [`max_buckets_fault`]: such a request is served
+/// the page an absent parameter asks for.
+///
+/// One reading, so the boundary that WITHHOLDS such a value from the codec and the listing
+/// that refuses it cannot disagree about which values are servable.
+pub fn max_keys_fault(value: &str) -> Option<MaxKeysFault> {
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<i32>() {
+        Err(_) => Some(MaxKeysFault::NotAnInteger),
+        Ok(bound) if !MAX_KEYS_BOUNDS.contains(&bound) => Some(MaxKeysFault::Negative),
+        Ok(_) => None,
+    }
+}
+
+/// Whether the codec must not be handed the `max-keys` value `value` — the rule
+/// [`withholds_max_buckets`] states for the other page bound, over this one.
+pub fn withholds_max_keys(value: &str) -> bool {
+    value.is_empty() || max_keys_fault(value).is_some()
+}
+
+/// The query parameter every listing binds the string it rolls keys up at from: `delimiter`
+/// (`smithy_query(query="operation",operation="ListObjects,ListObjectsV2,ListObjectVersions,ListMultipartUploads")`
+/// reports `Delimiter: {httpQuery: "delimiter"}` on each of them).
+pub const DELIMITER_PARAMETER: &str = "delimiter";
+
+/// Whether the codec must not be handed the value `value` a listing stated one of its
+/// NARROWING parameters with: one stated with NO value at all.
+///
+/// A parameter stated empty states nothing — the same reading [`withholds_max_buckets`] and
+/// [`withholds_max_keys`] make of a page bound stated with no value: `?delimiter=` rolls no
+/// key up and `?encoding-type=` asks for no encoding, so S3 serves such a request exactly as
+/// one that left the parameter out. Recorded behavior. The codec instead binds the empty text
+/// as a VALUE, which a listing then echoes as an empty element — and which the boundary
+/// refuses the whole request for when the member publishes a value set the empty text is not
+/// in ([`INVALID_ENCODING_METHOD_MESSAGE`]) — so the empty text is kept from it and the
+/// listing answers from the parameters the request really stated.
+///
+/// Read for the two narrowing parameters whose ANSWER tells an absent value from an empty
+/// one; every other (`prefix` and the markers) is echoed as the empty value
+/// whether it was stated empty or left out, so for those the two requests are already the
+/// same answer.
+pub fn withholds_empty_listing_value(value: &str) -> bool {
+    value.is_empty()
+}
+
+/// The request field a refused Region filter is reported against — the query parameter
+/// `ListBuckets` binds it from (`smithy_query(query="operation",operation="ListBuckets")`
+/// reports `BucketRegion: {httpQuery: "bucket-region"}`).
+pub const BUCKET_REGION_ARGUMENT: &str = "bucket-region";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a Region filter that names no
+/// Region: the fixed clause and the value as the request sent it, which is its one variable
+/// part — so a filter stated EMPTY names an empty value in it.
+pub fn invalid_region_message(value: &str) -> String {
+    format!("Argument value {value} is not a valid AWS Region")
+}
+
+/// Whether `value` is an AWS Region code.
+///
+/// "The Amazon Web Services Region must be expressed according to the Amazon Web Services
+/// Region code, such as us-west-2" (`ListBucketsRequest$BucketRegion`). The codes are the
+/// ones the model itself publishes for a bucket's location
+/// ([`crate::ops::types::BUCKET_LOCATION_CONSTRAINT_VALUES`], the same set
+/// `CreateBucket`'s configuration is judged by), plus [`DEFAULT_BUCKET_REGION`], which that
+/// enum expresses as the ABSENT constraint rather than as a value of its own — and without
+/// the one LEGACY ALIAS among them, which names a Region without being a Region code.
+///
+/// So the set is as current as the model: a Region S3 has launched but this model's enum does
+/// not publish yet is refused here, which is the same bound this service already judges a
+/// create's location constraint by — one place to widen when the model is updated, rather
+/// than a second catalogue written out here.
+pub fn names_an_aws_region(value: &str) -> bool {
+    if value == DEFAULT_BUCKET_REGION {
+        return true;
+    }
+    value != EU_LOCATION_CONSTRAINT
+        && crate::ops::types::BUCKET_LOCATION_CONSTRAINT_VALUES.contains(&value)
+}
+
+/// The request field a read carries the `Expires` of its answer on — the query parameter
+/// every object read binds it from
+/// (`smithy_query(query="operation",operation="GetObject,HeadObject")` reports
+/// `ResponseExpires: {httpQuery: "response-expires"}` for both).
+pub const RESPONSE_EXPIRES_ARGUMENT: &str = "response-expires";
+
+/// Whether the codec must not be handed the `response-expires` value `value`: EVERY value a
+/// request states it with.
+///
+/// "Sets the `Expires` header of the response" (`GetObjectRequest$ResponseExpires`), and that
+/// header is published as a STRING (`smithy_query(query="shape",shape="Expires")`), so the
+/// parameter is text the read ECHOES rather than an instant it computes anything from: a read
+/// whose override is no date at all is SERVED, with the text as sent. The member is modelled
+/// a timestamp, so the codec refuses the whole read for text it cannot read as one — and
+/// reads a text it can into an instant that then has to be spelled back — so the value is
+/// kept from it in full and the one reading of it is the request's own query
+/// ([`crate::service::wire::response_expires_as_sent`]).
+pub fn withholds_response_expires(_value: &str) -> bool {
+    true
 }
 
 /// The request field a refused Object Ownership setting is reported against — the header
@@ -441,6 +649,42 @@ pub const MALFORMED_XML_MESSAGE: &str =
     "The XML you provided was not well-formed or did not validate against our published \
      schema";
 
+/// The code S3 answers an analytics configuration document that names no storage class
+/// analysis with: `MissingStorageClassAnalysis`, under HTTP 400.
+///
+/// Distinct from [`MALFORMED_XML_CODE`]: the document validates against the published schema
+/// everywhere else and what is absent is the one container the configuration IS —
+/// `AnalyticsConfiguration$StorageClassAnalysis` is `@required`
+/// (`smithy_query(query="shape",shape="AnalyticsConfiguration")`) — so the refusal names that
+/// container rather than reporting the document as unreadable, which is what tells the caller
+/// which element to add.
+pub const MISSING_STORAGE_CLASS_ANALYSIS_CODE: &str = "MissingStorageClassAnalysis";
+
+/// See [`MISSING_STORAGE_CLASS_ANALYSIS_CODE`] — the fixed text S3 sends for that condition,
+/// nothing of which comes from the request.
+pub const MISSING_STORAGE_CLASS_ANALYSIS_MESSAGE: &str = "Storage Class Analysis cannot be null.";
+
+/// The HTTP status [`MISSING_STORAGE_CLASS_ANALYSIS_CODE`] is rendered with: 400, the status
+/// S3 gives a configuration it cannot apply.
+pub const MISSING_STORAGE_CLASS_ANALYSIS_STATUS: u16 = 400;
+
+/// Whether an optional member a submitted configuration document carries is PRESENT and
+/// EMPTY, which is a document that "did not validate against our published schema"
+/// ([`MALFORMED_XML_CODE`]) rather than one that left the member out.
+///
+/// An optional element of an S3 configuration document is either ABSENT — which the schema
+/// admits, and which the member's own documentation gives a meaning ("If no account ID is
+/// provided, the owner is not validated before exporting data",
+/// `AnalyticsS3BucketDestination$BucketAccountId`) — or present carrying a value of its
+/// type. An element the request WROTE while leaving its content empty is neither: the value
+/// is of no account's id, so the document does not validate, and S3 refuses it before
+/// recording anything. The members are plain `string`s in the model
+/// (`smithy_query(query="shape",shape="AccountId")` reports no length constraint), so the
+/// boundary validator cannot refuse one and the handler is what reports it.
+pub fn is_present_and_empty(value: Option<&String>) -> bool {
+    value.is_some_and(|value| value.is_empty())
+}
+
 /// The first character of `document` that the XML 1.0 character set does not allow, or
 /// `None` when every one of them is a `Char`.
 ///
@@ -564,6 +808,14 @@ pub fn request_region(parts: &::http::request::Parts) -> String {
 /// never-configured bucket is in is the other one.
 pub const DEFAULT_BUCKET_ABAC_STATUS: &str = "Disabled";
 
+/// The other `BucketAbacStatus` value: the state in which the bucket's TAGS are in force as
+/// access control — "when you enable ABAC, you can use tags for access control on your
+/// buckets" (`PutBucketAbac`'s own documentation).
+///
+/// Which is what makes a request addressed to such a bucket answer the condition keys naming
+/// its tags ([`crate::service::request_authorization::AddressedBucketTags`]).
+pub const ENABLED_BUCKET_ABAC_STATUS: &str = "Enabled";
+
 /// How many ownership control rules this emulator records for one bucket.
 ///
 /// NOT a fidelity claim: `OwnershipControlsRules` carries no `@length` in the model
@@ -588,22 +840,32 @@ pub const DEFAULT_SSE_ALGORITHM: &str = "AES256";
 /// (`ServerSideEncryptionRule$BucketKeyEnabled`).
 pub const DEFAULT_BUCKET_KEY_ENABLED: bool = false;
 
-/// The `EncryptionType` values a general purpose bucket blocks until a
-/// `PutBucketEncryption` names another set.
-///
-/// `BlockedEncryptionTypes` is "a bucket-level setting for Amazon S3 general purpose
-/// buckets used to prevent the upload of new objects encrypted with the specified
-/// server-side encryption type", and "currently, this parameter only supports blocking or
-/// unblocking server-side encryption with customer-provided keys (SSE-C)"
-/// (`ServerSideEncryptionRule$BlockedEncryptionTypes`). A general purpose bucket blocks
-/// SSE-C uploads by default, which is why this is what a never-configured bucket reports.
-pub const DEFAULT_BLOCKED_ENCRYPTION_TYPES: [&str; 1] = [SSE_C_ENCRYPTION_TYPE];
-
 /// The `EncryptionType` value that names server-side encryption with customer-provided
 /// keys — one of the two values the enum publishes
 /// (`smithy_query(query="shape",shape="EncryptionType")` reports `[NONE, SSE-C]`), which
 /// `tests/all/bucket_encryption.rs` re-derives from that value list.
+///
+/// It is the type a `BlockedEncryptionTypes` can block today: "currently, this parameter
+/// only supports blocking or unblocking server-side encryption with customer-provided keys
+/// (SSE-C)" (`ServerSideEncryptionRule$BlockedEncryptionTypes`).
 pub const SSE_C_ENCRYPTION_TYPE: &str = "SSE-C";
+
+/// The `EncryptionType` values a general purpose bucket's default encryption configuration
+/// blocks while no `PutBucketEncryption` has named a set of its own: the customer-key type
+/// ([`SSE_C_ENCRYPTION_TYPE`]).
+///
+/// RECORDED: a read of the default encryption configuration of a general purpose bucket
+/// reports that type blocked, whether the bucket was ever configured or was configured by a
+/// put that named no `BlockedEncryptionTypes` — the setting is "a bucket-level setting for
+/// Amazon S3 general purpose buckets" (`ServerSideEncryptionRule$BlockedEncryptionTypes`)
+/// rather than a per-put one, so a put that does not name it leaves it where it stood.
+///
+/// A function rather than a constant because the member is a LIST
+/// (`BlockedEncryptionTypes$EncryptionType` targets `EncryptionTypeList`), so each caller
+/// gets its own copy to report.
+pub fn default_blocked_encryption_types() -> Vec<String> {
+    vec![SSE_C_ENCRYPTION_TYPE.to_string()]
+}
 
 /// The `ServerSideEncryption` values a `KMSMasterKeyID` may accompany in a default
 /// encryption rule.
@@ -699,6 +961,18 @@ pub const INVALID_BUCKET_STATE_STATUS: u16 = 409;
 pub const OBJECT_LOCK_VERSIONING_REQUIRED_MESSAGE: &str =
     "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration";
 
+/// The `<Message>` S3 sends beside the 409 [`INVALID_BUCKET_STATE_CODE`] of a
+/// `PutBucketVersioning` that would move a bucket carrying an Object Lock configuration out
+/// of the `Enabled` versioning state: Object Lock is addressed to object VERSIONS, so a
+/// locked bucket has to stay versioned for its whole life (Amazon S3 User Guide, *Using S3
+/// Object Lock*) and its versioning state cannot be changed at all.
+///
+/// A fixed sentence for that one condition, naming nothing of the request — which is why it
+/// lives here beside the other code/message pairs rather than being built in the handler.
+pub const OBJECT_LOCK_VERSIONING_IMMUTABLE_MESSAGE: &str =
+    "An Object Lock configuration is present on this bucket, so the versioning state cannot \
+     be changed.";
+
 /// The code S3 answers a call that cannot be served because of the state the object is in:
 /// `InvalidObjectState`, HTTP 403 — the status the shape itself carries
 /// (`smithy_query(query="shape",shape="InvalidObjectState")`).
@@ -776,6 +1050,71 @@ pub const INVALID_ARGUMENT_STATUS: u16 = 400;
 /// two ways.
 pub fn invalid_part_number_message() -> String {
     format!("Part number must be an integer between {MIN_PART_NUMBER} and {MAX_PART_NUMBER}, inclusive")
+}
+
+/// The request field a refused `partNumber` is reported against — the query parameter the
+/// object reads bind it from (`smithy_query(query="operation",operation="GetObject")` reports
+/// `PartNumber: {httpQuery: "partNumber"}`), which is how S3's `InvalidArgument` document
+/// names the argument it rejected.
+pub const PART_NUMBER_ARGUMENT: &str = "partNumber";
+
+/// Whether `value` — the text a request stated `partNumber` with — addresses a part at all.
+///
+/// A part number is "a positive integer between 1 and 10,000"
+/// (`UploadPartRequest$PartNumber`), so text that is no integer and an integer outside
+/// [`MIN_PART_NUMBER`]..=[`MAX_PART_NUMBER`] are the SAME fault: neither names a part of any
+/// object, and S3 refuses both with the one sentence that range publishes
+/// ([`invalid_part_number_message`]). The TEXT is judged rather than a bound number, so the
+/// two cannot be told apart by how far the codec got with the value.
+pub fn part_number_addresses_a_part(value: &str) -> bool {
+    value
+        .parse::<i32>()
+        .is_ok_and(|number| (MIN_PART_NUMBER..=MAX_PART_NUMBER).contains(&number))
+}
+
+/// Whether the codec must not be handed the `partNumber` text a request carried: text that is
+/// no integer of the member's own type at all, which the codec can only report as a parse
+/// failure in a sentence about Rust types where S3 states the rule the value broke. An
+/// integer binds and is judged against the published range by the operation, through the one
+/// reading above.
+pub fn withholds_part_number(value: &str) -> bool {
+    value.parse::<i32>().is_err()
+}
+
+/// The `<Message>` S3 sends with [`INVALID_REQUEST_CODE`] for a read that selects a span of
+/// the object BOTH ways at once — a `Range` header beside a `partNumber` query parameter.
+///
+/// Each selects a span of its own ("downloads the specified byte range of an object",
+/// `GetObjectRequest$Range`; "effectively performs a 'ranged' GET request for the part
+/// specified", `$PartNumber`), so a request stating both asks for two spans and names no one
+/// answer. Fixed text naming the two parameters, with nothing of the request in it.
+pub const RANGE_AND_PART_NUMBER_MESSAGE: &str =
+    "Cannot specify both Range header and partNumber query parameter";
+
+/// The prefix the query parameters that OVERRIDE a response header are published under:
+/// every such member of an object read binds a `response-`-prefixed parameter
+/// (`smithy_query(query="operation",operation="GetObject")` reports `response-cache-control`,
+/// `response-content-disposition`, `response-content-encoding`, `response-content-language`,
+/// `response-content-type` and `response-expires`).
+///
+/// What makes a parameter one of that SET is therefore the model itself, not a list written
+/// here: a read refuses a `response-`-prefixed parameter it binds no member for
+/// ([`unoverridable_response_header_message`]), so the set cannot drift from the members the
+/// read actually honours.
+pub const RESPONSE_HEADER_OVERRIDE_PREFIX: &str = "response-";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a read asking to override a
+/// response header that is not one of the overridable ones
+/// ([`RESPONSE_HEADER_OVERRIDE_PREFIX`]).
+///
+/// The sentence NAMES the parameter the request carried — the only variable part — and then
+/// states the rule and where the set is published; a misspelled override would otherwise be
+/// ignored and the caller served a response it did not ask for.
+pub fn unoverridable_response_header_message(parameter: &str) -> String {
+    format!(
+        "{parameter} is not in the set of overridable response headers. Please refer to the \
+         S3 API documentation for a complete list of overridable response headers."
+    )
 }
 
 /// The code S3 answers an annotation NAME that breaks the naming rules with — a name that
@@ -884,6 +1223,45 @@ pub const UNABLE_TO_VALIDATE_DESTINATIONS_MESSAGE: &str =
 /// the modelled enum (`crate::service`) and
 /// [`NotificationConfigurationRejection::UnsupportedEvent`], which guards the store.
 pub const UNSUPPORTED_EVENT_MESSAGE: &str = "The event is not supported for notifications";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a key-name filter rule whose
+/// `Name` is no `FilterRuleName` at all.
+///
+/// FIXED text — the name that is not one is not interpolated into it; it travels in the
+/// `<ArgumentValue>` beside the pair's `FilterRule`
+/// ([`NotificationConfigurationRejection::argument`]) — and the sentence states the rule the
+/// value broke: a rule filters on the prefix or on the suffix of a key and on nothing else.
+pub const INVALID_FILTER_RULE_NAME_MESSAGE: &str =
+    "filter rule name must be either prefix or suffix";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a notification destination
+/// reference it cannot read as an ARN of the service that destination lives in.
+///
+/// Also FIXED text: WHICH member carried the value, and the value itself, travel in the
+/// `<ArgumentName>` / `<ArgumentValue>` pair beside it
+/// ([`NotificationConfigurationRejection::argument`]), so nothing about the request is
+/// interpolated into the sentence.
+pub const UNPARSEABLE_DESTINATION_MESSAGE: &str = "The ARN could not be parsed";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a container two of whose
+/// configurations carry the same `Id` ("an optional unique identifier for configurations in a
+/// notification configuration", `NotificationId`).
+///
+/// FIXED text: the id that is used twice is not interpolated into it; it travels in the
+/// `<ArgumentValue>` beside the pair's `Id`
+/// ([`NotificationConfigurationRejection::argument`]).
+pub const DUPLICATE_CONFIGURATION_ID_MESSAGE: &str =
+    "Same ID used for multiple configurations. IDs must be unique.";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a notification destination
+/// reference that IS an ARN and does not satisfy the pattern its member publishes, up to the
+/// pattern itself — the whole sentence is this text followed by that pattern
+/// ([`NotificationConfigurationRejection::DestinationArnPattern`]).
+///
+/// The value is not in the sentence: it travels in the `<ArgumentValue>` beside the member's
+/// name, the way every other refusal of one destination reference carries it.
+pub const UNSATISFIED_ARN_CONSTRAINT_MESSAGE: &str =
+    "The ARN failed to satisfy constraint: Member must satisfy regular expression pattern: ";
 
 /// The code S3 answers a request whose content is not one it can carry out as given:
 /// "InvalidRequest", HTTP 400 (Amazon S3 "Error responses", list of error codes).
@@ -1020,19 +1398,20 @@ pub enum IntelligentTieringWrite {
 }
 
 /// The code S3 answers a put that would take a bucket past the configuration limit with:
-/// "TooManyConfigurations … You are attempting to create a new configuration but have
-/// already reached the 1,000-configuration limit"
-/// (`PutBucketIntelligentTieringConfiguration`'s and `PutBucketMetricsConfiguration`'s own
-/// special errors, which publish the same code and text), under "HTTP 400 Bad
-/// Request Error".
+/// `TooManyConfigurations` (`PutBucketIntelligentTieringConfiguration`'s and
+/// `PutBucketMetricsConfiguration`'s own special errors, which publish the same code), under
+/// "HTTP 400 Bad Request Error".
 pub const TOO_MANY_CONFIGURATIONS_CODE: &str = "TooManyConfigurations";
 
-/// See [`TOO_MANY_CONFIGURATIONS_CODE`] — the description AWS documents for that code,
-/// nothing of which comes from the request. The sentence is the one that code's own
-/// "Special errors" entry publishes, word for word, for every family that shares the code.
+/// See [`TOO_MANY_CONFIGURATIONS_CODE`] — the sentence S3 sends beside that code, nothing of
+/// which comes from the request: it states the per-bucket ceiling and names neither the
+/// configuration type nor the id the put asked for, so one sentence serves every family that
+/// shares the code.
+///
+/// The number in it is the ceiling itself, spelled the way the wire refusal spells it (no
+/// thousands separator), so the text and the bound this crate enforces cannot drift apart.
 pub const TOO_MANY_CONFIGURATIONS_MESSAGE: &str =
-    "You are attempting to create a new configuration but have already reached the \
-     1,000-configuration limit.";
+    "You have attempted to create more configurations than the 1000 allowed.";
 
 /// The HTTP status [`TOO_MANY_CONFIGURATIONS_CODE`] is rendered with: 400, from that same
 /// special-errors list.
@@ -1064,10 +1443,12 @@ pub const INVALID_CONFIG_ID_CODE: &str = "InvalidConfigId";
 /// states the bound rather than repeating the id the request named, so nothing of the
 /// request reaches it.
 ///
-/// Its wording is NOT literal at either end, and the enforced bound is the inclusive range
-/// `1..=`[`MAX_CONFIGURATION_ID_CHARS`]: an id of exactly that many characters is recorded,
-/// and the shortest id S3 records is one character. Do not narrow the check to match the
-/// prose.
+/// Its wording is the service's own, down to the missing full stop, and it is NOT literal at
+/// either end: the enforced bound is the inclusive range `1..=`[`MAX_CONFIGURATION_ID_CHARS`]
+/// — an id of exactly that many characters is recorded, and the shortest id S3 records is one
+/// character. Do not narrow the check to match the prose, and do not re-word the prose to
+/// match the check: a client that recognises an id-length rejection by this sentence reads
+/// it verbatim.
 pub const INVALID_CONFIG_ID_MESSAGE: &str =
     "Config Id should not be more than 1 char and less than 64 chars in length";
 
@@ -1121,9 +1502,47 @@ pub const INVALID_DESTINATION_CODE: &str = "InvalidDestination";
 /// The HTTP status [`INVALID_DESTINATION_CODE`] is rendered with: 400.
 pub const INVALID_DESTINATION_STATUS: u16 = 400;
 
+/// The code S3 answers an S3 INVENTORY configuration whose destination is not a bucket
+/// inventory reports could be published to with: `InvalidS3DestinationBucket`, under HTTP
+/// 400.
+///
+/// The inventory family names its own destination condition rather than sharing the
+/// [`INVALID_DESTINATION_CODE`] of the analytics export, and for the same reason that one is
+/// not [`MALFORMED_XML_CODE`]: the document validates against the published schema — the
+/// member is a string and it is there — and what S3 cannot act on is the VALUE of the
+/// destination, so the refusal names the destination. Which SENTENCE it carries is why the
+/// value is not a destination bucket ([`BucketArnFault::message`]).
+pub const INVALID_S3_DESTINATION_BUCKET_CODE: &str = "InvalidS3DestinationBucket";
+
+/// The HTTP status [`INVALID_S3_DESTINATION_BUCKET_CODE`] is rendered with: 400.
+pub const INVALID_S3_DESTINATION_BUCKET_STATUS: u16 = 400;
+
+/// The code S3 answers an S3 INVENTORY configuration whose destination encryption names a
+/// KMS key that is not one with: `InvalidKmskeyId`, under HTTP 400 — spelled as the service
+/// sends it on the wire.
+///
+/// The same class as [`INVALID_S3_DESTINATION_BUCKET_CODE`] and for the same reason: the
+/// document validates against the published schema and what S3 cannot act on is the VALUE,
+/// so the refusal names the key rather than the document.
+pub const INVALID_KMS_KEY_ID_CODE: &str = "InvalidKmskeyId";
+
+/// See [`INVALID_KMS_KEY_ID_CODE`] — the fixed sentence S3 sends with it, which states what
+/// the value had to be and echoes nothing of the request: the key id is `@sensitive`
+/// (`smithy_query(query="shape",shape="SSEKMSKeyId")`), so a refusal does not quote it back.
+pub const INVALID_KMS_KEY_ID_MESSAGE: &str = "Invalid kms key id ARN.";
+
+/// The HTTP status [`INVALID_KMS_KEY_ID_CODE`] is rendered with: 400.
+pub const INVALID_KMS_KEY_ID_STATUS: u16 = 400;
+
 /// The code S3 answers a bucket-configuration write whose DOCUMENT `Id` is not the id the
-/// request addresses with, where the operation publishes a code naming that disagreement:
-/// `IdMismatch`, under HTTP 400.
+/// request addresses it by: `IdMismatch`, under HTTP 400 — the two name ONE configuration,
+/// so a document naming another one describes no configuration the request addresses.
+///
+/// Recorded behaviour of the S3 Inventory write, which publishes no error of its own for it
+/// (`smithy_query(query="operation",operation="PutBucketInventoryConfiguration")` reports
+/// `errors: []`). It is the refusal for two ids that are BOTH stated and differ; a request
+/// that states no id at all addresses nothing, which S3 answers
+/// [`INTERNAL_ERROR_CODE`] instead.
 pub const ID_MISMATCH_CODE: &str = "IdMismatch";
 
 /// See [`ID_MISMATCH_CODE`] — the fixed text S3 sends for that condition, which states the
@@ -1133,29 +1552,112 @@ pub const ID_MISMATCH_MESSAGE: &str = "Document ID does not match the specified 
 /// The HTTP status [`ID_MISMATCH_CODE`] is rendered with: 400.
 pub const ID_MISMATCH_STATUS: u16 = 400;
 
+/// The code S3 answers a filter whose `Prefix` predicate is STATED EMPTY with:
+/// `InvalidPrefix`, under HTTP 400.
+///
+/// Distinct from [`MALFORMED_XML_CODE`] for the reason [`INVALID_AND_CODE`] is: the document
+/// validates against the published schema and what S3 cannot act on is the PREDICATE, so the
+/// refusal names the prefix. Leaving the member out is a different matter, which the schema
+/// admits and which means the filter puts no prefix condition on the objects it describes.
+pub const INVALID_PREFIX_CODE: &str = "InvalidPrefix";
+
+/// See [`INVALID_PREFIX_CODE`] — the fixed text S3 sends for that condition, which states
+/// the two states the member may be in rather than echoing what it held.
+pub const INVALID_PREFIX_MESSAGE: &str =
+    "Filter Prefix should be set to a valid non-empty value or not set at all.";
+
+/// The HTTP status [`INVALID_PREFIX_CODE`] is rendered with: 400.
+pub const INVALID_PREFIX_STATUS: u16 = 400;
+
+/// The code S3 answers a filter whose `And` conjunction is not one it can evaluate with:
+/// `InvalidAnd`, under HTTP 400.
+///
+/// Distinct from [`MALFORMED_XML_CODE`]: the document validates against the published schema
+/// — every element is declared where it arrived — and what S3 cannot act on is the
+/// CONJUNCTION itself, so the refusal names the operator rather than the document.
+pub const INVALID_AND_CODE: &str = "InvalidAnd";
+
+/// The HTTP status [`INVALID_AND_CODE`] is rendered with: 400.
+pub const INVALID_AND_STATUS: u16 = 400;
+
+/// The `<Message>` S3 sends beside [`INVALID_AND_CODE`]: the two rules a conjunction has to
+/// satisfy, stated as the bounds themselves with nothing of the request in it.
+///
+/// Built from the bounds rather than spelled as one string so the sentence and the check
+/// cannot drift: the tag count is [`AND_OPERATOR_TAGS`] — a filter matches an object's tag
+/// set, and an object carries at most [`MAX_TAGS_PER_OBJECT`] tags — and the element count is
+/// [`MIN_AND_OPERATOR_ELEMENTS`], "a logical AND … to two or more predicates".
+pub fn invalid_and_message() -> String {
+    format!(
+        "Number of tags should not be less than {minimum} and more than {maximum} within \
+         And. And cannot contain less than {elements} elements.",
+        minimum = AND_OPERATOR_TAGS.start(),
+        maximum = AND_OPERATOR_TAGS.end(),
+        elements = MIN_AND_OPERATOR_ELEMENTS,
+    )
+}
+
+/// How many tag predicates a filter's `And` conjunction may name: at least one, and at most
+/// [`MAX_TAGS_PER_OBJECT`] — the tag set a filter evaluates against is an object's, so a
+/// conjunction over more tags than an object may carry can never hold. The bounds S3's own
+/// refusal of a conjunction outside them states ([`invalid_and_message`]).
+pub const AND_OPERATOR_TAGS: ::std::ops::RangeInclusive<usize> = 1..=MAX_TAGS_PER_OBJECT;
+
+/// The fewest elements a filter's `And` conjunction may name: two, as the refusal that states
+/// it spells the rule ([`invalid_and_message`]) and as the member itself documents —
+/// "a conjunction (logical AND) of predicates … The operator must have at least two
+/// predicates" (`AnalyticsFilter$And`). A prefix and each tag count one element each.
+pub const MIN_AND_OPERATOR_ELEMENTS: usize = 2;
+
 /// Why a value is not the ARN of a BUCKET data may be exported to — which is what decides
 /// the sentence a write naming it is refused with.
 ///
 /// ONE type for every member that takes a bucket ARN as an export destination, because the
 /// rule is one rule: a bucket ARN names neither a Region nor an account id, "because a
 /// bucket name is globally unique" ([`is_s3_bucket_arn`] carries the grammar).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BucketArnFault {
-    /// The value is not a bucket ARN at all — a bare bucket name, say, or an ARN of another
-    /// service.
+    /// The member carries no value at all: it is there and EMPTY, which names no destination
+    /// — and S3 words that as the member being null or empty, since the two reach its
+    /// validator the same way.
+    Empty,
+    /// The value is not an ARN at all — a bare bucket name, say, or text no ARN grammar
+    /// reads.
     NotAnArn,
+    /// The value is a well-formed ARN of ANOTHER service: it names a resource, and the
+    /// service namespace that says whose resource it is is not S3's.
+    ForeignVendor,
     /// The value is an S3 ARN whose Region field carries a value, which a bucket ARN never
     /// does.
     RegionQualified,
+    /// The value is an S3 ARN whose ACCOUNT field carries a value, which a bucket ARN never
+    /// does either — the field S3's own refusal of it calls the ARN's namespace.
+    NamespaceQualified,
+    /// The value has the shape of a bucket ARN and its resource part is not a name S3 can
+    /// address a bucket by ([`crate::service::names_a_bucket`]) — a bucket name with a key
+    /// prefix after it, say, which names no bucket.
+    InvalidBucketName {
+        /// The resource part the ARN carried, as the request spelled it: the only part of
+        /// this class of refusal that comes from the request, because S3's sentence for it
+        /// names the value that is not a bucket name.
+        name: String,
+    },
 }
 
 impl BucketArnFault {
-    /// The `<Message>` a write naming such a destination is refused with: the fixed sentence
-    /// S3 publishes for the rule the value broke, with nothing of the request in it.
-    pub fn message(self) -> &'static str {
+    /// The `<Message>` a write naming such a destination is refused with: the sentence S3
+    /// publishes for the rule the value broke — fixed text, except the one class whose
+    /// published sentence names the value that is not a bucket name.
+    pub fn message(&self) -> String {
         match self {
-            Self::NotAnArn => "Invalid bucket ARN.",
-            Self::RegionQualified => "Bucket ARN should not specify a region.",
+            Self::Empty => {
+                "S3BucketDestination bucket arn cannot be null or empty".to_string()
+            }
+            Self::NotAnArn => "Invalid bucket ARN.".to_string(),
+            Self::ForeignVendor => "Bucket ARN must have the s3 vendor.".to_string(),
+            Self::RegionQualified => "Bucket ARN should not specify a region.".to_string(),
+            Self::NamespaceQualified => "Bucket ARN should not specify a namespace.".to_string(),
+            Self::InvalidBucketName { name } => format!("Invalid Bucket Name: {name}"),
         }
     }
 }
@@ -1164,26 +1666,50 @@ impl BucketArnFault {
 ///
 /// The one reading of the destination rule, shared by every member that takes an export
 /// destination bucket, so two configuration families cannot drift apart on which values they
-/// record. The REGION-qualified case is told apart from the rest because S3 states a rule of
-/// its own for it: a bucket ARN carries no Region.
+/// record. Each class is told apart from the rest because S3 states a rule of its own for it,
+/// and they are read in the ARN's own field ORDER: the value has to be an ARN, of the S3
+/// vendor, with no Region and no account id, and what it then names has to be a BUCKET NAME.
 pub fn bucket_arn_fault(value: &str) -> Option<BucketArnFault> {
+    if value.is_empty() {
+        return Some(BucketArnFault::Empty);
+    }
     if is_s3_bucket_arn(value) {
+        // The shape of a bucket ARN, so what is left to judge is the one thing it names: the
+        // resource part IS the bucket name, and a value that is no name S3 can address a
+        // bucket by ([`crate::service::names_a_bucket`], the crate's one reading of that
+        // rule) names no bucket for an export to be written to.
+        let name = ::service_common::arn::parse(value)?.resource;
+        if !crate::service::names_a_bucket(name) {
+            return Some(BucketArnFault::InvalidBucketName {
+                name: name.to_string(),
+            });
+        }
         return None;
     }
     match ::service_common::arn::parse(value) {
-        // An S3 ARN naming a resource and a Region: the Region is the one thing wrong with
+        // Not an ARN at all: there are no fields to report a rule against.
+        None => Some(BucketArnFault::NotAnArn),
+        // An ARN of another service: the VENDOR field is the first one wrong with it, so that
+        // is the rule S3 states, whatever the fields after it carry.
+        Some(parsed) if parsed.vendor != S3_ARN_VENDOR => Some(BucketArnFault::ForeignVendor),
+        // An S3 ARN naming a resource and a Region: the Region is the next thing wrong with
         // it, whether or not it also names an account, which is the rule S3 states its own
         // sentence for.
-        Some(parsed)
-            if parsed.vendor == "s3"
-                && !parsed.region.is_empty()
-                && !parsed.resource.is_empty() =>
-        {
+        Some(parsed) if !parsed.region.is_empty() && !parsed.resource.is_empty() => {
             Some(BucketArnFault::RegionQualified)
+        }
+        // An S3 ARN naming a resource and an ACCOUNT: the account is what a bucket ARN never
+        // states, which S3 reports as the ARN's namespace.
+        Some(parsed) if !parsed.account.is_empty() && !parsed.resource.is_empty() => {
+            Some(BucketArnFault::NamespaceQualified)
         }
         _ => Some(BucketArnFault::NotAnArn),
     }
 }
+
+/// The service namespace an S3 resource's ARN carries in its vendor field, as S3's own
+/// refusal of an ARN carrying another one names it ("must have the s3 vendor").
+const S3_ARN_VENDOR: &str = "s3";
 
 /// How many decimal digits an AWS account id carries: twelve, the form every account id in
 /// this emulator takes ([`::engine::emulator_account_id`] mints one).
@@ -1195,6 +1721,35 @@ pub const ACCOUNT_ID_DIGITS: usize = 12;
 /// admit a value another refuses.
 pub fn is_account_id(value: &str) -> bool {
     value.len() == ACCOUNT_ID_DIGITS && value.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+/// The code S3 answers a request whose EXPECTED BUCKET OWNER parameter carries a value that
+/// is not an AWS account id at all, with HTTP 400: the parameter is malformed, which is a
+/// statement about the REQUEST and is settled before any owner is compared.
+///
+/// `ExpectedBucketOwner` and `ExpectedSourceBucketOwner` both target `AccountId`
+/// (`smithy_query(query="operation",operation="CopyObject")`), a plain string the model puts
+/// no pattern on, so the value's form is judged here: twelve decimal digits
+/// ([`is_account_id`]) and nothing else names an account. A well-formed id that is not the
+/// bucket's owner is a different answer — [`ACCESS_DENIED_CODE`] at 403, which the owner
+/// guard makes — so a client can tell a bad VALUE from a foreign OWNER.
+pub const INVALID_BUCKET_OWNER_CODE: &str = "InvalidBucketOwnerAWSAccountID";
+
+/// The HTTP status [`INVALID_BUCKET_OWNER_CODE`] is rendered with: the 400 a value outside
+/// its parameter's rules is refused with.
+pub const INVALID_BUCKET_OWNER_STATUS: u16 = INVALID_ARGUMENT_STATUS;
+
+/// The fixed text S3 states [`INVALID_BUCKET_OWNER_CODE`] with, which
+/// [`invalid_bucket_owner_message`] carries the rejected value after.
+const INVALID_BUCKET_OWNER_SENTENCE: &str =
+    "The value of the expected bucket owner parameter must be an AWS Account ID...";
+
+/// How S3 words [`INVALID_BUCKET_OWNER_CODE`] for the value `supplied`: the fixed sentence
+/// followed by the rejected value in brackets, taken verbatim from the request so the caller
+/// sees which text of its own was refused (an unexpanded template variable, an ARN pasted
+/// where an account id belongs).
+pub fn invalid_bucket_owner_message(supplied: &str) -> String {
+    format!("{INVALID_BUCKET_OWNER_SENTENCE} [{supplied}]")
 }
 
 /// Why a value is not an id a bucket configuration may be identified by — which is what
@@ -1302,10 +1857,10 @@ pub const MALFORMED_CONTINUATION_TOKEN_STATUS: u16 = 400;
 /// ([`configuration_id_fault`]); the CODE a refusal carries is each family's own, since AWS
 /// answers an id outside the rule per family — [`INVALID_CONFIG_ID_CODE`] for an analytics
 /// or S3 Intelligent-Tiering id, which those operations report against the id itself, and
-/// [`MALFORMED_XML_CODE`] for a metrics configuration's `Id`, whose rule the metrics
-/// operation reports as the document failing to validate against the published schema
-/// (`PutBucketMetricsConfiguration` publishes no error of its own for a document it cannot
-/// take).
+/// [`MALFORMED_XML_CODE`] for a metrics or an S3 Inventory configuration's `Id`, whose rule
+/// those operations report as the document failing to validate against the published schema
+/// (neither `PutBucketMetricsConfiguration` nor `PutBucketInventoryConfiguration` publishes
+/// an error of its own for a document it cannot take).
 pub const MAX_CONFIGURATION_ID_CHARS: usize = 64;
 
 /// The code S3 answers a `GetBucketReplication` for a bucket that has no replication
@@ -1374,18 +1929,6 @@ pub const MAX_METRICS_CONFIGURATIONS_PER_BUCKET: usize = 1_000;
 /// half is [`MAX_CONFIGURATION_ID_CHARS`], the bound every bucket configuration id shares;
 /// the character set is this family's own.
 pub const MAX_METRICS_ID_CHARS: usize = MAX_CONFIGURATION_ID_CHARS;
-
-/// Whether `value` is long enough and short enough to identify a bucket configuration:
-/// between one and [`MAX_CONFIGURATION_ID_CHARS`] characters.
-///
-/// The LENGTH half every bucket configuration id shares, so the families cannot drift apart
-/// on it: [`configuration_id_fault`] composes it with the character set the id members
-/// document, and [`is_valid_inventory_id`] is it alone. An EMPTY id identifies no
-/// configuration, so it is never one.
-pub fn is_valid_configuration_id(value: &str) -> bool {
-    let characters = value.chars().count();
-    characters > 0 && characters <= MAX_CONFIGURATION_ID_CHARS
-}
 
 /// The code S3 answers a read that names a bucket subresource configuration the bucket
 /// carries none of under that id: "NoSuchConfiguration - The specified configuration does
@@ -1520,15 +2063,10 @@ pub const MAX_INVENTORY_CONFIGURATIONS_PER_BUCKET: usize = 1_000;
 /// [`MAX_CONFIGURATION_ID_CHARS`], the bound every bucket configuration id shares: the model
 /// constrains `InventoryId` no further — `smithy_query(query="shape",shape="InventoryId")`
 /// reports a plain string with no `length` or `pattern` — so nothing refuses a longer id
-/// before a handler does, and an id is what one bucket's inventory map keys on.
+/// before a handler does, and an id is what one bucket's inventory map keys on. WHICH values
+/// identify a configuration is [`configuration_id_fault`]'s one reading, this length among
+/// them.
 pub const MAX_INVENTORY_ID_CHARS: usize = MAX_CONFIGURATION_ID_CHARS;
-
-/// Whether `value` is an id an S3 Inventory configuration may be identified by: a
-/// configuration id by length ([`is_valid_configuration_id`], i.e. between one and
-/// [`MAX_INVENTORY_ID_CHARS`] characters), which is all `InventoryId` constrains.
-pub fn is_valid_inventory_id(value: &str) -> bool {
-    is_valid_configuration_id(value)
-}
 
 /// The HTTP status [`INVALID_REQUEST_CODE`] is rendered with: 400, from Amazon S3's "Error
 /// responses" list of error codes. It is the status the replication prerequisite is refused
@@ -1685,7 +2223,8 @@ pub fn is_valid_policy_document(policy: &str) -> bool {
 /// principal is public "unless it contains a `Condition` that restricts access to a set of
 /// fixed values" for one of these keys. Lower-case because IAM condition keys are
 /// case-insensitive, so lookups fold the policy's spelling to this one.
-pub(super) const PUBLIC_ACCESS_RESTRICTING_CONDITION_KEYS: [&str; 13] = [
+pub(super) const PUBLIC_ACCESS_RESTRICTING_CONDITION_KEYS: [&str; 14] = [
+    "aws:principalaccount",
     "aws:principalarn",
     "aws:principalorgid",
     "aws:principalorgpaths",
@@ -1930,6 +2469,17 @@ pub(super) const SECURE_TRANSPORT_VALUE: &str = "true";
 /// other key keeps the fail-closed reading ([`Bucket::caller_is_denied`]).
 pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[SECURE_TRANSPORT_KEY];
 
+/// The condition-key FAMILY the TAGS of the bucket a request addressed are named in, each
+/// member after the tag key it carries: `aws:ResourceTag/Team` holds the value of the bucket
+/// tag `Team` (AWS General Reference, *Global condition context keys*, `aws:ResourceTag/` —
+/// "the tags attached to the resource").
+///
+/// A bucket answers it only while ABAC is enabled on it ([`Bucket::resource_tag_conditions`]
+/// is the one reading of that), since S3 decides access by a bucket's tags only then: "if
+/// ABAC is enabled on your bucket, you can use tags on the bucket for access control"
+/// (`GetBucketAbac`'s own documentation).
+pub const RESOURCE_TAG_CONDITION_KEY_FAMILY: &str = "aws:ResourceTag/";
+
 /// The `Payer` value under which the REQUESTER, rather than the bucket owner, pays for a
 /// download — one of the two values `Payer` takes (`PAYER_VALUES`), the other being
 /// [`DEFAULT_PAYER`].
@@ -1969,6 +2519,25 @@ pub const EXPIRED_TOKEN_CODE: &str = "ExpiredToken";
 pub const EXPIRED_TOKEN_STATUS: u16 = 400;
 /// See [`EXPIRED_TOKEN_CODE`] — the text that same published list carries for it.
 pub const EXPIRED_TOKEN_MESSAGE: &str = "The provided token has expired.";
+
+/// The code S3 answers a request whose ACCESS KEY ID resolves to no principal at all, with
+/// the status and the message that code carries (Amazon S3 "Error responses", list of error
+/// codes: "InvalidAccessKeyId — The AWS access key ID that you provided does not exist in our
+/// records", HTTP 403).
+///
+/// What a session credential whose principal is GONE earns — a role session whose role the
+/// account no longer holds (`sts_store::Caller::principal_is_withdrawn`) — and it is answered
+/// at credential resolution, before any policy is read: the two codes mean opposite things to
+/// a client, since this one is terminal and tells a credential provider to stop using the
+/// credential, while [`ACCESS_DENIED_CODE`] says the credential is still believed valid and
+/// only the grant is missing.
+pub const INVALID_ACCESS_KEY_ID_CODE: &str = "InvalidAccessKeyId";
+/// See [`INVALID_ACCESS_KEY_ID_CODE`].
+pub const INVALID_ACCESS_KEY_ID_STATUS: u16 = 403;
+/// See [`INVALID_ACCESS_KEY_ID_CODE`] — the sentence that same published list carries for it,
+/// which is fixed text in full: the rejected key id is not echoed back.
+pub const INVALID_ACCESS_KEY_ID_MESSAGE: &str =
+    "The AWS Access Key Id you provided does not exist in our records.";
 
 /// The message S3 refuses a request carrying no credential against a Requester Pays bucket
 /// with: "Anonymous users cannot invoke requests against Requester Pays buckets" — fixed

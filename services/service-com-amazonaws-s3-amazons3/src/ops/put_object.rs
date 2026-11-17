@@ -678,43 +678,53 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // write that would have used it.
         // A Zonal endpoint write is stored under the encryption its SESSION was established
         // with: "you can't override the values of the encryption settings … that are specified
-        // in the CreateSession request. … Amazon S3 will use the encryption settings values
-        // from the CreateSession request to protect new objects in the directory bucket"
-        // (`PutObjectRequest$ServerSideEncryption`, of a directory bucket). So a write naming
-        // ANOTHER algorithm names an encryption the object cannot be stored under, and is
-        // refused here — before KMS is asked anything and before anything is written — rather
-        // than silently switching the object's encryption per request. See
+        // in the CreateSession request. … You don't need to explicitly specify these encryption
+        // settings values in Zonal endpoint API calls, and Amazon S3 will use the encryption
+        // settings values from the CreateSession request to protect new objects in the
+        // directory bucket" (`PutObjectRequest$ServerSideEncryption`, of a directory bucket).
+        // So a write naming ANOTHER algorithm names an encryption the object cannot be stored
+        // under, and is refused here — before KMS is asked anything and before anything is
+        // written — rather than silently switching the object's encryption per request; and a
+        // write naming no encryption member at all is stored under the session's own settings
+        // rather than under the bucket's default. See
         // [`crate::service::object_write::session_encryption_refusal`] for the rule and
         // [`crate::service::object_write::committed_encryption`] for what it is matched
         // against. A bucket this emulator does not hold is answered by the write below.
-        {
+        let committed = {
             let store = state.lock();
-            if store
+            match store
                 .bucket(&input.bucket)
                 .is_some_and(crate::state::Bucket::is_directory)
             {
-                let committed = crate::service::object_write::committed_encryption(
+                true => crate::service::object_write::committed_encryption(
                     &store,
                     &input.bucket,
                     &ctx.parts().headers,
                     ::std::time::SystemTime::now(),
-                );
-                if let Some(message) = crate::service::object_write::session_encryption_refusal(
-                    committed.as_deref(),
-                    input.server_side_encryption.as_deref(),
-                ) {
-                    return Err(crate::scaffolded::Scaffolded::unmodeled(
-                        crate::state::INVALID_REQUEST_CODE,
-                        crate::state::INVALID_REQUEST_STATUS,
-                        message,
-                    ));
-                }
+                ),
+                false => None,
             }
+        };
+        if let Some(message) = crate::service::object_write::session_encryption_refusal(
+            committed
+                .as_ref()
+                .and_then(|committed| committed.sse_algorithm.as_deref()),
+            input.server_side_encryption.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::INVALID_REQUEST_STATUS,
+                message,
+            ));
         }
         let mut stored_under = {
             let store = state.lock();
             match store.bucket(&input.bucket) {
-                Some(bucket) if requested.names_no_member() => bucket.default_object_encryption(),
+                // The session's own settings come first, and the bucket's default encryption
+                // configuration answers every write that is under no session at all.
+                Some(bucket) if requested.names_no_member() => committed
+                    .clone()
+                    .unwrap_or_else(|| bucket.default_object_encryption()),
                 // A bucket this emulator does not hold is answered below, where the write is;
                 // nothing about a key is decided for it.
                 _ => requested.clone(),
@@ -807,7 +817,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         }
         let encryption = {
             let mut encryption = if requested.names_no_member() {
-                bucket_record.default_object_encryption()
+                // The SESSION comes first for a Zonal endpoint write: "you don't need to
+                // explicitly specify these encryption settings values in Zonal endpoint API
+                // calls, and Amazon S3 will use the encryption settings values from the
+                // CreateSession request to protect new objects in the directory bucket"
+                // (`PutObjectRequest$ServerSideEncryption`) — the settings resolved above, the
+                // same ones this write was judged against. A write under no session at all
+                // takes the bucket's own default encryption configuration.
+                committed
+                    .clone()
+                    .unwrap_or_else(|| bucket_record.default_object_encryption())
             } else {
                 requested
             };
@@ -844,6 +863,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             bucket_record.policy.as_deref(),
+            &crate::service::request_authorization::AddressedBucketTags::of(bucket_record),
             PUT_OBJECT_ACTION,
             &crate::state::object_arn(&input.bucket, &input.key),
             &write_context.conditions(),
@@ -1006,7 +1026,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             });
         }
 
-        let etag = crate::state::object_etag(&body);
+        // The entity tag this write records: the digest of the bytes stored, except for an
+        // object sealed with a KMS key or with the caller's own, whose tag is not that digest
+        // ([`crate::state::stored_object_etag`] carries the rule and the encryption this write
+        // settled on decides it).
+        let etag =
+            crate::state::stored_object_etag(&crate::state::object_etag(&body), &encryption);
         // The checksum this write stores with the object: the algorithm the request named,
         // computed over the bytes it carried. "When you perform a request with a
         // checksum-based data integrity check, Amazon S3 … calculates the checksum"
@@ -1418,10 +1443,16 @@ fn integrity_refusal(rejection: crate::state::IntegrityRejection) -> PutObjectEr
 /// of this call names.
 const PUT_OBJECT_ACTION: &str = "s3:PutObject";
 
-/// The version id the object stored at `bucket`/`key` is addressable by, or `None` when
-/// it is the `null` version — one written while the bucket's versioning status was not
-/// `Enabled`, which has no id of its own ([`crate::state::NULL_VERSION_ID`] is what a
-/// request names it by).
+/// The version id `PutObject` reports for the object it just stored at `bucket`/`key`: the
+/// id the destination bucket GENERATED for it, and `None` where it generated none.
+///
+/// "If you enable versioning for a bucket, Amazon S3 automatically generates a unique
+/// version ID for the object being stored. Amazon S3 returns this ID in the response"
+/// (`PutObjectOutput$VersionId`) — so this member is the GENERATED id, which only a
+/// versioning-enabled bucket mints. A write into a bucket that is not versioning-enabled
+/// stores the `null` version, which carries no generated id and so is reported by no
+/// `x-amz-version-id` at all here, while a later READ of that version names it by the id it
+/// is addressed under ([`crate::state::Bucket::reported_version_id`]).
 fn version_id_of(
     store: &crate::state::ComAmazonawsS3Amazons3State,
     bucket: &str,

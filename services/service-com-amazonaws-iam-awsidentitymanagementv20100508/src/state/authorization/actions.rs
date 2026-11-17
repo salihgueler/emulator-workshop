@@ -187,6 +187,9 @@ pub const REJECT_DELEGATION_REQUEST: &str = "iam:RejectDelegationRequest";
 /// `iam:AssociateDelegationRequest`.
 pub const ASSOCIATE_DELEGATION_REQUEST: &str = "iam:AssociateDelegationRequest";
 
+/// `iam:SendDelegationToken`.
+pub const SEND_DELEGATION_TOKEN: &str = "iam:SendDelegationToken";
+
 /// `iam:AcquireRole`.
 pub const ACQUIRE_ROLE: &str = "iam:AcquireRole";
 
@@ -207,6 +210,13 @@ pub const LIST_ORGANIZATIONS_FEATURES: &str = "iam:ListOrganizationsFeatures";
 
 /// `iam:ListDelegationRequests`.
 pub const LIST_DELEGATION_REQUESTS: &str = "iam:ListDelegationRequests";
+
+/// `iam:GetAccountSummary`.
+pub const GET_ACCOUNT_SUMMARY: &str = "iam:GetAccountSummary";
+
+/// `iam:SetSecurityTokenServicePreferences`.
+pub const SET_SECURITY_TOKEN_SERVICE_PREFERENCES: &str =
+    "iam:SetSecurityTokenServicePreferences";
 
 /// `iam:GetAccountProperties`.
 pub const GET_ACCOUNT_PROPERTIES: &str = "iam:GetAccountProperties";
@@ -448,8 +458,29 @@ pub const CREATE_VIRTUAL_MFA_DEVICE: &str = "iam:CreateVirtualMFADevice";
 /// `iam:EnableMFADevice`.
 pub const ENABLE_MFA_DEVICE: &str = "iam:EnableMFADevice";
 
+/// `iam:DeactivateMFADevice`.
+pub const DEACTIVATE_MFA_DEVICE: &str = "iam:DeactivateMFADevice";
+
+/// `iam:ListMFADevices`.
+pub const LIST_MFA_DEVICES: &str = "iam:ListMFADevices";
+
+/// `iam:ResyncMFADevice`.
+pub const RESYNC_MFA_DEVICE: &str = "iam:ResyncMFADevice";
+
+/// `iam:DeleteVirtualMFADevice`.
+pub const DELETE_VIRTUAL_MFA_DEVICE: &str = "iam:DeleteVirtualMFADevice";
+
 /// `iam:ListVirtualMFADevices`.
 pub const LIST_VIRTUAL_MFA_DEVICES: &str = "iam:ListVirtualMFADevices";
+
+/// `iam:TagMFADevice`.
+pub const TAG_MFA_DEVICE: &str = "iam:TagMFADevice";
+
+/// `iam:UntagMFADevice`.
+pub const UNTAG_MFA_DEVICE: &str = "iam:UntagMFADevice";
+
+/// `iam:ListMFADeviceTags`.
+pub const LIST_MFA_DEVICE_TAGS: &str = "iam:ListMFADeviceTags";
 
 /// `iam:UploadSigningCertificate`.
 pub const UPLOAD_SIGNING_CERTIFICATE: &str = "iam:UploadSigningCertificate";

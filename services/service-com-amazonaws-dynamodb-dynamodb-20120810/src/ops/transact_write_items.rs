@@ -328,6 +328,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map(|(at, action)| check_element_shape(at, action, &region))
             .collect::<Result<_, _>>()?;
 
+        // "The aggregate size of the items in the transaction cannot exceed 4 MB"
+        // ([`crate::state::MAX_TRANSACTION_SIZE_BYTES`]): a transaction is applied as one
+        // unit, so the ceiling is on the whole call and not on any one action — a hundred
+        // actions each inside the item limit can still ask for more than one transaction
+        // may carry. What each action contributes is the data it carries: the item or
+        // `Key` map it addresses, plus the values its expressions substitute, which is
+        // where an `Update` action's payload sits. It is a fact of the REQUEST, so it is
+        // settled with every other one above, before any table is looked up, and it
+        // refuses the call rather than cancelling it: nothing of the transaction was
+        // applicable to begin with.
+        let aggregate: i64 = actions
+            .iter()
+            .map(|action| {
+                crate::state::item_size(action.addressed())
+                    + action
+                        .expression_attribute_values()
+                        .map_or(0, crate::state::item_size)
+            })
+            .sum();
+        if aggregate > crate::state::MAX_TRANSACTION_SIZE_BYTES {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::transaction_size_exceeded_message(aggregate),
+            ));
+        }
+
         // WHO this request speaks for, resolved before this service's store is locked
         // ([`crate::state::authorization`]).
         let caller = crate::state::request_caller(&*self.engine, ctx);
@@ -504,12 +529,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         }
                     }
                     for (attribute, value) in &item {
-                        crate::state::check_attribute_value(attribute, value).map_err(lift)?;
+                        crate::state::check_attribute_value(attribute, value)
+                            .map_err(crate::state::stated_for_an_update)
+                            .map_err(lift)?;
                     }
                     crate::state::canonicalize_item(&mut item).map_err(lift)?;
-                    if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
+                    // Sized over what this element ASKED FOR, exactly as the single-item
+                    // `UpdateItem` of the same expression is: the stored item plus the
+                    // frame each clause of the update costs
+                    // ([`crate::state::ParsedUpdate::request_shape_charge`]).
+                    if crate::state::item_size(&item) + applied.request_shape_charge()
+                        > crate::state::MAX_ITEM_SIZE_BYTES
+                    {
                         return Err(crate::scaffolded::Scaffolded::validation(
-                            crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
                         ));
                     }
                     let table = store.active_table(&region, &name, now).map_err(lift)?;
@@ -584,6 +617,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // whole transaction, and the reasons report what each action's own outcome was,
         // in request order.
         if planned.iter().any(|action| !action.satisfied) {
+            // Each element whose condition was not met is METERED, at twice what the same
+            // single-item write would cost: a transactional conditional write that fails
+            // consumes capacity all the same
+            // ([`crate::state::charge_refused_transactional_write`]). Nothing is applied and
+            // the cancellation reports no capacity in band.
+            for action in planned.iter().filter(|action| !action.satisfied) {
+                crate::state::charge_refused_transactional_write(
+                    &mut store,
+                    &region,
+                    &action.table,
+                    &action.key.partition,
+                    action.before.as_ref(),
+                    now,
+                );
+            }
             let codes: Vec<&str> = planned
                 .iter()
                 .map(|action| action.cancellation_code())
@@ -762,6 +810,13 @@ enum Requested<'a> {
 impl<'a> Requested<'a> {
     /// The one action `entry` states, or the refusal for an entry that states none of
     /// them — or more than one.
+    ///
+    /// The two defects are two violations: an entry that states NO action violates the
+    /// constraint every element of this list is held to
+    /// ([`crate::state::transact_item_states_no_action`]), which is a clause the request's
+    /// own constraint refusal counts beside every violation the model's traits find
+    /// (`crate::service` collects it off the request), while an entry naming SEVERAL
+    /// states no single action.
     fn of(entry: &'a TransactWriteItem) -> Result<Self, crate::state::RequestError> {
         let stated = [
             entry.condition_check.as_ref().map(Self::Check),
@@ -772,6 +827,7 @@ impl<'a> Requested<'a> {
         let mut stated = stated.into_iter().flatten();
         match (stated.next(), stated.next()) {
             (Some(one), None) => Ok(one),
+            (None, _) => Err(crate::state::transact_item_states_no_action()),
             _ => Err(crate::state::exactly_one_operation(
                 "transactItems",
                 "ConditionCheck, Put, Delete or Update",
@@ -946,9 +1002,24 @@ fn check_element_shape(
         .map_err(lift)?;
     // A value a condition compares against, or one an update writes, is held to the
     // same limits a stored value is: the documented nesting depth and this emulator's
-    // ceiling on a collection's members.
+    // ceiling on a collection's members. The values are this ELEMENT's members, so what
+    // they are refused for is stated on its own, like every other refusal about one
+    // element's own members ([`crate::state::unenveloped`]) — and for an `Update` the
+    // documented item ceiling is worded as the UPDATE path words it, because a value it
+    // substitutes is one this change would leave in the stored item
+    // ([`crate::state::stated_for_an_update`]).
+    let updates = matches!(action, Requested::Update(_));
     for (placeholder, value) in action.expression_attribute_values().into_iter().flatten() {
-        crate::state::check_attribute_value(placeholder, value).map_err(lift)?;
+        crate::state::check_attribute_value(placeholder, value)
+            .map_err(|error| {
+                if updates {
+                    crate::state::stated_for_an_update(error)
+                } else {
+                    error
+                }
+            })
+            .map_err(crate::state::unenveloped)
+            .map_err(lift)?;
     }
     // "For ReturnValuesOnConditionCheckFailure, the valid values are: NONE and ALL_OLD."
     if !matches!(
@@ -975,6 +1046,33 @@ fn check_element_shape(
         )
         .map_err(crate::state::refused_in_element)
         .map_err(lift)?;
+    }
+    // And so is the grammar of the condition any of the four actions may state: whether
+    // it READS as a condition depends on its own text and this element's substitution
+    // tables alone, so it is settled in this pass with every other fact of the request —
+    // which is what makes the element a transaction's refusal names the first LISTED one
+    // that carries a defect, rather than whichever element the preparation below reached
+    // first. Evaluating it still waits for the stored item, which is where
+    // [`crate::state::write_condition_satisfied`] reads it.
+    if let Some(condition) = action.condition_expression() {
+        crate::state::ParsedCondition::parse("ConditionExpression", condition, substitutions)
+            .map_err(crate::state::refused_in_element)
+            .map_err(lift)?;
+    }
+    // The documented ceiling on how deeply a stored value may nest is a QUOTA, and the
+    // fixed sentence AWS states for a quota an ELEMENT of a transaction crossed is stated
+    // as the sentence it is — like the item-size sentence beside it below, and like every
+    // other refusal about one element's own members
+    // ([`crate::state::refused_in_element`]) — rather than inside the
+    // `<N> validation error(s) detected: ` envelope that counts violations of the
+    // REQUEST's own members. Asked before the value rules below, which state the same
+    // ceiling inside that envelope for the single-item writes.
+    for value in action.addressed().values() {
+        if crate::state::attribute_depth_exceeds(value, crate::state::MAX_ATTRIBUTE_DEPTH) {
+            return Err(lift(crate::state::unenveloped(
+                crate::state::nesting_levels_exceeded(),
+            )));
+        }
     }
     // Every value the map this element ADDRESSES carries — the item a `Put` writes, the
     // `Key` every other action names — is held to the documented value rules (the nesting
@@ -1011,19 +1109,30 @@ fn check_element_shape(
 
 /// `AccessDeniedException` when the policies in force do not let `caller` perform the
 /// action `requested` performs on `table`, so authorization is decided before any item is
-/// read or keyed — against the partition the action addresses.
+/// read or keyed — against the partition the action addresses and, for a `Put`, the
+/// attributes the item it stores names. An `Update` names the attributes its expression
+/// writes as well, which is not enumerated here, so it answers for that key with nothing
+/// ([`crate::state::authorization::RequestKeys`]).
 fn deny(
     caller: &crate::state::authorization::Caller,
     table: &crate::state::Table,
     requested: &Requested<'_>,
     now: ::std::time::SystemTime,
 ) -> Result<(), TransactWriteItemsError> {
-    match crate::state::authorization::denial_addressing(
+    let addressed =
+        crate::state::authorization::AddressedKeys::of_maps(table, [requested.addressed()]);
+    let keys = match requested {
+        Requested::Put(put) => {
+            crate::state::authorization::RequestKeys::storing(addressed, &put.item)
+        }
+        _ => crate::state::authorization::RequestKeys::addressing(addressed),
+    };
+    match crate::state::authorization::denial_keys(
         caller,
         table,
         requested.policy_action(),
         now,
-        &crate::state::authorization::AddressedKeys::of_maps(table, [requested.addressed()]),
+        &keys,
     ) {
         Some(denial) => Err(crate::scaffolded::Scaffolded::access_denied(denial)),
         None => Ok(()),

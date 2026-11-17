@@ -203,6 +203,19 @@ pub const REGISTRY_ID_REQUIRES_ONE: &str =
 /// `SchemaName` has to be provided."
 pub const SCHEMA_ID_REQUIRES_ONE: &str = "One of SchemaArn or SchemaName has to be provided.";
 
+/// The sentence the schema READ refuses a `SchemaId` that addresses no schema set
+/// COMPLETELY with ([`complete_schema_reference`]).
+///
+/// RECORDED constant, and the whole message: the read states the two ways a schema set is
+/// addressed — the registry and the schema together, or the schema's own ARN — and
+/// interpolates nothing from the request. It is what the read answers for a reference
+/// naming the schema alone, so the model's own prose for the member ("One of SchemaArn or
+/// SchemaName has to be provided", [`SCHEMA_ID_REQUIRES_ONE`]) is not the whole rule: a
+/// `SchemaName` carrying no `RegistryName` addresses no schema set, and is a bad parameter
+/// rather than a miss of the registry a create would have defaulted to.
+pub const SCHEMA_ID_REQUIRES_PAIR_OR_ARN: &str =
+    "At least one of (registryName and schemaName) or schemaArn has to be provided.";
+
 /// The sentence a refusal carries for a version READ that addresses no version at all.
 /// Stated by the model: "This field is required for fetching by schema ID. Either this or
 /// the `SchemaId` wrapper has to be provided" (`GetSchemaVersionInput$SchemaVersionId`) —
@@ -217,6 +230,14 @@ pub const SCHEMA_VERSION_REQUIRES_ID_OR_NUMBER: &str =
 /// carrying neither names no version and one carrying both names two.
 pub const SCHEMA_VERSION_NUMBER_REQUIRES_ONE: &str =
     "One of LatestVersion or VersionNumber has to be provided.";
+
+/// The sentence a refusal carries for an `UpdateSchema` that asks for neither of the two
+/// things it can change about a schema set. Stated by the operation: "If the value for the
+/// VersionNumber (checkpoint) is provided, Compatibility is optional and this can be used
+/// to set/reset a checkpoint for the schema", so one of the two has to say what the update
+/// is of.
+pub const SCHEMA_UPDATE_REQUIRES_ONE: &str =
+    "One of VersionNumber or Compatibility has to be provided.";
 
 /// How a member the request did not carry is spelled where a refusal renders the whole
 /// `SchemaId` wrapper back ([`schema_id_description`]).
@@ -283,6 +304,30 @@ pub fn registry_reference(
              must name the same registry"
         )),
     }
+}
+
+/// The registry and schema names a `SchemaId` names for an operation that requires the
+/// reference to address a schema set COMPLETELY: the schema's own `SchemaArn`, or its
+/// `RegistryName` and `SchemaName` together.
+///
+/// This is the schema READ's rule ([`crate::ops::get_schema`]): the read resolves a
+/// reference rather than writing one, so there is no registry for it to default to, and a
+/// reference naming only half of the name pair is refused as a bad parameter
+/// ([`SCHEMA_ID_REQUIRES_PAIR_OR_ARN`]) instead of being resolved against
+/// [`DEFAULT_REGISTRY_NAME`]. A complete reference is then resolved exactly as
+/// [`schema_reference`] resolves one, so the two cannot disagree about what a `SchemaId`
+/// names.
+pub fn complete_schema_reference(
+    schema_id: &SchemaId,
+    region: &str,
+) -> Result<Reference<(String, String)>, String> {
+    let by_arn = non_empty(schema_id.schema_arn.as_deref()).is_some();
+    let by_pair = non_empty(schema_id.schema_name.as_deref()).is_some()
+        && non_empty(schema_id.registry_name.as_deref()).is_some();
+    if !by_arn && !by_pair {
+        return Err(SCHEMA_ID_REQUIRES_PAIR_OR_ARN.to_string());
+    }
+    schema_reference(schema_id, region)
 }
 
 /// The registry and schema names a `SchemaId` names, as served in `region`.
@@ -434,16 +479,27 @@ pub struct SchemaEntry {
     /// The versions registered against it, in registration order, so the last is the
     /// latest.
     pub versions: Vec<SchemaVersionEntry>,
+    /// The highest `VersionNumber` ever registered against this schema set, and
+    /// [`NO_SCHEMA_VERSION`] for a set nothing has ever been registered against.
+    ///
+    /// A version NUMBER is assigned once and never reused: it counts the registrations a
+    /// schema set has taken, not the versions it still holds, so deleting a version frees
+    /// neither its number nor the numbers above it ([`Self::next_schema_version`]). That is
+    /// why the counter lives on the set rather than being read off [`Self::versions`],
+    /// which a delete shortens ([`crate::ops::delete_schema_versions`]).
+    pub highest_version_number: i64,
 }
 
 impl SchemaEntry {
     /// `LatestSchemaVersion`, "the latest version of the schema associated with the
-    /// returned schema definition": the number of the last version registered, or
-    /// [`NO_SCHEMA_VERSION`] for a schema set that holds none.
+    /// returned schema definition": the number of the latest version registered, or
+    /// [`NO_SCHEMA_VERSION`] for a schema set nothing has been registered against.
+    ///
+    /// Read off [`Self::highest_version_number`], so a set whose latest version has been
+    /// deleted still reports the number that registration took: version numbers are
+    /// assigned once and never reused.
     pub fn latest_schema_version(&self) -> i64 {
-        self.versions
-            .last()
-            .map_or(NO_SCHEMA_VERSION, |version| version.version_number)
+        self.highest_version_number
     }
 
     /// `NextSchemaVersion`: the number the next registration would take, which is one past
@@ -518,6 +574,9 @@ impl SchemaEntry {
         let version_number = self.next_schema_version();
         let registered = SchemaVersionEntry::new(version_number, definition, status, now);
         self.versions.push(registered.clone());
+        // The number this registration took is now the highest the set has ever assigned,
+        // which is what the next one counts from however many versions are later deleted.
+        self.highest_version_number = version_number;
         self.updated_time = now;
         registered
     }

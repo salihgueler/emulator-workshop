@@ -684,7 +684,9 @@ impl Bucket {
     /// over one of them is DECIDED: the guardrail clause AWS publishes for a bucket policy —
     /// a `Deny` of everything that did not arrive over a secure transport — holds for no
     /// request this emulator serves, and the same clause stated the other way holds for
-    /// every one.
+    /// every one. A bucket under ABAC answers the keys naming its own tags beside them
+    /// ([`Bucket::resource_tag_conditions`]), so a `Deny` conditioned on one of those is
+    /// decided here too.
     ///
     /// Only a deny this evaluation could decide refuses: a clause over a key this service
     /// does not answer leaves the statement UNDECIDED, and the evaluation's reading of an
@@ -707,15 +709,23 @@ impl Bucket {
         principals.extend(::service_common::iam_authorization::account_principals(
             &caller,
         ));
-        let context = [(
+        let mut context = vec![(
             SECURE_TRANSPORT_KEY.to_string(),
             SECURE_TRANSPORT_VALUE.to_string(),
         )];
+        // The bucket's own TAGS, which a clause over the resource-tag family is decided
+        // against while ABAC is enabled on it ([`Bucket::resource_tag_conditions`]) — the
+        // same keys the full authorization gate answers for a request addressed here.
+        let mut published: Vec<&str> = REQUEST_CONDITION_KEYS.to_vec();
+        if let Some(tags) = self.resource_tag_conditions() {
+            context.extend(tags);
+            published.push(RESOURCE_TAG_CONDITION_KEY_FAMILY);
+        }
         let outcome = ::service_common::iam_authorization::resource_outcome_prepared(
             &::service_common::iam_authorization::PreparedDocument::read(policy),
             &::service_common::iam_authorization::Request::new(action, resource, &principals)
                 .with_context(&context)
-                .with_published_keys(REQUEST_CONDITION_KEYS),
+                .with_published_keys(&published),
         );
         outcome.decision == ::service_common::iam_authorization::Decision::Denied
             && outcome.required_context_keys.is_empty()
@@ -786,6 +796,47 @@ impl Bucket {
     /// writes nothing and a later caller sees exactly what this one saw.
     pub fn abac_status(&self) -> &str {
         self.abac.as_deref().unwrap_or(DEFAULT_BUCKET_ABAC_STATUS)
+    }
+
+    /// Whether the bucket's TAG SET is in force as access control: it is a GENERAL PURPOSE
+    /// bucket whose ABAC status is [`ENABLED_BUCKET_ABAC_STATUS`].
+    ///
+    /// "If ABAC is enabled on your bucket, you can use tags on the bucket for access control"
+    /// (`GetBucketAbac`'s own documentation), so this is what decides whether a request
+    /// addressed to the bucket answers the condition keys naming those tags
+    /// ([`crate::service::request_authorization::AddressedBucketTags`]). ABAC is a property of
+    /// a general purpose bucket — "sets the attribute-based access control (ABAC) property of
+    /// the general purpose bucket" (`PutBucketAbac`'s own documentation) — so a DIRECTORY
+    /// bucket's tags are not in force as access control whatever status a put recorded on it,
+    /// which is decided HERE rather than per operation, so one document decides alike on every
+    /// path. A pure read, like [`Bucket::abac_status`] it derives from.
+    pub fn abac_enabled(&self) -> bool {
+        !self.is_directory() && self.abac_status() == ENABLED_BUCKET_ABAC_STATUS
+    }
+
+    /// The condition keys naming this bucket's own TAGS, which a statement conditioned on
+    /// [`RESOURCE_TAG_CONDITION_KEY_FAMILY`] is decided against: one pair per tag the bucket
+    /// holds while ABAC is enabled on it, and `None` for a bucket whose tags decide nothing,
+    /// where a clause over one of those keys stays undecided and so grants nothing.
+    ///
+    /// ONE reading, so the full authorization gate
+    /// ([`crate::service::request_authorization::AddressedBucketTags`]) and the bucket-policy
+    /// deny this module decides ([`Bucket::caller_is_denied`]) answer the family alike. A
+    /// bucket under ABAC that holds NO tag answers the family with no pair at all, which is
+    /// not the same as not answering it: a clause over a tag key it does not carry is then
+    /// decided as absent.
+    pub fn resource_tag_conditions(&self) -> Option<Vec<(String, String)>> {
+        self.abac_enabled().then(|| {
+            self.tags()
+                .iter()
+                .map(|tag| {
+                    (
+                        format!("{RESOURCE_TAG_CONDITION_KEY_FAMILY}{}", tag.key),
+                        tag.value.clone(),
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Set the bucket's ABAC status from the `AbacStatus` a `PutBucketAbac` request
@@ -1350,7 +1401,12 @@ impl Bucket {
     /// `false` is a bucket carrying NO metadata configuration, in which case nothing is
     /// written: there is no configuration to enable a table for, and the caller answers
     /// [`METADATA_CONFIGURATION_NOT_FOUND_CODE`].
-    pub fn update_metadata_annotation_table(
+    ///
+    /// PRIVATE: a table this provisions is a table of the managed table bucket, which the
+    /// STORE reaches, so [`ComAmazonawsS3Amazons3State::update_metadata_annotation_table`] is
+    /// the one way in — it is what creates the table in the service that owns it and what
+    /// takes one back, so the bucket's record and that store cannot be written apart.
+    pub(super) fn update_metadata_annotation_table(
         &mut self,
         configuration_state: String,
         role: Option<String>,
@@ -1832,13 +1888,13 @@ impl Bucket {
     /// `PutBucketEncryption` associated with it, or the single SSE-S3 rule every bucket
     /// carries until one does ([`default_encryption_rule`]).
     ///
-    /// A configured rule that names NO `BlockedEncryptionTypes` leaves the bucket's blocked
-    /// set at [`DEFAULT_BLOCKED_ENCRYPTION_TYPES`], which is what this materialises:
-    /// blocking an encryption type is "a bucket-level setting … used to prevent the upload
-    /// of new objects encrypted with the specified server-side encryption type", one whose
-    /// own enum publishes the value that UNBLOCKS it (`NONE`, beside `SSE-C` —
-    /// `smithy_query(query="shape",shape="EncryptionType")`), so a configuration that says
-    /// nothing about it neither turns the blocking off nor hides it from a reader.
+    /// A configured rule is reported with exactly the members it was configured with, except
+    /// for the blocked set: `BlockedEncryptionTypes` is "a bucket-level setting for Amazon S3
+    /// general purpose buckets used to prevent the upload of new objects encrypted with the
+    /// specified server-side encryption type"
+    /// (`ServerSideEncryptionRule$BlockedEncryptionTypes`) rather than a per-put one, so a
+    /// rule that named none is in force with the set the bucket carries anyway
+    /// ([`default_blocked_encryption_types`]) and only a rule that NAMED a set replaces it.
     ///
     /// COMPUTED, never stored: a bucket that was never configured keeps [`Self::encryption`]
     /// at `None`, so reading this changes nothing a later caller sees. This is what
@@ -2028,6 +2084,17 @@ impl Bucket {
         self.stored_version(key, version_id)?.as_object()
     }
 
+    /// The DELETE MARKER version of `key` that `version_id` names, or `None` when the bucket
+    /// holds no such version or that version holds an object.
+    ///
+    /// The read seam for the refusal every object-level operation answers a version that is a
+    /// marker with ([`crate::scaffolded::Scaffolded::delete_marker_method_not_allowed`]),
+    /// which has to NAME the marker it refused — so the marker itself is resolved here rather
+    /// than each handler asking whether the version merely is one.
+    pub fn delete_marker_version(&self, key: &str, version_id: &str) -> Option<&DeleteMarker> {
+        self.stored_version(key, version_id)?.as_delete_marker()
+    }
+
     /// The object version a request ADDRESSES: the one `version_id` names, or the key's
     /// current object when the request names no version.
     ///
@@ -2040,6 +2107,36 @@ impl Bucket {
         match version_id {
             None => self.object(key),
             Some(version_id) => self.object_version(key, version_id),
+        }
+    }
+
+    /// The version id a READ of one of this bucket's versions REPORTS, for a version the
+    /// store minted the id `minted` for — and `None` for an object of a bucket that has no
+    /// version ids at all.
+    ///
+    /// A bucket that CARRIES a versioning status has a version id for every version it
+    /// holds. `Enabled` mints a unique one ("All objects added to the bucket receive a
+    /// unique version ID"); every other version it holds is the `null` version
+    /// ([`NULL_VERSION_ID`]) — the write made while the status was `Suspended` ("All objects
+    /// added to the bucket receive the version ID null") and the object stored before the
+    /// status was ever set ("Objects stored in your bucket before you set the versioning
+    /// state have a version ID of null", both from `PutBucketVersioning`'s own
+    /// documentation). That id is one a reader reports and a request names
+    /// ([`Self::stored_version`] resolves it), so such a version is reported as the `null`
+    /// version rather than as a version with no id.
+    ///
+    /// A bucket whose versioning state has never been set is the one case with no version
+    /// ids: "if the versioning state has never been set on a bucket, it has no versioning
+    /// state" (same documentation), so a read of its object reports no version id at all.
+    ///
+    /// ONE place, so no two readers of one version can disagree about the id it carries.
+    pub fn reported_version_id(&self, minted: Option<&str>) -> Option<String> {
+        match minted {
+            Some(version_id) => Some(version_id.to_string()),
+            None => self
+                .versioning
+                .is_some()
+                .then(|| NULL_VERSION_ID.to_string()),
         }
     }
 

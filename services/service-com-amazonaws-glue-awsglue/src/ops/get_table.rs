@@ -9,10 +9,18 @@
 //! beside the server-set `DatabaseName`, `CatalogId`, `CreateTime`, `UpdateTime` and
 //! `VersionId`. The members the catalog itself determines are answered definitely
 //! rather than omitted: `IsMultiDialectView`, `IsMaterializedView` and
-//! `IsRegisteredWithLakeFormation` as explicit booleans, and
+//! `IsRegisteredWithLakeFormation` as explicit booleans,
 //! `StorageDescriptor.SortColumns` as an empty list for a table that defines no sort
-//! order (see `crate::state::to_storage_descriptor`). An absent catalog, database or
-//! table is `EntityNotFoundException`. A table of a FEDERATED database is NOT answered
+//! order, and the key-value property maps of the definition — `Parameters`,
+//! `StorageDescriptor.Parameters` and `StorageDescriptor.SerdeInfo.Parameters` — as empty
+//! maps where the definition declares no property (see
+//! `crate::state::to_storage_descriptor` and `crate::state::to_definition_parameters`). A
+//! target this read cannot resolve
+//! is `EntityNotFoundException` carrying this read's ONE constant
+//! (`crate::state::messages::TABLE_ENTITY_NOT_FOUND`), whichever step of the address
+//! resolved to nothing — the database the request names or the table inside it — so the
+//! refusal never borrows the sentence the database-addressing operations answer. A table
+//! of a FEDERATED database is NOT answered
 //! from the catalog: that database "points to an entity outside the Glue Data Catalog", so
 //! the table is held by the source its registration names, and no such source can be
 //! reached from here — which is `FederationSourceRetryableException`
@@ -36,6 +44,15 @@
 //! first, and a key KMS refuses — one that has been disabled, scheduled for deletion or
 //! deleted — makes this read `GlueEncryptionException` with KMS's own refusal relayed
 //! (`crate::state::catalog_encryption`).
+//!
+//! A table is also GOVERNED BY LAKE FORMATION: its metadata is answered only to a principal
+//! that holds a Lake Formation permission on that table — on the table itself, on named
+//! columns of it, on a filter over its cells, or on every table of its database — or over
+//! the whole data lake as an administrator. A caller none of those cover is refused
+//! `AccessDeniedException` rather than served (`crate::state::lake_formation`), which is what
+//! an engine reading the table's data learns before it reads a row of it. Lake Formation owns
+//! those grants, so they are read from it rather than kept here, and an emulator with none
+//! mounted governs nothing: no read is refused on its behalf.
 //!
 //! ## Shape of an operation
 //!
@@ -244,7 +261,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             Some([]) => {
                 return Err(GetTableErrorModeled::InvalidInputException(
                     InvalidInputException {
-                        message: Some("AttributesToGet does not accept an empty list".into()),
+                        message: Some(
+                            crate::service::ATTRIBUTES_TO_GET_CANNOT_BE_EMPTY.to_string(),
+                        ),
                         from_federation_source: None,
                     },
                 )
@@ -300,27 +319,43 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         // Whether the caller may read this catalog at all is decided BEFORE the entity
         // lookup: a `CatalogId` of another account is reachable only through that
-        // catalog's own resource policy (see `crate::state::foreign_catalog_refusal`).
-        if let Some(message) =
-            crate::state::foreign_catalog_refusal(&catalog_id, &region, Self::NAME)
-        {
-            return Err(GetTableErrorModeled::AccessDeniedException(
-                AccessDeniedException {
-                    message: Some(message),
-                },
-            )
-            .into());
+        // catalog's own resource policy (see `crate::state::catalog_refusal`).
+        let catalog_refusal =
+            crate::state::catalog_refusal(&state.lock(), &catalog_id, &region, Self::NAME);
+        match catalog_refusal {
+            None => {}
+            Some(crate::state::CatalogRefusal::NotFound(message)) => {
+                return Err(GetTableErrorModeled::EntityNotFoundException(
+                    EntityNotFoundException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
+            Some(crate::state::CatalogRefusal::NotAuthorized(message)) => {
+                return Err(GetTableErrorModeled::AccessDeniedException(
+                    AccessDeniedException {
+                        message: Some(message),
+                    },
+                )
+                .into())
+            }
         }
         // The answer is built under the store's guard and the guard released before KMS
         // is asked anything: the key material travels out with the answer.
         let (table, encryption) = {
             let store = state.lock();
             let Some(database) = store.database(&catalog_id, &input.database_name) else {
+                // This read words BOTH its misses the same way: the recorded refusal for a
+                // table this read cannot resolve names neither the table nor the database
+                // ([`crate::state::messages::TABLE_ENTITY_NOT_FOUND`]), and an absent
+                // DATABASE is the same miss of the same entity — so it is reported in that
+                // one fixed sentence rather than in the templated database miss the
+                // operations that address a database by name answer.
                 return Err(GetTableErrorModeled::EntityNotFoundException(
                     EntityNotFoundException {
-                        message: Some(crate::state::messages::database_not_found(
-                            &input.database_name,
-                        )),
+                        message: Some(crate::state::messages::TABLE_ENTITY_NOT_FOUND.to_string()),
                         from_federation_source: None,
                     },
                 )
@@ -353,6 +388,45 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 entry.to_table(&database.database_id),
                 entry.encryption.clone(),
             )
+        };
+
+        // A Data Catalog TABLE is governed by Lake Formation: its metadata is answered only
+        // to a principal that holds a Lake Formation permission on that table — on the table
+        // itself, on named columns of it, on a filter over its cells, or on every table of
+        // its database — or over the whole data lake as an administrator, so once the grant
+        // the table was created carrying is revoked a principal holding nothing is refused
+        // rather than served (see `crate::state::lake_formation`). This is the read an engine
+        // performing a catalog-backed query makes before it reads a row, which is why a
+        // governed table's data is unreachable until a grant exists. Asked with no store
+        // guard held: Lake Formation reads this same Data Catalog to resolve the resources
+        // its grants name.
+        let permissions = crate::state::lake_formation::catalog_permissions(
+            &*self.engine,
+            ctx,
+            &region,
+            &catalog_id,
+        )
+        .await;
+        // The definition is answered PROJECTED to the columns those grants cover: a reader
+        // whose only grant on the table names some of its columns is told about those and
+        // not about the rest, which is the same column list its queries may address.
+        let table = match &permissions {
+            None => table,
+            Some(held) => match held.table_metadata_scope(&input.database_name, &input.name) {
+                Some(scope) => crate::state::lake_formation::narrowed_table(table, &scope),
+                None => {
+                    return Err(GetTableErrorModeled::AccessDeniedException(
+                        AccessDeniedException {
+                            message: Some(
+                                crate::state::messages::insufficient_lake_formation_describe_table(
+                                    &input.name,
+                                ),
+                            ),
+                        },
+                    )
+                    .into())
+                }
+            },
         };
 
         // A table written while its catalog encrypted catalog writes under a KMS key is

@@ -289,23 +289,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjectTaggi
         match store.bucket(&input.bucket).map(|bucket| {
             (
                 bucket.addressed_object(&input.key, version_id).is_some(),
-                version_id.is_some_and(|named| {
-                    bucket
-                        .stored_version(&input.key, named)
-                        .is_some_and(|held| held.as_delete_marker().is_some())
-                }),
+                version_id
+                    .and_then(|named| bucket.delete_marker_version(&input.key, named))
+                    .cloned(),
             )
         }) {
             None => {
                 return Err(DeleteObjectTaggingErrorModeled::NoSuchBucket(NoSuchBucket {}).into())
             }
             // A delete marker is no object, so it carries no tag set to remove: 405, the
-            // status S3 answers an object-level call addressed to a marker with.
-            Some((_, true)) => {
-                return Err(crate::scaffolded::Scaffolded::method_not_allowed(
-                    TAGGING_DELETE_METHOD,
-                    crate::state::DELETE_MARKER_RESOURCE_TYPE,
-                ))
+            // status S3 answers an object-level call addressed to a marker with, naming the
+            // marker in the refusal's two headers (see `crate::service::wire`'s
+            // delete-marker note).
+            Some((_, Some(marker))) => {
+                return Err(
+                    crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
+                        TAGGING_DELETE_METHOD,
+                        &marker,
+                    ),
+                )
             }
             Some((false, _)) => {
                 return Err(match version_id {
@@ -374,7 +376,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjectTaggi
             Some(object) => untagged.of_object(object),
             None => untagged,
         };
-        let acted_on = untagged_object.and_then(|object| object.version_id.clone());
+        let acted_on = store.bucket(&input.bucket).and_then(|bucket| {
+            bucket.reported_version_id(
+                untagged_object.and_then(|object| object.version_id.as_deref()),
+            )
+        });
         let pending = crate::state::notifications::pending(
             &store,
             &input.bucket,
@@ -387,10 +393,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjectTaggi
 
         Ok(DeleteObjectTaggingNoContent {
             // "The versionId of the object the tag-set was removed from": the version this
-            // removal took the tag set off, which is the id the store holds for it. A
-            // version that has none — the current object of a bucket whose versioning was
-            // never enabled, and the null version of a suspended one — names no version,
-            // which is how S3 answers one too.
+            // removal took the tag set off — the id the store minted for it, and `null` for
+            // the version a bucket that carries a versioning configuration stored while its
+            // status was not `Enabled` ([`crate::state::Bucket::reported_version_id`]). A
+            // bucket whose versioning was never set addresses no version, so none is
+            // reported.
             version_id: acted_on,
         })
     }

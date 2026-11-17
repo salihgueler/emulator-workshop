@@ -53,6 +53,90 @@ pub fn crawl_event_queues(targets: &CrawlerTargets) -> Vec<String> {
     queues
 }
 
+/// The most Amazon S3 targets of ONE crawler write this resolution asks the object store
+/// about.
+///
+/// CHOSEN, not documented: `CrawlerTargets$S3Targets` carries no modelled length, so the
+/// number of object-store calls one create or update pays for is bounded here rather than
+/// left to the request. The targets past the ceiling are not resolved, so nothing is refused
+/// for them: a bound of this service's own decides what it CHECKS, never what AWS would
+/// accept.
+pub const MAX_RESOLVED_S3_TARGETS: usize = 32;
+
+/// Why an Amazon S3 target of `targets` cannot back a crawl, or `None` when the store
+/// resolves every one of them.
+///
+/// `S3Target$Path` is "the path to the Amazon S3 target", and a crawler is registered against
+/// the targets it will crawl — so each path is RESOLVED against the object store when the
+/// crawler is written, and a path whose BUCKET the store does not hold is refused with the
+/// operation's modelled `InvalidInputException` naming that target and the store's own answer
+/// about it ([`messages::s3_target_not_found`]).
+///
+/// Only what the store ANSWERED refuses a write: a bucket it serves, and anything it said
+/// other than "no such bucket" (`messages::DIAGNOSTIC_CODE_NO_SUCH_BUCKET`, the one answer
+/// this reads the store for and the one the refusal states), leaves the write to go ahead — so a path that names no bucket
+/// at all, and a store that cannot be reached, refuse nothing. A PREFIX holding no object is
+/// not refused either: a crawler is routinely registered before the data it crawls is
+/// written, so only the bucket's absence is the target that cannot be resolved.
+///
+/// The walk is bounded ([`MAX_RESOLVED_S3_TARGETS`]) and each DISTINCT bucket is asked about
+/// once, so a request naming many targets in one bucket pays for one call. Awaited with no
+/// store guard held.
+pub async fn s3_target_refusal(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    targets: &CrawlerTargets,
+) -> Option<String> {
+    let paths: Vec<&str> = targets
+        .s3_targets
+        .iter()
+        .flatten()
+        .take(MAX_RESOLVED_S3_TARGETS)
+        .filter_map(|target| target.path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let client = super::column_statistics_source::s3_client(ctx, region);
+    let mut resolved: Vec<String> = Vec::new();
+    for path in paths {
+        // A path that names no bucket is one this resolution cannot put to the store, so it
+        // says nothing about the target.
+        let Some((bucket, prefix)) = super::split_s3_location(path) else {
+            continue;
+        };
+        if resolved.contains(&bucket) {
+            continue;
+        }
+        resolved.push(bucket.clone());
+        // The question is "does the store hold this target": the listing is the call a crawl
+        // of the target starts with, and it is asked for ONE key, so a bucket holding data
+        // costs nothing to resolve.
+        let answer = client
+            .list_objects_v2()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .max_keys(1)
+            .send()
+            .await;
+        if let Err(error) = answer {
+            let code = ::aws_smithy_types::error::metadata::ProvideErrorMetadata::code(&error);
+            if code == Some(messages::DIAGNOSTIC_CODE_NO_SUCH_BUCKET) {
+                return Some(messages::s3_target_not_found(path));
+            }
+            ::tracing::debug!(
+                target = %path,
+                code = ?code,
+                "the object store answered nothing about a crawler's Amazon S3 target, so \
+                 the target is not refused"
+            );
+        }
+    }
+    None
+}
+
 /// The IAM store a caller-supplied `Role` is resolved against.
 ///
 /// It is the IAM service's OWN state struct, reached through the SAME shared engine this
@@ -155,8 +239,23 @@ pub async fn glue_role_is_unassumable(
     region: &str,
     role: &str,
 ) -> bool {
-    ::service_common::iam_role::role_is_unassumable(
-        ctx,
+    glue_role_is_unassumable_through(ctx.callback(), region, role).await
+}
+
+/// [`glue_role_is_unassumable`] asked through the emulator's own callback rather than through
+/// a request's context, for work this service performs on a task of its own — a job run's
+/// script, which is executed past the life of the call that started the run
+/// ([`super::job_script`]).
+///
+/// The question, the grounds and the answer are [`glue_role_is_unassumable`]'s; only who is
+/// asking differs ([`::service_common::iam_role::role_is_unassumable_through`]).
+pub async fn glue_role_is_unassumable_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role: &str,
+) -> bool {
+    ::service_common::iam_role::role_is_unassumable_through(
+        callback,
         region,
         &glue_role_reference(role).arn,
         GLUE_SERVICE_PRINCIPAL,
@@ -166,12 +265,48 @@ pub async fn glue_role_is_unassumable(
 
 /// The Amazon SQS actions a crawler performs against the event queue of an S3 target it
 /// crawls in event mode: it RECEIVES the change messages, reads the queue's attributes to
-/// learn what is pending, and DELETES each message it has processed.
+/// learn what is pending, and DELETES each message it has processed. Listed in the order
+/// the crawl makes them, which is the order a refusal states the grant it needs in
+/// ([`event_queue_actions_clause`]).
+///
+/// Each is qualified the way the queue's OWN service qualifies its actions — `SQS:` before
+/// the API name, the spelling its policies and its authorization refusals carry (see that
+/// service's `state::permissions::POLICY_ACTION_PREFIX`) — so the action a refusal names is
+/// spelled as the service that owns it spells it. IAM compares an action name without
+/// regard to case, so a role whose document grants `sqs:ReceiveMessage` grants exactly
+/// this.
 pub const EVENT_QUEUE_ACTIONS: [&str; 3] = [
-    "sqs:ReceiveMessage",
-    "sqs:GetQueueAttributes",
-    "sqs:DeleteMessage",
+    "SQS:ReceiveMessage",
+    "SQS:GetQueueAttributes",
+    "SQS:DeleteMessage",
 ];
+
+/// The queue calls a crawl makes, as a refusal lists them: each action in the order the crawl
+/// makes them ([`EVENT_QUEUE_ACTIONS`]), comma-separated and closed by `and`.
+///
+/// The REQUIREMENT clause of [`messages::event_queue_grant_missing`] states the whole grant
+/// the crawl needs rather than the one call that happened to be withheld first, because every
+/// one of them has to be admitted for the crawl to read the queue at all — so a caller is told
+/// what to grant, whichever of them its policies are missing.
+pub fn event_queue_actions_clause() -> String {
+    match EVENT_QUEUE_ACTIONS.split_last() {
+        Some((last, [])) => (*last).to_string(),
+        Some((last, leading)) => format!("{} and {last}", leading.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// Every action name a policy may state about a queue, as the service that OWNS the queue
+/// publishes them.
+///
+/// Read from that service rather than listed here, so the question [`queue_is_disclosed`]
+/// asks — may this role touch that queue AT ALL? — leaves out no call it serves, and a name
+/// added to or withdrawn from its API changes this with it. Each is asked about qualified with
+/// that service's own action prefix, which IAM compares without regard to case, so it decides
+/// exactly as the `SQS:`-spelled [`EVENT_QUEUE_ACTIONS`] do.
+fn queue_action_names() -> Vec<&'static str> {
+    ::service_com_amazonaws_sqs_amazonsqs::state::authorization::policy_action_names()
+}
 
 /// The most policy documents this check reads for ONE role.
 ///
@@ -244,10 +379,23 @@ pub fn role_policy_documents(role: &str, iam: &IamState) -> Option<Vec<String>> 
 ///
 /// A crawler that crawls an S3 target from an event queue runs AS its `Role`, so the
 /// policies in force on that role must admit the queue operations the crawl makes
-/// ([`EVENT_QUEUE_ACTIONS`]) on that queue. The decision is made against the account's own
+/// ([`EVENT_QUEUE_ACTIONS`]). The decision is made against the account's own
 /// IAM records — the ones `CreateRole`/`PutRolePolicy`/`AttachRolePolicy` wrote, collected
 /// by [`role_policy_documents`] — through the shared evaluator every service that decides
 /// authorization uses, so no two services answer differently.
+///
+/// EVERY action the crawl makes has to be admitted, so one the documents do not admit settles
+/// THAT the create is refused; which of IAM's rules withheld it (an explicit `Deny`, or no
+/// grant at all) decides nothing, because Glue states its own refusal rather than the queue
+/// service's authorization answer.
+///
+/// WHICH of Glue's two refusals it is, is settled by what those same documents show the role
+/// about the queue ITSELF ([`queue_is_disclosed`]): a role they admit some call on that queue
+/// to is refused with the grant the crawl needs named, since a queue it may touch is a queue
+/// that is there and a missing grant is the only thing left to report
+/// ([`messages::event_queue_grant_missing`]); a role they admit no call on it to is shown
+/// nothing that tells an absent queue from one it may not reach, and is refused with the
+/// sentence that conflates exactly those two ([`messages::event_queue_inaccessible`]).
 ///
 /// The documents are PREPARED once per request and passed in, so a request naming several
 /// queues parses them once rather than once per queue, and the caller holds no IAM guard
@@ -256,16 +404,64 @@ pub fn event_queue_refusal(
     prepared: &[::service_common::iam_authorization::PreparedDocument],
     queue_arn: &str,
 ) -> Option<String> {
-    let withheld = EVENT_QUEUE_ACTIONS.iter().any(|action| {
-        let request = ::service_common::iam_authorization::Request::new(action, queue_arn, &[]);
-        let stated =
-            ::service_common::iam_authorization::identity_decision_prepared(prepared, &request);
-        // Nothing stated is an implicit deny in IAM, and the documents in force on the
-        // role ARE the authority on what it may do: a role whose policies say nothing
-        // about the call may not make it.
-        stated != ::service_common::iam_authorization::Decision::Allowed
-    });
-    withheld.then(|| messages::event_queue_inaccessible(queue_arn))
+    if EVENT_QUEUE_ACTIONS
+        .iter()
+        .all(|action| admits_queue_call(prepared, action, queue_arn))
+    {
+        return None;
+    }
+    Some(if queue_is_disclosed(prepared, queue_arn) {
+        messages::event_queue_grant_missing(queue_arn)
+    } else {
+        messages::event_queue_inaccessible(queue_arn)
+    })
+}
+
+/// Whether the policies `prepared` admit the role the call `action` on the queue `queue_arn`.
+///
+/// Nothing stated is an implicit deny in IAM, and the documents in force on the role ARE the
+/// authority on what it may do: a role whose policies say nothing about the call may not make
+/// it. The one reading of that question in this module, so what a refusal is decided on and
+/// what it is WORDED from cannot drift apart.
+fn admits_queue_call(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    action: &str,
+    queue_arn: &str,
+) -> bool {
+    use ::service_common::iam_authorization as authorization;
+
+    let request = authorization::Request::new(action, queue_arn, &[]);
+    matches!(
+        authorization::identity_decision_prepared(prepared, &request),
+        authorization::Decision::Allowed
+    )
+}
+
+/// Whether the policies `prepared` show the role ANYTHING about the queue `queue_arn`: whether
+/// they admit it so much as one of that queue's own service's calls on it
+/// ([`queue_action_names`]).
+///
+/// This is the question that tells Glue's two refusals apart, and it is NOT a requirement on
+/// the create — what an event-mode crawl has to be admitted is [`EVENT_QUEUE_ACTIONS`], and a
+/// role holding that whole grant is never refused. A role admitted any call on the queue has
+/// been shown the queue is there, so the refusal can name the grant it still needs; a role
+/// admitted none has been shown nothing that tells a queue that is not there from one it may
+/// not reach, which is what the other refusal says. A grant of some OTHER service's action on
+/// the same ARN shows nothing about this queue: only the owning service's calls reach it.
+///
+/// The decision is the role's DOCUMENTS alone, exactly as the refusal beside it is: whether a
+/// queue of that ARN is there is the queue service's own answer, and this check does not ask
+/// it — it refuses only what the account's IAM records SHOW, so the two refusals differ by
+/// what the role may do and never by what another service holds.
+fn queue_is_disclosed(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    queue_arn: &str,
+) -> bool {
+    let prefix = ::service_com_amazonaws_sqs_amazonsqs::state::authorization::ACTION_PREFIX;
+
+    queue_action_names()
+        .into_iter()
+        .any(|name| admits_queue_call(prepared, &format!("{prefix}:{name}"), queue_arn))
 }
 
 /// The default version's document of the managed policy `arn` names, or `None` when the

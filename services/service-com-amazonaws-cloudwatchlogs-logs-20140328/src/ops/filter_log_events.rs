@@ -7,6 +7,9 @@
 //! delivers it under ([`crate::state::subscription_delivery::event_id`]), beside the
 //! `searchedLogStreams` the search reports and the `searchStatistics` counts of it
 //! ([`SearchStatistics`]), resumable from a `nextToken` while a page still carries events.
+//! An event CloudWatch Logs can no longer decrypt — one ingested under a customer managed
+//! key KMS no longer lets it use ([`crate::state::event_key_access`]) — is withheld from the
+//! search rather than refusing the read.
 //! This is the ONLY file to touch for this operation.
 //!
 //! ## Shape of an operation
@@ -140,6 +143,12 @@
 //! * `InvalidParameterException` (HTTP 400) — A parameter is specified incorrectly.
 //! * `ResourceNotFoundException` (HTTP 400) — The specified resource does not exist.
 //! * `ServiceUnavailableException` (HTTP 500) — The service cannot complete the request.
+//! * `ValidationException` (HTTP 400) — widened in through `extra_errors` (see below): the
+//!   code this service answers when the `logGroupName` / `logGroupIdentifier` pair names both
+//!   selectors or neither (`crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`).
+//! * `AccessDeniedException` (HTTP 400) — widened in through `extra_errors` (see below): the
+//!   code this service answers a read that asked to `unmask` without the `logs:Unmask`
+//!   permission the member documents (`crate::state::unmask_authorization`).
 
 #[allow(unused_imports)]
 use super::types::*;
@@ -157,7 +166,7 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-cloudwatchlogs-logs-201
 // to construct until the model says otherwise.
 #[smithy_macros::operation_error(
     "com.amazonaws.cloudwatchlogs#FilterLogEvents",
-    extra_errors = ["ValidationException"]
+    extra_errors = ["ValidationException", "AccessDeniedException"]
 )]
 #[derive(Debug)]
 pub enum FilterLogEventsErrorModeled {
@@ -168,6 +177,11 @@ pub enum FilterLogEventsErrorModeled {
     // answers it for the cross-member log-group-selector check, which this operation's own
     // `errors` list omits. See `crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`.
     ValidationException(ValidationException),
+    // Widened in the same way: the SERVICE models `AccessDeniedException` ("You don't have
+    // sufficient permissions to perform this action"), which is what this operation answers a
+    // read that asked to `unmask` without the `logs:Unmask` permission its own documentation
+    // requires. See `crate::state::unmask_authorization`.
+    AccessDeniedException(AccessDeniedException),
 }
 
 /// This operation's error channel, as the generated `impl Operation` names it
@@ -374,33 +388,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // `ctx` carries only request metadata; `unmask` selects WHICH version of a masked
-        // event's message is reported, which is applied where the page is rendered below;
-        // and `interleaved` is documented as ignored
+        // `ctx` carries the Region the credential scope names, which is where the resource the
+        // `unmask` decision below is taken against lives; `unmask` also selects WHICH version
+        // of a masked event's message is reported, which is applied where the page is
+        // rendered below; and `interleaved` is documented as ignored
         // ("this parameter is ignored and the value is assumed to be true"), which is what a
         // single pass over every selected stream in one event order already answers.
-        let _ = (ctx, input.interleaved);
-
-        let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
-            FilterLogEventsError::from(FilterLogEventsErrorModeled::ServiceUnavailableException(
-                ServiceUnavailableException {
-                    message: Some("the log store is unavailable".to_string()),
-                },
-            ))
-        })?;
-        let store = state.lock();
-
-        let invalid = |message: String| {
-            FilterLogEventsError::from(FilterLogEventsErrorModeled::InvalidParameterException(
-                InvalidParameterException {
-                    message: Some(message),
-                },
-            ))
-        };
+        let _ = input.interleaved;
+        let region = crate::state::request_region(ctx.parts());
 
         // Naming both log-group selectors, or neither, is the cross-member check the
         // service answers with `ValidationException` rather than with this operation's
         // `InvalidParameterException` (see `crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`).
+        // Resolved before anything is looked up, because the group it names is what the
+        // authorization decision below is about.
         let log_group_name = crate::state::resolve_log_group_target(
             input.log_group_name.as_deref(),
             input.log_group_identifier.as_deref(),
@@ -412,6 +413,74 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 },
             ))
         })?;
+
+        // A read that asks to reveal what a data protection policy masked performs
+        // `logs:Unmask` as well as this operation's own action — "to use this operation with
+        // this parameter, you must be signed into an account with the logs:Unmask permission"
+        // — so it is decided against the caller's identity-based policies BEFORE the store is
+        // read, and a caller holding no such grant is served no event at all. This read is
+        // scoped to the whole log group rather than to one stream, so the resource is the
+        // group's own ARN (`crate::state::unmask_authorization`). A read that did not ask to
+        // unmask is not touched.
+        if let Some(message) = crate::state::unmask_authorization::refusal(
+            &*self.engine,
+            ctx,
+            input.unmask,
+            &crate::state::unmask_authorization::group_scoped_resource(&region, &log_group_name),
+        ) {
+            return Err(FilterLogEventsErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
+
+        let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
+            FilterLogEventsError::from(FilterLogEventsErrorModeled::ServiceUnavailableException(
+                ServiceUnavailableException {
+                    message: Some("the log store is unavailable".to_string()),
+                },
+            ))
+        })?;
+
+        // Which of this group's events can still be DECRYPTED, decided before the search
+        // runs: an event is held under the customer managed key its group was associated with
+        // when it arrived, and serving it means using that key, so a key KMS no longer lets
+        // CloudWatch Logs use withholds exactly the events ingested under it
+        // ([`crate::state::event_key_access`]). KMS is asked with no guard of this store
+        // held, so the keys are read under a guard of their own first and the guard the
+        // search runs under is taken afterwards.
+        let encrypted_under = {
+            let store = state.lock();
+            store
+                .log_groups
+                .get(&log_group_name)
+                .map(|group| {
+                    (
+                        group.log_group_arn.clone(),
+                        crate::state::event_key_access::ingest_keys(group),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let (group_arn, ingest_keys) = encrypted_under;
+        let unusable_keys = if ingest_keys.is_empty() {
+            ::std::collections::BTreeSet::new()
+        } else {
+            crate::state::event_key_access::unusable_keys(ctx, &region, &group_arn, &ingest_keys)
+                .await
+        };
+
+        let store = state.lock();
+
+        let invalid = |message: String| {
+            FilterLogEventsError::from(FilterLogEventsErrorModeled::InvalidParameterException(
+                InvalidParameterException {
+                    message: Some(message),
+                },
+            ))
+        };
 
         // "If you specify a value for both logStreamNames and logStreamNamePrefix, the
         // action returns an InvalidParameterException error."
@@ -464,6 +533,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // A log group's CLASS decides which features it supports, and searching its stored
+        // events is outside the subset the classes other than Standard support ("Log
+        // classes", `CreateLogGroup$logGroupClass`): such a group takes events in and is
+        // queried through CloudWatch Logs Insights rather than searched here, so the
+        // identifier naming one is the parameter that is wrong and the search is refused with
+        // this service's one sentence for a feature the class does not support
+        // ([`crate::state::LOG_CLASS_UNSUPPORTED_OPERATION_MESSAGE`]).
+        if group.log_group_class != crate::state::EVENT_SEARCH_LOG_GROUP_CLASS {
+            return Err(FilterLogEventsError::validation(
+                crate::state::LOG_CLASS_UNSUPPORTED_OPERATION_MESSAGE,
+            ));
+        }
+
         // "Filters the results to only logs from the log streams in this list": the list
         // NAMES log streams of that group, so a name the group does not hold names no log
         // stream and the search is refused rather than answered over the rest. A
@@ -499,6 +581,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 continue;
             }
             for event in &stream.events {
+                // An event whose ingest key CloudWatch Logs can no longer use is not served
+                // by this search: the matches are taken from what the read can decrypt.
+                if !event.is_readable(&unusable_keys) {
+                    continue;
+                }
                 if !scan.admits(event.timestamp) {
                     continue;
                 }

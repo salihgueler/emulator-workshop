@@ -22,9 +22,14 @@
 //! * `INSERT` is a put that must not replace: an item whose primary key is already
 //!   stored is the modelled `DuplicateItemException`.
 //! * `UPDATE` and `DELETE` are SINGLETON writes: the `WHERE` clause must pin every
-//!   key attribute by equality, and a predicate the stored item does not satisfy —
-//!   including a key that holds no item — is `ConditionalCheckFailedException`,
-//!   carrying that item when `ReturnValuesOnConditionCheckFailure=ALL_OLD`.
+//!   key attribute by equality, and what it states BESIDES those equalities is the
+//!   condition the write is held to — a predicate the ADDRESSED ITEM does not satisfy is
+//!   `ConditionalCheckFailedException`, carrying that item when
+//!   `ReturnValuesOnConditionCheckFailure=ALL_OLD`. An `UPDATE` changes an item that is
+//!   there, so a key holding none fails that way too; a `DELETE` addressed by key is
+//!   idempotent, so a key holding none is served with no image removed, whatever the
+//!   clause states besides that key
+//!   ([`crate::state::delete_condition_satisfied`]).
 //!   `RETURNING (ALL|MODIFIED) (OLD|NEW) *` reports the item through `Items`.
 //! * `SELECT` reads the table, or one of its indexes when the statement qualifies the
 //!   source with `table.index`, holds every candidate to the whole `WHERE` clause,
@@ -536,6 +541,10 @@ fn select_items(
         .limit
         .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
     let mut page_size: i64 = 0;
+    // What the rows the plan evaluated COST, where the plan is a scan: one read unit per
+    // 4 KB of EACH row, half a unit where the read is eventually consistent — the charge a
+    // `Scan` of the same rows carries ([`crate::ops::scan`]).
+    let mut page_units: f64 = 0.0;
     let mut evaluated = 0usize;
     let mut rows: Vec<(&crate::state::ItemKey, &crate::state::Item)> = Vec::new();
     for (key, item) in &candidates {
@@ -544,7 +553,10 @@ fn select_items(
         if evaluated >= limit || (evaluated > 0 && page_size >= MAX_PAGE_BYTES) {
             break;
         }
-        page_size = page_size.saturating_add(crate::state::item_size(item));
+        let size = crate::state::item_size(item);
+        page_size = page_size.saturating_add(size);
+        page_units +=
+            crate::state::read_capacity_units(size, input.consistent_read.unwrap_or(false));
         evaluated += 1;
         if let Some(condition) = condition.as_ref() {
             if !condition.evaluate(Some(*item)).map_err(lift)? {
@@ -593,8 +605,16 @@ fn select_items(
         ),
         _ => (None, None),
     };
-    let units =
-        crate::state::read_capacity_units(page_size, input.consistent_read.unwrap_or(false));
+    // What this statement is charged is what the plan it ran READ, charged as the native
+    // read that IS that plan: a plan that pins a partition key is a query (or, with the
+    // sort key pinned too, a single-item read), charged once over the bytes it read; a plan
+    // that walks the whole source is a scan, charged per row it evaluated. A plan that
+    // evaluated nothing spends the one unit a read takes at least.
+    let units = if partition.is_some() || evaluated == 0 {
+        crate::state::read_capacity_units(page_size, input.consistent_read.unwrap_or(false))
+    } else {
+        page_units
+    };
     // The read is ADMITTED against the read capacity the table is provisioned for, the
     // same as the item API's reads: a statement past that capacity is refused rather
     // than served.
@@ -613,6 +633,13 @@ fn select_items(
             .into(),
         );
     }
+    // The items this read HANDS BACK are the table's `ReturnedItemCount` for the operation
+    // that returned them ([`crate::state::request_outcome_metrics`]): the items this
+    // response carries, which is what the statement's predicate left of the page.
+    let returned = i32::try_from(items.len()).unwrap_or(i32::MAX);
+    store
+        .pending_outcomes
+        .record_returned_items(name, OPERATION, returned, now);
     Ok(ExecuteStatementOutput {
         items: Some(items),
         next_token,
@@ -738,6 +765,17 @@ fn update_item(
         .map_err(lift)?
         .unwrap_or(false);
     if !satisfied {
+        // The statement is refused and nothing is written, but it is METERED like the write
+        // it would have made: a conditional write that fails consumes the write capacity the
+        // stored item costs ([`crate::state::charge_refused_conditional_write`]).
+        crate::state::charge_refused_conditional_write(
+            store,
+            region,
+            name,
+            &key.partition,
+            before.as_ref(),
+            now,
+        );
         return Err(condition_failed(if return_old_on_failure {
             before
         } else {
@@ -759,14 +797,18 @@ fn update_item(
     }
     // The item the statement leaves is held to exactly what a `PutItem` of it would
     // be: the documented nesting, the 400 KB item size, and the key limits of every
-    // index it is projected into.
+    // index it is projected into. A statement that UPDATES states what to change, so
+    // the size refusal is the one the update path states
+    // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]).
     for (attribute, value) in &item {
-        crate::state::check_attribute_value(attribute, value).map_err(lift)?;
+        crate::state::check_attribute_value(attribute, value)
+            .map_err(crate::state::stated_for_an_update)
+            .map_err(lift)?;
     }
     crate::state::canonicalize_item(&mut item).map_err(lift)?;
     if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
         return Err(crate::scaffolded::Scaffolded::validation(
-            crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
         ));
     }
     store
@@ -825,10 +867,12 @@ fn delete_item(
     input: &ExecuteStatementInput,
     return_old_on_failure: bool,
 ) -> Result<ExecuteStatementOutput, ExecuteStatementError> {
-    let condition = crate::state::parsed_condition(&delete.filter).map_err(lift)?;
-    let key = {
+    let (key, condition) = {
         let table = store.active_table(region, name, now).map_err(lift)?;
-        crate::state::singleton_key(table, &delete.filter).map_err(lift)?
+        (
+            crate::state::singleton_key(table, &delete.filter).map_err(lift)?,
+            crate::state::parsed_delete_condition(table, &delete.filter).map_err(lift)?,
+        )
     };
     let before = store
         .active_table(region, name, now)
@@ -836,13 +880,24 @@ fn delete_item(
         .items
         .get(&key)
         .cloned();
-    let satisfied = before
-        .as_ref()
-        .map(|item| condition.evaluate(Some(item)))
-        .transpose()
-        .map_err(lift)?
-        .unwrap_or(false);
+    // What the clause states BESIDES the key it addresses is the condition this delete is
+    // held to, held to THE ADDRESSED ITEM: a key that holds none is nothing to remove and
+    // nothing the condition can have failed, so it is served having removed nothing
+    // ([`crate::state::delete_condition_satisfied`]).
+    let satisfied =
+        crate::state::delete_condition_satisfied(condition.as_ref(), before.as_ref())
+            .map_err(lift)?;
     if !satisfied {
+        // See [`update_item`]: the refused statement writes nothing and is metered all the
+        // same ([`crate::state::charge_refused_conditional_write`]).
+        crate::state::charge_refused_conditional_write(
+            store,
+            region,
+            name,
+            &key.partition,
+            before.as_ref(),
+            now,
+        );
         return Err(condition_failed(if return_old_on_failure {
             before
         } else {
@@ -895,6 +950,11 @@ fn condition_failed(item: Option<crate::state::Item>) -> ExecuteStatementError {
     )
     .into()
 }
+
+/// The API this operation is served as, which is the `Operation` dimension value the
+/// per-operation CloudWatch series of a request it served are booked under
+/// ([`crate::state::request_outcome_metrics`]).
+const OPERATION: &str = "ExecuteStatement";
 
 /// The modelled server error for a request that cannot reach this service's store.
 fn store_unavailable() -> ExecuteStatementError {

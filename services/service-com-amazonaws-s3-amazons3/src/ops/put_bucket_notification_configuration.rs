@@ -3,11 +3,20 @@
 //! @op PutBucketNotificationConfiguration
 //! Sets a bucket's whole event notification configuration, replacing whatever it carried
 //! before, and answers the modelled 200 with an empty body. Every destination the container
-//! names is validated against the service that owns it first — it has to BE there, and its
-//! resource policy has to let Amazon S3 publish this bucket's notifications to it — and a
-//! container naming one that fails either is refused whole with `InvalidArgument` (400),
-//! naming each failed destination and its reason, rather than recorded.
+//! names is validated against the service that owns it first — it has to BE there, its
+//! resource policy has to let Amazon S3 publish this bucket's notifications to it, and the
+//! KMS key a destination seals its messages under has to let that publication be encrypted —
+//! and a container naming one that fails any of them is refused whole with `InvalidArgument`
+//! (400), naming each failed destination and its reason, rather than recorded.
 //! `GetBucketNotificationConfiguration` reports what this stored.
+//!
+//! Two values of the container Amazon S3 judges ITSELF rather than against the published
+//! schema: a key-name filter rule's `Name`, read case-insensitively (the capitalised spelling
+//! a read reports is accepted as readily as the enum's lower-case token), and each `Events`
+//! entry. A value outside either vocabulary is refused as the ARGUMENT it is —
+//! `InvalidArgument` (400) naming the field and echoing the value as sent — which is why such
+//! a document is withheld from the codec and refused here (`crate::service::wire` and
+//! [`crate::state::notification_document_rejection`]).
 //!
 //! ## Shape of an operation
 //!
@@ -206,6 +215,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         ) {
             return Err(refusal);
         }
+        // The DOCUMENT's own vocabulary is judged FIRST, from the bytes the request carried:
+        // an `Events` entry outside the published set, and a key-name filter rule `Name` that
+        // is no `FilterRuleName` in any case, are values Amazon S3 refuses as the ARGUMENT
+        // they are rather than as a document that does not validate — so such a document is
+        // withheld from the codec (`crate::service::wire`) and this is the one place its
+        // refusal is worded. Before the store is reached and before the bucket is looked up,
+        // which is where the boundary's own refusal of the document would have been answered
+        // too.
+        if let Some(rejection) = crate::service::wire::request_document()
+            .as_deref()
+            .and_then(crate::state::notification_document_rejection)
+        {
+            return Err(refusal(&rejection));
+        }
         let Some(state) = crate::state::service_state(&*self.engine) else {
             // The store is unreachable only when this service is mounted on an engine that
             // is not the shared `InMemoryEngine`; nothing can then be persisted, and
@@ -295,20 +318,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // model declares no shape for, so the refusal goes out through the unmodelled
         // channel with the code and status S3 sends.
         if let Err(rejection) = crate::state::validate_notification_configuration(&configuration) {
-            let message = rejection.to_string();
-            // S3's `InvalidArgument` document names the request field the refusal is about
-            // where the sentence alone does not say which one it was
-            // ([`crate::state::NotificationConfigurationRejection::argument`]).
-            return Err(match rejection.argument() {
-                Some((argument, value)) => {
-                    crate::scaffolded::Scaffolded::invalid_argument(argument, value, message)
-                }
-                None => crate::scaffolded::Scaffolded::unmodeled(
-                    crate::state::INVALID_ARGUMENT_CODE,
-                    crate::state::INVALID_ARGUMENT_STATUS,
-                    message,
-                ),
-            });
+            return Err(refusal(&rejection));
         }
 
         // The pair this call is named by, minted before the test notification is published
@@ -331,13 +341,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Lambda destinations", so a request asking for that records the configuration as
         // given and publishes no test notification.
         if input.skip_destination_validation != Some(true) {
-            let unvalidated = crate::state::notifications::unvalidated_destinations(
+            // Boxed, so the resolution's own state machine lives on the heap instead of
+            // being inlined into this handler's future. The resolution dispatches back into
+            // this same emulator (each destination is resolved through its owning service's
+            // API), and this handler is itself reached through such a dispatch when another
+            // service puts a configuration — a CloudFormation stack declaring a bucket's
+            // `NotificationConfiguration`, say. Inlined, every level of that nesting carries
+            // the level below it in the serving task's own frame, which is what makes a
+            // legitimately nested put exhaust the stack rather than answer.
+            let unvalidated = Box::pin(crate::state::notifications::unvalidated_destinations(
+                &*self.engine,
                 ctx.callback(),
                 &input.bucket,
                 &bucket_region,
                 &configuration,
                 &correlation,
-            )
+            ))
             .await;
             if !unvalidated.is_empty() {
                 ::tracing::warn!(
@@ -381,6 +400,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // `Unit` output: success is the 200 and an empty body.
         Ok(PutBucketNotificationConfigurationOutput)
+    }
+}
+
+/// The refusal S3 answers a `NotificationConfiguration` it cannot apply with: the
+/// `InvalidArgument` code and status every one of these carries, the sentence the rejection
+/// publishes, and the `<ArgumentName>` / `<ArgumentValue>` pair for a class whose document
+/// names the field it is about
+/// ([`crate::state::NotificationConfigurationRejection::argument`]).
+///
+/// ONE place, so the two passes that can refuse a container — the DOCUMENT's own vocabulary,
+/// read from the bytes the request carried, and the configuration parsed out of it — answer
+/// identically. `InvalidArgument` is a code this service's model declares no shape for, so the
+/// refusal goes out through the unmodelled channel with the code and status S3 sends.
+fn refusal(
+    rejection: &crate::state::NotificationConfigurationRejection,
+) -> PutBucketNotificationConfigurationError {
+    let message = rejection.to_string();
+    match rejection.argument() {
+        Some((argument, value)) => {
+            crate::scaffolded::Scaffolded::invalid_argument(argument, value, message)
+        }
+        None => crate::scaffolded::Scaffolded::unmodeled(
+            crate::state::INVALID_ARGUMENT_CODE,
+            crate::state::INVALID_ARGUMENT_STATUS,
+            message,
+        ),
     }
 }
 

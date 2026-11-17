@@ -309,16 +309,43 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 keys.expression_attribute_names.as_ref(),
             )
             .map_err(lift)?;
-            // Every token one table's entry DEFINES must be one its projection uses, and
-            // the refusal is that ENTRY's, so it is stated on its own.
+            // Then this entry's substitution table against this entry's projection. A
+            // `RequestItems` entry carries the whole projection ask — the expression
+            // member, the legacy list and the names table that resolves the expression's
+            // aliases are all members of the ENTRY — so the entry is the scope those
+            // members are held to each other in, and it is held to the WHOLE rule a
+            // single-table read's members are: a names table sent with no projection to be
+            // substituted into has nothing to go into, which is a different defect from
+            // entries a projection that IS present does not reference, and AWS words the
+            // two differently ([`crate::state::Substitutions::check_all_referenced`]). The
+            // refusal is that ENTRY's, so it is stated on its own, and it is earned
+            // whichever generation the batch's OTHER entries stated their projection in:
+            // the request-wide hold on mixing generations is settled above, over members
+            // this one does not carry.
             crate::state::Substitutions::new(keys.expression_attribute_names.as_ref(), None)
-                .check_all_referenced_in_element(&[(
+                .check_all_referenced(&[(
                     PROJECTION_EXPRESSION,
                     keys.projection_expression.as_deref(),
                 )])
                 .map_err(lift)?;
             if let Some(projected) = read {
                 projections.insert(table_name, projected);
+            }
+            // "Provided list of item keys contains duplicates": one entry asking for the
+            // same key twice is a defect of the LIST it sent, which the request settles on
+            // its own — two identical key maps are one key whichever schema they are read
+            // against — so it is answered before any table is looked up. Two keys that are
+            // spelled differently and denote the SAME key of a schema are the same defect
+            // and can only be seen against that schema, which is where the walk below sees
+            // them.
+            let mut written: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for key_map in &keys.keys {
+                if !written.insert(crate::state::canonical_item_text(key_map)) {
+                    return Err(crate::scaffolded::Scaffolded::validation(
+                        crate::state::DUPLICATE_BATCH_KEYS_MESSAGE,
+                    ));
+                }
             }
         }
 
@@ -372,15 +399,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let consistent_read = requested_keys.consistent_read.unwrap_or(false);
             let table = store.active_table_mut(&region, &name, now).map_err(lift)?;
             // A table the policies in force do not let this caller read answers the
-            // denial, not its items — decided against the partitions these keys address.
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+            // denial, not its items — decided against the partitions these keys address
+            // and the attributes this entry asks for.
+            if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
                 "dynamodb:BatchGetItem",
                 now,
-                &crate::state::authorization::AddressedKeys::of_maps(
-                    table,
-                    requested_keys.keys.iter(),
+                &crate::state::authorization::RequestKeys::projected(
+                    crate::state::authorization::AddressedKeys::of_maps(
+                        table,
+                        requested_keys.keys.iter(),
+                    ),
+                    projections.get(table_name).map(Vec::as_slice),
                 ),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));

@@ -212,18 +212,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The request was rejected because the policy document was malformed" — a
         // trust policy must be an IAM JSON policy, not merely a non-empty string, which
-        // is all `policyDocumentType`'s own pattern asks for. The rule is the shared one
-        // every operation taking a policy document applies
-        // (`crate::state::policy_document_defect`); the SENTENCE is the trust-policy one
-        // IAM's own trust-policy validator answers, shared with `UpdateAssumeRolePolicy`,
-        // the other writer of this member. The refusal names neither this member nor
-        // anything a reader of the document observed.
+        // is all `policyDocumentType`'s own pattern asks for, and a role's trust policy is
+        // a RESOURCE-based policy, so every statement of it names the principal the role
+        // trusts. The rule is the shared one both writers of this member apply
+        // (`crate::state::trust_policy_document_defect`); the SENTENCE is the trust-policy
+        // one IAM's own trust-policy validator answers. The refusal names neither this
+        // member nor anything a reader of the document observed.
         if let Some(defect) =
-            crate::state::policy_document_defect(&input.assume_role_policy_document)
+            crate::state::trust_policy_document_defect(&input.assume_role_policy_document)
         {
             return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
                 MalformedPolicyDocumentException {
                     message: Some(defect.trust_policy_message().to_string()),
+                },
+            )
+            .into());
+        }
+
+        // A trust policy does not merely CARRY principals, it names the ones the role trusts,
+        // so IAM resolves each SERVICE it names: a service that assumes its roles under
+        // another service's principal has none to resolve here, and the document states a
+        // trust nothing could exercise. The rule is the shared one every writer of this
+        // member applies (`crate::state::unassumable_service_principal`) and the sentence is
+        // IAM's own, naming the rejected value as the request wrote it; nothing is stored.
+        if let Some(principal) =
+            crate::state::unassumable_service_principal(&input.assume_role_policy_document)
+        {
+            return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
+                MalformedPolicyDocumentException {
+                    message: Some(crate::state::invalid_trust_policy_principal(&principal)),
                 },
             )
             .into());
@@ -270,6 +287,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 tags.as_deref().unwrap_or_default(),
             ),
         )?;
+
+        // The IDENTITIES of this account the trust document names are RESOLVED against the
+        // account before anything is minted: an `AWS` principal naming an IAM user or role
+        // this account holds no record of names nobody, so the document would state a trust
+        // nothing could exercise. The rule is the shared one every writer of this member
+        // applies (`crate::state::unresolvable_identity_principal`), the sentence is IAM's
+        // own naming the rejected value as the request wrote it, and nothing is created.
+        if let Some(principal) = crate::state::unresolvable_identity_principal(
+            &store,
+            &input.assume_role_policy_document,
+        ) {
+            return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
+                MalformedPolicyDocumentException {
+                    message: Some(crate::state::invalid_identity_principal(&principal)),
+                },
+            )
+            .into());
+        }
 
         // IAM entity names are unique within the account and "are not distinguished
         // by case", so the case-folded name is the identity: a second create under
@@ -329,11 +364,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     permissions_boundary_arn: Some(arn),
                 }
             }),
-            // An empty `Tags` list is the same as none: report the member only when
-            // the role actually carries tags.
+            // An empty `Tags` list is HELD as none, the one spelling a record keeps for
+            // an empty tag set; every reader of the role reports the member either way
+            // (`crate::state::reported_tags`).
             tags,
             // `Role$RoleLastUsed` reports role USAGE, which this emulator does not
-            // record, so the member is absent rather than carrying an invented date.
+            // record, so the RECORD holds none; the report of a role carries the empty
+            // detail for it rather than an invented date
+            // (`crate::state::reported_role_last_used`).
             role_last_used: None,
             // "This member is present only for roles created with AcquireRole"
             // (`Role$SourceRoleTemplate`), which is not this path.

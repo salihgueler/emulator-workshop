@@ -446,6 +446,24 @@ function streamedBody(base64Text) {
     };
 }
 
+// The member an answer binds to the WHOLE body whose blob is not a streaming one is handed
+// over the way a v3 client hands over a body it COLLECTED: the caller is given the bytes
+// themselves, as a byte array carrying the two transforms a collected body also answers. So a
+// handler reads such a payload as bytes — `Buffer.from(payload)`, `payload.length`, an index —
+// exactly as it does on a managed runtime, where only a streaming body is handed over unread.
+//
+// The transforms of a COLLECTED body answer their value directly, where a streamed body's
+// answer a promise ([`streamedBody`]): the bytes are already read, so there is nothing for a
+// caller to await.
+function collectedBody(base64Text) {
+    var bytes = new Uint8Array(globalThis.Buffer.from(base64Text, 'base64'));
+    bytes.transformToByteArray = function () { return bytes; };
+    bytes.transformToString = function (encoding) {
+        return globalThis.Buffer.from(bytes).toString(encoding === undefined ? 'utf8' : encoding);
+    };
+    return bytes;
+}
+
 // Every OTHER value an answer carries BYTES in is handed over as the byte array a v3 client
 // gives a caller for a blob member, decoded from the base64 a JSON protocol travels it as.
 // `path` is the keys and indices that reach the one value from the document's root, as the
@@ -489,11 +507,49 @@ function Client(configuration) {
     var held = configuration === undefined || configuration === null ? {} : configuration;
     this.config = {
         region: held.region === undefined ? globalThis.process.env.AWS_REGION : held.region,
+        credentials: held.credentials,
         serviceId: SERVICE
     };
 }
 
 Object.defineProperty(Client, 'name', { value: '__CLIENT_NAME__' });
+
+// WHICH CREDENTIALS a client's calls are signed with, as the document the runtime signs with:
+// the ones the client was built with (`new Client({ credentials: { accessKeyId,
+// secretAccessKey, sessionToken } })`), which is how a handler calls a service with a session
+// it was vended, and the empty document for a client built with none — whose calls are signed
+// as the identity the invocation was given. Part of a credential is not a credential, and the
+// SDK says so rather than signing as something else. A credentials PROVIDER — the function
+// form the SDK also takes — is reported as a call this runtime does not make, naming it,
+// rather than signed as the invocation's own identity.
+function signedWith(credentials) {
+    if (credentials === undefined || credentials === null) {
+        return '';
+    }
+    if (typeof credentials === 'function') {
+        var refused = new Error('This emulator makes no call with a credentials provider'
+            + ' function; build the client with credentials: { accessKeyId, secretAccessKey,'
+            + ' sessionToken }');
+        refused.name = 'NotImplemented';
+        refused.$metadata = {};
+        throw refused;
+    }
+    if (typeof credentials !== 'object') {
+        throw new TypeError('Credentials must carry an accessKeyId and a secretAccessKey');
+    }
+    var keyId = credentials.accessKeyId;
+    var secret = credentials.secretAccessKey;
+    if (typeof keyId !== 'string' || typeof secret !== 'string') {
+        throw new TypeError('Credentials must carry an accessKeyId and a secretAccessKey');
+    }
+    return JSON.stringify({
+        accessKeyId: keyId,
+        secretAccessKey: secret,
+        sessionToken: typeof credentials.sessionToken === 'string'
+            ? credentials.sessionToken
+            : ''
+    });
+}
 
 Client.prototype.send = function (command) {
     var self = this;
@@ -510,7 +566,8 @@ Client.prototype.send = function (command) {
                 SERVICE,
                 operation,
                 region,
-                JSON.stringify(sentInput(command.input === undefined ? {} : command.input))
+                JSON.stringify(sentInput(command.input === undefined ? {} : command.input)),
+                signedWith(self.config.credentials)
             ));
         } catch (error) {
             reject(error);
@@ -543,6 +600,14 @@ Client.prototype.send = function (command) {
             : answered.blobs;
         blobs.forEach(function (path) {
             materialiseBytes(document, path);
+        });
+        var collected = answered.payloadBlobs === undefined || answered.payloadBlobs === null
+            ? []
+            : answered.payloadBlobs;
+        collected.forEach(function (member) {
+            if (typeof document[member] === 'string') {
+                document[member] = collectedBody(document[member]);
+            }
         });
         document.$metadata = {
             httpStatusCode: answered.status,

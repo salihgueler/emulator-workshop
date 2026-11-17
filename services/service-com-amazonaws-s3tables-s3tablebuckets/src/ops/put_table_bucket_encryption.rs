@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! @op PutTableBucketEncryption
-//! SCAFFOLDED, NOT IMPLEMENTED: this operation answers HTTP 501 `NotImplemented` and
-//! asserts NOTHING about `PutTableBucketEncryption`'s real behaviour. Implement it here — this is
-//! the ONLY file to touch for this operation.
-//!
-//! A 501 from this operation means "nobody has written it yet", never "the emulator is
-//! broken". Replace the `Err(..)` in [`PutTableBucketEncryption::handle`] with real behaviour and
-//! delete the SCAFFOLDED marker line above; that line is the machine-readable record of
-//! which operations are still stubs (`grep -rl '^//! SCAFFOLDED, NOT IMPLEMENTED:' */src/ops/`),
-//! so leaving it on an implemented operation under-reports progress.
 //!
 //! ## Shape of an operation
 //!
@@ -75,6 +66,22 @@
 //!   could not be found.
 //! * `TooManyRequestsException` (HTTP 429) — The limit on the number of requests per second
 //!   was exceeded.
+//! * `AccessDeniedException` (HTTP 403) — widened in through `extra_errors` (see below): the
+//!   action cannot be performed because you do not have the required permission. This
+//!   operation's own `errors` list omits the shape its SERVICE models for an identity-based
+//!   refusal, which is the answer a caller holding no `s3tables:PutTableBucketEncryption`
+//!   grant is recorded getting — and the one its sibling `GetTableBucketEncryption` lists.
+//!
+//! ## The two gates in front of the write
+//!
+//! * the CALLER's own identity-based IAM policies, which decide every operation of this
+//!   service that documents a permission (`crate::state::authorization`), and
+//! * KMS's answer about the key a configuration naming `aws:kms` carries
+//!   (`crate::state::kms_key_access`), since the key the configuration names is the key
+//!   S3 Tables would encrypt under.
+//!
+//! Both are decided BEFORE the store is written, so a refused put leaves the configuration
+//! the bucket already carried.
 
 #[allow(unused_imports)]
 use super::types::*;
@@ -114,9 +121,21 @@ impl ::aws_smithy_schema::serde::SerializableStruct for PutTableBucketEncryption
 // here — hence the `PutTableBucketEncryptionError` alias below. An operation that models no errors
 // generates an UNINHABITED enum here, which is correct and expected: there is nothing
 // to construct until the model says otherwise.
-#[smithy_macros::operation_error("com.amazonaws.s3tables#PutTableBucketEncryption")]
+//
+// `AccessDeniedException` is widened in through `extra_errors`: this SERVICE models that
+// shape (HTTP 403, "The action cannot be performed because you do not have the required
+// permission") and lists it on the sibling read of the same configuration, but this
+// operation's own `errors` list omits it — and an identity-based refusal of a caller
+// holding no `s3tables:PutTableBucketEncryption` grant is what this operation is recorded
+// answering, so the shape is widened in rather than the refusal being answered as some
+// other class.
+#[smithy_macros::operation_error(
+    "com.amazonaws.s3tables#PutTableBucketEncryption",
+    extra_errors = ["AccessDeniedException"]
+)]
 #[derive(Debug)]
 pub enum PutTableBucketEncryptionErrorModeled {
+    AccessDeniedException(AccessDeniedException),
     BadRequestException(BadRequestException),
     ConflictException(ConflictException),
     ForbiddenException(ForbiddenException),
@@ -138,6 +157,46 @@ impl From<PutTableBucketEncryptionErrorModeled> for PutTableBucketEncryptionErro
     fn from(modeled: PutTableBucketEncryptionErrorModeled) -> Self {
         crate::scaffolded::Scaffolded::Modeled(modeled)
     }
+}
+
+/// `NotFoundException` (HTTP 404) — the refusal this operation models for a
+/// table bucket the store does not hold, worded with the one sentence this
+/// service states that class with.
+fn bucket_not_found() -> PutTableBucketEncryptionError {
+    PutTableBucketEncryptionErrorModeled::NotFoundException(NotFoundException {
+        message: Some(crate::state::BUCKET_NOT_FOUND_MESSAGE.to_string()),
+    })
+    .into()
+}
+
+/// `BadRequestException` (HTTP 400) — the client-input error this operation
+/// models for a configuration this service cannot encrypt a table bucket under.
+fn bad_request(message: String) -> PutTableBucketEncryptionError {
+    PutTableBucketEncryptionErrorModeled::BadRequestException(BadRequestException {
+        message: Some(message),
+    })
+    .into()
+}
+
+/// `AccessDeniedException` (HTTP 403) — the calling principal's own
+/// identity-based IAM policies do not allow this action on the table bucket the
+/// request addresses. The sentence is IAM's own, built by the gate.
+fn access_denied(message: String) -> PutTableBucketEncryptionError {
+    PutTableBucketEncryptionErrorModeled::AccessDeniedException(AccessDeniedException {
+        message: Some(message),
+    })
+    .into()
+}
+
+/// `ForbiddenException` (HTTP 403) — the modelled refusal for a request this
+/// service will not make on the caller's behalf: KMS answers the caller nothing
+/// about the key the configuration names, so there is no key to encrypt the
+/// bucket's tables under. The sentence is KMS's own, built by the gate.
+fn forbidden(message: String) -> PutTableBucketEncryptionError {
+    PutTableBucketEncryptionErrorModeled::ForbiddenException(ForbiddenException {
+        message: Some(message),
+    })
+    .into()
 }
 
 /// The `PutTableBucketEncryption` operation.
@@ -176,18 +235,108 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // The engine is reachable from `&self` (constructor-injected); `ctx` carries
-        // request metadata. Both are bound here so an implementer has them in scope.
-        let _ = (&input, ctx, &self.engine);
-        // Implement `PutTableBucketEncryption` here, then delete the SCAFFOLDED marker at the top of
-        // this file. Return modeled failures as
-        // `Err(PutTableBucketEncryptionErrorModeled::Variant(..).into())` — the `From` impl above lifts it.
-        //
-        // To refuse a bad request this operation models no error for, return
-        // `Err(crate::scaffolded::Scaffolded::validation("..."))` — a 400
-        // `ValidationException`. Do NOT answer 501 for it: 501 means "not written yet",
-        // not "bad request". Modeled constraints are already refused BEFORE this
-        // handler runs, so reaching here means the input satisfies every one of them.
-        Err(crate::scaffolded::Scaffolded::not_implemented("PutTableBucketEncryption"))
+        let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
+            PutTableBucketEncryptionErrorModeled::InternalServerErrorException(
+                InternalServerErrorException {
+                    message: Some("the S3 Tables table bucket store is unavailable".to_string()),
+                },
+            )
+        })?;
+
+        // Setting a table bucket's encryption takes the
+        // `s3tables:PutTableBucketEncryption` permission, and the IAM resource
+        // that permission is granted on is the TABLE BUCKET the request
+        // addresses — the only resource it names. Decided BEFORE anything is
+        // read or written, so a caller holding no grant changes nothing and
+        // learns nothing about the bucket. No guard is held while the decision
+        // is taken. See `crate::state::authorization`.
+        if let Some(message) = crate::state::authorization::refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &input.table_bucket_arn,
+        ) {
+            return Err(access_denied(message));
+        }
+
+        // The configuration is settled BEFORE the store is reached, so a request
+        // this service has no encryption for leaves the bucket's own
+        // configuration exactly as it was: the algorithm must be one the model
+        // declares, and it carries a KMS key exactly when that algorithm takes
+        // one. The same reading the creates store a configuration through, so a
+        // put and a create cannot disagree about what is storable.
+        let encryption = crate::state::stored_encryption(
+            &input.encryption_configuration.sse_algorithm,
+            input.encryption_configuration.kms_key_arn.clone(),
+        )
+        .map_err(bad_request)?;
+
+        // The configuration belongs to a table bucket, so a put against an ARN
+        // the store holds no bucket for is the modeled not-found — answered
+        // before the key is resolved, since a bucket that is not there has no
+        // encryption to set.
+        if !state
+            .lock()
+            .table_buckets
+            .contains_key(&input.table_bucket_arn)
+        {
+            return Err(bucket_not_found());
+        }
+
+        // A configuration naming `aws:kms` names the key S3 Tables would
+        // encrypt the bucket's tables under, so the key is resolved — in the
+        // Region the request was signed for, as the caller itself would resolve
+        // it — before it is stored, and a key KMS answers the caller nothing
+        // about is refused rather than persisted. Asked with no guard of this
+        // store held. See `crate::state::kms_key_access`.
+        if let Some(message) = crate::state::kms_key_access::refusal(
+            &*self.engine,
+            &crate::state::request_region(ctx.parts()),
+            || crate::state::authorization::caller_arn(&*self.engine, ctx),
+            &encryption,
+        ) {
+            return Err(forbidden(message));
+        }
+
+        let mut store = state.lock();
+
+        // The bucket is read again under the guard that writes it, so a bucket
+        // deleted while the key was being resolved is the same not-found as one
+        // that was never there.
+        let bucket = store
+            .table_buckets
+            .get_mut(&input.table_bucket_arn)
+            .ok_or_else(bucket_not_found)?;
+
+        // The operation is `@idempotent`: a put of the configuration the bucket
+        // already carries leaves the record exactly as it was. Storing `Some`
+        // also records that this bucket now has an EXPLICIT configuration,
+        // which is what distinguishes it from one protected by the service
+        // default alone.
+        let outcome = match &bucket.encryption {
+            Some(current) if *current == encryption => "unchanged",
+            Some(_) => "replaced",
+            None => "configured",
+        };
+        bucket.encryption = Some(encryption.clone());
+        // The lock covers the state change only; everything below is owned.
+        drop(store);
+
+        // The access record for a state-changing operation: who, what and the
+        // outcome. Metadata only — the algorithm the bucket is now encrypted
+        // under, and whether that algorithm carries a key, never the key
+        // itself.
+        ::tracing::info!(
+            target: crate::state::AUDIT_TARGET,
+            operation = Self::NAME,
+            caller = ?crate::state::request_caller(ctx.parts()),
+            resource = %input.table_bucket_arn,
+            sse_algorithm = encryption.sse_algorithm.as_wire(),
+            carries_kms_key = encryption.kms_key_arn.is_some(),
+            outcome,
+            "table bucket encryption set",
+        );
+
+        Ok(PutTableBucketEncryptionOutput)
     }
 }

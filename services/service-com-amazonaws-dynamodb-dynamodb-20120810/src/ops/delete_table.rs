@@ -19,6 +19,12 @@
 //! changes on that error depends on, so the observed answer is the one implemented
 //! here.
 //!
+//! A table that has acted as the SOURCE Region of a replica added inside the protection
+//! window ([`crate::state::REPLICA_SOURCE_PROTECTION_WINDOW`]) is refused with the 400
+//! `ValidationException` AWS words for that case: the replica it sourced is still catching
+//! up with it, so the replication group cannot lose this copy yet. A refused delete writes
+//! nothing and answers no `TableDescription`, so the table and its items stay.
+//!
 //! ## Shape of an operation
 //!
 //! Each operation is a struct that owns the shared engine and implements
@@ -183,6 +189,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let mut store = state.lock();
         store.apply_due_transitions(now);
+        // Whether a Region that has just SOURCED a replica add is what this call addresses,
+        // read before the table is borrowed to be changed
+        // ([`crate::state::ComAmazonawsDynamodbDynamodb20120810State::sourced_a_replica_recently`]);
+        // it is reported below, after the statuses a delete is refused in.
+        let sourced_a_replica_recently = store.sourced_a_replica_recently(&region, &name, now);
         let table = store
             .table_mut(&region, &name)
             .map_err(lift)?;
@@ -245,39 +256,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
             crate::state::TableStatus::Active => {}
         }
+        // A Region that has just sourced a replica add cannot be deleted: the replica it
+        // sourced is still catching up with it, so this table holds the copy the
+        // replication group would lose ([`crate::state::sourced_replica_recently`]). The
+        // refused call writes nothing, so it destroys no table and answers no
+        // `TableDescription`.
+        if sourced_a_replica_recently {
+            return Err(lift(crate::state::sourced_replica_recently()));
+        }
         if table.deletion_protection_enabled {
             // "The table cannot be deleted" while the flag is set
             // (`CreateTable$DeletionProtectionEnabled`): the request names the table and
             // the flag that stands in the way, which is the setting the caller has to
             // clear before the delete can be accepted.
             return Err(crate::scaffolded::Scaffolded::validation(
-                "Resource cannot be deleted as it is currently protected against deletion. \
-                 Disable deletion protection first.",
+                crate::state::DELETION_PROTECTED_MESSAGE,
             ));
         }
 
         // The clock owes the removal; the response reports the table as it stands at
         // this instant, which is DELETING.
         table.removed_at = Some(now + crate::state::STATUS_TRANSITION);
-        // "If you have DynamoDB Streams enabled on the table, then the corresponding
-        // stream on that table goes into the DISABLED state" (the doc above): the
-        // stream is the streams service's resource, so the disable is applied there.
-        // The table's own `StreamSpecification` is NOT rewritten — the description
-        // below reports how the table was configured, while the stream resource is
-        // what changes status.
         if let Some(stream) = table.stream.clone().filter(|stream| stream.enabled) {
-            // The delete itself cannot fail on the stream: the table is going away
-            // either way. But a registry that does not hold the table's enabled
-            // stream is a broken invariant — the same one `UpdateTable` reports as a
-            // server fault — so it is logged rather than swallowed, which is also
-            // what a streams store this process cannot reach looks like from here.
-            if !crate::state::disable_table_stream(&*self.engine, &stream.arn, now) {
-                ::tracing::warn!(
-                    stream_arn = %stream.arn,
-                    table_name = %name,
-                    "the deleted table's enabled stream was not in the DynamoDB Streams registry"
-                );
-            }
+            // "If you have DynamoDB Streams enabled on the table, then the corresponding
+            // stream on that table goes into the DISABLED state" (the doc above): the
+            // stream is the streams service's resource, so the disable is applied there,
+            // through the one seam that rule lives in
+            // (`crate::state::hand_back_table_stream`). The table's own
+            // `StreamSpecification` is NOT rewritten — the description below reports how
+            // the table was configured, while the stream resource is what changes status.
+            crate::state::hand_back_table_stream(
+                crate::state::streams_state(&*self.engine).as_ref(),
+                &name,
+                &stream.arn,
+                now,
+            );
         }
         let description = table.describe(now);
 

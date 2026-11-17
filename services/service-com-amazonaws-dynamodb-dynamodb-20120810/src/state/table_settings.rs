@@ -32,11 +32,23 @@ pub const POINT_IN_TIME_RECOVERY_DISABLED: &str = "DISABLED";
 /// (`PointInTimeRecoverySpecification$RecoveryPeriodInDays`).
 pub const DEFAULT_RECOVERY_PERIOD_IN_DAYS: i32 = 35;
 
-/// How far behind the present the newest restorable point sits:
-/// "`LatestRestorableDateTime` is typically 5 minutes before the current time" (the
-/// `UpdateContinuousBackups` doc and
-/// `PointInTimeRecoveryDescription$LatestRestorableDateTime`).
-pub const RESTORE_WINDOW_LAG: Duration = Duration::from_secs(5 * 60);
+/// How far behind the present the newest restorable point sits.
+///
+/// The window's newest point TRAILS the clock — "`LatestRestorableDateTime` is typically
+/// 5 minutes before the current time" (the `UpdateContinuousBackups` doc and
+/// `PointInTimeRecoveryDescription$LatestRestorableDateTime`) — so a point in time only
+/// becomes restorable once the recovery that has to reproduce it has caught up with it.
+/// AWS states no figure it holds to ("typically"), and the figure is not what a caller
+/// can act on: what it acts on is that the newest point ADVANCES with the clock and
+/// REACHES an instant the caller has already observed, so a restore to that instant stops
+/// being refused. That catching up is a progression the clock owes, so it takes this
+/// emulator's ONE span for such a progression ([`STATUS_TRANSITION`]) rather than a wait
+/// no client of an emulator can sit out: a caller that records an instant now, and polls
+/// the window the way a backup runbook does, sees the window pass it and the restore
+/// accepted. The span is never zero, so a caller that reads the window and immediately
+/// names a LATER instant still meets the modelled refusal of a point the window has not
+/// reached.
+pub const RESTORE_WINDOW_LAG: Duration = STATUS_TRANSITION;
 
 /// One day, the unit `RecoveryPeriodInDays` counts the recovery window in.
 pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -238,11 +250,10 @@ impl PointInTimeRecovery {
     /// time to restore to.
     ///
     /// DERIVED at every read rather than stored, because it moves with the clock: the
-    /// newest point is one [`RESTORE_WINDOW_LAG`] behind now ("LatestRestorableDateTime
-    /// is typically 5 minutes before the current time") and the oldest the configured
-    /// period behind now, each held at or after the instant recovery started — before
-    /// which there is nothing to restore from. The bounds are ordered by construction,
-    /// so the window is never empty.
+    /// newest point is one [`RESTORE_WINDOW_LAG`] behind now ("LatestRestorableDateTime"
+    /// trails the present) and the oldest the configured period behind now, each held at
+    /// or after the instant recovery started — before which there is nothing to restore
+    /// from. The bounds are ordered by construction, so the window is never empty.
     pub fn restorable_window(&self, now: SystemTime) -> Option<(SystemTime, SystemTime)> {
         let enabled_at = self.enabled_at?;
         let latest = now
@@ -333,6 +344,83 @@ impl PointInTimeRecovery {
 }
 
 // =============================================================================
+// TABLE CLASS
+//
+// One setting per table, plus how often it has been changed: `CreateTable` seeds the
+// class, `UpdateTable` moves it, `TableClassSummary` reports the class and the instant
+// of the last move, and the quota below bounds how many moves one table may be given.
+// =============================================================================
+
+/// How many times one table's class may be CHANGED inside [`TABLE_CLASS_CHANGE_WINDOW`]:
+/// "You can update the table class of a table twice in a 30-day trailing period"
+/// ("Service, account, and table quotas in Amazon DynamoDB", the table-class entry).
+pub const MAX_TABLE_CLASS_CHANGES: usize = 2;
+
+/// The trailing period that quota counts over, 30 days.
+pub const TABLE_CLASS_CHANGE_WINDOW: Duration = Duration::from_secs(30 * DAY.as_secs());
+
+/// How a table-class change past that quota is refused.
+///
+/// The control plane's modelled limit error is what carries it ("Subscriber limit
+/// exceeded", the wording every quota of this service is refused with), and the sentence
+/// states the quota — how many changes, over how long — and nothing of the table or of the
+/// class the request asked for: the caller cannot fix the request, only wait out the
+/// window.
+pub fn table_class_change_limit_message() -> String {
+    format!(
+        "Subscriber limit exceeded: Updates to TableClass are limited to \
+         {MAX_TABLE_CLASS_CHANGES} times in {} day(s).",
+        TABLE_CLASS_CHANGE_WINDOW.as_secs() / DAY.as_secs()
+    )
+}
+
+/// The table-class changes one table has been given: the instant of each, oldest first.
+///
+/// Only the instants inside the window are kept ([`Self::record`]), so the record of one
+/// table stays bounded by the quota however many changes a caller asks for over the life of
+/// the store. A table whose class has only ever been the one its create named carries none,
+/// which is what makes `TableClassSummary$LastUpdateDateTime` absent for it — "the date and
+/// time at which the table class was last updated" (that member's doc): that class was
+/// never updated.
+#[derive(Debug, Clone, Default)]
+pub struct TableClassChanges {
+    changed_at: Vec<SystemTime>,
+}
+
+impl TableClassChanges {
+    /// When the class was last changed, which is what `TableClassSummary` reports.
+    pub fn last_update(&self) -> Option<SystemTime> {
+        self.changed_at.last().copied()
+    }
+
+    /// Record one accepted change, forgetting the ones the window has left behind.
+    pub fn record(&mut self, now: SystemTime) {
+        self.changed_at.retain(|at| inside_window(*at, now));
+        self.changed_at.push(now);
+    }
+
+    /// Whether this table's changes for the window ending at `now` are already spent, so
+    /// the next one is refused ([`table_class_change_limit_message`]).
+    pub fn exhausted(&self, now: SystemTime) -> bool {
+        self.changed_at
+            .iter()
+            .filter(|at| inside_window(**at, now))
+            .count()
+            >= MAX_TABLE_CLASS_CHANGES
+    }
+}
+
+/// Whether a change recorded at `at` is still inside the trailing window ending at `now`.
+fn inside_window(at: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(at) {
+        Ok(elapsed) => elapsed < TABLE_CLASS_CHANGE_WINDOW,
+        // A change recorded at an instant later than `now` is inside every window that
+        // ends at `now`: nothing has elapsed since it.
+        Err(_) => true,
+    }
+}
+
+// =============================================================================
 // CONTRIBUTOR INSIGHTS
 //
 // A table and each of its global secondary indexes carry their own setting: what
@@ -347,11 +435,32 @@ impl PointInTimeRecovery {
 /// `FAILED` is not among them: that status stands for a failure of the CloudWatch rules
 /// behind the feature ("the most common exceptions for a FAILED status are:
 /// LimitExceededException ... AccessDeniedException ..." — the `FailureException` doc),
-/// and this store runs none, so no setting is ever reported in it.
+/// and this store runs none, so no setting is ever reported in it. `DISABLING` is not
+/// among them either: DynamoDB answers a `DISABLE` with the SETTLED status, so a disable
+/// leaves no move owed and nothing is ever read between the two
+/// ([`ContributorInsights::apply`]).
 pub const CONTRIBUTOR_INSIGHTS_ENABLING: &str = "ENABLING";
 pub const CONTRIBUTOR_INSIGHTS_ENABLED: &str = "ENABLED";
-pub const CONTRIBUTOR_INSIGHTS_DISABLING: &str = "DISABLING";
 pub const CONTRIBUTOR_INSIGHTS_DISABLED: &str = "DISABLED";
+
+/// How DynamoDB opens its refusal of an `UpdateContributorInsights` whose action the
+/// addressed resource cannot be in the state it is in; the reason follows the colon.
+const CONTRIBUTOR_INSIGHTS_INVALID_STATE: &str =
+    "Table or Index is not in a valid state to update Key Access Insights";
+
+/// How a `DISABLE` is refused when the resource it addresses is not in a status that action
+/// can be performed from ([`ContributorInsights::disableable`]).
+///
+/// The refusal is stated over the statuses the action REQUIRES — the same way the Kinesis
+/// streaming commands state theirs ([`kinesis_destination_not_active_to_disable`]) — and
+/// names neither the table nor the index: what is wrong is the state the addressed
+/// resource's key access insights are in, not which resource was addressed.
+pub fn contributor_insights_not_disableable() -> RequestError {
+    RequestError::Validation(format!(
+        "{CONTRIBUTOR_INSIGHTS_INVALID_STATE}: ContributorInsights Status must be ENABLED or \
+         FAILED to perform DISABLE operation."
+    ))
+}
 
 /// The two values `ContributorInsightsAction` declares
 /// ([`crate::ops::types::CONTRIBUTOR_INSIGHTS_ACTION_VALUES`]), named one per meaning.
@@ -394,11 +503,11 @@ pub fn contributor_insights_key(table: &str, index: Option<&str>) -> String {
 /// `UpdateContributorInsights` asked for, and when.
 ///
 /// Only the REQUEST is stored; the status is derived at every read, because turning
-/// insights on or off is asynchronous — the call leaves the setting `ENABLING` /
-/// `DISABLING` and the clock owes it the move to `ENABLED` / `DISABLED` one
-/// [`STATUS_TRANSITION`] later. A resource no request has ever named is `DISABLED` with
-/// no timestamp at all: this API is the only way to turn insights on, and `CreateTable`
-/// carries no contributor insights member.
+/// insights ON is asynchronous — the call leaves the setting `ENABLING` and the clock owes
+/// it the move to `ENABLED` one [`STATUS_TRANSITION`] later. Turning them off is not: the
+/// call that asks for it answers `DISABLED`. A resource no request has ever named is
+/// `DISABLED` with no timestamp at all: this API is the only way to turn insights on, and
+/// `CreateTable` carries no contributor insights member.
 #[derive(Debug, Clone, Default)]
 pub struct ContributorInsights {
     /// Whether the last accepted action was `ENABLE`.
@@ -406,40 +515,68 @@ pub struct ContributorInsights {
     /// When that action was accepted, or `None` while no request has named this
     /// resource.
     pub(super) requested_at: Option<SystemTime>,
-    /// When the clock owes the move out of the transient status.
+    /// When the clock owes an accepted enable the move out of `ENABLING`, and `None` for a
+    /// setting with no move owed: one whose enable has settled, and every disabled one.
     pub(super) settles_at: Option<SystemTime>,
-    /// The mode in force while insights are on, as the request named it (or
-    /// [`DEFAULT_CONTRIBUTOR_INSIGHTS_MODE`] where it named none). A `DISABLE` clears
-    /// it: a setting that tracks nothing is tracking neither kind of event.
+    /// The mode last configured, as an enable named it (or
+    /// [`DEFAULT_CONTRIBUTOR_INSIGHTS_MODE`] where it named none). A `DISABLE` does NOT
+    /// clear it: the mode is the configuration of the resource's key access insights, which
+    /// DynamoDB keeps reporting once they are turned off, so the disable itself and every
+    /// later read answer the mode that was in force. Only a resource no enable has ever
+    /// named carries none.
     pub(super) mode: Option<String>,
 }
 
 impl ContributorInsights {
     /// Apply one `ContributorInsightsAction`, with the mode an enable names.
     ///
-    /// The action is accepted whether or not it changes anything — re-stating `ENABLE`
-    /// re-states the mode and starts the span again — so what a later read reports is
-    /// always the last request's.
+    /// An `ENABLE` is accepted whether or not it changes anything — re-stating it re-states
+    /// the mode and starts the span again — so what a later read reports is always the last
+    /// accepted request's.
+    ///
+    /// An enable has the resource's CloudWatch rules to create, so it leaves the setting in
+    /// the transient `ENABLING` and the clock owes the move to `ENABLED`; a disable deletes
+    /// those rules there and then, so it leaves no move owed and the status it answers is
+    /// already the settled one.
     pub fn apply(&mut self, enable: bool, mode: Option<&str>, now: SystemTime) {
         self.enabled = enable;
         self.requested_at = Some(now);
-        self.settles_at = Some(now + STATUS_TRANSITION);
-        self.mode = enable.then(|| {
-            mode.unwrap_or(DEFAULT_CONTRIBUTOR_INSIGHTS_MODE)
-                .to_string()
-        });
+        self.settles_at = enable.then(|| now + STATUS_TRANSITION);
+        if enable {
+            self.mode = Some(
+                mode.unwrap_or(DEFAULT_CONTRIBUTOR_INSIGHTS_MODE)
+                    .to_string(),
+            );
+        }
     }
 
-    /// The status at `now`: the transient one until the clock has made the move due,
-    /// then the settled one.
+    /// The status at `now`: `ENABLING` until the clock has made an accepted enable's move
+    /// due, then the settled status of the last accepted action.
     pub fn status(&self, now: SystemTime) -> &'static str {
-        let settled = self.settles_at.is_none_or(|due| now >= due);
-        match (self.enabled, settled) {
-            (true, true) => CONTRIBUTOR_INSIGHTS_ENABLED,
-            (true, false) => CONTRIBUTOR_INSIGHTS_ENABLING,
-            (false, true) => CONTRIBUTOR_INSIGHTS_DISABLED,
-            (false, false) => CONTRIBUTOR_INSIGHTS_DISABLING,
+        match (self.enabled, self.settles_at) {
+            (true, Some(due)) if now < due => CONTRIBUTOR_INSIGHTS_ENABLING,
+            (true, _) => CONTRIBUTOR_INSIGHTS_ENABLED,
+            (false, _) => CONTRIBUTOR_INSIGHTS_DISABLED,
         }
+    }
+
+    /// Whether a `DISABLE` may be performed on this setting at `now`.
+    ///
+    /// The action is performed from a STATUS, and the statuses it requires are the two the
+    /// refusal names: `ENABLED` and `FAILED` ([`contributor_insights_not_disableable`]). So
+    /// the question is the status this setting reports at `now` ([`Self::status`]) and not
+    /// whether an enable once configured the resource:
+    ///
+    /// * `ENABLED` — the insights are on, and the disable turns them off;
+    /// * `ENABLING` — the enable that was accepted is still in flight, so the action it
+    ///   would undo has not finished; a client that serialises its control-plane calls by
+    ///   catching this refusal is what the transient status is for;
+    /// * `DISABLED` — there is nothing on to turn off, both for a resource an earlier
+    ///   disable turned off and for one no enable has ever configured;
+    /// * `FAILED` — never reported by this store, so no setting is ever disableable through
+    ///   that half of the requirement ([`CONTRIBUTOR_INSIGHTS_ENABLING`]).
+    pub fn disableable(&self, now: SystemTime) -> bool {
+        self.status(now) == CONTRIBUTOR_INSIGHTS_ENABLED
     }
 
     /// "Timestamp of the last time the status was changed"
@@ -454,7 +591,8 @@ impl ContributorInsights {
         }
     }
 
-    /// The mode in force, which a setting that is off carries none of.
+    /// The mode last configured, which only a resource no enable has ever named carries
+    /// none of.
     pub fn mode(&self) -> Option<String> {
         self.mode.clone()
     }
@@ -471,11 +609,11 @@ impl ContributorInsights {
     /// Whether this setting is one `ListContributorInsights` reports a summary for.
     ///
     /// The listing enumerates the contributor insights CONFIGURATIONS that exist — the
-    /// resources insights are being turned on for, are on for, or are still being turned
-    /// off for. A resource whose status has settled `DISABLED` has no configuration, so
-    /// it carries no summary: it drops out of the listing once a `DISABLE` settles, and a
-    /// resource no update has ever named was never in it. `DescribeContributorInsights`
-    /// is what answers for a named resource either way, and reports `DISABLED` for it.
+    /// resources insights are being turned on for, or are on for. A resource whose insights
+    /// are off has none, so it carries no summary: it drops out of the listing when a
+    /// `DISABLE` turns them off, and a resource no update has ever named was never in it.
+    /// `DescribeContributorInsights` is what answers for a named resource either way, and
+    /// reports `DISABLED` for it.
     pub fn listed(&self, now: SystemTime) -> bool {
         self.status(now) != CONTRIBUTOR_INSIGHTS_DISABLED
     }

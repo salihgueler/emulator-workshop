@@ -17,7 +17,9 @@
 //!   ([`ComAmazonawsCloudwatchGraniteserviceversion20100801State::evaluate_composite_alarms`]).
 //! * [`ComAmazonawsCloudwatchGraniteserviceversion20100801State::log_alarms`] — the log
 //!   alarms written by `PutLogAlarm` and read back by `DescribeAlarms`, each carrying the
-//!   configuration of the CloudWatch Logs scheduled query it evaluates.
+//!   configuration of the CloudWatch Logs scheduled query it evaluates, the runs of that query
+//!   and the aggregated values they produced, which is what its state is EVALUATED from
+//!   ([`log_alarm_evaluation`]).
 //! * [`ComAmazonawsCloudwatchGraniteserviceversion20100801State::metric_streams`] — the
 //!   metric streams written by `PutMetricStream` and read back by `GetMetricStream`.
 //! * [`ComAmazonawsCloudwatchGraniteserviceversion20100801State::insight_rules`] — the
@@ -62,6 +64,10 @@ use crate::ops::types::{
 /// the ARNs the alarm names.
 pub mod alarm_actions;
 
+/// The event a change to an ALARM's CONFIGURATION publishes onto the account's default event
+/// bus, and the writes that publish none.
+pub mod alarm_configuration_events;
+
 /// The alarm mute rules this store holds, and the mute windows their schedules name.
 /// Re-exported below, so a handler reaches them as `crate::state::…` like every other part of
 /// this store.
@@ -71,6 +77,13 @@ pub use alarm_mute_rules::*;
 
 /// A metric alarm's `StateValue`, computed from the datapoints this store holds.
 pub mod alarm_evaluation;
+
+/// A LOG alarm's `StateValue`, computed from the results the scheduled query this service manages
+/// for it produces, and the executions of that query. Re-exported below, so a handler reaches
+/// them as `crate::state::…` like every other part of this store.
+pub mod log_alarm_evaluation;
+
+pub use log_alarm_evaluation::{LogQueryExecution, LogQueryResult};
 
 /// What a READ of a metric alarm reports: the identity of the write that created it, and the
 /// metric identity it was configured with. Re-exported below, so a handler reaches them as
@@ -113,6 +126,13 @@ pub mod metric_widget;
 /// The records a running metric stream exports into its Amazon Data Firehose destination for
 /// the metric updates this store takes.
 pub mod metric_stream_export;
+
+/// Whether the customer managed key a dataset association names can be used by this service at
+/// all: the preconditions AWS KMS's own account of that key decides.
+pub mod dataset_kms_key;
+
+/// The one in-process KMS client this service asks another service's facts about a key through.
+pub(crate) mod kms_in_process;
 
 /// The usage telemetry this service publishes about its own API: the `CallCount` series every
 /// served call is counted into.
@@ -354,6 +374,29 @@ pub fn value_is_invalid_message(value: &str, parameter: &str) -> String {
     format!("The value {value} for parameter {parameter} is invalid.")
 }
 
+/// How CloudWatch states text outside the CHARACTER SET its member accepts: the request member
+/// path the text arrived on, and nothing of the text itself.
+///
+/// A member documented as ASCII-only ("Dimension values must contain only ASCII characters […]
+/// ASCII control characters are not supported as part of dimension values.", `Dimension$Value`)
+/// is refused in its own class rather than in the unusable-value one
+/// ([`value_is_invalid_message`]): the message is the only thing that tells a caller WHICH rule
+/// its text broke, and "is invalid." could as well be a length or an empty-value fault. The
+/// text is left out of the sentence — the bytes that broke the character set are the caller's
+/// own and are not restated in the answer.
+pub fn non_ascii_value_message(parameter: &str) -> String {
+    format!("The value for parameter {parameter} contains non-ASCII characters.")
+}
+
+/// What the value half of that sentence states when the request supplied NO value to state.
+///
+/// The sentence quotes the value the request carried, bare — so a refusal about a parameter
+/// supplied with no characters has nothing to put in that half, and CloudWatch answers it with
+/// the template's own positional placeholder, left as written. It is fixed text of that
+/// refusal class, exactly as the surrounding words are, and the only variable part of such a
+/// sentence stays the member path.
+pub const NO_SUBMITTED_VALUE: &str = "{1}";
+
 /// How CloudWatch states a value outside the SET its member accepts: the member path and the
 /// whole accepted set, and nothing of the submitted value.
 ///
@@ -473,11 +516,37 @@ pub fn range_order_message() -> String {
     format!("The parameter {START_TIME} must be less than the parameter {END_TIME}.")
 }
 
+/// How CloudWatch states a read whose range ends exactly where it starts: the two members and
+/// the requirement that they differ, and nothing of the instant submitted.
+///
+/// A range that begins at the moment it ends names NO window — not a backwards one
+/// ([`range_order_message`]) — and the layer that judges the SHAPE of a request is the one that
+/// says so, which is why the sentence carries that layer's terminator
+/// ([`request_validation_message`]). Shared by every read that takes a range, so the one
+/// requirement is stated in one sentence.
+pub fn equal_range_message() -> String {
+    request_validation_message(&format!(
+        "The parameter {START_TIME} must not equal parameter {END_TIME}."
+    ))
+}
+
 /// The member a read's range starts at, as that sentence names it.
 pub const START_TIME: &str = "StartTime";
 
 /// The member it ends before.
 pub const END_TIME: &str = "EndTime";
+
+/// How CloudWatch states a DATE range whose start is not before its end: the two instants the
+/// request named, written as this service writes an instant inside a refusal
+/// ([`utc_instant`]), and the requirement between them.
+///
+/// The members a date range arrives on carry whole DATES rather than a window's bounds
+/// (`DescribeAlarmHistoryInput$StartDate`, `$EndDate`), and the refusal names the two moments
+/// instead of the two member names: which bound is wrong is not derivable from the member
+/// names alone. Fixed text apart from those two instants, which come from the request.
+pub fn date_range_order_message(start: &str, end: &str) -> String {
+    format!("Start date {start} must be before end date {end}")
+}
 
 /// Why `instant` is not a moment a metric read can name, or `None` when it is.
 ///
@@ -512,6 +581,29 @@ const EARLIEST_READABLE_INSTANT: &str = "Fri Jan 01 00:00:00 UTC 1700";
 /// How it writes the last.
 const LATEST_READABLE_INSTANT: &str = "Fri Dec 31 23:59:59 UTC 9999";
 
+/// `secs` as CloudWatch writes an instant inside a REFUSAL, or `None` for a moment outside the
+/// calendar the renderer represents.
+///
+/// The two sentences above write their bounds in this form — the weekday and month in English,
+/// the day of the month zero-padded, the zone written out, then the year — and a refusal that
+/// names an instant the REQUEST carried writes it the same way
+/// ([`date_range_order_message`]), so one renderer answers for both and the two cannot drift.
+/// It is not the form the modelled timestamp type reports an instant in ([`rfc3339`]): a
+/// document's instants are the model's, and a refusal's sentence is the service's own.
+///
+/// The calendar arithmetic is the maintained date library's, as every other instant this crate
+/// derives is.
+pub fn utc_instant(secs: f64) -> Option<String> {
+    #[allow(clippy::cast_possible_truncation)]
+    let whole_seconds = secs.floor() as i64;
+    let at = ::chrono::DateTime::from_timestamp(whole_seconds, 0)?;
+    Some(at.format(REFUSAL_INSTANT_FORMAT).to_string())
+}
+
+/// The form [`utc_instant`] writes: `EEE MMM dd HH:mm:ss 'UTC' yyyy`, in the date library's own
+/// field spelling.
+const REFUSAL_INSTANT_FORMAT: &str = "%a %b %d %H:%M:%S UTC %Y";
+
 /// How CloudWatch states a request parameter whose VALUE it cannot use at all, naming the
 /// parameter in the spelling the wire gives it and nothing of the value: the whole sentence is
 /// fixed apart from the parameter.
@@ -521,6 +613,34 @@ const LATEST_READABLE_INSTANT: &str = "Fri Dec 31 23:59:59 UTC 9999";
 /// enumerated the declared set instead.
 pub fn request_parameter_invalid_message(parameter: &str) -> String {
     format!("Request parameter {parameter} value is invalid")
+}
+
+/// How CloudWatch states a request parameter it cannot READ AT ALL, naming the parameter in the
+/// spelling the wire gives it and nothing of the value: the whole sentence is fixed apart from
+/// the parameter.
+///
+/// The sibling of [`request_parameter_invalid_message`], for a parameter whose value the service
+/// never gets as far as judging — an opaque cursor it did not mint, which carries no position in
+/// any enumeration — where that one states a value the service read and cannot use.
+pub fn parameter_invalid_message(parameter: &str) -> String {
+    format!("Request parameter {parameter} is invalid")
+}
+
+/// The member every paginated read carries a cursor on, as a refusal names it: the member name
+/// the model declares (`ListMetricsInput$NextToken`).
+pub const NEXT_TOKEN_PARAMETER: &str = "NextToken";
+
+/// How CloudWatch refuses a pagination token it did not issue, where the refusal is one of the
+/// service's PARAMETER faults: the fixed sentence for a parameter it cannot read
+/// ([`parameter_invalid_message`]), naming the member the token arrived on.
+///
+/// Shared so no two such reads word one unusable token differently. A read whose model declares
+/// the token error of its own answers THAT instead — `InvalidNextToken`, whose recorded refusal
+/// carries an empty message (`crate::ops::get_metric_data`) — and the Contributor Insights
+/// listings state the coded form their own recordings show
+/// ([`insight_rule_records::invalid_page_token_message`]).
+pub fn unusable_page_token_message() -> String {
+    parameter_invalid_message(NEXT_TOKEN_PARAMETER)
 }
 
 /// How CloudWatch states a value it understands but cannot serve on the member it arrived on —
@@ -778,31 +898,25 @@ fn upper_camel(segment: &str) -> String {
 /// A period is a span of seconds, so it is at least one — the model says so (`Period` carries
 /// `range min 1`) and so do the members above. Stated here as well, so the rule the windows
 /// are built on does not depend on the boundary validator having run.
-/// Why `period` is not a granularity a metric can be read at, or `None` when it is. Shared
-/// by every operation that takes a `Period`, so one rule answers them all; each maps the
-/// message onto the parameter error ITS model declares.
-///
-/// A period is a span of seconds, so it is at least one — the model says so (`Period` carries
-/// `range min 1`) and so do the members above. Stated here as well, so the rule the windows
-/// are built on does not depend on the boundary validator having run.
 ///
 /// The REQUIREMENT a period broke is what CloudWatch states, and which of the two it is depends
-/// on where the period sits: "For metrics with regular resolution, a period can be as short as
+/// on where the period sits. "For metrics with regular resolution, a period can be as short as
 /// one minute (60 seconds) and must be a multiple of 60. For high-resolution metrics […] the
-/// period can be 1, 5, 10, 20, 30, 60, or any multiple of 60" (`MetricStat$Period`) — so a
-/// period SHORTER than a minute had to be one of the sub-minute divisions of one, stated as the
-/// value outside the set its member accepts ([`value_in_set_message`]), while a longer one had
-/// to be a whole number of minutes, stated as the multiple it was not.
+/// period can be 1, 5, 10, 20, 30, 60, or any multiple of 60" (`MetricStat$Period`) — the
+/// sub-minute granularities are the ADDITIONAL periods a high-resolution metric admits, so a
+/// value that is none of them broke the rule every metric is read under, which is the multiple
+/// a period has to be of. A period at or below zero is not that: a granularity is a span of
+/// seconds, so a value naming no span at all is stated against the bound it broke
+/// ([`non_positive_period_message`]) rather than against a step it could never have been a
+/// multiple of.
 pub fn period_error(period: i32) -> Option<String> {
-    let documented = period >= 1 && (SUB_MINUTE_PERIODS.contains(&period) || period % 60 == 0);
+    let documented = period >= SHORTEST_PERIOD_SECS
+        && (SUB_MINUTE_PERIODS.contains(&period) || period % REGULAR_PERIOD_SECS == 0);
     if documented {
         return None;
     }
-    if period < REGULAR_PERIOD_SECS {
-        // The set the sentence enumerates is the sub-minute granularities, the values a caller
-        // cannot reach by multiplying a minute; nothing of the submitted value is stated.
-        let allowed: Vec<String> = SUB_MINUTE_PERIODS.iter().map(i32::to_string).collect();
-        return Some(value_in_set_message(PERIOD_PARAMETER, &allowed));
+    if period < SHORTEST_PERIOD_SECS {
+        return Some(non_positive_period_message());
     }
     Some(format!(
         "The parameter {PERIOD_PARAMETER} must be a multiple of {REGULAR_PERIOD_SECS}."
@@ -812,6 +926,23 @@ pub fn period_error(period: i32) -> Option<String> {
 /// The granularity every regular-resolution metric is stored at, in seconds — a minute, which is
 /// also the step a longer period has to be a whole number of.
 const REGULAR_PERIOD_SECS: i32 = 60;
+
+/// The shortest span a period can name: one second, the minimum the member itself declares
+/// (`Period` carries `range min 1`). A value below it names no span of time at all.
+const SHORTEST_PERIOD_SECS: i32 = 1;
+
+/// How CloudWatch states a period that names no span at all: the member and the bound a span of
+/// seconds has to be above, and nothing of the submitted value.
+///
+/// Wholly fixed text apart from the member — a period at or under zero broke the same bound
+/// whatever its value — and the member is the one every operation that takes a period spells it
+/// with ([`PERIOD_PARAMETER`]).
+pub fn non_positive_period_message() -> String {
+    format!("The parameter {PERIOD_PARAMETER} must be greater than {NO_SPAN_AT_ALL}.")
+}
+
+/// The bound that sentence states: a span of seconds is a positive number of them.
+const NO_SPAN_AT_ALL: i32 = 0;
 
 /// The request member a period arrives on, as every operation that takes one spells it
 /// (`GetMetricStatisticsInput$Period`, `MetricStat$Period`, `MetricDataQuery$Period`).
@@ -889,6 +1020,27 @@ pub fn retained_at_period(timestamp_secs: f64, period: i32, now: f64) -> bool {
 pub fn granularity_available_from(requested_start: f64, period: i32, now: f64) -> bool {
     let horizon = now - ONE_HOUR_RETENTION_SECS;
     retained_at_period(requested_start.max(horizon), period, now)
+}
+
+/// How far back a read of `period`-wide windows can still see a datapoint, in seconds.
+///
+/// The span of the youngest retention tier `period` can be read out of
+/// ([`retained_at_period`]): a datapoint older than this is held at no granularity `period` is a
+/// multiple of, so no window of that width can report it. The ONE place that span is named, so a
+/// read that judges each datapoint by its own age and a reader that resolves the part of a wide
+/// range it can answer over agree about where that part begins.
+#[must_use]
+pub fn retention_secs_at_period(period: i32) -> f64 {
+    let multiple_of = |granularity: i32| period % granularity == 0;
+    if multiple_of(3_600) {
+        ONE_HOUR_RETENTION_SECS
+    } else if multiple_of(300) {
+        SIXTY_THREE_DAYS_SECS
+    } else if multiple_of(60) {
+        FIFTEEN_DAYS_SECS
+    } else {
+        SUB_MINUTE_RETENTION_SECS
+    }
 }
 
 /// Fold one series' datapoints into the `period`-wide windows of `[start, end)`, keyed by the
@@ -1148,13 +1300,30 @@ pub struct StoredCompositeAlarm {
 }
 
 /// A stored log alarm: the modelled shape `DescribeAlarms` returns, plus the tags
-/// `PutLogAlarm` accepted (no `LogAlarm` member carries them).
+/// `PutLogAlarm` accepted (no `LogAlarm` member carries them) and what the alarm's own scheduled
+/// query has produced for it.
 #[derive(Debug, Clone, Default)]
 pub struct StoredLogAlarm {
     /// The alarm as `DescribeAlarms` reports it.
     pub alarm: LogAlarm,
     /// The tags `PutLogAlarm` was given for this alarm.
     pub tags: Vec<Tag>,
+    /// The instant, in epoch seconds, from which the next execution of this alarm's managed
+    /// scheduled query is owed
+    /// ([`log_alarm_evaluation::QUERY_EXECUTION_SPAN_SECS`]).
+    ///
+    /// "When you create a log alarm, the operation creates a service-managed CloudWatch Logs
+    /// scheduled query that runs the query string you provide on the schedule you configure."
+    /// (`PutLogAlarm`) — so a write starts a span at the end of which that query's first run is
+    /// owed, and every run arms the next one. The instant is stored and never slept on.
+    pub query_execution_due_secs: f64,
+    /// The runs of that query, oldest first: what CloudWatch Logs reports as the managed query's
+    /// own trigger history, held here because the alarm's `ScheduledQueryConfiguration` is the
+    /// one home of that query.
+    pub query_executions: Vec<LogQueryExecution>,
+    /// The aggregated values those runs produced, oldest first — the "query results" the alarm's
+    /// M-out-of-N evaluation reads.
+    pub query_results: Vec<LogQueryResult>,
 }
 
 /// A stored alarm history item: the modelled shape `DescribeAlarmHistory` returns, plus the
@@ -1516,8 +1685,39 @@ pub enum AnomalyDetectorFormError {
     Combination(String),
     /// A parameter the detector cannot be identified without is missing, reported as the
     /// missing-parameter fault both detector writers model.
-    Missing(String),
+    ///
+    /// It carries no sentence: what a caller is told about a request that named no detector is
+    /// the OPERATION's — a write states that its input is short of a required parameter
+    /// ([`NO_DETECTOR_NAMED`]), while the delete states which identifications would have named
+    /// the model to remove ([`NO_DETECTOR_TO_DELETE`]) — so each writes its own, and the rule
+    /// that FINDS the condition is shared.
+    Missing,
 }
+
+/// How a WRITE of an anomaly detection model states that the request named no model at all.
+///
+/// A write builds the model from the metric or the queries the request carries, so a request
+/// carrying neither is short of a parameter the operation cannot proceed without, which is the
+/// service-wide sentence for that ([`INPUT_MISSING_REQUIRED_PARAMETER`]) — it names no member,
+/// because any of the accepted identifications would have satisfied it.
+pub const NO_DETECTOR_NAMED: &str = INPUT_MISSING_REQUIRED_PARAMETER;
+
+/// How CloudWatch states that a request is short of a parameter the operation cannot proceed
+/// without: wholly fixed text, naming neither the member nor the operation.
+///
+/// The sentence the missing-parameter fault carries where the operation states nothing more
+/// specific about the member it was not given — the Contributor Insights rule operations are
+/// the ones that do, in their coded per-member form ([`missing_parameter_message`]).
+pub const INPUT_MISSING_REQUIRED_PARAMETER: &str = "Input missing required parameter.";
+
+/// How the DELETE states it: the two ways a request may identify the model to remove.
+///
+/// The delete acts on a model that already exists, so what it is short of is an
+/// IDENTIFICATION — "If you specify this parameter, you do not need to specify a metric to
+/// identify the detector." (`DeleteAnomalyDetectorInput$AnomalyDetectorId`) — and the sentence
+/// names both ways of giving one and what it is needed for.
+pub const NO_DETECTOR_TO_DELETE: &str = "Either an AnomalyDetectorId or a metric definition \
+     must be provided to identify the anomaly detector to delete.";
 
 /// Which detector a request names, or why it names none.
 ///
@@ -1541,9 +1741,7 @@ pub fn anomaly_detector_form(
         found.push(METRIC_MATH_FORM);
     }
     match (found.len(), single, math) {
-        (0, _, _) => Err(AnomalyDetectorFormError::Missing(format!(
-            "Either {FLAT_METRIC_FORM}, {SINGLE_METRIC_FORM} or {METRIC_MATH_FORM} must be set."
-        ))),
+        (0, _, _) => Err(AnomalyDetectorFormError::Missing),
         (1, Some(single), _) => Ok(AnomalyDetectorForm::SingleMetric(single.clone())),
         (1, _, Some(math)) => Ok(AnomalyDetectorForm::MetricMath(math.clone())),
         // The deprecated spelling of a single-metric detector: the flat members are the
@@ -1569,14 +1767,47 @@ pub const METRIC_MATH_FORM: &str = "MetricMathAnomalyDetector";
 pub const DETECTOR_ID_FORM: &str = "AnomalyDetectorId";
 
 /// CloudWatch's wording for a request that names a detector more than one way: the three forms
-/// one of which may be set, and then the ones the request was found carrying, in that order.
+/// one of which may be set, and then the ones the request was found carrying.
+///
+/// The forms it was found carrying are listed in ONE fixed order ([`in_one_order`]), not in the
+/// order the request named them: the sentence reports WHICH forms clashed, and two requests
+/// that mix the same forms describe the same clash, so neither the order the members arrived in
+/// nor the order a handler happened to test them in may show through.
 pub fn one_detector_form_message(found: &[&str]) -> String {
     format!(
         "Either {FLAT_METRIC_FORM}, {SINGLE_METRIC_FORM} or {METRIC_MATH_FORM} can be set, \
          found {}.",
-        found.join(", ")
+        in_one_order(found).join(", ")
     )
 }
+
+/// `forms` in the one order such a sentence lists them in, whichever order the request named
+/// them in and whichever operation refused it ([`THE_ORDER_FORMS_ARE_LISTED_IN`]).
+///
+/// A form the order does not name keeps the position it arrived at, after the ones it does, so
+/// a form added to the rule later is still reported.
+#[must_use]
+pub fn in_one_order<'a>(forms: &[&'a str]) -> Vec<&'a str> {
+    let mut ordered = forms.to_vec();
+    ordered.sort_by_key(|form| {
+        THE_ORDER_FORMS_ARE_LISTED_IN
+            .iter()
+            .position(|listed| listed == form)
+            .unwrap_or(THE_ORDER_FORMS_ARE_LISTED_IN.len())
+    });
+    ordered
+}
+
+/// The order a refusal lists the forms a request was found carrying in: the identifier that
+/// names a model on its own, then the two structures — the metric-math one before the
+/// single-metric one, which is the order the recorded refusal of a request carrying both lists
+/// them in — and the deprecated flat spelling of the single-metric structure last.
+const THE_ORDER_FORMS_ARE_LISTED_IN: [&str; 4] = [
+    DETECTOR_ID_FORM,
+    METRIC_MATH_FORM,
+    SINGLE_METRIC_FORM,
+    FLAT_METRIC_FORM,
+];
 
 /// Why the detector `form` names cannot be identified, or `None` when it can.
 ///
@@ -1722,6 +1953,20 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// [`alarm_evaluation::MAX_PENDING_NOTIFICATIONS`]; drained by
     /// [`alarm_actions::settle_alarms`], which is what delivers them.
     pub pending_notifications: VecDeque<alarm_actions::AlarmNotification>,
+    /// The configuration changes the alarm writes this store has made owe but nothing has
+    /// published yet, oldest first. Bounded by
+    /// [`alarm_configuration_events::MAX_PENDING_CONFIGURATION_CHANGES`]; drained by
+    /// [`alarm_actions::settle_alarms`], which is what publishes them.
+    pub pending_configuration_changes:
+        VecDeque<alarm_configuration_events::AlarmConfigurationChange>,
+    /// The `detail.state` document the last state-change event each alarm published reported,
+    /// by alarm name — what the NEXT state change of that alarm reports as the state it moved
+    /// out of ([`alarm_actions::state_change_events::AlarmStateChange::reports_previous_state`]).
+    ///
+    /// One entry per alarm that has ever moved, dropped with the alarm itself: an alarm written
+    /// again under a name that was deleted is a new alarm, whose first transition moves it out
+    /// of the state that write left rather than out of a state the alarm before it published.
+    pub published_alarm_states: HashMap<String, Value>,
     /// The in-process task that waits for this store's due alarm evaluations and delivers
     /// what the transitions they materialise owe ([`alarm_actions::drive_alarm_clock`]), when
     /// one is running.
@@ -1926,52 +2171,68 @@ pub fn dashboard_name_error(field: &str, value: &str) -> Option<String> {
              equal to {MIN_DASHBOARD_NAME_LEN}.\n"
         ));
     }
-    dashboard_name_characters_error(field, value, false)
+    dashboard_field_error(field, value)
 }
 
 /// Why `value` is not a dashboard name PREFIX, or `None` when it is one.
 ///
-/// "The maximum length is 255, and valid characters are A-Z, a-z, 0-9, \".\", \"-\", and
-/// \"_\"." (`ListDashboardsInput$DashboardNamePrefix`) — the same rule as a name's, widened by
-/// the "." the prefix also allows, and satisfied by the empty prefix, which selects every
-/// dashboard.
+/// The same rule as a dashboard NAME's, satisfied by the empty prefix, which selects every
+/// dashboard: a prefix is the opening characters of a name, so a value carrying a character no
+/// name may carry is the prefix of no name at all and is refused in the same sentence.
+///
+/// The member's own documentation lists the "." beside the dash and the underscore
+/// (`ListDashboardsInput$DashboardNamePrefix`), and the SERVICE is narrower than that: the
+/// sentence it refuses a prefix with names the set it accepts, and that set is the
+/// alphanumerics, the dash and the underscore — so a prefix carrying a "." is refused like any
+/// other character outside it, and this is the one rule both members are judged by.
 pub fn dashboard_name_prefix_error(field: &str, value: &str) -> Option<String> {
-    dashboard_name_characters_error(field, value, true)
+    dashboard_field_error(field, value)
 }
 
-/// The length and character rule both dashboard-name members state, with the "." only the
-/// prefix allows.
+/// How CloudWatch refuses a LIST field holding more elements than it may carry: fixed text
+/// naming the field and the cap, closed by the newline every field refusal of the dashboard
+/// operations closes with.
 ///
-/// Both refusals are worded the way CloudWatch words a field whose value breaks its rule:
-/// "The value for field `<field>` is too long. It must have length less than or equal to
-/// `<max>`." and "The value for field `<field>` contains invalid characters. It can only
-/// contain alphanumerics, dash (-) and underscore (_).", each closed by a newline, so every
-/// field holding a dashboard name reports its rule the same way.
-fn dashboard_name_characters_error(field: &str, value: &str, allow_dot: bool) -> Option<String> {
-    if value.chars().count() > MAX_DASHBOARD_NAME_LEN {
+/// A list over its cap is stated against the number of ELEMENTS it may hold, which is what
+/// tells a caller to shorten the batch rather than the values in it; a VALUE over its own
+/// length is stated as the length it broke ([`dashboard_field_error`]).
+pub fn field_element_cap_message(field: &str, cap: usize) -> String {
+    format!("Field {field} can contain up to {cap} elements.\n")
+}
+
+/// The same sentence for a LIST field holding fewer elements than it must: the field, that it
+/// is required, and the floor it did not reach.
+pub fn field_element_floor_message(field: &str, floor: usize) -> String {
+    format!("Field {field} is required and has to contain at least {floor} element.\n")
+}
+
+/// The length and character rule every dashboard-name member states.
+///
+/// Both are worded the way CloudWatch words a field whose VALUE breaks its rule: "The value
+/// for field `<field>` contains invalid characters. It can only contain alphanumerics, dash
+/// (-) and underscore (_)." and "The value for field `<field>` is too long. It must have
+/// length less than or equal to `<max>`.", each closed by a newline, so every field holding a
+/// dashboard name reports its rule the same way.
+///
+/// The CHARACTERS are judged first: what a value is built from is what makes it a name at all,
+/// so a value outside the set is told about that whether or not it is also longer than a name
+/// may be.
+fn dashboard_field_error(field: &str, value: &str) -> Option<String> {
+    let admitted = value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+    if !admitted {
         return Some(format!(
-            "The value for field {field} is too long. It must have length less than or equal \
-             to {MAX_DASHBOARD_NAME_LEN}.\n"
+            "The value for field {field} contains invalid characters. It can only contain \
+             alphanumerics, dash (-) and underscore (_).\n"
         ));
     }
-    let valid = value.chars().all(|character| {
-        character.is_ascii_alphanumeric()
-            || character == '-'
-            || character == '_'
-            || (allow_dot && character == '.')
-    });
-    if valid {
-        return None;
-    }
-    let characters = if allow_dot {
-        "alphanumerics, dash (-), underscore (_) and period (.)"
-    } else {
-        "alphanumerics, dash (-) and underscore (_)"
-    };
-    Some(format!(
-        "The value for field {field} contains invalid characters. It can only contain \
-         {characters}.\n"
-    ))
+    (value.chars().count() > MAX_DASHBOARD_NAME_LEN).then(|| {
+        format!(
+            "The value for field {field} is too long. It must have length less than or equal \
+             to {MAX_DASHBOARD_NAME_LEN}.\n"
+        )
+    })
 }
 
 /// How many dashboards one `ListDashboards` page holds: "ListDashboards returns up to 1000
@@ -2340,6 +2601,43 @@ pub fn requested_page(token: Option<&str>) -> Option<&str> {
     token.filter(|token| !token.is_empty())
 }
 
+/// The cursor a listing that TOLERATES an unusable `NextToken` resumes from: the key the token
+/// carries, or `None` — the first page — for a value that carries none.
+///
+/// Two conditions answer the same way here, and that is the whole point: a request that offered
+/// no token and a request whose token this service cannot read both name the first page of the
+/// enumeration. A listing whose recordings show it serving a page for a token it could not read
+/// resumes through this helper, where one that refuses such a token reads the cursor itself and
+/// words the refusal its own model declares ([`invalid_next_token_message`]).
+#[must_use]
+pub fn resumable_page(token: Option<&str>) -> Option<String> {
+    requested_page(token).and_then(decode_page_token)
+}
+
+/// How a listing of this service's ALARM HISTORY refuses a `NextToken` it cannot resume from:
+/// the fixed text of the class, then the value the request carried.
+///
+/// The token is the one VARIABLE part of the sentence — it is the value at fault, and quoting it
+/// is what tells a caller which of the tokens it is holding was not accepted — so the sentence is
+/// built from the request rather than written out per operation.
+///
+/// WHICH listings state it this way is a property of the operation, and three of this service's
+/// listings state the same class WITHOUT the token: the metric-stream listing, the alarm mute
+/// rule listing and the alarm contributor listing each carry the bare sentence their own
+/// recordings show (`crate::ops::list_metric_streams`,
+/// `crate::ops::list_alarm_mute_rules`, `crate::ops::describe_alarm_contributors`), the
+/// Contributor Insights listings their coded one
+/// ([`insight_rule_records::invalid_page_token_message`]), and the alarm listing none at all
+/// because it serves the first page instead ([`resumable_page`]). So this is the sentence of
+/// the listings recorded quoting the token, not a fourth wording of one class.
+#[must_use]
+pub fn invalid_next_token_message(token: &str) -> String {
+    format!("{INVALID_NEXT_TOKEN}{token}")
+}
+
+/// The fixed half of that sentence, up to and including the separator the value follows.
+const INVALID_NEXT_TOKEN: &str = "Invalid NextToken : ";
+
 /// The largest number of distinct time series this in-memory store holds.
 ///
 /// A capacity bound, not an AWS quota: the store lives in this process's memory, so the
@@ -2352,6 +2650,13 @@ pub const MAX_SERIES: usize = 20_000;
 /// datapoints, the same direction CloudWatch's own retention ages data out in, so a
 /// long-running emulator's memory stays bounded while recent reads stay exact.
 pub const MAX_DATAPOINTS_PER_SERIES: usize = 50_000;
+
+/// The resolution a count this service publishes about ITSELF is stored at
+/// ([`ComAmazonawsCloudwatchGraniteserviceversion20100801State::append_self_metered_count`]):
+/// the regular one-minute resolution (`MetricDatum$StorageResolution`: "This field is optional,
+/// if you do not specify it the default of 60 is used"), so such a count is aggregated in the
+/// minute it happened in.
+pub const SELF_METERED_STORAGE_RESOLUTION: i32 = 60;
 
 /// What a read that asks for more data points than one call returns is told.
 ///
@@ -2375,10 +2680,47 @@ pub fn datapoint_cap_exceeded(requested: f64, cap: f64) -> String {
     )
 }
 
+/// How CloudWatch states that an alarm quota is full, which is the modelled fault's own
+/// sentence: "The quota for alarms for this customer has already been reached."
+/// (`LimitExceededFault`) — wholly fixed text, naming neither the quota it is nor the value
+/// that reached it, so every alarm quota reports the same sentence under the same code.
+pub const ALARM_QUOTA_REACHED: &str =
+    "The quota for alarms for this customer has already been reached.";
+
 /// CloudWatch's published alarm quota: 5,000 alarms per Region per account — which is also
 /// what `LimitExceededFault` ("The quota for alarms for this customer has already been
 /// reached") reports on `PutMetricAlarm`.
 pub const MAX_ALARMS: usize = 5_000;
+
+/// CloudWatch's published quota for the alarms that watch a Metrics Insights QUERY: 200 per
+/// Region per account, a ceiling of its own well under the alarm quota as a whole
+/// ([`MAX_ALARMS`]), because each such alarm re-runs a query over the metric catalogue every
+/// time it is evaluated rather than reading one stored series.
+///
+/// Reaching it is the same CLASS and the same sentence as reaching the alarm quota
+/// ([`ALARM_QUOTA_REACHED`], the modelled fault's own text): both say a quota for this
+/// account's alarms is full.
+pub const MAX_METRICS_INSIGHTS_ALARMS: usize = 200;
+
+/// Whether any query of `queries` states a Metrics Insights query as its expression.
+///
+/// "This field can contain either a Metrics Insights query, or a metric math expression."
+/// (`MetricDataQuery$Expression`) — read through the one reading of that member this crate has
+/// ([`metric_math::is_metrics_insights_query`]). The ONE place that decides it, so the array a
+/// write carries and the array a stored alarm holds are judged by one rule and the quota's
+/// counting axis cannot drift.
+pub fn queries_a_metrics_insights_query(queries: &[MetricDataQuery]) -> bool {
+    queries
+        .iter()
+        .filter_map(|query| query.expression.as_deref())
+        .any(metric_math::is_metrics_insights_query)
+}
+
+/// Whether `alarm` watches a Metrics Insights query: whether any query of its `Metrics` array
+/// states one ([`queries_a_metrics_insights_query`]).
+pub fn watches_a_metrics_insights_query(alarm: &MetricAlarm) -> bool {
+    queries_a_metrics_insights_query(alarm.metrics.as_deref().unwrap_or_default())
+}
 
 /// An alarm's action list as the stored alarm carries it, and so as every reader of an alarm
 /// reports it: the actions the request configured, and the EMPTY list when it configured none.
@@ -2526,6 +2868,66 @@ pub fn tag_count_error(resource: &str, tags: Option<&[Tag]>) -> Option<String> {
         )
     })
 }
+
+/// The characters a tag KEY carries beyond letters and digits: "The following basic
+/// restrictions apply to tags: […] Allowed characters are letters, numbers, spaces
+/// representable in UTF-8, and the following characters: + - = . _ : / @" (the tag
+/// restrictions every AWS service's tags are subject to, which the model states no pattern
+/// for).
+const TAG_KEY_PUNCTUATION: [char; 8] = ['+', '-', '=', '.', '_', ':', '/', '@'];
+
+/// The prefix AWS reserves for the tags its OWN services write: "Do not use the aws: prefix in
+/// your tag names or values because it is reserved for AWS use. You can't edit or delete tag
+/// names or values with this prefix."
+///
+/// Matched without regard to case, because the prefix is reserved as a NAME rather than as
+/// those three bytes: a key spelled in any case of it is a key the caller could neither edit
+/// nor delete through the same API.
+const RESERVED_TAG_PREFIX: &str = "aws:";
+
+/// Why `tags` carries a key this service will not store, or `None` when every key is one it
+/// will.
+///
+/// A property of the KEY alone: a key built from a character outside the set tags are
+/// restricted to ([`TAG_KEY_PUNCTUATION`]) is a value the service cannot hold. CloudWatch
+/// answers that with its parameter-value CODE alone and no sentence, which is why this is a
+/// predicate rather than a message: the caller renders the class, and the member at fault is
+/// not stated.
+///
+/// The LENGTH of a key and of a value are the model's own constraints (`TagKey` 1..128,
+/// `TagValue` 0..256) and are not re-checked here.
+pub fn names_an_unusable_tag_key(tags: &[Tag]) -> bool {
+    let holds = |key: &str| {
+        !key.is_empty()
+            && key.chars().all(|character| {
+                character.is_alphanumeric()
+                    || character == ' '
+                    || TAG_KEY_PUNCTUATION.contains(&character)
+            })
+    };
+    tags.iter().any(|tag| !holds(tag.key.as_str()))
+}
+
+/// Whether `tags` names a key under the prefix AWS reserves for its own
+/// ([`RESERVED_TAG_PREFIX`]).
+///
+/// A different refusal from the character rule above, and a different CLASS: the prefix is
+/// reserved for the tags AWS's own services write, so writing one is not a value the service
+/// cannot read but an action the caller is not allowed to take — which is the authorization
+/// class, and is why this is reported separately from [`names_an_unusable_tag_key`].
+pub fn names_a_reserved_tag_key(tags: &[Tag]) -> bool {
+    tags.iter().any(|tag| {
+        tag.key
+            .to_ascii_lowercase()
+            .starts_with(RESERVED_TAG_PREFIX)
+    })
+}
+
+/// How CloudWatch states that refusal: the sentence the recorded refusal of such a key
+/// carries, naming the prefix it reserves and that a caller may not write a tag under it in any
+/// case of it. Nothing of the request is part of it.
+pub const RESERVED_TAG_KEY_DENIED: &str =
+    "The provided tag keys must not start with any case of \"aws:\"";
 
 /// The kind of CloudWatch resource an `AmazonResourceName` names, for the operations that
 /// read and write a resource's tags: "Currently, the only CloudWatch resources that can be
@@ -2901,6 +3303,49 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
         Ok(())
     }
 
+    /// Store one count this SERVICE publishes about ITSELF into the series `key` names:
+    /// `count` observations of 1, stamped `now_secs`.
+    ///
+    /// The telemetry the service meters itself with lives in the reserved namespaces no caller
+    /// may publish into (`crate::ops::put_metric_data` refuses the reserved prefix), and every
+    /// such count has the same shape: a `Sum` over a window is how much that window held, a
+    /// `SampleCount` is the same number and an `Average` is 1, published as the bare number the
+    /// unit value for "no unit" ([`UNIT_NONE`]) states. Its two publishers — the API call count
+    /// ([`usage`]) and a metric stream's own update counters
+    /// ([`metric_stream_export::metering`]) — share this one seam so they cannot disagree about
+    /// what a counted event is.
+    ///
+    /// The datapoints are what an alarm over the series grades, so storing one makes the
+    /// evaluation of an alarm watching it due, exactly as an ingested datapoint does
+    /// ([`Self::make_alarms_due`]). A store already holding its full complement of series drops
+    /// the count rather than failing the thing it is about: self-metering is published off the
+    /// answer, so it cannot be what refuses a call or withholds a record.
+    pub fn append_self_metered_count(&mut self, key: MetricKey, count: f64, now_secs: f64) {
+        if !count.is_finite() || count <= 0.0 {
+            return;
+        }
+        let datum = StoredDatum {
+            timestamp_secs: now_secs,
+            sample_count: count,
+            sum: count,
+            minimum: 1.0,
+            maximum: 1.0,
+            unit: None,
+            storage_resolution: SELF_METERED_STORAGE_RESOLUTION,
+        };
+        let watched = key.clone();
+        if self.append_datapoints(key, vec![datum]).is_err() {
+            return;
+        }
+        self.make_alarms_due(
+            &[WrittenSeries {
+                key: watched,
+                units: vec![UNIT_NONE.to_string()],
+            }],
+            now_secs,
+        );
+    }
+
     /// Record an alarm history item, read back by `DescribeAlarmHistory`.
     ///
     /// The history is bounded on every append: THIS alarm's items past the retention window
@@ -3149,6 +3594,22 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// kind of alarm, so the count every writer checks against [`MAX_ALARMS`] is this one.
     pub fn alarm_count(&self) -> usize {
         self.alarms.len() + self.composite_alarms.len() + self.log_alarms.len()
+    }
+
+    /// How many of the metric alarms this store holds watch a Metrics Insights QUERY.
+    ///
+    /// Such an alarm is quota'd separately from alarms as a whole: a Metrics Insights alarm
+    /// re-runs a query over the whole metric catalogue each time it is evaluated, where an
+    /// ordinary alarm reads one series, so CloudWatch publishes its own ceiling for them
+    /// ([`MAX_METRICS_INSIGHTS_ALARMS`]). An alarm is one of them when any query of its
+    /// `Metrics` array carries an Insights query as its expression
+    /// ([`metric_math::is_metrics_insights_query`]) — the same reading of that member the
+    /// evaluation uses, so an alarm counted here is one evaluated as an Insights alarm.
+    pub fn metrics_insights_alarm_count(&self) -> usize {
+        self.alarms
+            .values()
+            .filter(|stored| watches_a_metrics_insights_query(&stored.alarm))
+            .count()
     }
 
     /// The current `StateValue` of the alarm a rule reference names, whichever kind of alarm
@@ -3775,6 +4236,16 @@ impl AlarmStateSnapshot {
             state_updated_secs: alarm.state_updated_timestamp.as_ref().map(from_timestamp),
         }
     }
+
+    /// One log alarm's state.
+    pub fn of_log_alarm(alarm: &LogAlarm) -> Self {
+        Self {
+            state_value: alarm.state_value.clone(),
+            state_reason: alarm.state_reason.clone(),
+            state_reason_data: alarm.state_reason_data.clone(),
+            state_updated_secs: alarm.state_updated_timestamp.as_ref().map(from_timestamp),
+        }
+    }
 }
 
 /// The JSON record of a state transition: the alarm's state before and after the write.
@@ -3910,7 +4381,9 @@ pub fn log_configuration_update_history_data(
 /// metric alarm's: "If you call this operation with the name of an existing log alarm, the
 /// operation replaces the previous configuration of that alarm." (`PutLogAlarm`), so a
 /// configuration write records configuration only.
-fn log_alarm_configuration_document(alarm: &LogAlarm) -> Value {
+///
+/// `pub(crate)` for the reason [`alarm_configuration_document`] gives.
+pub(crate) fn log_alarm_configuration_document(alarm: &LogAlarm) -> Value {
     let mut config = Map::new();
     insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
     insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));
@@ -4058,7 +4531,9 @@ fn warm_up_configuration_document(warm_up: &WarmUpConfiguration) -> Value {
 /// those it carries. The state members are NOT part of it, for the same reason they are not
 /// part of a metric alarm's: "When you update an existing alarm, its state is left
 /// unchanged" (`PutCompositeAlarm`), so a configuration write records no state.
-fn composite_alarm_configuration_document(alarm: &CompositeAlarm) -> Value {
+///
+/// `pub(crate)` for the reason [`alarm_configuration_document`] gives.
+pub(crate) fn composite_alarm_configuration_document(alarm: &CompositeAlarm) -> Value {
     let mut config = Map::new();
     insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
     insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));
@@ -4153,7 +4628,12 @@ fn alarm_state_document(alarm: &AlarmStateSnapshot, reason_data: bool) -> Value 
 /// — a member the alarm does not have is absent from the document, exactly as it is absent
 /// from the alarm. The state members are NOT part of it: "When you update an existing alarm,
 /// its state is left unchanged" (`PutMetricAlarm`), so a configuration write records no state.
-fn alarm_configuration_document(alarm: &MetricAlarm) -> Value {
+///
+/// `pub(crate)` because it is also what decides whether a write CHANGED an alarm's
+/// configuration at all ([`alarm_configuration_events`]): one record of a configuration serves
+/// both, so a write the history reports as an update cannot be one the event path reports as a
+/// no-op.
+pub(crate) fn alarm_configuration_document(alarm: &MetricAlarm) -> Value {
     let mut config = Map::new();
     insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
     insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));

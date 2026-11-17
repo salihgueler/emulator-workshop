@@ -15,8 +15,9 @@
 //!
 //! * the CONTEXT the request carries — the condition keys a statement may be written over,
 //!   taken from the request's own members ([`ObjectWriteContext`]) and from the facts this
-//!   gate holds for every request ([`global_conditions`]: who the caller is, which account it
-//!   and the resource belong to; [`multi_factor_auth_conditions`]: whether the credential that
+//!   gate holds for every request ([`global_conditions`]: who the caller is, its unique id,
+//!   which account it and the resource belong to, and the Region the request addressed;
+//!   [`multi_factor_auth_conditions`]: whether the credential that
 //!   signed was MFA-backed) — so a clause over one of them is DECIDED rather than
 //!   unknown, which is what makes a policy that conditions a write on an encryption header,
 //!   or a grant that conditions a read on the resource's owning account, enforceable at all;
@@ -109,6 +110,28 @@ const DELIMITER_KEY: &str = "s3:delimiter";
 const PRINCIPAL_ARN_KEY: &str = "aws:PrincipalArn";
 const PRINCIPAL_ACCOUNT_KEY: &str = "aws:PrincipalAccount";
 
+/// The global condition key naming the UNIQUE ID of the principal that signed the request:
+/// "aws:userid — the unique identifier of the principal making the request" (AWS General
+/// Reference, *Global condition context keys*).
+///
+/// It is the very value `sts:GetCallerIdentity` reports as `UserId` for the credential
+/// presented, which is why this gate answers it from the credential's own record rather
+/// than composing one here: an IAM user's unique id for a long-term key, and
+/// `<role id>:<session name>` for a role session — "when you specify a role session, the
+/// unique id is the role id and the session name" — so a statement pinned to ONE named
+/// session is decided for that session and for no other.
+const USER_ID_KEY: &str = "aws:userid";
+
+/// The global condition key naming the Region the request was made TO: "aws:RequestedRegion
+/// — the Region that was called in the request" (AWS General Reference, *Global condition
+/// context keys*).
+///
+/// The Region is the endpoint the client addressed, which for a signed request is the one in
+/// its SigV4 credential scope ([`crate::state::request_region`]) — not a property of the
+/// resource — so a policy that confines a principal, or a session, to one Region is decided
+/// per request.
+const REQUESTED_REGION_KEY: &str = "aws:RequestedRegion";
+
 /// The global condition key saying whether the credential that signed the request was
 /// obtained with multi-factor authentication: "whether multi-factor authentication (MFA) was
 /// used to validate the temporary security credentials that made the request" (AWS General
@@ -122,6 +145,23 @@ const PRINCIPAL_ACCOUNT_KEY: &str = "aws:PrincipalAccount";
 /// an `…IfExists` clause over it — the spelling a "deny unless MFA" statement is written in —
 /// holds on such a request while a clause without the suffix does not.
 const MULTI_FACTOR_AUTH_PRESENT_KEY: &str = "aws:MultiFactorAuthPresent";
+
+/// The global condition key naming the instant the SESSION whose credential signed the
+/// request was issued: "the date and time that temporary security credentials were issued"
+/// (AWS General Reference, *Global condition context keys*, `aws:TokenIssueTime`).
+///
+/// The gate ANSWERS it from the credential the request presented, because the registry that
+/// minted it records that instant (`sts_store::Caller::token_issue_time`), and it is
+/// PUBLISHED for the same reason the MFA key is: "this key is present in the request context
+/// only when the principal uses temporary credentials", so a request signed with a long-term
+/// access key carries no value for it and the key's ABSENCE is decided rather than unknown.
+///
+/// A `Deny` conditioned on it with `DateLessThan` is the shape that revokes every session a
+/// role issued before a cut-off (the `AWSRevokeOlderSessions` policy an administrator attaches
+/// to a role), and such a statement can only decide — rather than leave its refusal
+/// undecided, which words it as if nothing had granted the action — where the request answers
+/// the key.
+const TOKEN_ISSUE_TIME_KEY: &str = "aws:TokenIssueTime";
 /// The global condition key naming the account that OWNS the resource the request addressed
 /// ("aws:ResourceAccount", same published list).
 ///
@@ -204,7 +244,10 @@ pub const PUBLISHED_CONDITION_KEYS: &[&str] = &[
     RESOURCE_ACCOUNT_KEY,
     PRINCIPAL_ARN_KEY,
     PRINCIPAL_ACCOUNT_KEY,
+    USER_ID_KEY,
+    REQUESTED_REGION_KEY,
     MULTI_FACTOR_AUTH_PRESENT_KEY,
+    TOKEN_ISSUE_TIME_KEY,
 ];
 
 /// The keys a decision taken WITHOUT the caller resolved publishes ([`policy_denial`], whose
@@ -233,15 +276,19 @@ pub const CALLER_FREE_CONDITION_KEYS: &[&str] = &[
     RESOURCE_ACCOUNT_KEY,
 ];
 
-/// The keys of [`PUBLISHED_CONDITION_KEYS`] that only a decision which resolved the signing
-/// identity can answer — who the caller is, which account it belongs to, and whether its
-/// credential was MFA-backed — which are the difference between the two lists above; see
+/// The keys of [`PUBLISHED_CONDITION_KEYS`] that only the FULL gate can answer — who the
+/// caller is, which account it belongs to, its unique id, whether its credential was
+/// MFA-backed, and the Region the request addressed, which that gate reads off the request
+/// itself — which are the difference between the two lists above; see
 /// `the_two_published_lists_differ_by_the_caller_keys`.
 #[cfg(test)]
 const CALLER_CONDITION_KEYS: &[&str] = &[
     PRINCIPAL_ARN_KEY,
     PRINCIPAL_ACCOUNT_KEY,
+    USER_ID_KEY,
+    REQUESTED_REGION_KEY,
     MULTI_FACTOR_AUTH_PRESENT_KEY,
+    TOKEN_ISSUE_TIME_KEY,
 ];
 
 /// The global condition key a gate answers from the account this emulator serves, for EVERY
@@ -262,18 +309,36 @@ pub fn resource_conditions() -> Vec<(String, String)> {
 }
 
 /// [`resource_conditions`] together with the keys naming the PRINCIPAL that signed the
-/// request: who it is ([`PRINCIPAL_ARN_KEY`]) and which account it belongs to
-/// ([`PRINCIPAL_ACCOUNT_KEY`]).
+/// request — who it is ([`PRINCIPAL_ARN_KEY`]), which account it belongs to
+/// ([`PRINCIPAL_ACCOUNT_KEY`]) and its unique id ([`USER_ID_KEY`]) — and the Region the
+/// request addressed ([`REQUESTED_REGION_KEY`]).
 ///
 /// `identity_arn` is the ARN of the identity whose policies are in force — the ROLE behind an
-/// assumed-role session, the user behind a long-term key (see [`PRINCIPAL_ARN_KEY`]). Only a
+/// assumed-role session, the user behind a long-term key (see [`PRINCIPAL_ARN_KEY`]) — and
+/// `user_id` the unique id of the principal the credential itself speaks for, which for a
+/// session is the session's own and not the role's. Only a
 /// decision that RESOLVED the signing identity may use this, and it publishes
-/// [`PUBLISHED_CONDITION_KEYS`]: a caller speaking for nobody carries no ARN, so its principal
-/// keys are reported absent rather than guessed, while a gate holding no identity at all
-/// publishes [`CALLER_FREE_CONDITION_KEYS`] and leaves a clause over them undecided.
+/// [`PUBLISHED_CONDITION_KEYS`]: a caller speaking for nobody carries neither an ARN nor a
+/// unique id, so its principal keys are reported absent rather than guessed, while a gate
+/// holding no identity at all publishes [`CALLER_FREE_CONDITION_KEYS`] and leaves a clause
+/// over them undecided. `requested_region` is answered for every request, whatever it signed
+/// with, because the endpoint it addressed is a property of the request alone.
 #[must_use]
-pub fn global_conditions(identity_arn: &str) -> Vec<(String, String)> {
+pub fn global_conditions(
+    identity_arn: &str,
+    user_id: &str,
+    requested_region: &str,
+) -> Vec<(String, String)> {
     let mut context = resource_conditions();
+    if !requested_region.is_empty() {
+        context.push((
+            REQUESTED_REGION_KEY.to_string(),
+            requested_region.to_string(),
+        ));
+    }
+    if !user_id.is_empty() {
+        context.push((USER_ID_KEY.to_string(), user_id.to_string()));
+    }
     if identity_arn.is_empty() {
         return context;
     }
@@ -307,6 +372,22 @@ pub fn multi_factor_auth_conditions(present: Option<bool>) -> Vec<(String, Strin
                 present.to_string(),
             )
         })
+        .into_iter()
+        .collect()
+}
+
+/// What the request's SESSION-ISSUE-TIME key ([`TOKEN_ISSUE_TIME_KEY`]) answers for the
+/// credential that signed it: one pair when the credential belongs to a session, and NOTHING
+/// when it belongs to none — a long-term access key, where the key is simply not in the
+/// request context.
+///
+/// `issued_at` is the instant the registry recorded for the session
+/// (`sts_store::Caller::token_issue_time`), read there rather than rendered here, so this
+/// service and every other one handed the same credential answer the key with the same text.
+#[must_use]
+pub fn token_issue_time_conditions(issued_at: Option<&str>) -> Vec<(String, String)> {
+    issued_at
+        .map(|issued_at| (TOKEN_ISSUE_TIME_KEY.to_string(), issued_at.to_string()))
         .into_iter()
         .collect()
 }
@@ -504,28 +585,47 @@ fn models(key: &str, published: &[&str]) -> bool {
 /// Why a request naming `expected` as the account that owns the bucket it addresses is
 /// refused, or `None` for one that names the owner or names no account at all.
 ///
-/// "The account ID of the expected bucket owner. If the account ID that you provide does not
-/// match the actual owner of the bucket, the request fails with the HTTP status code 403
-/// Forbidden (access denied)" — the `ExpectedBucketOwner` member every bucket and object
-/// operation of this model binds to `x-amz-expected-bucket-owner`. This emulator serves ONE
-/// account, so that account owns every bucket it holds and any other value names an owner no
-/// bucket here has.
+/// TWO refusals, in this order, because they say different things about the request:
 ///
-/// One place, so the confused-deputy guard is the same answer on every operation that carries
-/// the header, and judged BEFORE the store is reached: a mismatched guard says nothing about
-/// what the bucket holds.
+/// * a value that is not an AWS account id at all — anything but the twelve decimal digits
+///   an account id carries ([`crate::state::is_account_id`]) — is a MALFORMED parameter,
+///   refused [`crate::state::INVALID_BUCKET_OWNER_CODE`] at 400 naming the rejected value,
+///   before any owner is compared: nothing can be said about ownership from a value that
+///   names no account;
+/// * a well-formed account id that is not the owner is the confused-deputy guard the request
+///   asked for — "The account ID of the expected bucket owner. If the account ID that you
+///   provide does not match the actual owner of the bucket, the request fails with the HTTP
+///   status code 403 Forbidden (access denied)", the `ExpectedBucketOwner` member every
+///   bucket and object operation of this model binds to `x-amz-expected-bucket-owner`. This
+///   emulator serves ONE account, so that account owns every bucket it holds and any other
+///   well-formed id names an owner no bucket here has.
+///
+/// Keeping them apart is what lets a client tell "I sent a bad value for this parameter"
+/// from "this bucket belongs to another account": the first is its own request to fix, the
+/// second a cross-account grant.
+///
+/// One place, so the guard is the same answer on every operation that carries the header,
+/// and judged BEFORE the store is reached: neither refusal says anything about what the
+/// bucket holds. The malformed half is also what the request boundary refuses for every
+/// operation of this service ([`super::expected_bucket_owner`]), from this same reading.
 pub fn expected_bucket_owner_refusal<E>(
     expected: Option<&str>,
 ) -> Option<crate::scaffolded::Scaffolded<E>> {
-    expected
-        .filter(|account| *account != ::engine::emulator_account_id())
-        .map(|_| {
-            crate::scaffolded::Scaffolded::unmodeled(
-                ACCESS_DENIED_CODE,
-                ACCESS_DENIED_STATUS,
-                ACCESS_DENIED_MESSAGE,
-            )
-        })
+    let expected = expected?;
+    if !crate::state::is_account_id(expected) {
+        return Some(crate::scaffolded::Scaffolded::unmodeled(
+            crate::state::INVALID_BUCKET_OWNER_CODE,
+            crate::state::INVALID_BUCKET_OWNER_STATUS,
+            crate::state::invalid_bucket_owner_message(expected),
+        ));
+    }
+    (expected != ::engine::emulator_account_id()).then(|| {
+        crate::scaffolded::Scaffolded::unmodeled(
+            ACCESS_DENIED_CODE,
+            ACCESS_DENIED_STATUS,
+            ACCESS_DENIED_MESSAGE,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -718,25 +818,80 @@ mod tests {
         }
     }
 
-    /// The guard compares the account the request names against the one account this emulator
-    /// serves: the rows differ along whose account it names.
+    /// The guard tells a MALFORMED expected-owner value from a well-formed id that is not the
+    /// owner: the rows differ along the form of the value and whose account it names.
     #[test]
-    fn the_expected_bucket_owner_guard_admits_only_the_owner() {
+    fn the_expected_bucket_owner_guard_separates_a_bad_value_from_a_foreign_owner() {
         let owner = ::engine::emulator_account_id().to_string();
-        let rows: [(&str, Option<&str>, bool); 4] = [
-            ("no account named at all", None, false),
-            ("the account this emulator serves", Some(&owner), false),
-            ("another account of the same shape", Some("123456789012"), true),
-            ("a value that is no account id", Some("not-an-account"), true),
+        /// The answer one row expects: the code and status, or nothing at all.
+        type Expected = Option<(&'static str, u16)>;
+        // (case, the value the request names, the code and status expected, if any)
+        let rows: [(&str, Option<&str>, Expected); 7] = [
+            ("no account named at all", None, None),
+            ("the account this emulator serves", Some(&owner), None),
+            (
+                "another account of the same shape",
+                Some("123456789012"),
+                Some((crate::state::ACCESS_DENIED_CODE, crate::state::ACCESS_DENIED_STATUS)),
+            ),
+            (
+                "a value that is no account id",
+                Some("not-an-account"),
+                Some((
+                    crate::state::INVALID_BUCKET_OWNER_CODE,
+                    crate::state::INVALID_BUCKET_OWNER_STATUS,
+                )),
+            ),
+            (
+                "an account id one digit short",
+                Some("12345678901"),
+                Some((
+                    crate::state::INVALID_BUCKET_OWNER_CODE,
+                    crate::state::INVALID_BUCKET_OWNER_STATUS,
+                )),
+            ),
+            (
+                "an ARN pasted where an account id belongs",
+                Some("arn:aws:iam::123456789012:root"),
+                Some((
+                    crate::state::INVALID_BUCKET_OWNER_CODE,
+                    crate::state::INVALID_BUCKET_OWNER_STATUS,
+                )),
+            ),
+            (
+                "the parameter left empty",
+                Some(""),
+                Some((
+                    crate::state::INVALID_BUCKET_OWNER_CODE,
+                    crate::state::INVALID_BUCKET_OWNER_STATUS,
+                )),
+            ),
         ];
         for (case, expected, refused) in rows {
-            let refusal = expected_bucket_owner_refusal::<()>(expected);
+            let answered = match expected_bucket_owner_refusal::<()>(expected) {
+                None => None,
+                Some(crate::scaffolded::Scaffolded::Unmodeled(refusal)) => {
+                    Some((refusal.code, refusal.status, refusal.message))
+                }
+                other => panic!("case {case:?}: expected an unmodelled refusal, got {other:?}"),
+            };
             assert_eq!(
-                refusal.is_some(),
+                answered
+                    .as_ref()
+                    .map(|(code, status, _)| (*code, *status)),
                 refused,
-                "case {case:?}: expected refused={refused}, got {:?}",
-                refusal.is_some()
+                "case {case:?}: expected {refused:?}, got {answered:?}"
             );
+            // A malformed value is quoted back, so the caller sees which text was refused.
+            if let (Some(supplied), Some((code, _, message))) = (expected, answered.as_ref()) {
+                if *code == crate::state::INVALID_BUCKET_OWNER_CODE {
+                    assert!(
+                        message.ends_with(&format!("[{supplied}]")),
+                        "case {case:?}: expected the message to name the rejected value, got \
+                         {message:?}"
+                    );
+                }
+            }
         }
     }
 }

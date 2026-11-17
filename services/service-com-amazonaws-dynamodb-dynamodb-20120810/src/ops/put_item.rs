@@ -30,7 +30,11 @@
 //! Conditional puts are served: `ConditionExpression` (or the legacy
 //! `Expected`/`ConditionalOperator`) is read against the item this put would replace,
 //! and an unmet condition is `ConditionalCheckFailedException`, carrying that item when
-//! `ReturnValuesOnConditionCheckFailure=ALL_OLD`. The expression language lives in
+//! `ReturnValuesOnConditionCheckFailure=ALL_OLD`. A refused put stores nothing and
+//! reports no `ConsumedCapacity`, and is METERED all the same: a conditional write that
+//! fails consumes the write capacity the item the key holds costs, counted into the
+//! table's consumption series ([`crate::state::charge_refused_conditional_write`]).
+//! The expression language lives in
 //! [`crate::state`], shared with `UpdateItem` and `DeleteItem`, and every substitution
 //! token the request defines must be referenced by one of its expressions
 //! ([`crate::state::Substitutions::check_all_referenced`]).
@@ -371,10 +375,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &[("ConditionExpression", input.condition_expression.is_some())],
         )
         .map_err(lift)?;
-        // Every token the request DEFINES must be one an expression uses: an unused
-        // entry of either substitution table makes the whole request invalid.
+        // What the substitution tables the request SENT say about THEMSELVES — their keys
+        // are tokens, the request carries an expression they could go into, each defines
+        // something — is read before the values below: a table that is no substitution
+        // table at all is the defect whatever those values hold
+        // ([`crate::state::Substitutions::check_tables_well_formed`]).
         substitutions
-            .check_all_referenced(&[(
+            .check_tables_well_formed(&[(
                 "ConditionExpression",
                 input.condition_expression.as_deref(),
             )])
@@ -412,23 +419,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::check_attribute_value(placeholder, value).map_err(lift)?;
         }
         crate::state::check_expected_condition_values(input.expected.as_ref()).map_err(lift)?;
+        // Every token the request DEFINES must be one an expression uses: an unused
+        // entry of either substitution table makes the whole request invalid. It is asked
+        // AFTER the values above are bounded: a value outside those limits is outside them
+        // whichever expression would have substituted it, and whether any expression
+        // references the entry it sits under does not make it admissible — so the caller
+        // is told about the value rather than about an entry it would still have to fix
+        // the value of.
+        substitutions
+            .check_tokens_referenced(&[(
+                "ConditionExpression",
+                input.condition_expression.as_deref(),
+            )])
+            .map_err(lift)?;
 
         // Numbers are canonicalized BEFORE the item is sized, keyed or stored, so
         // every figure reported below — the capacity billed, the item-collection key
         // echoed — is computed from the item as STORED rather than from the lexemes
-        // the request spelled. Like the depth check above and the size check below it
-        // is request validation, so it precedes the table lookup; the store
-        // canonicalizes again at its write site, which is idempotent, so no other
-        // write path can land a non-canonical number.
+        // the request spelled. Like the depth check above it is request validation, so
+        // it precedes the table lookup; the store canonicalizes again at its write site,
+        // which is idempotent, so no other write path can land a non-canonical number.
         let mut item = input.item;
         crate::state::canonicalize_item(&mut item).map_err(lift)?;
-
-        let size = crate::state::item_size(&item);
-        if size > crate::state::MAX_ITEM_SIZE_BYTES {
-            return Err(crate::scaffolded::Scaffolded::validation(
-                crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
-            ));
-        }
 
         // Every value the item carries is held to the documented rules for its type as
         // it is canonicalized above (set emptiness and duplicate members, numeric
@@ -456,15 +468,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         store.apply_due_transitions(now);
         let key = {
             let table = store.active_table(&region, &name, now).map_err(lift)?;
+            // The documented 400 KB item ceiling is a quota on what this TABLE can hold,
+            // so it is asked of a table that is there: a write of an oversized item to a
+            // table this account has none of is the missing table, which is what
+            // `active_table` above has just answered. The rules that bound the REQUEST
+            // itself — the nesting depth, the collection ceilings, the condition's own
+            // grammar — are asked before the lookup, because none of them depends on the
+            // table.
+            let size = crate::state::item_size(&item);
+            if size > crate::state::MAX_ITEM_SIZE_BYTES {
+                return Err(crate::scaffolded::Scaffolded::validation(
+                    crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                ));
+            }
             // A table the policies in force do not let this caller write is not written
             // to at all: authorization is decided before the item is keyed, against the
-            // partition the item this put addresses belongs to.
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+            // partition the item this put addresses belongs to and the attributes it
+            // carries.
+            if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
                 "dynamodb:PutItem",
                 now,
-                &crate::state::authorization::AddressedKeys::of_maps(table, [&item]),
+                &crate::state::authorization::RequestKeys::storing(
+                    crate::state::authorization::AddressedKeys::of_maps(table, [&item]),
+                    &item,
+                ),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
             }
@@ -499,6 +528,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(lift)?;
         if !satisfied {
+            // The write is refused and nothing is stored, but it is METERED: a conditional
+            // write that fails consumes the write capacity of the item the key holds, so the
+            // table's consumption series carries the cost of a lost optimistic-concurrency
+            // race ([`crate::state::charge_refused_conditional_write`]). The refusal itself
+            // reports no capacity — the error carries no `ConsumedCapacity` member.
+            crate::state::charge_refused_conditional_write(
+                &mut store,
+                &region,
+                &name,
+                &key.partition,
+                replaced_before.as_ref(),
+                now,
+            );
             return Err(PutItemErrorModeled::ConditionalCheckFailedException(
                 ConditionalCheckFailedException {
                     message: Some(crate::state::CONDITION_FAILED_MESSAGE.to_string()),

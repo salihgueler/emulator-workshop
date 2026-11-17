@@ -20,8 +20,10 @@
 //! address the client is expected to FETCH from next — it is where `docker login` and
 //! every pull after it go — and this emulator is what answers the registry API
 //! (`crate::service`'s registry data plane), so an address naming AWS's host would send
-//! the next client out of the emulator entirely. The same reading the `repositoryUri`
-//! every repository is reported with is built on.
+//! the next client out of the emulator entirely. A repository's `repositoryUri` is the
+//! other kind of value: it NAMES the registry that holds the repository, by the account
+//! and Region a client derives a registry, an image reference and a cross-account check
+//! from (`crate::state::registry_address`).
 //!
 //! `registryIds` selects nothing. The model marks the member `@deprecated` with the
 //! reason spelled out — "This field is deprecated. The returned authorization token can
@@ -211,8 +213,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // pull time of an image pulled with it is withheld exactly when that principal is
         // excluded from pull time recording.
         let principal_arn = crate::state::authorization::caller(&*self.engine, ctx).arn;
+        // The token is for the registry of the Region the call was made against: an Amazon
+        // ECR registry is one account's in one Region, so a pull presenting this credential
+        // addresses that Region's registry.
         state.lock().record_registry_credential(
             &password,
+            &crate::state::request_region(ctx.parts()),
             issued_at,
             expires_at,
             &principal_arn,

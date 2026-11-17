@@ -83,6 +83,9 @@ pub use outcome::{Budget, Completion, Finished, Stop};
 pub mod run_clock;
 pub use run_clock::Clock;
 
+/// How much memory ONE run holds, as the host measures it — the reading both engines report.
+mod run_memory;
+
 /// The Python interpreter one invocation runs in, and everything that bounds and contains
 /// it.
 pub mod python;
@@ -110,12 +113,35 @@ mod idempotency_token;
 /// its own.
 pub mod guest_http;
 
+/// The RUNTIME API that seam answers at the address `AWS_LAMBDA_RUNTIME_API` names.
+pub mod runtime_api;
+
 /// The TLS layer of the standard library a running Python handler imports, supplied beside
 /// the socket interface it is built on.
 pub mod guest_tls;
 
+/// The STREAM sockets of that same socket interface, and the connections the host holds for
+/// them: one TCP connection per socket, to a data-plane listener this emulator opened.
+pub mod guest_socket;
+
+/// The waiting interface of that same standard library — the `select` module a handler, or a
+/// client library it vendors, imports beside the socket interface.
+pub mod guest_select;
+
+/// The signal interface of that same standard library — the `signal` module a handler, or a
+/// client library it vendors, imports beside the waiting interface.
+pub mod guest_signal;
+
+/// The child-process interface of that same standard library — the `subprocess` module a
+/// handler, a client library it vendors, or the frozen `asyncio` imports.
+pub mod guest_process;
+
 /// The Amazon S3 half of that seam, whose own protocol binds a request per operation.
 mod aws_s3;
+
+/// The URL an SDK in a running handler PRESIGNS for somebody else to fetch, which is signed
+/// for this emulator's own endpoint rather than sent anywhere.
+mod presigned_url;
 
 /// The CloudFront half of it, for the same reason: that service's own `restXml` protocol
 /// binds a request per operation rather than carrying an input document in a JSON body.
@@ -125,6 +151,16 @@ mod aws_cloudfront;
 /// so a request to it is a form-encoded action and its answer is an XML document rather than
 /// the input and output documents a JSON protocol carries.
 mod aws_sns;
+
+/// The SECURITY TOKEN half of it, for the same reason: that service's model declares
+/// `awsQuery` too, and it is what a handler that chains roles assumes one through.
+mod aws_sts;
+
+/// The Amazon RDS half of it, for the same reason: that service's model declares `awsQuery`
+/// too, and it is what a handler holding a database credential puts a new one in force
+/// through, and what one driving a database's Amazon S3 export and its role associations
+/// calls.
+mod aws_rds;
 
 /// What every half of that seam bound by an AWS SDK CLIENT shares: how a call's input document
 /// is read, what the answer carried, and how a refusal is handed back.
@@ -148,9 +184,17 @@ pub use execution_role_session::{function_sdk_access, ExecutionRoleSessions};
 /// The AWS SDK modules a Python handler imports, which that seam is reached through.
 mod aws_sdk_guest;
 
+/// The DURABLE-EXECUTION programming model a Python handler is written against, which this
+/// runtime supplies the way it supplies the AWS SDK.
+mod durable_sdk_guest;
+
 /// Delivering one invocation's log to CloudWatch Logs, which is where a client reads it.
 pub mod log_delivery;
 pub use log_delivery::{log_target, LogEvent, LogGrants, LogTarget};
+
+/// The FORM those records take: the platform frames of one run, rendered in the function's
+/// own `LoggingConfig$LogFormat`.
+mod log_records;
 
 /// The AWS SDK modules a node handler imports, reached through that same seam.
 mod node_sdk_guest;
@@ -192,7 +236,10 @@ mod host_posix;
 /// Whether the key a function's environment variables are encrypted with can decrypt them
 /// — the check every invocation of such a function begins with.
 pub mod environment_key;
-pub use environment_key::{durable_data_key_fault, environment_key_fault, EnvironmentKeyFault};
+pub use environment_key::{
+    durable_data_key_fault, environment_key_fault, report_environment_key_fault,
+    EnvironmentKeyFault,
+};
 
 /// The X-Ray trace context one invocation runs with, which the execution environment
 /// reports in `_X_AMZN_TRACE_ID`.
@@ -502,8 +549,6 @@ pub enum Unrunnable {
     },
     /// The function's configuration names no handler to run.
     NoHandler,
-    /// This emulator holds no bytes for the resolved version's package.
-    PackageNotHeld,
     /// The bytes it holds are not a readable archive.
     PackageUnreadable(String),
     /// Too many handlers are already running, or too many runs have been abandoned.
@@ -576,10 +621,18 @@ impl Invoked {
 
 /// Run `invocation`'s handler and report what it came to.
 ///
+/// `durable` is where the run reports the STEPS of the durable execution it IS the run of
+/// ([`super::durable_steps`]), for an invocation that started one, and `None` for every other
+/// invocation — whose handler is the same handler, run the same way, and whose durable SDK
+/// has no execution to checkpoint on.
+///
 /// The run happens on a thread of its own, holding its own share of this module's run memory
 /// and no state guard of this service, and the caller's wait for it is bounded by
 /// [`HOST_WAIT_CEILING`] however long the function's own timeout is.
-pub async fn run_invocation(mut invocation: Invocation) -> Result<Invoked, Unrunnable> {
+pub async fn run_invocation(
+    mut invocation: Invocation,
+    durable: Option<super::durable_steps::DurableStepJournal>,
+) -> Result<Invoked, Unrunnable> {
     let Some(engine) = engine_for(invocation.runtime.as_deref()) else {
         return Err(Unrunnable::NoEngine {
             runtime: invocation
@@ -670,11 +723,35 @@ pub async fn run_invocation(mut invocation: Invocation) -> Result<Invoked, Unrun
     };
     let mut modules = match read {
         Ok(modules) => modules,
-        Err(package::PackageFault::NotHeld) => return Err(Unrunnable::PackageNotHeld),
+        // A package the store holds NO bytes for holds no module either, which is the same
+        // thing to the runtime as an archive carrying no entry the configured handler names:
+        // the initialization phase gets no module to import, so the run reports the import
+        // failure that runtime words for it. It is not the modelled failure for an archive
+        // that could not be unzipped — "Lambda could not unzip the deployment package" is
+        // about bytes that are no readable .zip, which is the arm below.
+        Err(package::PackageFault::NotHeld) => Vec::new(),
         Err(package::PackageFault::Unreadable(why)) => {
             return Err(Unrunnable::PackageUnreadable(why))
         }
     };
+    // The package's own DATA entries, under the prefix a resource is keyed by: the files a
+    // package ships beside its modules and reads back rather than imports, which the
+    // standard library's own resource reading answers from ([`python::RESOURCE_ID_PREFIX`]).
+    // Read out of what is LEFT of the same budget, after the modules, so the modules of a
+    // package whose data is large are read in full. A read that answers a FAULT contributes
+    // nothing and is not the invocation's: the modules above are what decide whether this
+    // package can run at all, so a package whose data the budget had no room for still runs
+    // its handler, exactly as one that ships no data does.
+    if engine == Engine::Python {
+        if let Ok(entries) =
+            package::python_resources_within(invocation.zip_bytes.as_deref(), &mut read_budget)
+        {
+            modules.extend(entries.into_iter().map(|entry| package::PackageModule {
+                path: format!("{}{}", python::RESOURCE_ID_PREFIX, entry.path),
+                source: entry.source,
+            }));
+        }
+    }
     // The layers' own entries, under the prefix the runtime keys the layer root by, read
     // out of the SAME budget the deployment package was: what one invocation holds is
     // bounded across its mounts rather than per archive. A layer this emulator holds no
@@ -784,6 +861,7 @@ pub async fn run_invocation(mut invocation: Invocation) -> Result<Invoked, Unrun
                         modules: Arc::new(modules),
                         handler: handler.clone(),
                         environment,
+                        architecture: invocation.architecture.clone(),
                         event,
                         request_id: invocation.request_id.clone(),
                         invoked_function_arn: invocation.invoked_function_arn.clone(),
@@ -791,6 +869,7 @@ pub async fn run_invocation(mut invocation: Invocation) -> Result<Invoked, Unrun
                         tenant_id: invocation.tenant_id.clone(),
                         budget,
                         aws: invocation.aws.clone(),
+                        durable,
                     },
                 ),
                 Engine::Node => node::run(&node::Run {
@@ -1015,29 +1094,25 @@ fn answered(
         ),
         // A run the sandbox ended at the function's own `Timeout` is reported as that
         // class of failure: the error names the sandbox timeout, and the message states
-        // the invocation and the timeout it ran past.
+        // the invocation and the timeout it ran past — in the frame every failure the
+        // SANDBOX reports an invocation with carries, `RequestId: <id> Error: <what
+        // happened>`, which is the same frame the runtime's own kill is reported in below.
         Completion::Stopped(Stop::Deadline) => (
-            error_document(
+            sandbox_error_document(
                 &format!(
-                    "{request_id} Task timed out after {:.2} seconds",
+                    "RequestId: {request_id} Error: Task timed out after {:.2} seconds",
                     budget.wall_clock.as_secs_f64()
                 ),
-                Some(SANDBOX_TIMEDOUT),
-                request_id,
-                &[],
-                engine,
+                SANDBOX_TIMEDOUT,
             ),
             Some(FUNCTION_ERROR_UNHANDLED.to_string()),
         ),
         // A run the memory ceiling ended is one whose runtime was killed, which is what
         // AWS reports it as: "Runtime exited with error: signal: killed".
         Completion::Stopped(Stop::Memory) => (
-            error_document(
+            sandbox_error_document(
                 &format!("RequestId: {request_id} Error: {RUNTIME_KILLED}"),
-                Some(RUNTIME_EXIT_ERROR),
-                request_id,
-                &[],
-                engine,
+                RUNTIME_EXIT_ERROR,
             ),
             Some(FUNCTION_ERROR_UNHANDLED.to_string()),
         ),
@@ -1046,26 +1121,17 @@ fn answered(
         // runtime that exited: the error names the response-size class and states the
         // quota the response passed.
         Completion::Stopped(Stop::Response) => (
-            error_document(
+            sandbox_error_document(
                 &format!(
                     "Response payload size exceeded maximum allowed payload size ({} bytes).",
                     budget.response_bytes
                 ),
-                Some(RESPONSE_SIZE_TOO_LARGE),
-                request_id,
-                &[],
-                engine,
+                RESPONSE_SIZE_TOO_LARGE,
             ),
             Some(FUNCTION_ERROR_UNHANDLED.to_string()),
         ),
         Completion::Stopped(stop) => (
-            error_document(
-                stop.reason(),
-                Some(RUNTIME_EXIT_ERROR),
-                request_id,
-                &[],
-                engine,
-            ),
+            sandbox_error_document(stop.reason(), RUNTIME_EXIT_ERROR),
             Some(FUNCTION_ERROR_UNHANDLED.to_string()),
         ),
         Completion::Internal(why) => (
@@ -1083,6 +1149,11 @@ fn answered(
         request_id,
         &invocation.executed_version,
         invocation.memory_size,
+        started,
+        // The FORM the records of this run take, which the function's own `LoggingConfig`
+        // decides ([`log_records`]): the same reading the runtime that rendered the
+        // handler's own records made, because both read it off this invocation's target.
+        json_log_records(invocation),
         &finished,
     );
     Invoked {
@@ -1218,11 +1289,30 @@ fn error_document(
     ::serde_json::Value::Object(document).to_string().into_bytes()
 }
 
+/// The error payload an invocation the SANDBOX ended answers with: the message and the
+/// class of the failure, and nothing besides.
+///
+/// A run the sandbox ended — at the function's `Timeout`, at its memory ceiling, at the
+/// size of the answer it produced, at a runtime that exited — raised no exception in the
+/// function: the runtime serialized nothing for it, so the document is the PLATFORM's
+/// rather than a runtime's ([`error_document`] is a runtime's). It carries neither the
+/// invocation's id nor a stack, whatever runtime the function is configured for: the
+/// platform states what happened in the message and what class of failure it was, and
+/// there is no handler frame to report because no handler raised.
+fn sandbox_error_document(message: &str, error_type: &str) -> Vec<u8> {
+    let document = ::serde_json::json!({
+        "errorMessage": message,
+        "errorType": error_type,
+    });
+    document.to_string().into_bytes()
+}
+
 /// The LOG of one run, as Lambda writes it: the invocation's start and end lines around
 /// what the handler wrote, and the report line that states what the run spent.
 ///
-/// Every number in it is measured: the duration is the run's own, and the memory is what
-/// the run was allowed to hold (see [`python`], [`node`]).
+/// Every number in it is measured: the duration is the run's own, the memory size is what
+/// the run was allowed to hold, and the memory used is the most the engine running it
+/// measured it holding (see [`python`], [`node`]).
 ///
 /// It is kept as its LINES because that is what CloudWatch Logs holds it as — one event per
 /// line ([`log_delivery`]) — and the whole text an invocation answers a log tail from is
@@ -1248,26 +1338,80 @@ impl RunLog {
     }
 }
 
-fn run_log(request_id: &str, version: &str, memory_size: i32, finished: &Finished) -> RunLog {
+fn run_log(
+    request_id: &str,
+    version: &str,
+    memory_size: i32,
+    started: SystemTime,
+    json: bool,
+    finished: &Finished,
+) -> RunLog {
     let duration_ms = finished.elapsed.as_secs_f64() * 1_000.0;
-    let billed_ms = duration_ms.ceil().max(1.0);
-    let mut lines = vec![format!("START RequestId: {request_id} Version: {version}")];
+    // What the run is BILLED for, in whole milliseconds: the duration rounded up, and never
+    // less than the unit it is stated in. Taken from the measured elapsed time rather than
+    // from the figure above, so the two formats state one whole number.
+    let billed_ms =
+        i64::try_from(finished.elapsed.as_micros().div_ceil(1_000).max(1)).unwrap_or(i64::MAX);
+    let used_mb = max_memory_used_mb(finished.max_memory_bytes, memory_size);
+    let ended = started.checked_add(finished.elapsed).unwrap_or(started);
+    let mut lines = vec![log_records::start(json, started, request_id, version)];
     let opened = lines.len();
-    if !finished.log.is_empty() {
-        let mut written: Vec<&str> = finished.log.split('\n').collect();
-        // A log that ends on a line break closes its last line rather than opening an empty
-        // one, so the piece after that break is not a line of the log.
-        if written.last().is_some_and(|last| last.is_empty()) {
-            written.pop();
-        }
-        lines.extend(written.into_iter().map(str::to_string));
-    }
-    lines.push(format!("END RequestId: {request_id}"));
-    lines.push(format!(
-        "REPORT RequestId: {request_id}\tDuration: {duration_ms:.2} ms\tBilled Duration: \
-         {billed_ms:.0} ms\tMemory Size: {memory_size} MB"
+    // One line of the log per RECORD the run wrote — the text of one call, line breaks of its
+    // own included ([`outcome::Finished::log_records`]) — so what the handler reported in one
+    // write is one event of the function's log group and not one event per line of it.
+    lines.extend(finished.log_records.iter().cloned());
+    lines.push(log_records::runtime_done(
+        json,
+        ended,
+        request_id,
+        &finished.completion,
+    ));
+    lines.push(log_records::report(
+        json,
+        ended,
+        request_id,
+        &finished.completion,
+        log_records::Report {
+            duration_ms,
+            billed_ms,
+            memory_size,
+            used_mb,
+        },
     ));
     RunLog { lines, opened }
+}
+
+/// Whether the records of this invocation's log are the structured ones: the function's own
+/// `LoggingConfig$LogFormat`, as the target the invocation was accepted with read it
+/// ([`log_delivery::log_target`]).
+///
+/// An invocation whose caller resolved no target at all logs to no group, and its records keep
+/// the runtime's plain-text framing — the format a function that names none carries.
+fn json_log_records(invocation: &Invocation) -> bool {
+    invocation
+        .logs
+        .as_ref()
+        .is_some_and(|target| target.log_format == super::LOG_FORMAT_JSON)
+}
+
+/// What the report states the run USED, in whole megabytes: the memory the engine measured
+/// this run holding ([`Finished::max_memory_bytes`]), rounded up to the unit the field is
+/// stated in and never beyond the memory the function is configured for, which is all the
+/// run was allowed to hold.
+///
+/// A run that executed code HELD memory, so the smallest figure the field can state for one
+/// is the unit itself: a reading below a megabyte — which is what a warm execution
+/// environment serving a handler that allocates nothing of its own reads — is reported as
+/// that one megabyte rather than as none. A run nothing measured because nothing ran is the
+/// one case stated as no memory at all, because a figure for a run that did not happen would
+/// be one no engine took.
+fn max_memory_used_mb(max_memory_bytes: Option<u64>, memory_size: i32) -> i64 {
+    let Some(measured) = max_memory_bytes else {
+        return 0;
+    };
+    let configured = i64::from(memory_size).clamp(MIN_MEMORY_SIZE_MB, MAX_MEMORY_SIZE_MB);
+    let used = i64::try_from(measured.div_ceil(BYTES_PER_MB)).unwrap_or(configured);
+    used.clamp(1, configured)
 }
 
 /// The event text the handler is called with, or `None` for an invocation that carried no
@@ -1354,6 +1498,19 @@ fn runtime_environment(invocation: &Invocation, started: SystemTime) -> BTreeMap
             "AWS_LAMBDA_LOG_STREAM_NAME",
             log_stream_name(&invocation.executed_version, &invocation.request_id, started),
         ),
+        // Which FORM the runtime renders this invocation's own records in: the function's
+        // `LoggingConfig$LogFormat`, which the runtime reads here because the records a
+        // handler writes are rendered where their level and message are known
+        // ([`bootstrap`], [`node::runtime`]) rather than by the delivery.
+        (
+            "AWS_LAMBDA_LOG_FORMAT",
+            if json_log_records(invocation) {
+                super::LOG_FORMAT_JSON
+            } else {
+                super::DEFAULT_LOG_FORMAT
+            }
+            .to_string(),
+        ),
         ("AWS_REGION", invocation.region.clone()),
         ("AWS_DEFAULT_REGION", invocation.region.clone()),
         (
@@ -1363,9 +1520,13 @@ fn runtime_environment(invocation: &Invocation, started: SystemTime) -> BTreeMap
         // "AWS_LAMBDA_RUNTIME_API – … The host and port of the runtime API", which a
         // managed runtime's own environment always names. This emulator serves the
         // invocation to the handler in process rather than over that interface, so the
-        // variable names the loopback address the interface is addressed at and nothing
-        // reads it.
-        ("AWS_LAMBDA_RUNTIME_API", "127.0.0.1:9001".to_string()),
+        // variable names the address the interface is addressed at, which is where the
+        // paths of it this emulator can answer are served
+        // (`super::execution::runtime_api`).
+        (
+            "AWS_LAMBDA_RUNTIME_API",
+            runtime_api::RUNTIME_API_ADDRESS.to_string(),
+        ),
         ("LAMBDA_TASK_ROOT", "/var/task".to_string()),
         ("LAMBDA_RUNTIME_DIR", "/var/runtime".to_string()),
         (
@@ -1614,6 +1775,61 @@ mod tests {
         }
     }
 
+    /// What the closing report states the run USED: the reading rounded UP to the megabyte
+    /// the field is stated in, floored at that megabyte for a run that executed, clamped to
+    /// the memory the function is configured for, and stated as nothing at all only for a run
+    /// nothing measured.
+    ///
+    /// One row per class the rule distinguishes — no reading, a reading under the unit, one on
+    /// it, ones over it, and ones at and past the configured size — over more than one
+    /// configured size, because the ceiling the figure is clamped to is the function's own.
+    #[test]
+    fn the_report_states_the_memory_a_run_was_measured_using() {
+        // (what it is about, the reading, the configured MemorySize, the megabytes stated)
+        let cases: &[(&str, Option<u64>, i32, i64)] = &[
+            ("a run nothing measured, because nothing ran", None, 128, 0),
+            ("a run that faulted no page of its own", Some(0), 128, 1),
+            ("a reading of a single byte", Some(1), 128, 1),
+            ("a reading just under the unit", Some(BYTES_PER_MB - 1), 128, 1),
+            ("a reading of exactly the unit", Some(BYTES_PER_MB), 128, 1),
+            ("a reading just over the unit", Some(BYTES_PER_MB + 1), 128, 2),
+            ("a reading of several megabytes", Some(32 * BYTES_PER_MB), 512, 32),
+            (
+                "a reading a byte over several megabytes",
+                Some(32 * BYTES_PER_MB + 1),
+                512,
+                33,
+            ),
+            (
+                "a reading of the whole memory the function is configured for",
+                Some(128 * BYTES_PER_MB),
+                128,
+                128,
+            ),
+            (
+                "a reading past that memory, which is all the run was allowed to hold",
+                Some(129 * BYTES_PER_MB),
+                128,
+                128,
+            ),
+            (
+                "the same reading under a larger configuration",
+                Some(129 * BYTES_PER_MB),
+                256,
+                129,
+            ),
+            ("a reading past every bound", Some(u64::MAX), 256, 256),
+        ];
+        for (case, measured, memory_size, expected) in cases {
+            let actual = max_memory_used_mb(*measured, *memory_size);
+            assert_eq!(
+                actual, *expected,
+                "case {case:?} with {memory_size} MB configured: expected {expected} MB stated, \
+                 got {actual}"
+            );
+        }
+    }
+
     /// The error document carries the handler's stack under the member the function's own
     /// runtime reports it under — one row per engine.
     #[test]
@@ -1661,7 +1877,9 @@ mod tests {
             let finished = Finished {
                 completion: Completion::Stopped(Stop::Deadline),
                 log: String::new(),
+                log_records: Vec::new(),
                 elapsed: budget.wall_clock,
+                max_memory_bytes: None,
             };
             let invoked = answered(
                 finished,
@@ -1685,7 +1903,8 @@ mod tests {
                 Some(SANDBOX_TIMEDOUT),
                 "case {case}: expected the sandbox timeout class, got {parsed}"
             );
-            let expected = format!("{request_id} Task timed out after {rendered} seconds");
+            let expected =
+                format!("RequestId: {request_id} Error: Task timed out after {rendered} seconds");
             assert_eq!(
                 parsed
                     .get("errorMessage")
@@ -1693,6 +1912,68 @@ mod tests {
                 Some(expected.as_str()),
                 "case {case}: expected the message {expected:?}, got {parsed}"
             );
+        }
+    }
+
+    /// A run the SANDBOX ended carries exactly two members: the message and the class of
+    /// the failure. No runtime serialized the failure, so the document names neither the
+    /// request id nor the stack a runtime's own error payload reports beside them — one
+    /// row per bound a run can be stopped by, per engine, so the member set is neither
+    /// one bound's nor one runtime's.
+    #[test]
+    fn a_sandbox_ended_runs_document_carries_only_the_message_and_the_class() {
+        let request_id = "11111111-2222-3333-4444-555555555555";
+        // The bound the run was stopped by, and the class the platform reports it under.
+        let stops: &[(Stop, &str)] = &[
+            (Stop::Deadline, SANDBOX_TIMEDOUT),
+            (Stop::Memory, RUNTIME_EXIT_ERROR),
+            (Stop::Response, RESPONSE_SIZE_TOO_LARGE),
+            (Stop::Steps, RUNTIME_EXIT_ERROR),
+            (Stop::HostCeiling, RUNTIME_EXIT_ERROR),
+        ];
+        for (stop, class) in stops {
+            for engine in [Engine::Python, Engine::Node] {
+                let budget = run_budget(3, MIN_MEMORY_SIZE_MB as i32);
+                let finished = Finished {
+                    completion: Completion::Stopped(*stop),
+                    log: String::new(),
+                    log_records: Vec::new(),
+                    elapsed: budget.wall_clock,
+                    max_memory_bytes: None,
+                };
+                let invoked = answered(
+                    finished,
+                    request_id,
+                    &probe_invocation(),
+                    budget,
+                    engine,
+                    SystemTime::UNIX_EPOCH,
+                );
+                let parsed: ::serde_json::Value =
+                    ::serde_json::from_slice(&invoked.payload).expect("the document is JSON");
+                let case = format!("{engine:?} stopped by {stop:?}");
+                let members: Vec<&str> = parsed
+                    .as_object()
+                    .map(|document| document.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                assert_eq!(
+                    members,
+                    vec!["errorMessage", "errorType"],
+                    "case {case}: expected the platform's own two members, got {parsed}"
+                );
+                assert_eq!(
+                    parsed.get("errorType").and_then(::serde_json::Value::as_str),
+                    Some(*class),
+                    "case {case}: expected the class {class}, got {parsed}"
+                );
+                assert!(
+                    parsed
+                        .get("errorMessage")
+                        .and_then(::serde_json::Value::as_str)
+                        .is_some_and(|message| !message.is_empty()),
+                    "case {case}: expected the message to state what happened, got {parsed}"
+                );
+            }
         }
     }
 
@@ -1724,7 +2005,9 @@ mod tests {
                         stack_trace: Vec::new(),
                     },
                     log: String::new(),
+                    log_records: Vec::new(),
                     elapsed: Duration::ZERO,
+                    max_memory_bytes: None,
                 };
                 let invoked = answered(
                     finished,
@@ -1848,6 +2131,7 @@ mod tests {
                     modules: &modules,
                     handler: "lambda_function.handler",
                     environment: &environment,
+                    architecture: crate::state::DEFAULT_ARCHITECTURE,
                     event: None,
                     request_id: "11111111-2222-3333-4444-555555555555",
                     invoked_function_arn: "arn:aws:lambda:us-west-2:000000000000:function:probe",
@@ -1855,6 +2139,7 @@ mod tests {
                     tenant_id: None,
                     budget: run_budget(5, MIN_MEMORY_SIZE_MB as i32),
                     aws: None,
+                    durable: None,
                 })
             })
             .expect("a run thread")

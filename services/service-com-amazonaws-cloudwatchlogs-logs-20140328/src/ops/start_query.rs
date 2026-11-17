@@ -288,7 +288,7 @@ const END_OF_QUERY_SYMBOL: &str = "<EOF>";
 /// declares `MalformedQueryException` for this operation (client error, HTTP 400) — the pair
 /// the SDK envelope of this refusal states ([`crate::state::with_sdk_error_envelope`]).
 const ENVELOPE_MALFORMED_QUERY: crate::state::SdkEnvelopeFacts =
-    (400, "MalformedQueryException");
+    crate::state::ENVELOPE_MALFORMED_QUERY;
 
 /// The three members a request may name the log groups to query by, in the order
 /// `StartQuery`'s own documentation lists them ("Either exactly one of the following
@@ -302,6 +302,22 @@ const LOG_GROUP_MEMBERS: [&str; 3] = ["logGroupName", "logGroupNames", "logGroup
 /// clause overrides rather than one it conflicts with.
 const LEGACY_LOG_GROUP_MEMBERS: [&str; 2] = ["logGroupName", "logGroupNames"];
 
+/// Refuse a query asked over a time range that closes before a log group it reads was
+/// created: the range covers no instant of that group's lifetime, which is not a query this
+/// service runs.
+///
+/// The fault is in the RANGE and not in the query string, so the refusal carries the sentence
+/// CloudWatch Logs states for this class ([`crate::state::query_admission`]) and no
+/// `QueryCompileError`: nothing about the submitted text failed to compile, so there is no
+/// position in it to point at.
+fn range_outside_group_data() -> StartQueryError {
+    StartQueryErrorModeled::MalformedQueryException(MalformedQueryException {
+        message: Some(crate::state::query_admission::range_outside_group_data_refusal()),
+        query_compile_error: None,
+    })
+    .into()
+}
+
 /// Refuse the request with the error this operation models for a log group that is not there,
 /// naming the group that is missing.
 fn log_group_not_found(log_group_name: &str) -> StartQueryError {
@@ -309,6 +325,17 @@ fn log_group_not_found(log_group_name: &str) -> StartQueryError {
         message: Some(crate::state::query_admission::log_group_not_found_refusal(
             log_group_name,
         )),
+    })
+    .into()
+}
+
+/// Refuse a query of an account whose query-result KMS key no longer lets CloudWatch Logs use
+/// it: the results this query would store are encrypted under that key, so they are a resource
+/// the service can no longer reach — which is what this operation models
+/// `ResourceNotFoundException` for ([`crate::state::query_results_key_access`]).
+fn query_results_key_unusable(message: String) -> StartQueryError {
+    StartQueryErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
+        message: Some(message),
     })
     .into()
 }
@@ -338,8 +365,9 @@ fn malformed_statement(query: &str, detail: &str) -> StartQueryError {
     .into()
 }
 
-/// The fixed text a refusal for a query the compiler could not build opens with.
-const COMPILE_ERROR_PREFIX: &str = "Compile Error - ";
+/// The fixed text a refusal for a query the compiler could not build opens with, as the
+/// compiler itself states it ([`crate::state::query_compile::COMPILE_ERROR_PREFIX`]).
+const COMPILE_ERROR_PREFIX: &str = crate::state::query_compile::COMPILE_ERROR_PREFIX;
 
 /// Refuse a SQL statement that filters its groups on an aggregate function expression: the
 /// rule, then the predicate as the pipeline the statement translates to states it, and where
@@ -407,9 +435,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // `ctx` carries only request metadata; a query is identified by the id this call
-        // mints and by nothing about the request.
-        let _ = ctx;
+        // `ctx` carries the Region the credential scope names — which is where the key policy
+        // of the account's query-result key is read — and otherwise only request metadata: a
+        // query is identified by the id this call mints and by nothing about the request.
+        let region = crate::state::request_region(ctx.parts());
 
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
             StartQueryError::from(StartQueryErrorModeled::ServiceUnavailableException(
@@ -418,7 +447,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 },
             ))
         })?;
-        let mut store = state.lock();
 
         // "The range is inclusive, so the specified end time is included in the query"
         // (`StartQuery$endTime`) — a range whose end precedes its start includes nothing, so
@@ -484,25 +512,47 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::parameter_pairs::cannot_be_combined(first, second),
             ));
         }
+        // "The exception is queries using the OpenSearch Service SQL query language, where you
+        // specify the log group names inside the querystring instead of here": for that
+        // language the statement's own source clause is the ONE place the log groups are named,
+        // so one of the two LEGACY members — which name one group and a list of groups by name
+        // — names them a second time over. `logGroupIdentifiers` is the member that clause
+        // OVERRIDES rather than conflicts with, so a request may carry it.
+        if sql
+            && named_members
+                .iter()
+                .any(|member| LEGACY_LOG_GROUP_MEMBERS.contains(member))
+        {
+            return Err(invalid_parameter(
+                crate::state::query_admission::log_group_source_conflict_refusal(),
+            ));
+        }
+
+        // "If you have associated a KMS key with the query results in this account, then
+        // StartQuery uses that key to encrypt the results when it stores them": while such an
+        // association stands, the key is in the path of every query of the account, so a key
+        // whose own policy no longer lets CloudWatch Logs use it for the query-result ARN
+        // leaves the results unreachable and the query is refused rather than run
+        // ([`crate::state::query_results_key_access`]). It is asked AFTER everything about the
+        // shape of the request, so a request that is wrong in itself is answered as the client
+        // error it is rather than as this authorization decision; KMS is asked with the store
+        // RELEASED, and the key the account associated is read out of it first.
+        let query_results_key = state.lock().query_results_kms_key_id.clone();
+        if let Some(message) = crate::state::query_results_key_access::refusal_for(
+            ctx,
+            &region,
+            query_results_key.as_deref(),
+        )
+        .await
+        {
+            return Err(query_results_key_unusable(message));
+        }
+
+        let mut store = state.lock();
 
         // Whichever place names them, the log groups are resolved to the names the store keys
         // them by: an identifier may be a name or either ARN form of one group.
         let log_group_names: Vec<String> = if sql {
-            // "The exception is queries using the OpenSearch Service SQL query language,
-            // where you specify the log group names inside the querystring instead of here":
-            // for this language the statement's own source clause is the ONE place the log
-            // groups are named, so one of the two LEGACY members — which name one group and a
-            // list of groups by name — names them a second time over. `logGroupIdentifiers`
-            // is the member that clause OVERRIDES rather than conflicts with, so a request
-            // may carry it.
-            if named_members
-                .iter()
-                .any(|member| LEGACY_LOG_GROUP_MEMBERS.contains(member))
-            {
-                return Err(invalid_parameter(
-                    crate::state::query_admission::log_group_source_conflict_refusal(),
-                ));
-            }
             let sources =
                 crate::state::insights::sql::statement_sources(&input.query_string);
             // A statement of this language that does not compile is a malformed query, which
@@ -592,12 +642,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
+        // "The end of the time range to query. The range is inclusive, so the specified end
+        // time is included in the query" (`StartQuery$endTime`): a range whose end lies before
+        // one of the log groups the query reads was created covers no instant of that group's
+        // lifetime — there was no log group to query for the whole of it — so the query is
+        // refused as the malformed query it is, BEFORE any query object exists, which is what
+        // leaves `DescribeQueries` nothing to report for the refused call.
+        if crate::state::query_admission::window_ends_before_a_group_existed(
+            &store,
+            &log_group_names,
+            input.end_time,
+        ) {
+            return Err(range_outside_group_data());
+        }
+
         // A `lookup` command in the query reads a lookup table of this account, which the
         // command names and the store holds: the query is resolved against that state, so a
         // table the account does not hold is the missing resource it is rather than a fault
-        // in the query string. The window the request asks for selects which events the query
-        // reads and bounds NO resource's lifetime, so neither a log group nor a lookup table
-        // is judged against it.
+        // in the query string. A lookup table is NOT judged against the request's time range:
+        // the range bounds which events the query reads, and a table the query joins against
+        // carries no events.
         for table in compiled
             .as_ref()
             .map(|compiled| compiled.lookup_tables.as_slice())

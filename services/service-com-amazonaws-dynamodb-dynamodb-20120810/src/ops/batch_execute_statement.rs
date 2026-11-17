@@ -714,6 +714,18 @@ fn update_item(
         .transpose()?
         .unwrap_or(false);
     if !satisfied {
+        // The statement is refused and nothing is written, but its slot is METERED like the
+        // write it would have made: a conditional write that fails consumes the write
+        // capacity the stored item costs
+        // ([`crate::state::charge_refused_conditional_write`]).
+        crate::state::charge_refused_conditional_write(
+            store,
+            region,
+            name,
+            &key.partition,
+            before.as_ref(),
+            now,
+        );
         return Err(condition_failed(if return_old_on_failure {
             before
         } else {
@@ -733,14 +745,17 @@ fn update_item(
             )));
         }
     }
-    // The item the statement leaves is held to exactly what a `PutItem` of it would be.
+    // The item the statement leaves is held to exactly what a `PutItem` of it would be,
+    // with the size refusal the UPDATE path states
+    // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]).
     for (attribute, value) in &item {
-        crate::state::check_attribute_value(attribute, value)?;
+        crate::state::check_attribute_value(attribute, value)
+            .map_err(crate::state::stated_for_an_update)?;
     }
     crate::state::canonicalize_item(&mut item)?;
     if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
         return Err(SlotFailure::validation(
-            crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
         ));
     }
     store
@@ -784,22 +799,34 @@ fn delete_item(
     requested_capacity: Option<&str>,
     return_old_on_failure: bool,
 ) -> Result<SlotOutcome, SlotFailure> {
-    let condition = crate::state::parsed_condition(&delete.filter)?;
-    let key = {
+    let (key, condition) = {
         let table = store.active_table(region, name, now)?;
-        crate::state::singleton_key(table, &delete.filter)?
+        (
+            crate::state::singleton_key(table, &delete.filter)?,
+            crate::state::parsed_delete_condition(table, &delete.filter)?,
+        )
     };
     let before = store
         .active_table(region, name, now)?
         .items
         .get(&key)
         .cloned();
-    let satisfied = before
-        .as_ref()
-        .map(|item| condition.evaluate(Some(item)))
-        .transpose()?
-        .unwrap_or(false);
+    // See [`crate::ops::execute_statement`]: the key the clause pins ADDRESSES the item,
+    // so only what the clause states besides it is the condition this delete is held to —
+    // held to the addressed item, and a key that holds none is nothing to remove.
+    let satisfied =
+        crate::state::delete_condition_satisfied(condition.as_ref(), before.as_ref())?;
     if !satisfied {
+        // See [`update_item`]: the refused slot writes nothing and is metered all the same
+        // ([`crate::state::charge_refused_conditional_write`]).
+        crate::state::charge_refused_conditional_write(
+            store,
+            region,
+            name,
+            &key.partition,
+            before.as_ref(),
+            now,
+        );
         return Err(condition_failed(if return_old_on_failure {
             before
         } else {

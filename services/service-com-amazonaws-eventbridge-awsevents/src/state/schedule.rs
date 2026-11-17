@@ -503,9 +503,13 @@ async fn fire<Eng: Send + Sync + 'static>(
         cloudwatch: cloudwatch.as_ref(),
         glue: glue.as_ref(),
         kms: kms.as_ref(),
+        events: Some(state),
     };
     let mut clients = crate::ops::put_events::Clients::default();
     let mut budget = crate::ops::put_events::DeliveryBudget::new();
+    // The messages the QUEUE targets of this firing are handed, sent in batches
+    // once every target has been decided (`crate::ops::put_events::queue_sends`).
+    let mut sends = crate::ops::put_events::QueueSends::default();
     let mut invocations = Vec::with_capacity(targets.len());
     for target in &targets {
         let handover = crate::ops::put_events::Handover {
@@ -518,18 +522,29 @@ async fn fire<Eng: Send + Sync + 'static>(
             // A scheduled firing is published by EventBridge itself, so there is no
             // publisher's trace header to carry.
             trace_header: None,
+            // A scheduled firing publishes the event as it fires, so the event
+            // is as old as this firing.
+            published: now,
         };
-        let Some(outcome) = crate::ops::put_events::deliver(
+        let outcome = match crate::ops::put_events::deliver(
             callback,
             &rule.region,
             &mut clients,
             &stores,
             &handover,
             &mut budget,
+            &mut sends,
         )
         .await
-        else {
-            break;
+        {
+            crate::ops::put_events::Handed::Outcome(outcome) => outcome,
+            // The destination's own invocation rate has this invocation waiting for its
+            // slot on a task of its own, which records it when it is made.
+            crate::ops::put_events::Handed::Deferred => continue,
+            // A queue target's message is waiting for its queue's batch, which records
+            // it when it is sent (the flush below).
+            crate::ops::put_events::Handed::Held => continue,
+            crate::ops::put_events::Handed::BudgetSpent => break,
         };
         invocations.push(super::TargetInvocation {
             event_id: event_id.clone(),
@@ -539,6 +554,16 @@ async fn fire<Eng: Send + Sync + 'static>(
             outcome,
         });
     }
+    // The messages the queue targets of this firing are waiting for go out now, and
+    // what came of each is recorded beside the deliveries made above.
+    crate::ops::put_events::queue_sends::flush(
+        callback,
+        &mut clients,
+        &stores,
+        sends,
+        &mut invocations,
+    )
+    .await;
     let mut store = state.lock();
     // The firing itself is recorded as the delivery it is, so a client reading the routing
     // log sees the scheduled event beside the published ones.

@@ -20,21 +20,32 @@
 //! `ENABLED_UNTIL_EARLIEST_ALLOWED_END` -> `DISABLED` transitions decided in one place
 //! ([`Commitment::status`]).
 
-//! Four concerns of that state live in their own files beside this one, because each is a
-//! rule of its own that several operations consult: the per-shard WRITE quota a producer is
-//! metered by ([`write_quota`]), what KMS says about the key a stream is encrypted with
-//! ([`kms_key`]), whether a channel's service execution role may use that key
-//! ([`channel_key_access`]), and where in a shard a reader starts and what one read of it
-//! from there delivers ([`shard_reading`]).
+//! The other concerns of that state live in their own files beside this one, because each is
+//! a rule of its own that several operations consult: the stored channel record itself
+//! ([`channels`]), the per-shard WRITE quota a producer is metered by ([`write_quota`]), what
+//! KMS says about the key a stream is encrypted with ([`kms_key`]), whether this service can
+//! assume a channel's service execution role at all ([`service_execution_role`]), whether
+//! that role may use that key ([`channel_key_access`]), where in a shard a reader starts and
+//! what one read of it from there delivers ([`shard_reading`]), the destination streaming
+//! table a channel's create provisions in S3 Tables ([`streaming_table`]), and the delivery
+//! of a channel's source records to its general purpose bucket destination
+//! ([`channel_delivery`]).
 
+pub mod channel_delivery;
 mod channel_key_access;
+mod channels;
 mod kms_key;
+mod service_execution_role;
 mod shard_reading;
+mod streaming_table;
 mod write_quota;
 
 pub use channel_key_access::*;
+pub use channels::*;
 pub use kms_key::*;
+pub use service_execution_role::*;
 pub use shard_reading::*;
+pub use streaming_table::*;
 pub use write_quota::*;
 
 use std::collections::HashMap;
@@ -1828,165 +1839,6 @@ impl Stream {
     }
 }
 
-/// One stored Kinesis channel: the authoritative record every channel operation reads.
-/// `CreateChannel` inserts it and `DescribeChannel` projects it onto its output shape.
-///
-/// The destinations and the logging configuration are stored as the DESCRIPTION shapes,
-/// with every documented default already resolved, so what a create accepted is exactly
-/// what every later read reports.
-#[derive(Debug, Clone)]
-pub struct Channel {
-    /// The `ChannelName` the create carried, which is half of this record's key.
-    pub name: String,
-    /// The region the creating request was signed for.
-    pub region: String,
-    /// The `ChannelARN`, as [`channel_arn`] builds it.
-    pub arn: String,
-    /// The `ChannelId`, as [`channel_id`] derives it.
-    pub id: String,
-    /// When `CreateChannel` minted the channel.
-    pub created_at: SystemTime,
-    /// When the channel's `CREATING` -> `ACTIVE` transition falls due: "Upon receiving the
-    /// request, Amazon Kinesis Data Streams returns immediately with the channel in the
-    /// CREATING state. After provisioning is complete, Amazon Kinesis Data Streams sets the
-    /// state to ACTIVE" (`CreateChannel`).
-    pub active_at: SystemTime,
-    /// The `ServiceExecutionRoleARN` the create carried.
-    pub service_execution_role_arn: String,
-    /// The channel's source streams, each carrying the stored stream's own creation instant.
-    pub streams: Vec<ChannelStreamDescription>,
-    /// The general purpose bucket destination, when the create named one.
-    pub s3_destination: Option<S3DestinationDescription>,
-    /// The streaming table destination, when the create named one.
-    pub s3_tables_destination: Option<S3TablesDestinationDescription>,
-    /// The server-side encryption configuration, when the create named one.
-    pub encryption_configuration: Option<ChannelEncryptionConfiguration>,
-    /// The CloudWatch Logs configuration, with the documented default names resolved.
-    pub logging_configuration: ChannelLoggingConfiguration,
-    /// The tags the create carried.
-    pub tags: HashMap<String, String>,
-    /// When the channel's `UPDATING` -> `ACTIVE` transition falls due, once a configuration
-    /// change has been accepted for it: "Upon receiving the request, Amazon Kinesis Data
-    /// Streams sets the channel to the UPDATING state and returns immediately. After the
-    /// change is applied, Amazon Kinesis Data Streams sets the channel back to the ACTIVE
-    /// state" (`UpdateChannel`). `None` on a channel no change has been accepted for.
-    pub updating_until: Option<SystemTime>,
-    /// The resource-based policy attached to the channel, `None` while none is. A
-    /// `ResourceARN` the resource-policy operations address a resource by names a resource of
-    /// either kind this service holds
-    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`), so a channel holds one the
-    /// same way a stream does.
-    pub policy: Option<String>,
-}
-
-impl Channel {
-    /// The channel's status at `now`: `CREATING` until the transition the create armed falls
-    /// due, `UPDATING` until the one an accepted configuration change armed falls due,
-    /// `ACTIVE` from then on. Derived from the stored instants, so two reads at the same
-    /// instant agree and no read has to write.
-    pub fn status(&self, now: SystemTime) -> &'static str {
-        if now < self.active_at {
-            CHANNEL_CREATING
-        } else if self.updating_until.is_some_and(|due| now < due) {
-            CHANNEL_UPDATING
-        } else {
-            CHANNEL_ACTIVE
-        }
-    }
-
-    /// Where the channel delivers, as `ChannelDestinationType` spells it: "S3 - Delivery to
-    /// a general purpose Amazon S3 bucket", "S3_TABLES - Delivery to streaming tables on
-    /// Apache Iceberg" (`ChannelSummary$ChannelDestinationType`). Derived from the stored
-    /// destination, exactly one of which a channel carries — which is also the one thing an
-    /// update cannot change: "You cannot change the destination ... of an existing channel"
-    /// (`UpdateChannel`).
-    pub fn destination_type(&self) -> &'static str {
-        if self.s3_tables_destination.is_some() {
-            CHANNEL_DESTINATION_S3_TABLES
-        } else {
-            CHANNEL_DESTINATION_S3
-        }
-    }
-
-    /// The stored record projected onto `ChannelSummary`, which is what `ListChannels`
-    /// reports: "A summary of a channel". The members it shares with
-    /// [`Self::to_description`] come from the same stored fields, so a listing and a read of
-    /// one channel never disagree, and its source streams are reported as the identifier
-    /// pair (`ChannelStreamIdentifier`) a summary carries rather than the fuller
-    /// description.
-    pub fn to_summary(&self, now: SystemTime) -> ChannelSummary {
-        ChannelSummary {
-            channel_name: self.name.clone(),
-            channel_arn: self.arn.clone(),
-            channel_id: self.id.clone(),
-            channel_status: self.status(now).to_string(),
-            // See [`Self::to_description`]: a channel this emulator holds provisions, so
-            // none of them is `FAILED` and none carries a reason.
-            channel_status_reason: None,
-            channel_creation_timestamp: timestamp(self.created_at),
-            channel_destination_type: self.destination_type().to_string(),
-            streams: self
-                .streams
-                .iter()
-                .map(|stream| ChannelStreamIdentifier {
-                    stream_arn: stream.stream_arn.clone(),
-                    stream_creation_timestamp: stream.stream_creation_timestamp,
-                })
-                .collect(),
-        }
-    }
-
-    /// The channel's tags as the modelled `Tag` list, ordered by key — the SAME projection
-    /// of the SAME kind of stored tag set a stream's tags are reported through
-    /// ([`Stream::tags_ordered`]), because one rule orders the tags of any Kinesis resource.
-    pub fn tags_ordered(&self) -> Vec<Tag> {
-        tags_ordered(&self.tags)
-    }
-
-    /// Whether one of the channel's source streams is the stream `stream_arn` names, created
-    /// at `created_at` when the caller pinned an instant.
-    ///
-    /// An ARN a delete released and a later create took again names another stream, so a
-    /// caller that pins the creation instant is answered about THAT incarnation only; one
-    /// that pins none is answered about whichever stream the ARN holds. Instants are compared
-    /// at the millisecond precision this service's stored instants carry.
-    pub fn sources_stream(
-        &self,
-        stream_arn: &str,
-        created_at: Option<::aws_smithy_types::DateTime>,
-    ) -> bool {
-        self.streams.iter().any(|stream| {
-            stream.stream_arn == stream_arn
-                && created_at.is_none_or(|pinned| {
-                    pinned.to_millis().ok() == stream.stream_creation_timestamp.to_millis().ok()
-                })
-        })
-    }
-
-    /// The stored record projected onto `ChannelDescription`, which is what `CreateChannel`
-    /// and `DescribeChannel` both answer with: "The configuration and current status of the
-    /// channel, including its ARN, destination configuration, and lifecycle state".
-    pub fn to_description(&self, now: SystemTime) -> ChannelDescription {
-        ChannelDescription {
-            channel_name: self.name.clone(),
-            channel_arn: self.arn.clone(),
-            channel_id: self.id.clone(),
-            channel_status: self.status(now).to_string(),
-            // "A message describing the reason for a FAILED status"
-            // (`ChannelDescription$ChannelStatusReason`) — a channel this emulator holds
-            // provisions, so none of them is `FAILED` and none carries a reason.
-            channel_status_reason: None,
-            channel_creation_timestamp: timestamp(self.created_at),
-            service_execution_role_arn: self.service_execution_role_arn.clone(),
-            stream_configuration_list: self.streams.clone(),
-            s3_destination_configuration: self.s3_destination.clone(),
-            s3_tables_destination_configuration: self.s3_tables_destination.clone(),
-            encryption_configuration: self.encryption_configuration.clone(),
-            logging_configuration: self.logging_configuration.clone(),
-        }
-    }
-}
-
 /// The minimum throughput billing commitment this account holds: the instant it started, the
 /// earliest instant it may end at, and the instant it ends at once an end has been reached or
 /// scheduled.
@@ -2095,6 +1947,15 @@ pub struct ComAmazonawsKinesisKinesis20131202State {
     /// is "the minimum throughput billing commitment for your Amazon Web Services account",
     /// so every endpoint of the one account this emulator holds reads the same commitment.
     pub commitment: Option<Commitment>,
+    /// Whether a channel delivery task already runs against this store, so at most one does
+    /// — see [`channel_delivery::drive_delivery_clock`].
+    pub(crate) delivery_task_running: bool,
+    /// Which claim on that task is the current one, so a task releases its OWN claim and not
+    /// the claim of the task that replaced it.
+    pub(crate) delivery_task_generation: u64,
+    /// The running delivery task's handle, kept so the task it replaces is aborted rather
+    /// than merely forgotten.
+    pub(crate) delivery_task: Option<::tokio::task::JoinHandle<()>>,
 }
 
 impl ComAmazonawsKinesisKinesis20131202State {
@@ -2435,6 +2296,21 @@ impl ComAmazonawsKinesisKinesis20131202State {
             .unwrap_or_else(no_commitment)
     }
 
+    /// Whether this account holds a standing minimum throughput billing commitment at `now`,
+    /// which is the precondition an operation served only for a committed account is judged
+    /// against: a commitment a disable has been accepted for still STANDS until its scheduled
+    /// end falls due ([`COMMITMENT_ENABLED_UNTIL_EARLIEST_ALLOWED_END`]), so only the account
+    /// whose commitment reads [`COMMITMENT_DISABLED`] — the status an account that has never
+    /// asked for one carries — holds none.
+    ///
+    /// Read off the stored commitment's own status rather than through [`Self::commitment_at`],
+    /// which builds the whole reported shape: the precondition needs the status alone.
+    pub fn commitment_is_enabled_at(&self, now: SystemTime) -> bool {
+        self.commitment
+            .as_ref()
+            .is_some_and(|commitment| commitment.status(now) != COMMITMENT_DISABLED)
+    }
+
     /// Take this account's minimum throughput billing commitment to the status the request
     /// asks for at `now`, and answer what it carries once the change is stored.
     ///
@@ -2763,6 +2639,44 @@ pub fn stream_not_found_message(identifier: &str) -> String {
     )
 }
 
+/// How an operation served only for an account that holds a standing minimum throughput
+/// billing commitment refuses one that holds none, worded the way this service words that
+/// error class: "Account `<accountId>` is not enabled for minimum throughput billing
+/// commitment".
+///
+/// The rule the sentence states is the one the operation publishes — "This operation is only
+/// supported for data streams with the on-demand capacity mode in accounts that have
+/// MinimumThroughputBillingCommitment enabled" (`UpdateStreamWarmThroughput`) — carried by the
+/// modelled `ValidationException` of that operation.
+///
+/// Built from the emulator's own account: the one variable part is the 12-digit account id the
+/// caller's credentials name, since the commitment the refusal is about is the ACCOUNT's and
+/// not any one stream's.
+pub fn account_not_enabled_for_commitment_message() -> String {
+    format!(
+        "Account {} is not enabled for minimum throughput billing commitment",
+        ::engine::emulator_account_id()
+    )
+}
+
+/// How a create refuses a name this account and region already hold a stream under, worded
+/// the way this service words that error class: "Stream `<name>` under account `<account>`
+/// already exists."
+///
+/// The rule is the one `CreateStream` publishes for its `StreamName` — a stream is addressed
+/// by its name inside its account and region, so a name that region already holds a stream
+/// under names that stream rather than a second one — which is the modelled "resource is not
+/// available for this operation" refusal. Built FROM the request and the emulator's own
+/// account: the name at fault and the 12-digit account id holding the stream that already
+/// carries it, in the same fixed spans [`stream_not_found_message`] and
+/// [`channel_already_exists_message`] state their own sentence with.
+pub fn stream_already_exists_message(stream_name: &str) -> String {
+    format!(
+        "Stream {stream_name} under account {} already exists.",
+        ::engine::emulator_account_id()
+    )
+}
+
 /// How an operation that distinguishes two streams of one name by the instant they were
 /// created states that this account and region hold no stream of that name created THEN:
 /// "Stream `<name>` under account `<account>` with creation time `<timestamp>` not found."
@@ -2913,6 +2827,16 @@ fn record_encryption_change(instants: &mut Vec<SystemTime>, at: SystemTime) {
 pub const ON_DEMAND_SHARD_COUNT_MESSAGE: &str =
     "ShardCount cannot be set while creating stream in On-Demand StreamMode";
 
+/// How `CreateStream` refuses a request that names the provisioned capacity mode and NO
+/// `ShardCount`: "for the data streams with a provisioned mode, you must specify the number
+/// of shards for the data stream" (`CreateStream`), so the member is one such a create must
+/// carry. The counterpart of [`ON_DEMAND_SHARD_COUNT_MESSAGE`] for the other mode, and like
+/// it one sentence of fixed text with nothing taken from the request — the member and the
+/// mode it is required for are the only two things the refusal is about, and both are the
+/// same every time.
+pub const PROVISIONED_SHARD_COUNT_MESSAGE: &str =
+    "ShardCount cannot be null when creating stream in PROVISIONED StreamMode";
+
 /// How an operation that only serves a provisioned stream refuses one whose shard count
 /// the service manages itself: "specifies that you tried to invoke this API for a data
 /// stream with the on-demand capacity mode. This API is only supported for data streams
@@ -3054,12 +2978,11 @@ pub fn retention_period_too_short_message(requested_hours: i32) -> String {
     )
 }
 
-/// How `IncreaseStreamRetentionPeriod` refuses a window shorter than the one the stream
-/// already carries: its member is "the new retention period of the stream, in hours. Must
-/// be more than the current retention period"
-/// (`IncreaseStreamRetentionPeriodInput$RetentionPeriodHours`), and shortening a window is
-/// the other operation's to serve, which the sentence names. Built FROM the request and the
-/// stored record, so the window at fault and the one the stream carries both name it.
+/// How `IncreaseStreamRetentionPeriod` refuses a window strictly SHORTER than the one the
+/// stream already carries: shortening a window is the other operation's to serve, which the
+/// sentence names. Built FROM the request and the stored record, so the window at fault and
+/// the one the stream carries both name it. A window equal to the stored one shortens
+/// nothing, so it never reaches this refusal.
 pub fn retention_period_not_longer_message(
     stream_identifier: &str,
     requested_hours: i32,
@@ -3072,11 +2995,10 @@ pub fn retention_period_not_longer_message(
     )
 }
 
-/// How `DecreaseStreamRetentionPeriod` refuses a window longer than the one the stream
-/// already carries: its member is "the new retention period of the stream, in hours. Must
-/// be less than the current retention period"
-/// (`DecreaseStreamRetentionPeriodInput$RetentionPeriodHours`), and lengthening a window is
-/// the other operation's to serve. The same sentence as
+/// How `DecreaseStreamRetentionPeriod` refuses a window strictly LONGER than the one the
+/// stream already carries: lengthening a window is the other operation's to serve, and a
+/// window equal to the stored one lengthens nothing, so it never reaches this refusal.
+/// The same sentence as
 /// [`retention_period_not_longer_message`] with the direction and the operation it names
 /// turned around: ONE wording for the one rule, in both directions.
 pub fn retention_period_not_shorter_message(
@@ -3369,13 +3291,17 @@ pub fn epoch_seconds(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// How a create refuses a request that names no destination, or names both: "You must
-/// specify either S3DestinationConfiguration or S3TablesDestinationConfiguration, but not
-/// both" (`CreateChannel`). FIXED text for the one rule both halves break — it names no
-/// request- or state-derived value.
+/// How a create refuses a request that names no destination, or names both.
+///
+/// The RULE is the one `CreateChannel` publishes ("You must specify either
+/// S3DestinationConfiguration or S3TablesDestinationConfiguration, but not both"); the text
+/// below is the sentence the service ANSWERS for it, which is not the documented sentence —
+/// so it is not to be "corrected" back to the doc's wording. FIXED text for the one rule
+/// both halves break: it names no request- or state-derived value, and it is the SAME
+/// sentence either way, since what it reports is that exactly one of the two is wanted.
 pub const CHANNEL_DESTINATION_REQUIRED_MESSAGE: &str =
-    "You must specify either S3DestinationConfiguration or S3TablesDestinationConfiguration, \
-     but not both.";
+    "Exactly one of S3DestinationConfiguration or S3TablesDestinationConfiguration is \
+     required.";
 
 /// The channel name an identifier carries: a `ChannelARN` ends in the resource
 /// `channel/<name>` (pattern `^arn:aws.*:kinesis:.*:\d{12}:channel/\S+$`) and a `ChannelName`
@@ -3442,15 +3368,27 @@ pub fn policy_too_large_message(sent: usize) -> String {
 
 /// How an attach refuses a `Policy` that is no policy document at all: a resource-based
 /// policy "is formatted as a JSON string" (`PutResourcePolicyInput$Policy`) and names "the
-/// identity of the principal and the actions allowed on this resource", which is a JSON
-/// object — anything else is the modelled "a specified parameter ... is not supported, or
-/// can't be used" refusal, stated as the service's policy-document validation states it.
+/// identity of the principal and the actions allowed on this resource", which is a document
+/// in the IAM JSON policy language — anything else is the modelled "a specified parameter ...
+/// is not supported, or can't be used" refusal, stated as the service's policy-document
+/// validation states it.
 ///
 /// FIXED text: the refusal quotes neither the document, nor an offset, nor a member name, so
-/// a document that does not parse and one that parses as something other than a policy
-/// object are refused with the one sentence.
+/// every text the policy reading rejects without naming a value — one that does not parse as
+/// JSON, and one that parses as JSON the language cannot read as a policy — is refused with
+/// the very same sentence. The one clause whose refusal does name a value is the statement's
+/// effect ([`policy_invalid_effect_message`]).
 pub const POLICY_INVALID_JSON_MESSAGE: &str =
     "Policy validation error: This policy contains invalid Json";
+
+/// How an attach refuses a statement declaring an `Effect` the policy language does not
+/// define — "the Effect element is required and specifies whether the statement results in an
+/// allow or an explicit deny", so the two values it may take are the only ones a statement is
+/// read with. Built FROM the request: the fixed text names the clause, and the one variable
+/// part is the effect as the document declared it.
+pub fn policy_invalid_effect_message(effect: &str) -> String {
+    format!("Policy validation error: Invalid effect: {effect}")
+}
 
 /// What a read reports for a resource that carries no resource-based policy: a policy "is
 /// formatted as a JSON string" (`GetResourcePolicyOutput$Policy`) holding "the identity of
@@ -3545,13 +3483,33 @@ pub fn one_stream_per_channel_message(requested: usize) -> String {
 
 /// How a create refuses a source stream whose capacity the caller provisions: "This
 /// operation is only supported for data streams with the on-demand capacity mode"
-/// (`CreateChannel`). Built FROM the request and the stored record, so the stream and the
-/// mode at fault name it.
-pub fn stream_not_on_demand_message(identifier: &str, stream_mode: &str) -> String {
+/// (`CreateChannel`). Built FROM the request and the stored record: the stream is named the
+/// way every other refusal of this family names one — by NAME, under the account that holds
+/// it — and the mode at fault is the stored stream's, worded as a sentence spells it
+/// ([`capacity_mode_prose`]).
+pub fn stream_not_on_demand_message(stream_name: &str, stream_mode: &str) -> String {
     format!(
-        "stream {identifier} is in {stream_mode} mode; a channel is only supported for data \
-         streams with the {STREAM_MODE_ON_DEMAND} capacity mode"
+        "Request is invalid. Stream {stream_name} under account {} is in {} mode. Please \
+         enable {} mode to use this feature.",
+        ::engine::emulator_account_id(),
+        capacity_mode_prose(stream_mode),
+        capacity_mode_prose(STREAM_MODE_ON_DEMAND),
     )
+}
+
+/// A `StreamMode` value as a SENTENCE spells it: the enumerated value is the wire form
+/// (`ON_DEMAND`, `PROVISIONED`), and prose names the mode itself — `On-demand`, `Provisioned`.
+///
+/// One rule for every value of the enumeration rather than a row per value: the word is the
+/// value in lower case with its separators spelled as hyphens and its first letter
+/// capitalised, so a mode added to the model is worded without a change here.
+pub fn capacity_mode_prose(stream_mode: &str) -> String {
+    let spelled = stream_mode.to_ascii_lowercase().replace('_', "-");
+    let mut characters = spelled.chars();
+    match characters.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), characters.as_str()),
+        None => spelled,
+    }
 }
 
 /// How a create refuses a record format the channel's destination does not admit: the
@@ -4157,12 +4115,14 @@ fn unseal_token(token: &str) -> Option<String> {
 /// Why a `NextToken` a request carries names no page of the listing it was handed to.
 ///
 /// The two are DISJOINT, and the modelled refusals they map to are too: a token that does not
-/// decode and verify is not one this service ever issued, which is a parameter that "can't be
-/// used" (`InvalidArgumentException`), while a token that decodes and verifies but whose mint
-/// instant is past the cursor lifetime is the one `ExpiredNextTokenException` publishes ("The
-/// pagination token passed to the operation is expired"). Deciding the first before the
-/// second is what keeps a corrupt cursor from being reported as a stale one — the two carry
-/// opposite advice to a paginating client.
+/// decode and verify is not one this service ever issued, so it is a malformed request
+/// parameter, refused under the input-validation class the listing models for one
+/// (`ValidationException` where the operation binds it, otherwise the generic
+/// `InvalidArgumentException` for a parameter that "can't be used"), while a token that
+/// decodes and verifies but whose mint instant is past the cursor lifetime is the one
+/// `ExpiredNextTokenException` publishes ("The pagination token passed to the operation is
+/// expired"). Deciding the first before the second is what keeps a corrupt cursor from being
+/// reported as a stale one — the two carry opposite advice to a paginating client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextTokenRefusal {
     /// Not a token this service issued for this listing: it does not decode, its digest does
@@ -4784,9 +4744,16 @@ impl ShardIteratorToken {
     }
 }
 
-/// How a read states that the stream the request named holds no shard under the `ShardId`
-/// it named, worded the way this service words that error class: "Shard `<shardId>` in
+/// How a read states that the shard the request named is no shard of the stream it
+/// addresses, worded the way this service words that error class: "Shard `<shardId>` in
 /// stream `<streamName>` under account `<account>` does not exist".
+///
+/// ONE sentence for the whole class: a request asked for one shard, so the refusal is worded
+/// at the SHARD rather than at the stream, whether the stream this account and region hold
+/// nothing for is the reason the shard is not there, or the stream IS held and its shard map
+/// carries no such entry — a shard id of no shape this service mints, one of another
+/// stream's map, or one a reshard closed and removed. Nothing about the shard can be stated
+/// beyond the identifiers the request carried either way.
 ///
 /// Built FROM the request and the emulator's own account: the shard id at fault, and the
 /// stream NAME, which an identifier that is a `StreamARN` carries in its resource segment

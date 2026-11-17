@@ -309,11 +309,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // `ctx` carries the request's own metadata: the endpoint region the scope is
         // judged against. An update never re-mints the ARN, so it needs no other.
         //
-        // `Scope` is judged first: an unknown value, and the global scope at an
-        // endpoint that does not serve it, are the same bad parameter
-        // (`crate::service::requests::validate_scope`).
-        if let Err(refusal) = crate::service::requests::validate_scope(&input.scope, ctx.parts()) {
-            return Err(UpdateWebACLErrorModeled::WAFInvalidParameterException(refusal).into());
+        // `Scope` is judged first: an undeclared value, and the global scope at an
+        // endpoint that does not serve it, are judged by the same shared reading
+        // (`crate::service::requests::judge_scope`), here rather than at the request
+        // boundary so WAF's own `Field`/`Parameter`/`Reason` reach the caller.
+        if let Err(refusal) = crate::service::requests::judge_scope(&input.scope, ctx.parts()) {
+            return Err(refusal.refuse(UpdateWebACLErrorModeled::WAFInvalidParameterException));
         }
         // The rule tree comes straight off the wire and nests, so its depth is
         // bounded here, before anything walks, stores or measures it.
@@ -407,8 +408,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
         let mut state = state.lock();
+        // The namespace this request addresses: a REGIONAL web ACL is resolved in the
+        // region of the endpoint the call reached, the global namespace at the one
+        // endpoint that serves it (`crate::state::namespace_region`).
+        let region = crate::service::requests::namespace_region(&input.scope, ctx.parts());
 
-        let Some(entry) = state.web_acl(&input.scope, &input.name, &input.id) else {
+        let Some(entry) = state.web_acl(&input.scope, &region, &input.name, &input.id) else {
             crate::state::audit(
                 "UpdateWebACL",
                 &input.scope,
@@ -488,7 +493,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let rule_group_capacities = state.rule_group_capacities(&input.scope);
         // The checks above hold an immutable borrow, so the entry is resolved again —
         // by the same triple, under the same lock — to write through.
-        let Some(entry) = state.web_acl_mut(&input.scope, &input.name, &input.id) else {
+        let Some(entry) = state.web_acl_mut(&input.scope, &region, &input.name, &input.id) else {
             return Err(UpdateWebACLErrorModeled::WAFInternalErrorException(
                 WAFInternalErrorException {
                     message: Some("the wafv2 store is unavailable".to_string()),

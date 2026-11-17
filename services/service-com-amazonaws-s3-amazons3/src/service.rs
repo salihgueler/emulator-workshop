@@ -28,10 +28,11 @@
 //!   error codes (see `s3_refusal`), never the framework's generic
 //!   `ValidationException`, because a client branches on the S3 code.
 //! - `override_routing_error` — how this service words a request that reached it
-//!   but named no modeled operation. S3's SELECT data plane is the one such request
-//!   this service words itself: no routing-table entry claims `?select`, and S3
-//!   refuses a Select request with `MethodNotAllowed` (405) rather than the
-//!   framework's "not written yet" 501. Everything else keeps the default.
+//!   but named no modeled operation. Every one of them keeps the framework's default: the
+//!   requests this service serves that no routing-table entry claims are resolved to
+//!   operations of their own at `override_operation` instead (the browser-form upload, the
+//!   website endpoint and the SELECT data plane, [`select_object_content`]), which is the one
+//!   seam that can answer them from the store and from the calling principal.
 //! - `override_framework_error` — how this service words a transport-level
 //!   failure the orchestrator detects up front (e.g. a malformed `aws-chunked`
 //!   body). The default returns `None`, keeping the entry's protocol-correct
@@ -68,9 +69,16 @@ pub mod announced_url;
 // the request carries, and the account the request says owns the bucket — see
 // `service/authorization.rs`.
 pub mod authorization;
+// The calls on the CONTENTS of an object, which CloudTrail delivers as DATA events into the
+// bucket of every trail whose event selectors admit them — see `service/data_events.rs`.
+pub mod data_events;
 // The S3 Express session token a Zonal endpoint request presents, and what it authorizes —
 // see `service/express_session.rs`.
 pub mod express_session;
+// The refusal a request naming an EXPECTED BUCKET OWNER that is no account id at all earns,
+// for every operation of this service that carries the header — see
+// `service/expected_bucket_owner.rs`.
+pub mod expected_bucket_owner;
 // The refusal a request addressing a bucket by a name S3 can address no bucket by earns, for
 // every operation of this service but the create — see `service/invalid_bucket_name.rs`.
 pub mod invalid_bucket_name;
@@ -91,13 +99,23 @@ pub mod post_object;
 // principal and the bucket's own policy let it perform the action it asks for — see
 // `service/request_authorization.rs`.
 pub mod request_authorization;
+// The refusal a request DOCUMENT this service's published schema cannot READ earns, ahead of
+// the framework's own sequence — see `service/readable_document.rs`.
+pub mod readable_document;
 // The `AWS/S3` request metrics a bucket's own metrics configurations publish about the
 // requests this service serves on its objects — see `service/request_metrics.rs`.
 pub mod request_metrics;
+// What this service answers a request addressed to the S3 SELECT data plane, which no
+// modelled operation is bound to — see `service/select_object_content.rs`.
+pub mod select_object_content;
 pub mod sigv4;
 // The WEBSITE ENDPOINT a bucket configured for static website hosting is served on, which is
 // a different endpoint from the REST API's — see `service/website_endpoint.rs`.
 pub mod website_endpoint;
+// The refusal a request presenting a session credential whose PRINCIPAL is gone earns, at
+// credential resolution and before any policy is read — see
+// `service/withdrawn_credential.rs`.
+pub mod withdrawn_credential;
 pub mod wire;
 
 use smithy_server_runtime::{
@@ -676,6 +694,19 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
             crate::state::INVALID_ARGUMENT_CODE,
             "Unknown metadata directive.".to_string(),
         ),
+        // The `partNumber` a part-scoped call addresses a part by: "a positive integer
+        // between 1 and 10,000" (`UploadPartRequest$PartNumber`), so text that is no integer
+        // at all addresses no part — which S3 reports against the published RANGE, in the
+        // sentence that range publishes, rather than as a value the codec could not read.
+        // Such text is withheld from the codec
+        // (`wire::QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER`), which leaves the operations that
+        // REQUIRE the parameter with none; the reads, whose member is optional, answer it
+        // themselves and name the value as sent beside the sentence
+        // (`crate::scaffolded::Scaffolded::invalid_part_number_argument`).
+        "partNumber" => (
+            crate::state::INVALID_ARGUMENT_CODE,
+            crate::state::invalid_part_number_message(),
+        ),
         // The `encoding-type` every listing binds: the value names the encoding S3 is to
         // write the response's key-name elements in, so a value outside the one the model
         // declares names no encoding method at all — which S3 reports against the METHOD
@@ -1074,6 +1105,39 @@ fn configuration_id_wording(
     Some(s3_refusal(&restored))
 }
 
+/// The refusal the S3 INVENTORY write words for an `id` argument the boundary rejected —
+/// the one it rejects being an `id` the request states none of, which the model makes a
+/// required `@httpQuery` member.
+///
+/// The inventory write does not report that as an argument refusal: the `id` argument and
+/// the document's own `Id` name ONE configuration, so a request that states no id addresses
+/// no configuration the payload describes, and recorded behaviour of that disagreement is
+/// the code S3 answers a request it could not carry out with
+/// ([`crate::state::INTERNAL_ERROR_CODE`], HTTP 500) — the same answer the handler gives an
+/// `id` that states ANOTHER configuration's id
+/// (`crate::ops::put_bucket_inventory_configuration`), so the two cannot disagree about one
+/// rule. Every other value this operation carries outside its document keeps the wording
+/// [`s3_refusal`] gives it.
+fn inventory_configuration_id_wording(
+    refused: &[(Violation, ::service_common::validation::SubmittedEcho)],
+) -> Option<Refused> {
+    let (violation, echo) = refused.first()?;
+    // The violation path names the INPUT MEMBER the value arrived on, lowerCamel — which for
+    // `Id` is the parameter's own name ([`CONFIGURATION_ID_PARAMETER`]), the spelling
+    // [`published_refusal`] reads it under as well.
+    if violation.path.split('.').next() == Some(CONFIGURATION_ID_PARAMETER) {
+        return Some(Refused {
+            code: crate::state::INTERNAL_ERROR_CODE.to_string(),
+            message: crate::state::INTERNAL_ERROR_MESSAGE.to_string(),
+        });
+    }
+    let restored = ::service_common::validation_message::quoting_the_whole_submitted_value(
+        violation.clone(),
+        echo,
+    );
+    Some(s3_refusal(&restored))
+}
+
 /// The `<ArgumentName>` / `<ArgumentValue>` pair S3's document carries for the request field
 /// `violation` names, or `None` for a field whose refusal carries no member of its own.
 ///
@@ -1155,6 +1219,14 @@ const TAGGING_DIRECTIVE_HEADER: &str = "x-amz-tagging-directive";
 ///   answer of this service carries, named by the pair of ids S3 mints
 ///   ([`EmulatedService::worded_refusal`]); the framework's own renderer mints ids of a
 ///   different shape, which a client, a log correlator and a support request all read.
+/// * `PutBucketInventoryConfiguration` — the one call whose refusal of a value outside its
+///   document S3 answers at another STATUS: a put that states no configuration id addresses
+///   no configuration its document describes, which S3 reports as a request it could not
+///   carry out ([`inventory_configuration_id_wording`]). A service-level seam is handed the
+///   violations alone, so only a door can place that refusal on this one operation. It is
+///   also served behind [`readable_document::ReadableDocument`], so an inventory document
+///   this service's published schema cannot READ answers the same refusal as one it reads and
+///   does not validate.
 /// * The four listings of what a bucket holds — `ListObjects`, `ListObjectsV2`,
 ///   `ListObjectVersions` and `ListMultipartUploads` — each of which binds the
 ///   `encoding-type` whose refusal names the parameter and echoes its value
@@ -1182,6 +1254,10 @@ fn front_door<Eng: Send + Sync + 'static>(
         Arc::clone(engine),
     ));
     let mut table = door.finish();
+    // What the account's CloudTrail delivers for the calls on an object's CONTENTS: one
+    // recorder for every data-event row below and in [`request_metrics::serve_metered`], so
+    // two of them cannot report one call differently ([`data_events`]).
+    let data_events = Arc::new(data_events::ObjectDataEvents::new(Arc::clone(engine)));
     table.add_operation(
         crate::ops::put_bucket_metrics_configuration::PutBucketMetricsConfiguration::<Eng>::NAME,
         Box::new(
@@ -1206,38 +1282,48 @@ fn front_door<Eng: Send + Sync + 'static>(
             .wording_uri(configuration_id_wording),
         ),
     );
+    table.add_operation(
+        crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration::<Eng>::NAME,
+        Box::new(readable_document::ReadableDocument::<
+            crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration<Eng>,
+            _,
+        >::new(
+            FrontDoor::worded(
+                crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration::new(
+                    Arc::clone(engine),
+                ),
+                submitted_value_wording,
+            )
+            .wording_uri(inventory_configuration_id_wording),
+        )),
+    );
     // The two copies are the operations this service serves BOTH behind a door and with
     // their answers counted into the addressed bucket's request metrics: a copy writes the
     // destination object, so it is a `PUT` request of that object's bucket
     // ([`request_metrics`]). One entry per operation, so the door and the counting are the
-    // same served operation rather than two.
-    table.add_operation(
-        crate::ops::copy_object::CopyObject::<Eng>::NAME,
-        Box::new(request_metrics::Metered::new(
-            FrontDoor::worded(
-                crate::ops::copy_object::CopyObject::new(Arc::clone(engine)),
-                submitted_value_wording,
-            )
-            .wording_uri(uri_value_wording),
-            Arc::clone(engine),
-            request_metrics::RequestKind::Put,
-        )),
+    // same served operation rather than two — and each is a DATA event of the object it
+    // writes, which that same entry records inside both wrappers and delivers outside them
+    // ([`data_events`]).
+    request_metrics::meter_behind_door(
+        &mut table,
+        engine,
+        &data_events,
+        crate::ops::copy_object::CopyObject::new(Arc::clone(engine)),
+        request_metrics::RequestKind::Put,
     );
-    table.add_operation(
-        crate::ops::upload_part_copy::UploadPartCopy::<Eng>::NAME,
-        Box::new(request_metrics::Metered::new(
-            FrontDoor::worded(
-                crate::ops::upload_part_copy::UploadPartCopy::new(Arc::clone(engine)),
-                submitted_value_wording,
-            )
-            .wording_uri(uri_value_wording),
-            Arc::clone(engine),
-            request_metrics::RequestKind::Put,
-        )),
+    request_metrics::meter_behind_door(
+        &mut table,
+        engine,
+        &data_events,
+        crate::ops::upload_part_copy::UploadPartCopy::new(Arc::clone(engine)),
+        request_metrics::RequestKind::Put,
     );
     // And the operations whose answers are counted and nothing else: the object data plane
     // and the listings of what a bucket holds.
-    request_metrics::serve_metered(&mut table, engine);
+    request_metrics::serve_metered(&mut table, engine, &data_events);
+    // And the object operations this service wraps in nothing else, each the data event of
+    // the object it acts on ([`data_events::serve_object_data_events`]).
+    data_events::serve_object_data_events(&mut table, engine, &data_events);
     // The BROWSER-FORM upload, which is not a modelled operation at all: no routing-table
     // entry is bound to `POST /{Bucket}`, so such a request resolved to nothing and the
     // framework answered it as unwritten. It is held in this table because that is where
@@ -1263,6 +1349,22 @@ fn front_door<Eng: Send + Sync + 'static>(
         invalid_bucket_name::REFUSE_INVALID_BUCKET_NAME,
         Box::new(invalid_bucket_name::RefuseInvalidBucketName::new()),
     );
+    // And the refusal a request earns for the CREDENTIAL it presents — a session whose
+    // principal no longer exists — held here for the same reason and under a key of the same
+    // kind ([`withdrawn_credential`]): it stands in front of every operation of this service,
+    // which no routing key can name.
+    table.add_operation(
+        withdrawn_credential::REFUSE_WITHDRAWN_CREDENTIAL,
+        Box::new(withdrawn_credential::RefuseWithdrawnCredential::new()),
+    );
+    // And the refusal a request earns for the EXPECTED BUCKET OWNER it names, when that value
+    // is no account id at all ([`expected_bucket_owner`]): held here for the same reason and
+    // under a key of the same kind, because it stands in front of every operation of this
+    // service that carries the header.
+    table.add_operation(
+        expected_bucket_owner::REFUSE_EXPECTED_BUCKET_OWNER,
+        Box::new(expected_bucket_owner::RefuseExpectedBucketOwner::new()),
+    );
     // And the WEBSITE ENDPOINT, the one surface of this service that is not the REST API at
     // all: a request addressed to a bucket's website host is served from here
     // ([`website_endpoint`]), under a key of the same kind as the refusals above, because no
@@ -1270,6 +1372,18 @@ fn front_door<Eng: Send + Sync + 'static>(
     table.add_operation(
         website_endpoint::WEBSITE_ENDPOINT,
         Box::new(website_endpoint::WebsiteEndpoint::new(Arc::clone(engine))),
+    );
+    // And the SELECT data plane, which no routing-table entry claims either: the one operation
+    // of this model whose output is a `@streaming` event-stream union, so the scaffold
+    // generator typed none of it. What this service answers such a request — the
+    // authorization refusal its caller earns, else the refusal of the withdrawn feature — is
+    // [`select_object_content`], served from here because the first half needs the store and
+    // the calling principal, which only an operation is given.
+    table.add_operation(
+        select_object_content::SELECT_OBJECT_CONTENT,
+        Box::new(select_object_content::SelectObjectContent::new(Arc::clone(
+            engine,
+        ))),
     );
     table
 }
@@ -1463,6 +1577,25 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         }
         crate::state::service_state(&*self.engine)
             .is_some_and(|state| state.lock().holds_vended_session(access_key_id))
+    }
+
+    /// Whether `req` presents a session credential whose PRINCIPAL is gone, so its access key
+    /// id resolves to nobody: a session of a role the account no longer holds, or holds under
+    /// another id than the mint read (see [`withdrawn_credential`]).
+    ///
+    /// The key is read from the request's own credential scope, which is the one thing about a
+    /// request a client cannot choose for itself once the signature is verified; a request
+    /// presenting none — the anonymous caller — presents no session either. Read-only in the
+    /// stores it asks, and it answers `false` for every credential whose principal stands,
+    /// which is every request but a dead session's.
+    fn presents_a_withdrawn_credential(&self, req: &RtRequest) -> bool {
+        let Some(scope) = sigv4::credential_scope(req) else {
+            return false;
+        };
+        withdrawn_credential::presents_a_withdrawn_credential(
+            &*self.engine,
+            &scope.access_key_id,
+        )
     }
 
     /// Whether `req` asks for the `session` subresource of a bucket that has none: a
@@ -1745,38 +1878,6 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             .unwrap_or(crate::state::ACCESS_DENIED_MESSAGE)
     }
 
-    /// The refusal S3 answers a request against a resource it does not serve at all:
-    /// HTTP 405 with the error code `MethodNotAllowed` and that code's published message
-    /// (see [`crate::state::METHOD_NOT_ALLOWED_CODE`]).
-    ///
-    /// Rendered through THIS service's own protocol, in the same
-    /// [`crate::scaffolded::Unmodeled`] channel an implemented handler answers this code
-    /// with (`GetObjectTorrent` is the one beside it), so the envelope a client parses —
-    /// the bare `<Error>` root with its `<Code>`, `<Message>` and request-correlation
-    /// elements, and the matching `x-amz-request-id` / `x-amz-id-2` headers — is byte for
-    /// byte the one every other S3 refusal carries. No `Allow` header accompanies it: the
-    /// feature is withdrawn rather than bound to some other method, so there is no method
-    /// against this resource to name.
-    ///
-    /// `None` on the serializer failure a fixed code and a fixed message cannot actually
-    /// provoke, which leaves the framework's own routing refusal to answer rather than
-    /// panicking in the request path.
-    fn method_not_allowed(&self) -> Option<aws_smithy_runtime_api::http::Response> {
-        let refusal = crate::scaffolded::Unmodeled {
-            code: crate::state::METHOD_NOT_ALLOWED_CODE,
-            status: crate::state::METHOD_NOT_ALLOWED_STATUS,
-            message: crate::state::METHOD_NOT_ALLOWED_MESSAGE.to_string(),
-        };
-        self.protocol
-            .serialize_error(
-                &refusal,
-                &crate::scaffolded::UNMODELED_SCHEMA,
-                refusal.code,
-                refusal.status,
-            )
-            .ok()
-    }
-
     /// The operation that answers `req` for the bucket NAME it addresses, when that name is
     /// one Amazon S3 can address no bucket by ([`names_a_bucket`]) — else `None`, which is
     /// every request that addresses a bucket by an addressable name and every request that
@@ -1823,9 +1924,10 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     }
 
     /// `refused` rendered with the DETAIL members S3's document carries for it
-    /// ([`refused_argument`]), in the same envelope and at the same status a constraint
-    /// refusal is rendered with: HTTP 400, the status every protocol answers a value outside
-    /// its declared constraints with.
+    /// ([`refused_argument`]), in the same envelope as every other answer of this service and
+    /// at the status S3 publishes for the chosen code ([`refusal_status`]) — the same reading
+    /// [`EmulatedService::worded_refusal`] makes, so the two renderers cannot answer one code
+    /// at two statuses.
     ///
     /// This is the one renderer a BOUNDARY refusal can carry members through: the wording
     /// seam ([`Service::override_refusal`]) chooses the code and the message and nothing
@@ -1850,7 +1952,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 &refusal,
                 &crate::scaffolded::UNMODELED_SCHEMA,
                 &refused.code,
-                crate::state::INVALID_ARGUMENT_STATUS,
+                refusal_status(&refused.code),
             )
             .ok()
     }
@@ -1864,12 +1966,10 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// Reached for EVERY refusal of a value the model declares a rule for, on every
     /// operation of this service and not only the ones served behind the door: what the ids
     /// are is a property of an S3 response, not of one operation. The code and the message
-    /// are the ones the wording seam already chose, and the status is the 400 every protocol
-    /// answers a value outside its declared rules with — which is the status of every code
-    /// [`s3_refusal`] and [`published_refusal`] can choose, and the only class of refusal
-    /// routed through here (see [`ErasedServiceDefinition::refusal_response`]). A published
-    /// refusal at another status would need the status to travel with the code, which
-    /// [`Refused`] does not carry.
+    /// are the ones the wording seam already chose, and the STATUS is the one S3 publishes
+    /// for that code ([`refusal_status`]): the 400 every protocol answers a value outside
+    /// its declared rules with for every code [`s3_refusal`] and [`published_refusal`] can
+    /// choose, and that code's own status for a wording that names another.
     ///
     /// `None` on the serializer failure a code and a sentence cannot actually provoke, which
     /// leaves the entry's renderer to answer rather than panicking in the request path.
@@ -1882,9 +1982,26 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 &refusal,
                 &crate::scaffolded::UNMODELED_SCHEMA,
                 &refused.code,
-                crate::state::INVALID_ARGUMENT_STATUS,
+                refusal_status(&refused.code),
             )
             .ok()
+    }
+}
+
+/// The HTTP status S3 renders the refusal code `code` with.
+///
+/// A status travels WITH a code in S3's error-responses list rather than with the layer that
+/// raised the refusal, so the status of a worded refusal is read off its code here: a value
+/// outside its declared rules is the 400 every protocol answers such a value with
+/// ([`crate::state::INVALID_ARGUMENT_STATUS`]), which is what every code [`s3_refusal`] and
+/// [`published_refusal`] choose carries, and a wording naming the code S3 answers a request
+/// it could not carry out with carries that code's own 500
+/// ([`crate::state::INTERNAL_ERROR_STATUS`], which
+/// [`inventory_configuration_id_wording`] chooses).
+fn refusal_status(code: &str) -> u16 {
+    match code {
+        crate::state::INTERNAL_ERROR_CODE => crate::state::INTERNAL_ERROR_STATUS,
+        _ => crate::state::INVALID_ARGUMENT_STATUS,
     }
 }
 
@@ -2000,6 +2117,13 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         if website_endpoint::addressed_bucket_of(req).is_some() {
             return self.door.get(website_endpoint::WEBSITE_ENDPOINT);
         }
+        // A request whose CREDENTIAL resolves to no principal at all — a session of a role the
+        // account no longer holds — is refused for the credential, whichever operation its
+        // address names and before any policy is read: resolving the signing key is what
+        // stands in front of every authorization decision. See [`withdrawn_credential`].
+        if self.presents_a_withdrawn_credential(req) {
+            return self.door.get(withdrawn_credential::REFUSE_WITHDRAWN_CREDENTIAL);
+        }
         // A request addressing a bucket by a name S3 can address no bucket by is refused for
         // the NAME, whichever operation its address names; see
         // [`Self::refuses_the_bucket_name`] and [`invalid_bucket_name`]. First, because a
@@ -2007,6 +2131,19 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // caller's session is asked.
         if let Some(refusal) = self.refuses_the_bucket_name(req) {
             return Some(refusal);
+        }
+        // A request naming an EXPECTED BUCKET OWNER that is no account id at all is refused
+        // for that value, whichever operation its address names and before any owner is
+        // compared; see [`expected_bucket_owner`]. After the bucket NAME, which is part of
+        // the address, and before anything that reads the store: the parameter's FORM is a
+        // statement about the request alone.
+        if expected_bucket_owner::malformed_value(req).is_some() {
+            if let Some(refusal) = self
+                .door
+                .get(expected_bucket_owner::REFUSE_EXPECTED_BUCKET_OWNER)
+            {
+                return Some(refusal);
+            }
         }
         // A Zonal endpoint request carries the session it acts under in its
         // `x-amz-s3session-token` header, and may equally be signed with that session's own
@@ -2044,6 +2181,16 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // [`post_object`] for what serving it is.
         if self.addresses_form_post_upload(req) {
             return self.door.get(post_object::POST_OBJECT);
+        }
+        // The SELECT data plane, which the model's routing table cannot name either: no entry
+        // claims `?select`, so the request resolved to nothing and was answered as unwritten.
+        // What this service answers it with is decided from the store and from the calling
+        // principal ([`select_object_content`]), which is why it is an operation. Resolved from
+        // the request's PATH-STYLE address ([`Self::path_style_path`]), so a
+        // virtual-hosted-style Select request — the form every SDK sends for an endpoint
+        // addressed by bucket name — resolves the same as a path-style one.
+        if addresses_s3_select(&self.path_style_path(req), wire::request_query(req.uri())) {
+            return self.door.get(select_object_content::SELECT_OBJECT_CONTENT);
         }
         // A write or a delete addressing an ID-ADDRESSED bucket configuration subresource
         // that states no `id` is that subresource's call with an id missing, never the
@@ -2118,36 +2265,18 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // modeled operation — neither `override_operation` nor the generated
         // routing table resolved it. Returning `None` renders the protocol-correct
         // default for this service's envelope (query -> 400 InvalidAction text/xml,
-        // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501).
+        // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501), which is what every one of them
+        // keeps: an operation that really is merely unwritten answers the 501 that counts it
+        // as such.
         //
-        // S3's SELECT data plane is exactly that case: `SelectObjectContent` is the one
-        // operation of this model whose output is a `@streaming` event-stream union, which
-        // the scaffold generator declines to type (`src/ops/SKIPPED_STUBS.md`), so no
-        // routing-table entry claims `?select` and the default would answer the framework's
-        // 501 `NotImplemented` — "nobody has written this yet". That is not one of the two
-        // things S3 answers a Select request with: it either serves the rows, or — having
-        // withdrawn S3 Select from every account that had not already enabled it — refuses
-        // the request outright, with the 405 `MethodNotAllowed` it answers any resource that
-        // does not serve the method asked of it (`GetObjectTorrent`, which no account can
-        // enable, is refused the same way). The withdrawal is account-wide rather than
-        // per-object, so the refusal is the same for every Select request, whatever
-        // expression, serialization, scan range or encryption it carries and whichever
-        // bucket or key it names — and a client that probes Select and falls back on this
-        // code sees the code it branches on instead of an unmodeled exception.
-        //
-        // Everything else keeps the framework's default, so an operation that really is
-        // merely unwritten still answers the 501 that counts it as such.
-        //
-        // WHICH requests those are is decided on the request's PATH-STYLE address
-        // ([`Self::path_style_path`]), not on the raw path: a virtual-hosted-style Select
-        // request — the form every SDK sends for an endpoint addressed by bucket name —
-        // carries its bucket in the host and the key alone in the path, and reading that raw
-        // path as the address made it look like a request against a bucket rather than
-        // against an object, which is not Select and fell through to the 501.
-        if !addresses_s3_select(&self.path_style_path(req), wire::request_query(req.uri())) {
-            return None;
-        }
-        self.method_not_allowed()
+        // The requests this service serves that no routing-table entry claims — the
+        // browser-form upload, the website endpoint and the SELECT data plane — are resolved
+        // to operations of their own at [`Self::override_operation`] and never reach here;
+        // each needs the store and the calling principal to be answered, which only an
+        // operation is given (see [`select_object_content`] for the one this seam used to
+        // word).
+        let _ = req;
+        None
     }
 
     fn override_protocol(&self) -> Option<&dyn smithy_server_runtime::ServerHttpProtocol> {
@@ -2223,12 +2352,19 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
         // names the refused argument by ([`refused_argument`]); everything else keeps the
         // entry's rendering of the code and message alone.
         if let ProtocolError::Invalid(violations) = &error {
-            if let Some(violation) = violations.first() {
-                // The wording this service chose for the refusal, derived ONCE: both
-                // renderers below carry the same code and message, and only the document's
-                // members differ.
-                let refused = chosen.clone().unwrap_or_else(|| s3_refusal(violation));
-                if let Some(detail) = refused_argument(violation) {
+            // The wording this service chose for the refusal, derived ONCE: both renderers
+            // below carry the same code and message, and only the document's members differ.
+            // A wording that came with the refusal is what it carries — including one that
+            // names no violation at all, which is how a refusal made before any member was
+            // built travels (`readable_document`) — and a refusal that came with none is
+            // worded from the first violation it did find.
+            let refused = match (&chosen, violations.first()) {
+                (Some(chosen), _) => Some(chosen.clone()),
+                (None, Some(violation)) => Some(s3_refusal(violation)),
+                (None, None) => None,
+            };
+            if let Some(refused) = refused {
+                if let Some(detail) = violations.first().and_then(refused_argument) {
                     if let Some(response) = self.detailed_refusal(&refused, detail) {
                         return response;
                     }
@@ -2240,8 +2376,8 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
                 // every other answer of this service — a served response and a handler's
                 // refusal alike — is named by S3's ([`crate::state::request_ids`]), and
                 // the SHAPE is what a client, a log correlator or a support request reads.
-                // The status is the 400 every protocol answers a value outside its declared
-                // rules with (see [`EmulatedService::worded_refusal`]).
+                // The status is the one S3 publishes for the chosen code
+                // (see [`EmulatedService::worded_refusal`]).
                 if let Some(response) = self.worded_refusal(&refused) {
                     return response;
                 }

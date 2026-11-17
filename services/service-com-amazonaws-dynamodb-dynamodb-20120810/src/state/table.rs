@@ -446,10 +446,11 @@ impl Table {
 
     /// The primary key a paging member (`ExclusiveStartKey`) resumes from: read
     /// through the same key schema as a `Key`, and refused as the INVALID RESUME
-    /// TOKEN it is when it is no key of that schema at all
-    /// ([`START_KEY_INVALID_MESSAGE`]) — with the schema reason stated after it when the
-    /// token's attributes ARE that schema's key attributes but one of them is stated
-    /// wrongly, left out or carrying another TYPE than the schema declares
+    /// TOKEN it is when it is no key of that schema — an attribute the schema declares no
+    /// key for, a spare attribute beside the key, or a declared key attribute the token
+    /// leaves out ([`START_KEY_INVALID_MESSAGE`]) — with the schema reason stated after it
+    /// only when the token carries exactly that schema's key attributes and states one of
+    /// them in another TYPE than the schema declares
     /// ([`START_KEY_SCHEMA_MISMATCH_MESSAGE`]).
     pub fn key_of_start_key(&self, key: &Item) -> Result<ItemKey, RequestError> {
         self.key_of_map(key, KeySource::StartKey).map_err(Into::into)
@@ -480,11 +481,20 @@ impl Table {
 
     /// The one walk a `Key`-shaped map is read through, whichever member carried it:
     /// exactly the key attributes the schema declares, with their declared types.
+    ///
+    /// Each value the map carries is held to the documented rules for the SETS it holds
+    /// first ([`check_collection_rules`]): a set that is empty or lists one member twice
+    /// is no value this service accepts WHEREVER a request carries it, so it is refused
+    /// as the invalid collection it is rather than as a key element of another type than
+    /// the schema declares.
     fn key_of_map(&self, key: &Item, source: KeySource) -> Result<ItemKey, KeyRefusal> {
         // A map carrying NOTHING names no key element of this schema to be held to it, so
         // it is not shaped like a key at all rather than a key stated wrongly.
         if key.is_empty() {
             return Err(KeyRefusal::Request(source.mismatch()));
+        }
+        for value in key.values() {
+            check_collection_rules(value).map_err(KeyRefusal::Request)?;
         }
         for name in key.keys() {
             if name != self.partition_key_name() && Some(name.as_str()) != self.sort_key_name() {
@@ -903,9 +913,9 @@ impl Table {
     /// INVALID RESUME TOKEN it is ([`START_KEY_INVALID_MESSAGE`]), and one carrying a key
     /// attribute with a type other than the table declared states the schema reason after
     /// it ([`START_KEY_SCHEMA_MISMATCH_MESSAGE`]) — as a base-table token does
-    /// ([`Self::key_of_start_key`]), which words a DROPPED table key attribute that way
-    /// too. An index cursor carries both schemas' key attributes, so one it does not carry
-    /// in full is not that cursor at all.
+    /// ([`Self::key_of_start_key`]), which words a DROPPED table key attribute as the
+    /// invalid token too. An index cursor carries both schemas' key attributes, so one it
+    /// does not carry in full is not that cursor at all.
     pub fn index_key_of_start_key(
         &self,
         index: &SecondaryIndex<'_>,
@@ -1649,6 +1659,56 @@ impl Table {
         Ok(())
     }
 
+    /// The capacity ONE write consumes when the service REFUSES it because the condition
+    /// it stated was not met.
+    ///
+    /// Nothing is applied, so no secondary-index entry moves and no index is charged; what
+    /// the refusal costs is weighed on the item the key HOLDS — "if you perform a
+    /// conditional write that fails, you are charged for the write capacity units consumed:
+    /// if the item does not currently exist in the table, DynamoDB consumes one write
+    /// capacity unit; if the item does exist, then the number of write capacity units
+    /// consumed depends on the size of the item" ("Capacity unit consumption for writes" in
+    /// the Developer Guide) — and a key that holds nothing costs the one-unit minimum
+    /// [`write_capacity_units`] never goes below.
+    ///
+    /// The item is weighed as this table meters a write of it
+    /// ([`Self::metered_item_size`]), exactly as an applied write is
+    /// ([`Self::write_capacity`]), so the two cannot price the same item differently.
+    pub fn refused_write_capacity(&self, stored: Option<&Item>) -> WriteCapacity {
+        WriteCapacity {
+            table: write_capacity_units(stored.map_or(0, |item| self.metered_item_size(item))),
+            ..WriteCapacity::default()
+        }
+    }
+
+    /// Charge one write that was REFUSED because its condition was not met against this
+    /// table's throughput, and count it into the table's consumption series.
+    ///
+    /// Unlike [`Self::admit_item_write`] this answers nothing and refuses nothing: the
+    /// request has already been decided, and the units were spent reading the item and
+    /// turning the write down, so they are taken from the same two budgets an applied write
+    /// is admitted from whether or not those budgets have the room — a draw they are short
+    /// of leaves them in deficit by the shortfall, which repays at the rate in force
+    /// ([`CapacityBudget::take_borrowing`]), so the sustained rate either ceiling admits is
+    /// unchanged while the capacity this request consumed is still accounted.
+    pub fn charge_refused_item_write(
+        &mut self,
+        partition: &AttributeValueKey,
+        capacity: &WriteCapacity,
+        now: SystemTime,
+    ) {
+        if let Some(provisioned) = self.provisioned_write_rate() {
+            self.write_budget
+                .take_borrowing(provisioned, BURST_CAPACITY_WINDOW, capacity.total(), now);
+        }
+        self.key_write_budgets
+            .take_borrowing(partition, capacity.table, now);
+        // The units a refused conditional write consumed are the table's own throughput
+        // just as an applied write's are ([`crate::state::consumed_capacity_metrics`]), so
+        // a client's capacity graph carries the cost of a lost optimistic-concurrency race.
+        self.pending_consumed.charge_write(capacity, now);
+    }
+
     /// Whether the ceilings a write is admitted from could EVER cover this write — that
     /// is, whether waiting for capacity to refill could admit it at all.
     ///
@@ -1936,7 +1996,8 @@ impl Table {
                 // class has only ever been the one its create named — that class was
                 // never updated.
                 last_update_date_time: self
-                    .table_class_updated_at
+                    .table_class_changes
+                    .last_update()
                     .map(super::reported_date),
             }),
             // Every table has a warm throughput, so every description carries one: the
@@ -1983,12 +2044,13 @@ impl Table {
                 .map(|encryption| encryption.describe(now)),
             // "Sets the maximum number of read and write units for the specified
             // on-demand table" (the `OnDemandThroughput` doc): the pair belongs to the
-            // on-demand capacity model, so it is reported for a table in that mode — each
-            // dimension either capped or reported as the -1 that means "no maximum"
-            // ([`OnDemandCeilings::describe`]) — and not for a provisioned one, whose
-            // capacity is its `ProvisionedThroughput`.
+            // on-demand capacity model, so it is reported for a table in that mode that
+            // HAS a maximum — and for no other: a table nobody capped carries no such
+            // setting, and a provisioned table's capacity is its `ProvisionedThroughput`
+            // ([`OnDemandCeilings::describe`]).
             on_demand_throughput: (self.billing_mode == "PAY_PER_REQUEST")
-                .then(|| self.on_demand_throughput.describe()),
+                .then(|| self.on_demand_throughput.describe())
+                .flatten(),
             ..TableDescription::default()
         }
     }

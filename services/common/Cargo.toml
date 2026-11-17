@@ -67,6 +67,12 @@ aws-sdk-dynamodbstreams = { version = "1", default-features = false }
 # `resolve_route_key` / `ROOT_PATH_SEGMENT`: the framework's own routing-key rule,
 # which this crate narrows rather than replaces.
 emulator-server = { workspace = true }
+# `published_data_planes`: the SHARED ENGINE the records of which service answers at an
+# address this emulator published live in, as every store two services hand off through
+# does — the state handle, and nothing else of the engine. `clock`: the emulator's own
+# CLOCK is one of those stores, so a service reads the clock of the emulator it is serving
+# rather than one per crate.
+engine = { workspace = true }
 http = { workspace = true }
 # `front_door`: the operation wrapper, the schema it reads a member's HTTP binding
 # off, the constraint walk it runs and the request/response types it serves.
@@ -88,8 +94,12 @@ aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types = { workspace = true }
 # `stable_hex_id`'s mixing function: a maintained digest, so a derived id that travels on
 # the wire is reproducible across builds rather than tied to the algorithm `std`'s default
-# hasher happens to use.
+# hasher happens to use. `posix_shell_text_filters`: the digest the `sha256sum`/`sha512sum`
+# utilities of a shell session answer with.
 sha2 = { workspace = true }
+# ... and the lowercase hexadecimal those utilities write that digest as, from the maintained
+# encoder this workspace already encodes one with rather than a loop here.
+hex = { workspace = true }
 # `iam_trust_policy`: an IAM trust policy IS a JSON document, so it is read with a
 # maintained JSON parser rather than by hand.
 serde_json = { workspace = true }
@@ -130,6 +140,18 @@ serde_json_path = "0.7"
 # Not a pure-Rust elliptic-curve stack, whose `crypto-bigint` this repository's dependency
 # audit blocks (RUSTSEC-2026-0387).
 ring = "0.17"
+# `jws_signing`: the SIGNING half of the JOSE primitives above — the RSA and P-384 key
+# pairs an emulated OIDC issuer signs its tokens with, and those signatures. `ring` cannot
+# GENERATE an RSA key pair, so the generation and the signature come from the other
+# cryptography library this workspace already builds (the user-pool, KMS and private-CA
+# services among its users), which is why no capability class arrives with this
+# declaration. Not the pure-Rust `rsa` crate, whose two timing advisories this
+# repository's dependency audit blocks.
+# ... and the PKCS#8 / PKCS#1 structures that library encodes a generated RSA key pair as,
+# which the PUBLIC modulus and exponent a JWK publishes are read out of (RFC 5958 §2),
+# rather than keeping a second copy of them beside the key.
+pkcs8 = { version = "0.10", features = ["std"] }
+pkcs1 = { version = "0.7", features = ["pkcs8"] }
 # `in_process_sigv4`: the SigV4 signer a service signs an in-process call to another
 # emulated service with — the SDK's own signer, which is what the emulator's verifier
 # re-signs with, rather than a second implementation of the signature.
@@ -174,6 +196,35 @@ brush-parser = { version = "0.4", default-features = false }
 # ... and the path of that URI spells an Amazon S3 key, so its percent-escaping is resolved
 # by the maintained encoder the URL parser itself uses.
 percent-encoding = "2"
+# `posix_shell_text_filters`: the Base64 encoder and decoder the `base64` utility of a shell
+# session computes with, from the maintained codec this workspace already encodes with rather
+# than a second implementation of the alphabet here.
+base64 = "0.22"
+# `acm_certificate_termination`: the TLS server a service terminating a connection under a
+# Certificate Manager certificate answers a handshake with — one statement of the
+# certificate selection and the key loading for every presenting service. The TLS
+# implementation this workspace already terminates every handshake with, at the workspace's
+# own version, so no second one arrives with this declaration.
+# ... and the reader that turns the PEM material a certificate was imported as into the DER
+# that handshake sends: the maintained PEM reader this tree already reads certificate
+# material with, rather than a hand-written framing reader.
+# `h264_mp4`: the MP4 file an H.264 byte stream is written into, and the track a
+# stored file's samples are read out of — through the maintained ISO base media
+# implementation this workspace already reads and writes those containers with,
+# rather than a second laying-out of the boxes.
+mp4 = "0.14"
+# ... and the buffer type that writer takes one sample's bytes as.
+bytes = { workspace = true }
+# `schedule_expression`: the cron grammar a caller-supplied `cron(…)` schedule is read with,
+# from the maintained parser this workspace already reads cron expressions with rather than a
+# grammar written here.
+cron = "0.15"
+
+# WASM SPIKE: not in the browser build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aws-lc-rs = "1"
+rustls = { workspace = true }
+rustls-pemfile = "2"
 
 [lints]
 workspace = true

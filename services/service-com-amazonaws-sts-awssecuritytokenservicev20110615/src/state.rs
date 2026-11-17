@@ -41,6 +41,18 @@ pub mod web_identity;
 /// only thing in this service that reads an XML signature.
 pub mod saml;
 
+/// The JWT this service vends against the account's own outbound web identity issuer:
+/// `GetWebIdentityToken`'s claim set, its window and its signature. One concern, one file —
+/// it is the only thing in this service that SIGNS a token rather than reading one.
+pub mod outbound_web_identity;
+
+/// The MFA CHALLENGE a mint presents and what decides it: the device the account holds under
+/// the serial a request names, the codes it answers, and the refusal a code it does not
+/// answer earns. One concern, one file — it is what every MFA-gated mint of this service
+/// asks, so the sentence AWS refuses such a challenge with is stated once.
+mod mfa_challenge;
+pub use mfa_challenge::*;
+
 /// `AssumeRole`'s default session length: "By default, the value is set to `3600`
 /// seconds." (`AssumeRoleRequest$DurationSeconds`, this service's model).
 pub const ASSUME_ROLE_DEFAULT_DURATION_SECONDS: i32 = 3600;
@@ -115,6 +127,15 @@ pub const ASSUME_ROLE_WITH_SAML_ACTION: &str = "sts:AssumeRoleWithSAML";
 /// The condition key a trust policy tests a request's `ExternalId` through.
 pub const EXTERNAL_ID_CONDITION_KEY: &str = "sts:ExternalId";
 
+/// The condition key a trust policy tests the SOURCE IDENTITY a mint would set on the new
+/// session through: "you can use the `sts:SourceIdentity` condition key in a role trust
+/// policy" (`AssumeRoleRequest$SourceIdentity`, this service's model).
+///
+/// A clause over it gates the source-identity SET and not the assume, which is what a refusal
+/// decided by one names as the action
+/// ([`ResolvedRole::trust_policy_grant_turns_on`], [`SET_SOURCE_IDENTITY_ACTION`]).
+pub const SOURCE_IDENTITY_CONDITION_KEY: &str = "sts:SourceIdentity";
+
 /// The `Principal` spelling that names a whole account: the account's root user.
 fn account_root_arn(account: &str) -> String {
     format!("arn:aws:iam::{account}:root")
@@ -184,6 +205,15 @@ pub struct Session {
     /// it — the spelling a trust policy names when this session chains into another
     /// role. `None` for every other kind of session.
     pub role_arn: Option<String>,
+    /// `Role$RoleId` of that role as it read at the mint: the id that IDENTIFIES the
+    /// principal this session speaks for, beside the ARN that merely addresses it.
+    ///
+    /// A role is identified by its id and not by its name — "the stable and unique string
+    /// identifying the role" (`Role$RoleId`) — so a role deleted and created again under
+    /// the same name is a different principal behind the same ARN, and a session minted
+    /// from the first one speaks for nobody once that role is gone
+    /// ([`session_principal_is_withdrawn`]). `None` for a session that is not a role's.
+    pub role_id: Option<String>,
     /// The ARN of the IAM user whose LONG-TERM credentials minted a `GetFederationToken`
     /// session: the identity whose own policies the session's permissions are the
     /// intersection with ("the session permissions are the intersection of the IAM user
@@ -236,6 +266,8 @@ pub struct NewSession {
     pub external_id: Option<String>,
     /// See [`Session::role_arn`].
     pub role_arn: Option<String>,
+    /// See [`Session::role_id`].
+    pub role_id: Option<String>,
     /// See [`Session::federating_user_arn`].
     pub federating_user_arn: Option<String>,
     /// See [`Session::mfa_authenticated`].
@@ -259,6 +291,7 @@ impl NewSession {
             policies: SessionPolicies::default(),
             external_id: None,
             role_arn: None,
+            role_id: None,
             federating_user_arn: None,
             mfa_authenticated: false,
             federated_claims: Vec::new(),
@@ -298,6 +331,7 @@ impl NewSession {
             policies: self.policies,
             external_id: self.external_id,
             role_arn: self.role_arn,
+            role_id: self.role_id,
             federating_user_arn: self.federating_user_arn,
             mfa_authenticated: self.mfa_authenticated,
             federated_claims: self.federated_claims,
@@ -1037,6 +1071,18 @@ pub struct Caller {
     pub transitive_tag_keys: Vec<String>,
     /// The role ARN of an assumed-role credential; see [`Session::role_arn`].
     pub role_arn: Option<String>,
+    /// The id of that role as the mint read it; see [`Session::role_id`].
+    pub role_id: Option<String>,
+    /// The instant the SESSION this credential belongs to was issued, which is what the
+    /// global condition key `aws:TokenIssueTime` answers for a request it signs — and
+    /// `None` for a long-term access key, which belongs to no session: "this key is present
+    /// in the request context only when the principal uses temporary credentials" (AWS
+    /// General Reference, *Global condition context keys*).
+    ///
+    /// ONE reading, so every service that authorizes a request signed with a credential this
+    /// registry minted decides a clause over that instant alike — which is what the policy
+    /// shape that revokes every session issued before a cut-off is written over.
+    pub issued_at: Option<SystemTime>,
     /// The ARN of the IAM user whose long-term credentials minted a federated-user
     /// credential; see [`Session::federating_user_arn`].
     pub federating_user_arn: Option<String>,
@@ -1062,6 +1108,8 @@ impl Caller {
             tags: Vec::new(),
             transitive_tag_keys: Vec::new(),
             role_arn: None,
+            role_id: None,
+            issued_at: None,
             federating_user_arn: None,
             federated_claims: Vec::new(),
             session_policies: SessionPolicies::default(),
@@ -1128,6 +1176,110 @@ impl Caller {
             .or(self.federating_user_arn.as_deref())
             .unwrap_or(self.identity.arn.as_str())
     }
+
+    /// Whether the identity whose identity-based policies are IN FORCE for a request this
+    /// credential signs ([`Caller::identity_policies_arn`]) is the account's own published
+    /// credential, which no identity-based policy bounds
+    /// ([`identity_is_account_credential`]).
+    #[must_use]
+    pub fn identity_is_account_credential(&self) -> bool {
+        identity_is_account_credential(self.identity_policies_arn())
+    }
+
+    /// What the global condition key `aws:TokenIssueTime` answers for a request this
+    /// credential signs: the instant its session was issued, as the timestamp a `Date…`
+    /// condition operator compares — and `None` for a credential that belongs to no session,
+    /// which carries no value for the key at all (see [`Caller::issued_at`]).
+    ///
+    /// ONE rendering beside the ONE reading, so a clause over that instant is decided from
+    /// the same text in every service that resolves a credential here.
+    #[must_use]
+    pub fn token_issue_time(&self) -> Option<String> {
+        let issued_at = self.issued_at?;
+        ::aws_smithy_types::DateTime::from_secs(unix_seconds(issued_at))
+            .fmt(::aws_smithy_types::date_time::Format::DateTime)
+            .ok()
+    }
+
+    /// Whether this credential's principal is GONE, so the access key id it presents resolves
+    /// to nobody at all.
+    ///
+    /// A role session's principal is the role it was minted from, and a role is identified by
+    /// its id rather than by its name: "the stable and unique string identifying the role"
+    /// (`Role$RoleId`). So deleting the role withdraws every session of it, and creating a
+    /// role again under the same name — a new id behind the same ARN — does not revive one:
+    /// the session names a principal the account no longer holds. `iam` is the account's IAM
+    /// records, or `None` where there are none to read, which withdraws nothing: an engine
+    /// carrying no IAM store holds no evidence that a role is gone.
+    ///
+    /// Every other credential is left alone. A long-term access key's own principal is the
+    /// identity it resolved to, and a federated-user or `GetSessionToken` session stands on
+    /// the IAM user that minted it, whose own deletion takes its access keys with it.
+    ///
+    /// ONE answer, so the service that RESOLVES a credential refuses the same dead sessions
+    /// whichever service it is; what a service then ANSWERS such a request with is its own
+    /// published refusal for an access key id that resolves to nothing.
+    #[must_use]
+    pub fn principal_is_withdrawn(&self, iam: Option<&IamState>) -> bool {
+        match self.role_arn.as_deref() {
+            Some(role_arn) => {
+                role_principal_is_withdrawn(iam, role_arn, self.role_id.as_deref())
+            }
+            None => false,
+        }
+    }
+}
+
+/// WHICH role the session `access_key_id` names was minted from: its ARN, and the id the mint
+/// read for it ([`Session::role_id`], `None` for a record made before this registry carried
+/// one).
+///
+/// `None` for a key this registry holds no session for, and for a session that is not a
+/// role's. A READ, so a service may ask it while holding nothing else, and the two facts are
+/// copied out — which is what lets the caller give up this store's guard before it takes the
+/// IAM store's to decide [`role_principal_is_withdrawn`].
+#[must_use]
+pub fn session_minted_from_role(
+    state: &StsState,
+    access_key_id: &str,
+) -> Option<(String, Option<String>)> {
+    let session = state.session(access_key_id)?;
+    let role_arn = session.role_arn.clone()?;
+    Some((role_arn, session.role_id.clone()))
+}
+
+/// Whether the account no longer holds the role a session was minted from, so that session's
+/// credential speaks for nobody.
+///
+/// A role is identified by its id and not by its name — "the stable and unique string
+/// identifying the role" (`Role$RoleId`) — so the role at `role_arn` is the principal a
+/// session was minted from only while the id the account holds it under is still the one the
+/// mint read (`minted_from`). A role deleted and created again under the same name is another
+/// principal behind the same ARN.
+///
+/// `iam` is the account's IAM records, or `None` where there are none to read, which
+/// withdraws nothing: an engine carrying no IAM store holds no evidence that a role is gone.
+/// A session whose record carries no id (`minted_from` `None`) is withdrawn only by the
+/// role's absence: nothing says the role behind it is another.
+///
+/// ONE answer, so the service that RESOLVES such a credential refuses the same dead sessions
+/// whichever service it is; what a service then ANSWERS such a request with is its own
+/// published refusal for an access key id that resolves to nothing.
+#[must_use]
+pub fn role_principal_is_withdrawn(
+    iam: Option<&IamState>,
+    role_arn: &str,
+    minted_from: Option<&str>,
+) -> bool {
+    let Some(iam) = iam else {
+        return false;
+    };
+    match resolve_role(iam, role_arn) {
+        // The account holds no role at that ARN at all.
+        None => true,
+        // It holds one, but not the one this session was minted from.
+        Some(held) => minted_from.is_some_and(|minted_from| minted_from != held.role_id),
+    }
 }
 
 /// The caller a request's access key id names, with everything its credential carries.
@@ -1155,6 +1307,8 @@ pub fn resolve_request_caller(
             tags: session.tags.clone(),
             transitive_tag_keys: session.transitive_tag_keys.clone(),
             role_arn: session.role_arn.clone(),
+            role_id: session.role_id.clone(),
+            issued_at: Some(session.created_at),
             federating_user_arn: session.federating_user_arn.clone(),
             federated_claims: session.federated_claims.clone(),
             session_policies: session.policies.clone(),
@@ -1189,9 +1343,9 @@ pub fn iam_state<Eng: Send + Sync + 'static>(
 /// through this record ([`IamState::record_role_session`]) — the permissions in force on
 /// such a session are the role's ("the temporary security credentials … have the
 /// permissions of the role", `AssumeRole`), capped by the session policies the mint passed.
-/// The session itself stays this service's, which is why only the three facts an IAM
-/// decision needs travel: the principal the session is, the role it is of, and the scope it
-/// was minted with.
+/// The session itself stays this service's, which is why only the facts an IAM
+/// decision needs travel: the principal the session is, the role it is of, the scope it
+/// was minted with and the tags it carries.
 ///
 /// Nothing is recorded for a session that is not a role's — `GetSessionToken` and
 /// `GetFederationToken` vend no `role_arn` — and nothing at all when the engine carries no
@@ -1215,6 +1369,12 @@ pub fn publish_role_session(
             // caps what the role's own policies grant and the gate that reads those
             // policies is the one that has to read this too (see [`SessionPolicies`]).
             scope: minted.session.policies.clone(),
+            // The tags travel for the same reason: they are the values
+            // `aws:PrincipalTag/<key>` holds for a request this credential signs, and the
+            // gate that reads the role's policies is the one that decides a statement
+            // conditioned on one. They are copied exactly as the mint stored them, which is
+            // as the request submitted them.
+            tags: minted.session.tags.clone(),
         },
         ::aws_smithy_types::DateTime::from_secs(unix_seconds(now)),
     );
@@ -1322,6 +1482,32 @@ impl ResolvedRole {
         ::service_common::iam_authorization::resource_decision(document, &request)
             == ::service_common::iam_authorization::Decision::Allowed
     }
+
+    /// Whether this role's trust policy narrows its grant of `action` to `principals` with a
+    /// `Condition` over `key` — so that a refusal of such a request is one the key decided.
+    ///
+    /// The question a refusal's WORDING asks: AWS attributes a refused assume to the
+    /// permission the deciding statement gates, and a trust policy that admits an assume only
+    /// `when` a condition key holds a value has made that key the thing the refusal is about.
+    /// The clause's own verdict is [`Self::trust_policy_admits`]'s to give; this is asked only
+    /// once that verdict refused, which is why no condition context is passed.
+    ///
+    /// A role carrying no trust policy, or one this cannot read as a policy, narrows nothing.
+    #[must_use]
+    pub fn trust_policy_grant_turns_on(
+        &self,
+        action: &str,
+        principals: &[String],
+        key: &str,
+    ) -> bool {
+        self.trust_policy.as_deref().is_some_and(|document| {
+            let request =
+                ::service_common::iam_authorization::Request::new(action, &self.arn, principals);
+            ::service_common::iam_authorization::grant_turns_on_condition_key(
+                document, &request, key,
+            )
+        })
+    }
 }
 
 /// How AWS words an authorization refusal: the principal, the action and the resource.
@@ -1369,8 +1555,8 @@ pub fn caller_may_call(kind: Option<SessionKind>, operation: &str) -> bool {
 /// undecided and withholds the grant.
 pub const ASSUME_ROLE_PUBLISHED_CONDITION_KEYS: &[&str] = &[
     "sts:RoleSessionName",
-    "sts:ExternalId",
-    "sts:SourceIdentity",
+    EXTERNAL_ID_CONDITION_KEY,
+    SOURCE_IDENTITY_CONDITION_KEY,
     "sts:TransitiveTagKeys",
     "aws:PrincipalArn",
     "aws:PrincipalAccount",
@@ -1683,6 +1869,43 @@ pub fn ambient_identity() -> Identity {
     }
 }
 
+/// Whether `identity_arn` names the account's OWN published credential — the long-term key
+/// this emulator publishes at start ([`ambient_identity`]) — rather than an IAM identity of
+/// the account.
+///
+/// It is the question a gate asks to learn that NOTHING identity-based bounds a request: the
+/// IAM store holds no document for that identity and no policy is attached to it, which is
+/// the position AWS account root credentials are in, so a request judged on its documents is
+/// refused only by a document that DENIES the action.
+///
+/// For the identity-based standing, ask it of the identity whose documents are in force for
+/// the credential presented ([`Caller::identity_policies_arn`]) rather than of the principal
+/// that credential speaks for: the two are not the same identity for every credential. A
+/// federated-user session is
+/// judged on the documents of the IAM user whose long-term credentials minted it — "the
+/// session permissions are the intersection of the IAM user policies and the session policies
+/// that you pass" (`GetFederationToken`) — so a session the account's own credential minted is
+/// judged on an identity no document bounds, exactly as that credential itself is, while the
+/// principal it speaks for is the federated user. [`Caller::identity_is_account_credential`]
+/// is this question asked of a resolved caller.
+///
+/// ONE answer, so every service that decides a request signed with a credential this registry
+/// resolves reads the same standing out of it; a gate that still spells the comparison itself
+/// is to be migrated onto this one rather than copied again.
+///
+/// It says what nothing identity-based WITHHOLDS, never what the credential may do: a gate that
+/// reads it has to cap the request by the scope the mint passed as well
+/// ([`ScopingPolicies::decision`]), since a session minted with no session policy at all has no
+/// permissions however unbounded the identity behind it is.
+///
+/// Where a rule is instead about the credential that SIGNED — AWS's account root user, which a
+/// session minted with that credential is not — ask it of the principal's own ARN
+/// ([`Caller::identity`]'s `arn`), and never of the identity in force.
+#[must_use]
+pub fn identity_is_account_credential(identity_arn: &str) -> bool {
+    identity_arn == ambient_identity().arn
+}
+
 /// An AWS unique id: `prefix` plus 17 characters derived from `seed`.
 ///
 /// The derivation is [`::service_common::caller_principal::aws_unique_id`], the tree's one
@@ -1820,184 +2043,6 @@ pub fn is_access_key_id(value: &str) -> bool {
 /// How AWS words the refusal of a value that is not an access key id: fixed text, with
 /// nothing of the request in it — the rejected value is never echoed.
 pub const INVALID_ACCESS_KEY_ID_MESSAGE: &str = "Access key ID is not valid.";
-
-/// An MFA device the account holds, reduced to what an MFA challenge is decided by.
-///
-/// Read from the IAM store in the same engine ([`held_mfa_device`]), so a challenge is
-/// decided against the devices the account actually holds rather than against anything
-/// the request asserts.
-#[derive(Debug, Clone)]
-pub struct HeldMfaDevice {
-    /// The serial number the device is addressed by — the value a request's
-    /// `SerialNumber` names it as.
-    pub serial_number: String,
-    /// [`::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::name_key`] of
-    /// the IAM user the device is enabled for: the challenge is the CALLER's, so a device
-    /// enabled for another user answers none of the caller's codes.
-    pub user_key: String,
-    /// What one-time pass codes this device answers, which is what a presented `TokenCode`
-    /// is authenticated against.
-    pub pass_codes: PassCodes,
-}
-
-impl HeldMfaDevice {
-    /// Whether this device emits `token_code` at `now` — the proof a request presenting an
-    /// MFA challenge has to carry.
-    #[must_use]
-    pub fn answers(&self, token_code: &str, now: SystemTime) -> bool {
-        match &self.pass_codes {
-            PassCodes::None => false,
-            PassCodes::TimeBased(base32_string_seed) => {
-                ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::virtual_mfa_device_answers(
-                    base32_string_seed,
-                    token_code,
-                    now,
-                )
-            }
-        }
-    }
-}
-
-/// Whether an MFA device answers a one-time pass code at all, and what the codes it answers
-/// are computed from.
-///
-/// `Debug` is written out rather than derived, so no formatter of a resolved device can print
-/// the seed — the same treatment the IAM store's own device record gives it.
-#[derive(Clone)]
-pub enum PassCodes {
-    /// A device that answers no one-time pass code: a FIDO security key authenticates by
-    /// challenge and response, so no six-digit code presented against one is a code it emits.
-    None,
-    /// A virtual MFA device, which emits the time-based pass codes of the seed it was
-    /// provisioned with ("the base32 seed", `VirtualMFADevice$Base32StringSeed`).
-    TimeBased(String),
-}
-
-impl ::std::fmt::Debug for PassCodes {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::None => f.write_str("None"),
-            Self::TimeBased(_) => f.write_str("TimeBased(..)"),
-        }
-    }
-}
-
-/// The MFA device the account holds under `serial_number`, or `None` when it holds none.
-///
-/// A READ of the IAM store, which holds the two kinds of device a serial number can name: a
-/// FIDO security key of its own device registry, and a VIRTUAL MFA device `iam:EnableMFADevice`
-/// enabled for a user — addressed, as the model says, by the device's ARN
-/// (`VirtualMFADevice$SerialNumber`). A virtual device no user holds is enabled for nobody, so
-/// it answers no caller's challenge.
-pub fn held_mfa_device(iam: &IamState, serial_number: &str) -> Option<HeldMfaDevice> {
-    if let Some(device) = iam.fido_security_key(serial_number) {
-        return Some(HeldMfaDevice {
-            serial_number: device.serial_number.clone(),
-            user_key: device.user_key.clone(),
-            pass_codes: PassCodes::None,
-        });
-    }
-    let device = iam.virtual_mfa_device(serial_number)?;
-    Some(HeldMfaDevice {
-        serial_number: serial_number.to_string(),
-        user_key: device.user_key.clone()?,
-        pass_codes: PassCodes::TimeBased(device.base32_string_seed.clone()),
-    })
-}
-
-/// The key the IAM store holds the user named by `arn` under, or `None` when `arn` is not
-/// an IAM user's ARN — which an assumed-role or federated-user ARN is not, and no MFA
-/// device is enabled for one.
-pub fn iam_user_key(arn: &str) -> Option<String> {
-    let named = ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::parse_entity_arn(
-        arn,
-    )?;
-    matches!(
-        named.kind,
-        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::EntityKind::User
-    )
-    .then(|| {
-        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::name_key(&named.name)
-    })
-}
-
-/// Why an MFA challenge failed, and how AWS words each case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MfaChallengeFailure {
-    /// The request named no device the code could be validated against: no serial number,
-    /// or a serial number naming no MFA device enabled for the calling identity.
-    SerialNotAssociated,
-    /// A device of the calling identity answers that serial number, but not the code the
-    /// request presented.
-    InvalidPassCode,
-}
-
-impl MfaChallengeFailure {
-    /// The sentence AWS refuses this case with — fixed text, carrying neither the serial
-    /// number nor the code the request presented.
-    #[must_use]
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::SerialNotAssociated => {
-                "MultiFactorAuthentication failed, unable to validate MFA code.  Please verify \
-                 your MFA serial number is valid and associated with this user."
-            }
-            Self::InvalidPassCode => {
-                "MultiFactorAuthentication failed with invalid MFA one time pass code."
-            }
-        }
-    }
-}
-
-/// Decide the MFA challenge a request presents, against the device the account holds.
-///
-/// "MFA-enabled IAM users must call `GetSessionToken` and submit an MFA code that is
-/// associated with their MFA device … an incorrect MFA code causes the API to return an
-/// access denied error" (`GetSessionToken`, this service's model), and "if the role being
-/// assumed requires MFA and if the `TokenCode` value is missing or expired, the
-/// `AssumeRole` call returns an 'access denied' error"
-/// (`AssumeRoleRequest$TokenCode`) — so a request that presents an MFA challenge is
-/// authenticated against the device enabled for the CALLING identity, and `Some(..)` is
-/// the refusal the caller gets instead of a credential.
-///
-/// `None` when the request presents no challenge at all (neither member), which is every
-/// request of an identity no policy requires MFA of, and when it presents one the device
-/// ANSWERS — the case a session is MFA-authenticated by. `device` is the record
-/// [`held_mfa_device`] read for the serial the request named, and `now` the instant the
-/// presented code is checked at.
-///
-/// Which codes a device answers is the device's own property ([`HeldMfaDevice::answers`]): a
-/// virtual MFA device emits the time-based pass codes of the seed it was provisioned with,
-/// while a FIDO security key authenticates by challenge and response and emits none, so no
-/// code presented against one is a code it would answer.
-pub fn mfa_challenge_failure(
-    device: Option<&HeldMfaDevice>,
-    identity: &Identity,
-    serial_number: Option<&str>,
-    token_code: Option<&str>,
-    now: SystemTime,
-) -> Option<MfaChallengeFailure> {
-    let (serial_number, token_code) = match (serial_number, token_code) {
-        // No challenge: nothing to validate, and nothing MFA-gated is claimed either.
-        (None, None) => return None,
-        (Some(serial_number), Some(presented)) => (serial_number, presented),
-        // Half a challenge cannot be validated: a code with no device named to validate it
-        // against, or a device named with no code to validate.
-        _ => return Some(MfaChallengeFailure::SerialNotAssociated),
-    };
-    let enabled = device.filter(|device| {
-        device.serial_number == serial_number
-            && iam_user_key(&identity.arn).is_some_and(|user| user == device.user_key)
-    });
-    match enabled {
-        // The account holds no device of this identity under that serial, which is what
-        // the refusal tells the caller to check.
-        None => Some(MfaChallengeFailure::SerialNotAssociated),
-        // The serial IS this identity's, so what is validated is the CODE: the challenge is
-        // satisfied exactly when the device emits the one presented.
-        Some(device) => (!device.answers(token_code, now)).then_some(MfaChallengeFailure::InvalidPassCode),
-    }
-}
 
 /// The PACKED SESSION TOKEN one mint's session policies and session tags serialize into:
 /// the artifact whose length the token budget applies to.

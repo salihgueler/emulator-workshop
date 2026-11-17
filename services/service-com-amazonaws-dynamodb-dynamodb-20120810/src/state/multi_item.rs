@@ -680,6 +680,46 @@ pub fn exactly_one_operation(member: &str, choices: &str) -> RequestError {
     ))
 }
 
+/// The member a transaction's actions arrive in, as the request validator spells a member
+/// in the paths it reports (lowerCamel) — the member a `TransactWriteItem` that states no
+/// action at all violates.
+pub const TRANSACT_ITEMS_MEMBER_PATH: &str = "transactItems";
+
+/// The constraint an element of a transactional write that names NONE of the four actions
+/// broke, as AWS's request validator words the requirement: the shape that must carry one
+/// of them and the four it may carry, in the order AWS lists them.
+///
+/// It is a constraint on the `TransactItems` MEMBER — a `TransactWriteItem` is a choice of
+/// four optional members with nothing in the model to say one must be present
+/// (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#TransactWriteItem")` gives
+/// `ConditionCheck Put Delete Update`, none of them `@required`) — so an element that
+/// states none of them is an input-constraint violation this service finds itself and
+/// reports as a clause like any other, counted in the `<N> validation error(s) detected: `
+/// envelope beside every violation the model's own traits find
+/// ([`transact_item_states_no_action_clause`]).
+pub const TRANSACT_ITEM_ACTION_REQUIREMENT: &str =
+    "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck";
+
+/// That violation as ONE clause of the envelope: the member the walk names it under, with
+/// the empty value AWS echoes for an element that states nothing.
+///
+/// The one place the sentence is written, for both sides that can report it — the
+/// aggregate the request's own constraint refusal counts, and the handler's refusal of a
+/// request whose only violation this is — so the two cannot drift.
+pub fn transact_item_states_no_action_clause() -> String {
+    constraint_clause(
+        TRANSACT_ITEMS_MEMBER_PATH,
+        Some(""),
+        TRANSACT_ITEM_ACTION_REQUIREMENT,
+    )
+}
+
+/// That violation as the whole refusal, for the request whose ONLY violation it is: the
+/// envelope over that one clause.
+pub fn transact_item_states_no_action() -> RequestError {
+    refused(transact_item_states_no_action_clause())
+}
+
 /// How a transaction that addresses one item twice is refused: "Transaction requests
 /// cannot include multiple operations on one item" (the `TransactWriteItems` doc).
 pub const DUPLICATE_TRANSACT_ITEM_MESSAGE: &str =
@@ -690,19 +730,23 @@ impl Substitutions<'_> {
     /// token its expressions dereference defined, every entry it defines referenced — and
     /// state what is wrong with them as a refusal about an element is stated.
     ///
-    /// The CHECK is the request-level one ([`Substitutions::check_all_referenced`]), because
-    /// the rule is the same wherever the members sit and stating it twice would let the two
-    /// drift. What differs is the ENVELOPE: `<N> validation error(s) detected: ` reports
-    /// violations of the REQUEST's own members, which is what the request validator is handed,
-    /// and the expression members of one `TransactItems` action or one `RequestItems` entry
-    /// are members of that element — so the sentence an element earns is stated on its own,
+    /// The CHECK is the request-level one
+    /// ([`Substitutions::check_referenced_within_element`]), because the rule is the same
+    /// wherever the members sit and stating it twice would let the two drift. What differs
+    /// is the ENVELOPE: `<N> validation error(s) detected: ` reports violations of the
+    /// REQUEST's own members, which is what the request validator is handed, and the
+    /// expression members of one `TransactItems` action or one `RequestItems` entry are
+    /// members of that element — so the sentence an element earns is stated on its own,
     /// like every other refusal this service raises about an element
-    /// ([`DUPLICATE_TRANSACT_ITEM_MESSAGE`], [`too_many_batch_items`]).
+    /// ([`DUPLICATE_TRANSACT_ITEM_MESSAGE`], [`too_many_batch_items`]). What else differs
+    /// is the one rule that is the REQUEST's: a table an element sends with no expression
+    /// of its own is admitted, because it is the request validator that holds a call's own
+    /// expression members to the tables beside them.
     pub fn check_all_referenced_in_element(
         &self,
         expressions: &[(&str, Option<&str>)],
     ) -> Result<(), RequestError> {
-        self.check_all_referenced(expressions)
+        self.check_referenced_within_element(expressions)
             .map_err(stated_outside_the_envelope)
     }
 }
@@ -766,6 +810,12 @@ pub const CANCELLATION_CODE_CONDITION_FAILED: &str = "ConditionalCheckFailed";
 /// REQUEST — one addressing an item twice, or an entry naming no operation — is
 /// refused.
 pub const CANCELLATION_CODE_VALIDATION_ERROR: &str = "ValidationError";
+
+/// The `CancellationReason$Code` an action whose own table could not be resolved carries:
+/// the element names a resource the service does not hold, which is a failure of that
+/// element and not of the request, so the transaction is cancelled with this reason rather
+/// than answered a top-level lookup failure ([`cancelled_element_reasons`]).
+pub const CANCELLATION_CODE_RESOURCE_NOT_FOUND: &str = "ResourceNotFound";
 
 /// The clause every refusal of a parameter value in this service opens with, which the
 /// documented `ValidationError` cancellation reason also states ("Message: One or more
@@ -836,10 +886,26 @@ pub fn cancelled_by_element_reasons(
     elements: usize,
     detail: &str,
 ) -> (String, Vec<CancellationReason>) {
+    cancelled_element_reasons(at, elements, CANCELLATION_CODE_VALIDATION_ERROR, detail)
+}
+
+/// The same for a cancellation whose failing element carries a reason code of its own:
+/// `code` is the `CancellationReason$Code` the element at `at` reports, beside `detail`,
+/// and every other element of `elements` still reports [`CANCELLATION_CODE_NONE`] with no
+/// message.
+///
+/// The message lists the codes in the same order, which is what makes the top-level sentence
+/// name the reason the caller then finds in `CancellationReasons`.
+pub fn cancelled_element_reasons(
+    at: usize,
+    elements: usize,
+    code: &str,
+    detail: &str,
+) -> (String, Vec<CancellationReason>) {
     let codes: Vec<&str> = (0..elements)
         .map(|element| {
             if element == at {
-                CANCELLATION_CODE_VALIDATION_ERROR
+                code
             } else {
                 CANCELLATION_CODE_NONE
             }

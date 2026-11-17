@@ -307,6 +307,33 @@ impl ObjectEncryption {
         None
     }
 
+    /// WHAT an object stored under this configuration is SEALED with, when it is sealed with a
+    /// key at all: the key the object's data key is wrapped by, named by the only thing S3
+    /// keeps about it — the KMS key's own ARN for SSE-KMS, and the DIGEST of the key the
+    /// caller supplied for SSE-C ("Amazon S3 does not store the encryption key you provide").
+    ///
+    /// `None` for an object stored unencrypted or under SSE-S3, whose key is Amazon S3's own
+    /// and is not reported anywhere: the two cases whose entity tag IS the digest of the
+    /// object's bytes ([`stored_object_etag`] is the one reader of this, and carries that
+    /// rule).
+    ///
+    /// The algorithm travels with the key, so one key id under `aws:kms` and under
+    /// `aws:kms:dsse` — two different encryptions of the same bytes — do not name the same
+    /// sealing.
+    pub fn sealing_key(&self) -> Option<String> {
+        let algorithm = self
+            .sse_algorithm
+            .as_deref()
+            .filter(|_| self.uses_kms())
+            .or(self.sse_customer_algorithm.as_deref())?;
+        let key = self
+            .kms_key_id
+            .as_deref()
+            .or(self.sse_customer_key_md5.as_deref())
+            .unwrap_or_default();
+        Some(format!("{algorithm}:{key}"))
+    }
+
     /// Whether an object's own `BucketKeyEnabled` is REPORTED, and as what: `Some(true)` for
     /// an object written with an S3 Bucket Key in force, and `None` for every other object.
     ///
@@ -488,6 +515,17 @@ pub fn authorization_denial(principal: &str, action: &str, resource: &str, reaso
         "User: {principal} is not authorized to perform: {action} on resource: \
          \"{resource}\" {reason}"
     )
+}
+
+/// [`authorization_denial`] for an action that addresses NO resource of its own: who was
+/// refused, which IAM `action`, and the `reason` clause saying what refused it.
+///
+/// Such an action is published with no resource types at all — `s3:ListAllMyBuckets` is the
+/// account's own listing rather than a call on one bucket — so the refusal names no resource:
+/// there is nothing for the `on resource:` clause to carry, and quoting one would name a
+/// resource the request never addressed. Every other word is the sentence above.
+pub fn account_wide_authorization_denial(principal: &str, action: &str, reason: &str) -> String {
+    format!("User: {principal} is not authorized to perform: {action} {reason}")
 }
 
 /// The Object Lock state a read of one stored object version REPORTS: the three
@@ -924,6 +962,11 @@ impl Object {
     /// own `PutObject` and `CopyObject` build the object they store themselves, because they
     /// carry the cache-control, metadata, tag set and encryption configuration of the request.
     pub fn stored(body: Vec<u8>, content_type: Option<String>) -> Self {
+        // A writer that carries only bytes names no checksum algorithm, so the object it
+        // stores carries the checksum S3 itself adds to such a write — the default
+        // algorithm over all of the bytes, whole ([`stored_object_checksum`]) — and a read
+        // or a listing of it reports that, exactly as for a `PutObject` of the same bytes.
+        let checksum = stored_object_checksum(None, &body);
         Self {
             etag: object_etag(&body),
             body,
@@ -945,9 +988,7 @@ impl Object {
             restore: None,
             annotations: BTreeMap::new(),
             acl: None,
-            // A writer that carries only bytes names no checksum algorithm, so the object
-            // it stores carries no checksum either.
-            checksum: None,
+            checksum,
             // Nor is it assembled from parts: one write stored it whole.
             parts: Vec::new(),
             // Replication is settled by the store once the version is recorded (see
@@ -1111,6 +1152,22 @@ impl Object {
     pub fn parts_count(&self) -> Option<i32> {
         (!self.parts.is_empty())
             .then(|| i32::try_from(self.parts.len()).unwrap_or(i32::MAX))
+    }
+
+    /// How many parts the object IS made of: the parts a multipart upload assembled it from,
+    /// and ONE for an object a single write stored whole.
+    ///
+    /// What the `<ActualPartCount>` of a refused part-scoped read states — the count a
+    /// part number was judged against, which is what a client clamps its next read to. It is
+    /// not [`Self::parts_count`]: that member is reported only for an object "uploaded as a
+    /// multipart upload" (`GetObjectOutput$PartsCount`), where a part-scoped read of a
+    /// whole-object write is answered with the object's single part all the same
+    /// ([`Self::part_span`]), so the count the refusal states is never zero.
+    pub fn part_count(&self) -> i32 {
+        match self.parts.is_empty() {
+            true => 1,
+            false => i32::try_from(self.parts.len()).unwrap_or(i32::MAX),
+        }
     }
 
     /// The span of this object's bytes that `part_number` names, or `None` when the object

@@ -4,6 +4,15 @@
 //! Creates a user in a user pool: stores the user with a generated `sub`, in
 //! `FORCE_CHANGE_PASSWORD` state, and answers with the STORED user.
 //!
+//! A pool carrying a `LambdaConfig.PreSignUp` trigger has that function EVALUATE the account
+//! this create proposes before it is stored, so the answer decides what gets stored — which
+//! of the account's values the pool takes as verified — and a function that failed creates
+//! nobody ([`crate::state::lambda_triggers::pre_sign_up`]).
+//!
+//! A pool carrying a `LambdaConfig.CustomEmailSender` has the INVITATION this create sends
+//! handed to that function instead of mailed, carrying the temporary password it invites its
+//! recipient to sign in with ([`crate::state::lambda_triggers::custom_email`]).
+//!
 //!
 //! ## Shape of an operation
 //!
@@ -266,7 +275,116 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let _ = ctx;
+        // IAM credentials authorize this operation rather than an app client, so the event
+        // any trigger it fires carries names no app client of its own.
+        let caller = crate::state::lambda_triggers::Caller::of(ctx.parts(), None);
+        // The create is decided under this service's lock, and that lock is RELEASED before
+        // the pool's pre-sign-up function is invoked: nothing else of this service can be
+        // served while a function is being waited for.
+        let creating = match self.plan(&input, caller)? {
+            Planned::Resent { answer, invitation } => {
+                // A resend "resend[s] the invitation message to a user that already exists"
+                // (`AdminCreateUser.MessageAction`), so the message it sends again is
+                // delivered the same way the first one was.
+                self.deliver_invitation(&input, ctx, caller, invitation.as_ref())
+                    .await?;
+                return Ok(answer);
+            }
+            Planned::Create(creating) => creating,
+        };
+
+        // A pool carrying a pre-sign-up trigger has that function EVALUATE the account this
+        // create proposes before it is stored: the trigger "evaluates new users and can
+        // bypass confirmation, link a federated user profile, or block sign-up requests"
+        // (`LambdaConfigType$PreSignUp`), and `ValidationData` is "temporary user attributes
+        // that contribute to the outcomes of your pre sign-up Lambda trigger"
+        // (`AdminCreateUser.ValidationData`), so an administrative create reaches that stage
+        // too — and a function that failed creates nobody.
+        let decision = crate::state::lambda_triggers::pre_sign_up::invoke_pre_sign_up(
+            ctx,
+            creating.dispatch.as_ref(),
+        )
+        .await
+        .map_err(trigger_failed)?;
+        let invitation = creating.invitation.clone();
+        let created = self.store(*creating, &decision)?;
+
+        // The account exists now, so the invitation that carries its temporary password is
+        // delivered. On a pool that routes its email to a custom sender that means handing
+        // the password to the configured function rather than mailing it; a create that
+        // sends no invitation at all hands over nothing.
+        self.deliver_invitation(&input, ctx, caller, invitation.as_ref())
+            .await?;
+        Ok(created)
+    }
+}
+
+/// The invitation message one create or resend sends: the user it is addressed to, and the
+/// temporary password it carries.
+///
+/// No `Debug`: the password it holds is a credential, and a type that carries one stays out
+/// of every formatter.
+#[derive(Clone)]
+struct Invitation {
+    /// The STORED username of the user invited, however the request named it.
+    username: String,
+    /// The temporary password the message carries, which is what its recipient signs in
+    /// with once.
+    temporary_password: String,
+}
+
+/// The user attribute whose stored value an invitation sent by email is addressed to, which
+/// is the medium a pool's custom email sender is the channel of
+/// ([`crate::state::DELIVERY_MEDIUM_ATTRIBUTES`] maps the two to each other).
+const EMAIL_ATTRIBUTE: &str = "email";
+
+/// The `MessageActionType` value that sends no message at all: "set to SUPPRESS to suppress
+/// sending the message" (`AdminCreateUser.MessageAction`).
+const SUPPRESS_MESSAGE: &str = "SUPPRESS";
+
+/// What the request resolved to under the lock: the invitation a `RESEND` sent again, which is
+/// already answered, or the account a create would store.
+enum Planned {
+    /// A `RESEND`, answered from the user whose invitation it reset, with the invitation it
+    /// sends again.
+    Resent {
+        /// The answer the resend owes, rendered from the user it reset.
+        answer: AdminCreateUserOutput,
+        /// The invitation it sends again, or `None` where it sends none.
+        invitation: Option<Invitation>,
+    },
+    /// A create, which the pool's pre-sign-up function evaluates before it is stored.
+    Create(Box<Creating>),
+}
+
+/// What a create DECIDED before anything was stored: the account it would store, where it
+/// would store it, and the pre-sign-up invocation the pool owes for it.
+struct Creating {
+    /// The pool the account would be created in.
+    user_pool_id: String,
+    /// The key that pool would hold it under.
+    key: String,
+    /// The account itself, as the request and the pool's own configuration decided it.
+    user: crate::state::User,
+    /// The pool's pre-sign-up invocation, or `None` for a pool that configures none.
+    dispatch: Option<crate::state::lambda_triggers::Dispatch>,
+    /// The invitation this create sends once the account is stored, or `None` where it
+    /// sends none.
+    invitation: Option<Invitation>,
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<Eng> {
+    /// Decide what `input` asks for: the invitation a `RESEND` sends again, the account a
+    /// create would store, or the refusal the request earns.
+    ///
+    /// Everything here happens under this service's lock, which this call OWNS: the lock is
+    /// taken and released inside it, so its caller holds none of it while it invokes a
+    /// trigger function.
+    fn plan(
+        &self,
+        input: &AdminCreateUserInput,
+        caller: crate::state::lambda_triggers::Caller<'_>,
+    ) -> Result<Planned, AdminCreateUserError> {
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
@@ -290,6 +408,45 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         {
             return Err(invalid_password(message));
         }
+        // "Set to SUPPRESS to suppress sending the message"
+        // (`AdminCreateUser.MessageAction`), and "specify EMAIL if email will be used to
+        // send the welcome message. Specify SMS if the phone number will be used. The
+        // default value is SMS" (`AdminCreateUser.DesiredDeliveryMediums`) — so the
+        // invitation travels by email exactly where the request asked for that medium and
+        // asked for a message at all. A pool whose `LambdaConfig` routes its email to a
+        // custom sender delivers it by handing the temporary password it carries to that
+        // function, "this trigger rout[ing] all email notifications from a user pool to a
+        // Lambda function" (`LambdaConfigType$CustomEmailSender`), which is the one channel
+        // this emulator carries a message over.
+        let invited_by_email = input
+            .desired_delivery_mediums
+            .as_deref()
+            .is_some_and(|mediums| {
+                mediums.iter().any(|medium| {
+                    crate::state::medium_destination_attribute(medium) == Some(EMAIL_ATTRIBUTE)
+                })
+            });
+        let delivers_invitation = invited_by_email
+            && input.message_action.as_deref() != Some(SUPPRESS_MESSAGE)
+            && pool
+                .lambda_config
+                .custom_email_sender
+                .as_ref()
+                .is_some_and(|configured| !configured.lambda_arn.is_empty());
+        // The credential the invitation carries: the one the request submitted, or — "if you
+        // don't specify a value, Amazon Cognito generates one for you"
+        // (`AdminCreateUser.TemporaryPassword`) — one the pool mints itself
+        // ([`crate::state::UserPool::generated_temporary_password`]). It is minted only
+        // where the invitation that carries it is delivered: a password nothing can read
+        // would be a credential that does not exist.
+        let temporary_password = match input
+            .temporary_password
+            .clone()
+            .filter(|submitted| !submitted.is_empty())
+        {
+            Some(submitted) => Some(submitted),
+            None => delivers_invitation.then(|| pool.generated_temporary_password()),
+        };
         // Every attribute written has to be one the pool's schema declares.
         let requested_attributes = input.user_attributes.clone().unwrap_or_default();
         let requested_names: Vec<String> = requested_attributes
@@ -362,7 +519,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 });
             if let Some((medium, attribute)) = undeliverable {
                 return Err(invalid_parameter(
-                    crate::state::undeliverable_medium_message(medium, attribute),
+                    crate::state::desired_delivery_medium_unaddressed_message(medium, attribute),
                 ));
             }
         }
@@ -425,14 +582,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             if existing.status != RESENDABLE_STATUS {
                 return Err(resend_not_possible(&input.username));
             }
-            if let Some(temporary_password) = input.temporary_password.clone() {
+            if let Some(temporary_password) = temporary_password.clone() {
                 existing.password = Some(temporary_password);
                 existing.password_permanent = false;
                 existing.password_set_at = Some(now);
             }
             existing.user_last_modified_date = now;
+            let username = existing.username.clone();
             let stored = existing.to_user_type();
-            return Ok(AdminCreateUserOutput { user: Some(stored) });
+            return Ok(Planned::Resent {
+                answer: AdminCreateUserOutput {
+                    user: Some(stored),
+                },
+                invitation: temporary_password
+                    .filter(|_| delivers_invitation)
+                    .map(|temporary_password| Invitation {
+                        username,
+                        temporary_password,
+                    }),
+            });
         }
         if resend {
             // There is no invitation to resend to a user that does not exist.
@@ -504,15 +672,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // confirmation.
             pending_attributes: ::std::collections::BTreeMap::new(),
             // A temporary password Amazon Cognito would have messaged to the user
-            // is not minted here: this emulator delivers no mail or SMS, so a
-            // password nothing can read would be a credential that does not exist.
-            // The status below is the same either way.
-            password: input.temporary_password.clone(),
+            // is minted only where the invitation that carries it is delivered
+            // (above): a password nothing can read would be a credential that
+            // does not exist. The status below is the same either way.
+            password: temporary_password.clone(),
             password_permanent: false,
             // A user this call just created has had no password before the one
             // it is created with, so it owes its history nothing.
             password_history: Vec::new(),
-            password_set_at: input.temporary_password.as_ref().map(|_| now),
+            password_set_at: temporary_password.as_ref().map(|_| now),
             // An administrator-created user must change the password it signs in with.
             status: crate::state::UserStatus::ForceChangePassword,
             enabled: true,
@@ -538,12 +706,107 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // for one minted, and it has expressed no passkey MFA preference of
             // its own.
             software_token_registered: false,
+            software_token_authenticated_step: None,
             software_token_key: None,
             web_authn_mfa_enabled: None,
             // Nothing has been attempted against this user yet, so its threat
             // protection history is empty.
             auth_events: Vec::new(),
         };
+
+        // What the pool's pre-sign-up function is handed, built while this lock is still
+        // held: the account this create would store, which is what the function evaluates.
+        let dispatch = crate::state::lambda_triggers::pre_sign_up::pre_sign_up(
+            pool,
+            crate::state::lambda_triggers::pre_sign_up::Proposed {
+                username: &user.username,
+                attributes: &user.attributes,
+                validation_data: input.validation_data.as_deref(),
+            },
+            crate::state::lambda_triggers::pre_sign_up::Registration::AdminCreateUser,
+            caller,
+            input.client_metadata.as_ref(),
+        );
+        Ok(Planned::Create(Box::new(Creating {
+            user_pool_id: input.user_pool_id.clone(),
+            key,
+            invitation: temporary_password
+                .filter(|_| delivers_invitation)
+                .map(|temporary_password| Invitation {
+                    username: user.username.clone(),
+                    temporary_password,
+                }),
+            user,
+            dispatch,
+        })))
+    }
+
+    /// Deliver `invitation`, which on a pool that routes its email to a custom sender means
+    /// handing the temporary password it carries to the configured function.
+    ///
+    /// Called with this service's lock RELEASED, and with the account the invitation is for
+    /// already stored: the message reports the user as the create or resend left it, and
+    /// nothing else of this service waits on the function being invoked. A request that
+    /// sends no invitation, and a pool that configures no custom email sender, hand over
+    /// nothing.
+    async fn deliver_invitation(
+        &self,
+        input: &AdminCreateUserInput,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+        caller: crate::state::lambda_triggers::Caller<'_>,
+        invitation: Option<&Invitation>,
+    ) -> Result<(), AdminCreateUserError> {
+        let Some(invitation) = invitation else {
+            return Ok(());
+        };
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(internal_error());
+        };
+        crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+            ctx,
+            &state,
+            &input.user_pool_id,
+            &invitation.username,
+            crate::state::lambda_triggers::custom_email::CustomEmailSource::AdminCreateUser,
+            caller,
+            input.client_metadata.as_ref(),
+            &invitation.temporary_password,
+        )
+        .await
+        .map_err(trigger_failed)
+    }
+
+    /// Store the account `creating` decided, as the pool's pre-sign-up function left it, and
+    /// report it the way every read of this service reports a user.
+    ///
+    /// Takes this service's lock itself, the pre-sign-up invocation having been made with it
+    /// released.
+    fn store(
+        &self,
+        creating: Creating,
+        decision: &crate::state::lambda_triggers::pre_sign_up::Decision,
+    ) -> Result<AdminCreateUserOutput, AdminCreateUserError> {
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(internal_error());
+        };
+        let Creating {
+            user_pool_id,
+            key,
+            mut user,
+            ..
+        } = creating;
+        // What the function decided is applied BEFORE the account is stored, so the stored
+        // user is what this response reports and what every later read of this pool reports.
+        decision.apply(&mut user);
+
+        let mut guard = state.lock();
+        let pool = guard.pool_mut(&user_pool_id).ok_or_else(internal_error)?;
+        // Another create may have taken the name while the function was being waited for,
+        // and a second user under a name the pool already holds is refused here exactly as
+        // it is before the function is asked.
+        if pool.users.contains_key(&key) {
+            return Err(username_exists());
+        }
         pool.users.insert(key.clone(), user);
 
         // Rendered from the STORED user, so the response is what a later read sees.
@@ -555,6 +818,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         Ok(AdminCreateUserOutput {
             user: Some(stored),
         })
+    }
+}
+
+/// What a trigger of this operation's failure is for THIS operation: the modelled error
+/// each outcome amounts to, carrying the message the dispatch built.
+///
+/// The pre-sign-up trigger evaluates an account that does not exist yet, so nothing is
+/// created for a failure of it; the custom email sender is handed an invitation for an
+/// account already stored, so what a failure of it changes is only what this call ANSWERS.
+/// Either way a function Lambda cannot invoke at all is "an unexpected exception with
+/// Lambda", and one that ran and reported an error is "a user validation exception with the
+/// Lambda service" (this service's model) — which is how a function blocks a create.
+fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> AdminCreateUserError {
+    match failure {
+        crate::state::lambda_triggers::Failure::Reported(message) => {
+            AdminCreateUserErrorModeled::UserLambdaValidationException(
+                UserLambdaValidationException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
+        crate::state::lambda_triggers::Failure::NotInvokable(message) => {
+            AdminCreateUserErrorModeled::UnexpectedLambdaException(UnexpectedLambdaException {
+                message: Some(message),
+            })
+            .into()
+        }
     }
 }
 

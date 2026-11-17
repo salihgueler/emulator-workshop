@@ -160,6 +160,11 @@ use md5::{Digest, Md5};
 use sha2::Sha256;
 
 pub mod encryption;
+/// The data key a queue on a customer managed KMS key seals its messages under: where it
+/// comes from, how long it is reused before this service calls KMS again, and what the
+/// account's audit record says about each of those calls.
+pub mod data_keys;
+pub use data_keys::{MessageDataKey, QueueDataKey};
 
 use crate::ops::types::{
     InvalidAddress, InvalidAttributeName, InvalidAttributeValue, ListMessageMoveTasksResultEntry,
@@ -184,6 +189,9 @@ pub mod queue_depth_metrics;
 /// The two redrive attributes a queue carries, and what each document has to look like to
 /// be stored at all.
 mod redrive;
+/// Whether a send is a delivery another service is handing the queue as its own service
+/// principal, on behalf of one of its own resources, rather than a client's own request.
+pub mod service_delivery;
 pub use message_attributes::*;
 pub use permissions::*;
 pub use queue_depth_metrics::*;
@@ -1032,6 +1040,14 @@ pub struct StoredMessage {
     /// triaged by where each message came from; a later redrive re-stamps it with the
     /// queue that one moved the message out of.
     pub dead_letter_source_arn: Option<String>,
+    /// The data key this message was sealed under, for a message sent to a queue on a
+    /// customer managed KMS key — the sealed copy KMS answered with, naming the key and the
+    /// queue the data key was obtained for ([`MessageDataKey`]). `None` for a message of a
+    /// queue on the Amazon SQS owned key, which needs no data key of the account's.
+    ///
+    /// It travels with the message, so a message a redrive or a movement task moves into
+    /// another queue is still opened under the data key it was sealed under.
+    pub data_key: Option<MessageDataKey>,
 }
 
 impl StoredMessage {
@@ -1140,6 +1156,12 @@ pub struct ComAmazonawsSqsAmazonsqsState {
     /// The task of that clock, so it can be stopped: a clock that outlives its claim is
     /// aborted when the next one takes it over.
     pub depth_clock: Option<::tokio::task::JoinHandle<()>>,
+    /// The data key each queue on a customer managed KMS key is sealing its messages under,
+    /// keyed by the same `(region, QueueName)` pair the queue itself is held under — at most
+    /// one entry per queue, so the map never holds more than [`queues`](Self::queues) does.
+    /// Read through [`Self::live_data_key`], which answers only a key that may still be
+    /// reused; see [`data_keys`] for the window.
+    pub data_keys: BTreeMap<(String, String), data_keys::QueueDataKey>,
 }
 
 /// A stored queue: the state the reported `Attributes` map is rebuilt from, plus the
@@ -1229,6 +1251,12 @@ pub struct Queue {
     /// this service has not published yet — see [`Queue::count_traffic`]. Drained by the
     /// seam every request passes through, and bounded there.
     pub counted_traffic: Vec<CountedTraffic>,
+    /// Which publishing period each of this queue's counters last counted an event in,
+    /// keyed by that counter and held as the minute that period is — what tells a period
+    /// whose own observations report it from one that carried nothing and so owes an
+    /// explicit zero ([`Queue::counter_zeroes`]). At most one entry per counter, so this
+    /// never holds more than [`QueueTraffic`] has variants.
+    pub counted_minutes: BTreeMap<QueueTraffic, u64>,
 }
 
 impl Queue {
@@ -1281,6 +1309,9 @@ impl Queue {
             // Nothing has been sent to, received from or deleted out of this queue yet, so
             // its counters have nothing to publish.
             counted_traffic: Vec::new(),
+            // Nor has any period of this queue counted an event, so the first reading of it
+            // owes a zero in every counter.
+            counted_minutes: BTreeMap::new(),
         }
     }
 
@@ -2430,6 +2461,9 @@ impl ComAmazonawsSqsAmazonsqsState {
     ) -> Option<Queue> {
         let key = queue_key(region, queue_name_from_url(queue_url)?);
         let removed = self.queues.remove(&key)?;
+        // The data key the queue was sealing its messages under goes with the queue: a
+        // name created again is another incarnation, which seals under its own.
+        self.data_keys.remove(&key);
         self.forget_lapsed_deletions(at);
         self.recently_deleted.insert(key, at);
         // The ledger is bounded; the oldest record goes first, so the names deleted most
@@ -3554,24 +3588,49 @@ pub fn queue_name_from_arn<'a>(arn: &'a str, region: &str) -> Option<&'a str> {
     }
 }
 
-/// The message every `QueueDoesNotExist` refusal carries, whatever the request named.
+/// The message a `QueueDoesNotExist` refusal carries where the request addressed the queue
+/// BY ITS URL — every operation of this service but the one that resolves a NAME.
 ///
-/// Amazon SQS answers this error with ONE fixed string — "The specified queue does not
-/// exist." — for every operation and every queue: the error CODE
+/// RECORDED: a `SendMessage` to a url no queue answers to is refused
+/// `AWS.SimpleQueueService.NonExistentQueue` with this sentence, whose closing clause names
+/// the API version the queue was addressed through ("for this wsdl version"). It is ONE fixed
+/// string for every such operation and every queue: the error CODE
 /// (`AWS.SimpleQueueService.NonExistentQueue` / `QueueDoesNotExist`, from the model's
-/// `awsQueryError`) is what identifies the condition, and the message is a constant a
-/// client can match on. It deliberately does not name the queue, so a caller probing for
-/// a queue it may not address is never handed the name it probed back.
-pub const QUEUE_DOES_NOT_EXIST_MESSAGE: &str = "The specified queue does not exist.";
+/// `awsQueryError`) is what identifies the condition, and the message is a constant a client
+/// can match on. It deliberately does not name the queue, so a caller probing for a queue it
+/// may not address is never handed the url it probed back.
+///
+/// The NAME-addressed lookup words the same absence without that clause
+/// ([`QUEUE_NAME_DOES_NOT_EXIST_MESSAGE`]), because the name it was given belongs to no API
+/// version.
+pub const QUEUE_DOES_NOT_EXIST_MESSAGE: &str =
+    "The specified queue does not exist for this wsdl version.";
 
-/// The modelled refusal for a `QueueUrl` or `QueueName` no queue of this account answers
-/// to, carrying [`QUEUE_DOES_NOT_EXIST_MESSAGE`] verbatim.
+/// The message the same refusal carries where the request addressed the queue BY NAME —
+/// `GetQueueUrl`, which is the one operation that does.
+///
+/// RECORDED: a `GetQueueUrl` for a name this account holds no queue under is refused
+/// `AWS.SimpleQueueService.NonExistentQueue` with this sentence and no further clause. Like
+/// the url-addressed one it names neither the name nor the owner the caller probed with.
+pub const QUEUE_NAME_DOES_NOT_EXIST_MESSAGE: &str = "The specified queue does not exist.";
+
+/// The modelled refusal for a `QueueUrl` no queue of this account answers to, carrying
+/// [`QUEUE_DOES_NOT_EXIST_MESSAGE`] verbatim.
 ///
 /// Takes no argument on purpose: nothing of the request may reach this payload, so no
 /// caller can word a message of its own that echoes a url, a name or an owner.
 pub fn queue_does_not_exist() -> QueueDoesNotExist {
     QueueDoesNotExist {
         message: Some(QUEUE_DOES_NOT_EXIST_MESSAGE.to_string()),
+    }
+}
+
+/// The modelled refusal for a `QueueName` this account holds no queue under, carrying
+/// [`QUEUE_NAME_DOES_NOT_EXIST_MESSAGE`] verbatim — and nothing of the request, for the
+/// reason above.
+pub fn queue_name_does_not_exist() -> QueueDoesNotExist {
+    QueueDoesNotExist {
+        message: Some(QUEUE_NAME_DOES_NOT_EXIST_MESSAGE.to_string()),
     }
 }
 

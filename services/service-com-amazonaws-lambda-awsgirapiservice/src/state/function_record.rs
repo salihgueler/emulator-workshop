@@ -22,8 +22,9 @@ use crate::ops::types::{
 };
 
 use super::{
-    code_location_url, configured_capacity_provider, configured_log_group, event_payload,
-    iso8601,
+    code_location_url, configured_application_log_level, configured_capacity_provider,
+    configured_function_arn, configured_log_format, configured_log_group,
+    configured_system_log_level, event_payload, iso8601,
     mint_durable_execution_id, mint_revision_id, resolved_image_uri, runtime_version_arn,
     service_managed_function_scaling_config, AliasRecord, AsyncInvocationOutcome,
     AsyncInvocationRecord, CapacityProviderVersion, CodeRecord, DurableExecutionRecord,
@@ -31,9 +32,9 @@ use super::{
     FunctionUrlConfigRecord,
     FunctionVersionRecord, PolicyRecord, ProvisionedConcurrencyRecord, RequestChainRecord,
     RuntimeManagementConfigRecord, ASYNC_DELIVERY_DELAY, ASYNC_NOT_DELIVERED_REASON,
-    ASYNC_RECURSION_STOPPED_REASON, DEFAULT_LOG_FORMAT, DEFAULT_LOG_LEVEL,
+    ASYNC_RECURSION_STOPPED_REASON,
     DURABLE_EXECUTION_ARN_INFIX, EVENT_TYPE_EXECUTION_STARTED, EXECUTION_STATUS_RUNNING,
-    LAST_UPDATE_STATUS_IN_PROGRESS, LAST_UPDATE_STATUS_SUCCESSFUL, LOG_FORMAT_JSON,
+    LAST_UPDATE_STATUS_IN_PROGRESS, LAST_UPDATE_STATUS_SUCCESSFUL,
     MAX_DURABLE_EXECUTIONS, MAX_QUEUED_ASYNC_INVOCATIONS,
     NO_CAPACITY_PROVIDER_MESSAGE, REPOSITORY_TYPE_ECR, REPOSITORY_TYPE_S3,
     S3_OBJECT_STORAGE_MODE_REFERENCE, SNAP_START_APPLY_ON_NONE,
@@ -70,6 +71,16 @@ pub struct FunctionRecord {
     pub last_update_due: Option<SystemTime>,
     /// When the move to [`STATE_ACTIVE`] becomes due.
     pub active_due: SystemTime,
+    /// The `NetworkInterfaceId` of each elastic network interface Lambda stands up in the
+    /// account's EC2 inventory for this function's VPC attachment — "Lambda creates an
+    /// elastic network interface for each subnet in your function's VPC configuration" — in
+    /// the order of the subnets they sit in; empty for a function attached to no VPC.
+    ///
+    /// It is a FUNCTION-level holding rather than a version-specific one: the interfaces carry
+    /// the traffic of the function, so every qualifier of it reaches the VPC through the same
+    /// ones, and they are given back when the attachment is removed or the function is deleted
+    /// ([`crate::state::vpc_interfaces`]).
+    pub vpc_network_interface_ids: Vec<String>,
     /// Function-level tags, as supplied.
     pub tags: BTreeMap<String, String>,
     /// The reserved concurrency, when `PutFunctionConcurrency` has set one.
@@ -375,13 +386,12 @@ impl FunctionRecord {
     /// The ARN of `version` of this function: the unqualified ARN for `$LATEST`, and
     /// the `:<version>`-suffixed one for a published version, exactly as the model's
     /// `NameSpacedFunctionArn` pattern allows.
+    ///
+    /// The spelling itself is [`super::qualified_arn`], which a refusal naming a function
+    /// this store holds NO record of shares, so the two cannot drift.
     #[must_use]
     pub fn versioned_arn(&self, version: &str) -> String {
-        if version == VERSION_LATEST {
-            self.arn.clone()
-        } else {
-            format!("{}:{}", self.arn, version)
-        }
+        super::qualified_arn(&self.arn, version)
     }
 
     /// The model's `State` reported for the configuration of `version`, which is this
@@ -452,6 +462,11 @@ impl FunctionRecord {
         let durable_config = self
             .config_of(version)
             .and_then(|config| config.durable_config.clone());
+        // The instant the execution started, at the resolution every report of it shares
+        // ([`crate::state::execution_instant`]): the `StartTimestamp` a read answers and the
+        // start instant every status-change event of this execution carries are one instant,
+        // and the `ExecutionTimeout` falls due a whole number of seconds after it.
+        let now = crate::state::execution_instant(now);
         let mut execution = DurableExecutionRecord {
             name: name.to_string(),
             execution_id: mint_durable_execution_id(),
@@ -845,12 +860,14 @@ impl FunctionRecord {
                 size: config.ephemeral_storage_mb,
             }),
             // `VpcConfig` goes in and `VpcConfigResponse` comes out: the two differ only
-            // by the `VpcId` of the VPC the subnets belong to, which lives in EC2. This
-            // emulator resolves no EC2 state, so it reports no id it did not look up.
+            // by the `VpcId` of the VPC the subnets belong to, which lives in EC2 and is
+            // resolved against that inventory by the write that applied the configuration
+            // (`crate::state::vpc_interfaces`), so what is reported here is an id that was
+            // looked up rather than one the request carried.
             vpc_config: config.vpc_config.as_ref().map(|vpc| VpcConfigResponse {
                 subnet_ids: vpc.subnet_ids.clone(),
                 security_group_ids: vpc.security_group_ids.clone(),
-                vpc_id: None,
+                vpc_id: config.vpc_id.clone(),
                 ipv6_allowed_for_dual_stack: vpc.ipv6_allowed_for_dual_stack,
             }),
             dead_letter_config: config.dead_letter_config.clone(),
@@ -902,35 +919,17 @@ impl FunctionRecord {
             // the JSON format reports both — the levels really in effect. A function on the
             // plain-text format reports whatever is stored for them and nothing defaulted,
             // because that format filters by no level at all.
+            //
+            // Every one of the four is read through [`crate::state::invocation_logs`], the one
+            // reading of this configuration, so what a read REPORTS and what a run's records
+            // are DELIVERED under cannot disagree.
             logging_config: {
-                let log_format = config
-                    .logging_config
-                    .as_ref()
-                    .and_then(|logging| logging.log_format.clone())
-                    .unwrap_or_else(|| DEFAULT_LOG_FORMAT.to_string());
-                let level = |configured: Option<String>| {
-                    configured.or_else(|| {
-                        (log_format == LOG_FORMAT_JSON).then(|| DEFAULT_LOG_LEVEL.to_string())
-                    })
-                };
+                let logging = config.logging_config.as_ref();
                 Some(LoggingConfig {
-                    application_log_level: level(
-                        config
-                            .logging_config
-                            .as_ref()
-                            .and_then(|logging| logging.application_log_level.clone()),
-                    ),
-                    system_log_level: level(
-                        config
-                            .logging_config
-                            .as_ref()
-                            .and_then(|logging| logging.system_log_level.clone()),
-                    ),
-                    log_group: Some(configured_log_group(
-                        config.logging_config.as_ref(),
-                        &config.name,
-                    )),
-                    log_format: Some(log_format),
+                    application_log_level: configured_application_log_level(logging),
+                    system_log_level: configured_system_log_level(logging),
+                    log_group: Some(configured_log_group(logging, &config.name)),
+                    log_format: Some(configured_log_format(logging).to_string()),
                 })
             },
             // The runtime version the function is pinned to. A container image carries no
@@ -946,6 +945,32 @@ impl FunctionRecord {
             tenancy_config: config.tenancy_config.clone(),
             ..CreateFunctionOutput::default()
         }
+    }
+
+    /// The `FunctionConfiguration` reported by a READ addressed by `named_qualifier` —
+    /// the version or alias the request itself named, through either half of the
+    /// `FunctionName`/`Qualifier` pair ([`crate::state::named_qualifier`]).
+    ///
+    /// It is [`Self::configuration`] with the one member that depends on how the resource
+    /// was ADDRESSED: `FunctionArn` targets `NameSpacedFunctionArn`, whose pattern admits a
+    /// trailing qualifier (`…:function:<name>(:($LATEST(.PUBLISHED)?|<alias-or-version>))?`),
+    /// and a read reports the qualified ARN exactly when the request qualified the
+    /// identity it asked about — `$LATEST` named explicitly included, which is the one
+    /// qualifier [`Self::versioned_arn`] cannot tell from an unqualified read, because
+    /// that is the version an unqualified read resolves to. A request that named no
+    /// qualifier addressed the function itself and reports its unqualified ARN.
+    #[must_use]
+    pub fn addressed_configuration(
+        &self,
+        named_qualifier: Option<&str>,
+        version: &str,
+        config: &FunctionConfig,
+    ) -> CreateFunctionOutput {
+        let mut reported = self.configuration(version, config);
+        if let Some(named) = named_qualifier {
+            reported.function_arn = Some(configured_function_arn(&self.arn, named));
+        }
+        reported
     }
 
     /// The `FunctionConfiguration` reported by a call whose SUBJECT is the FUNCTION — one

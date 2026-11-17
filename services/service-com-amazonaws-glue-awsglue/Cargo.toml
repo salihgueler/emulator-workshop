@@ -109,6 +109,12 @@ apache-avro = { version = "0.17", default-features = false }
 # scaffolding every service crate here builds.
 service-com-amazonaws-lambda-awsgirapiservice = { workspace = true }
 
+# Amazon SQS, for the ONE question this crate asks about a queue: which actions a policy may
+# state about one. An event-mode crawler's `EventQueueArn` check reads that service's own
+# published action names (`state::authorization::policy_action_names`) rather than keeping a
+# second list here, so "may this role touch that queue at all?" leaves out no call it serves.
+service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+
 [build-dependencies]
 emulator-core-build-support = { workspace = true }
 

@@ -36,6 +36,11 @@ base64 = "0.22"
 # an alarm action's ARN (and the Region and account of the alarm's own ARN) is read through
 # it rather than split here.
 service-common = { path = "../common" }
+# The IAM store holds the account's access keys and the identity-based policies in force on
+# its principals: the authorization gate in front of the operations whose action IAM judges
+# over every resource (`src/service/authorization.rs`) reads IAM's OWN state accessors rather
+# than keeping a second copy of either fact.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 # The AWS SDK for SNS, driven over the in-process callback
 # (`OperationContext::callback`): an alarm state transition executes its SNS topic actions
 # with `Publish` (`state::alarm_actions::settle_alarms`). Only the generated client is
@@ -52,11 +57,32 @@ aws-sdk-ec2 = { version = "1", default-features = false }
 # resource-based policy (`state::alarm_actions::lambda_actions`). Only the generated client is
 # needed — the emulator supplies the transport.
 aws-sdk-lambda = { version = "1", default-features = false }
+# The AWS SDK for Amazon CloudWatch Logs, driven over the same in-process callback: a LOG
+# alarm's state is what the executions of its service-managed scheduled query make it, and that
+# query reads log events, which belong to CloudWatch Logs — so each execution is that service's
+# own `StartQuery`/`GetQueryResults` pair (`state::log_alarm_evaluation::scheduled_runs`). Only
+# the generated client is needed — the emulator supplies the transport.
+aws-sdk-cloudwatchlogs = { version = "1", default-features = false }
+# The AWS SDK for AWS Systems Manager, driven over the same in-process callback through the
+# shared client construction in `service-common`: an alarm's SSM OPSITEM action opens the
+# OpsCenter work item its ARN names (`state::alarm_actions::ssm_ops_item_actions`), whose
+# operational data is written with this SDK's own shapes. Only the generated client is needed —
+# the emulator supplies the transport.
+aws-sdk-ssm = { version = "1", default-features = false }
 # The AWS SDK for Amazon EventBridge, driven over the same in-process callback: every alarm
 # state transition publishes a state-change event onto the account's default event bus
 # (`state::alarm_actions::state_change_events`), through the shared client construction in
 # `service-common`. Only the generated client is needed — the emulator supplies the transport.
 aws-sdk-eventbridge = { version = "1", default-features = false }
+# The AWS SDK for AWS KMS, driven over the same in-process callback: a topic an alarm action
+# publishes to may seal its messages under a customer managed key, and the key's manager, its
+# state, the grants in force on it and its key policy are what decide whether this service may
+# have the notification sealed under it (`state::alarm_actions::sns_topic_authorization`). Asked
+# of KMS's own API rather than of its store, because this crate cannot depend on the KMS service
+# crate: that edge is a cycle cargo refuses
+# (cloudwatch -> kms -> sts -> cognitoidentityprovider -> cloudwatch). Only the generated client
+# is needed — the emulator supplies the transport.
+aws-sdk-kms = { version = "1", default-features = false }
 # The AWS SDK for Amazon Data Firehose, driven over the same in-process callback: a running
 # metric stream exports its records into the delivery stream its `FirehoseArn` names with
 # `PutRecord` (`state::metric_stream_export`). Pinned to the release the other producers of

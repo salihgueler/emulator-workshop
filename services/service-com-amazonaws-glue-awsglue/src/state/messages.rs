@@ -82,6 +82,18 @@ pub fn ml_transform_role_not_assumable(role_arn: &str) -> String {
     format!("Unable to assume role for arn: {role_arn}")
 }
 
+/// `CreateMLTransform` for a find-matches transform whose input record tables resolve to a
+/// schema narrower than the algorithm can be defined over
+/// ([`super::ComAmazonawsGlueAwsglueState::ml_transform_schema_is_too_narrow`]).
+///
+/// RECORDED constant, and the whole message: the service's fixed sentence for this check,
+/// which states neither the number of columns it found, the minimum it wanted nor the table
+/// it read the schema out of — so its wording is all a client has to recognise this refusal
+/// by, since it shares the operation's `InvalidInputException` with every other input
+/// refusal. No trailing period, as recorded.
+pub const ML_TRANSFORM_SCHEMA_TOO_NARROW: &str =
+    "Number of columns in schema less than the minimum allowed number";
+
 /// `CreateSession` for a `Role` this service cannot assume
 /// ([`super::glue_role_is_unassumable`]).
 ///
@@ -102,13 +114,30 @@ pub fn session_role_not_assumable(role_arn: &str) -> String {
 /// `JobRun$ErrorMessage` of a run whose job's `Role` Glue cannot assume
 /// ([`super::glue_role_is_unassumable`]), which is a run that was never dispatched.
 ///
-/// RECORDED template: the SAME sentence the session surface states the requirement with —
-/// both are the job executor resolving the role the work would be performed as — carrying
-/// the ARN that addresses the role the job names ([`super::glue_role_reference`]). It is the
-/// whole message: `JobRun$ErrorMessage` is the reason the run carries, not a refusal an
-/// operation answered, so no diagnostic clause is appended to it.
-pub fn job_run_role_not_assumable(role_arn: &str) -> String {
-    assume_role_permissions_sentence(role_arn)
+/// RECORDED template: the job executor reports a run it could not execute as ONE line
+/// naming the run it is about — the account the run was made in, the job definition it is a
+/// run of and the run's own id — then the exception that stopped it, which here is the SAME
+/// sentence the session surface states the requirement with ([`session_role_not_assumable`]):
+/// both are the job executor resolving the role the work would be performed as. The sentence
+/// ends in the line break that component's messages end in, and the clause naming the
+/// component, the status and the code it raised the failure with follows it
+/// ([`with_diagnostic`]).
+///
+/// Every variable part is read off the run and the emulator's own state: the account id this
+/// emulator serves, the `JobName` and `JobRunId` of the run, the ARN that addresses the role
+/// the job names ([`super::glue_role_reference`]), and the clause's own request id.
+pub fn job_run_role_not_assumable(job_name: &str, run_id: &str, role_arn: &str) -> String {
+    with_diagnostic(
+        &format!(
+            "AccountId:{} and JobName:{job_name} and JobRunId:{run_id} failed to execute \
+             with exception {}\n",
+            ::engine::emulator_account_id(),
+            assume_role_permissions_sentence(role_arn)
+        ),
+        DIAGNOSTIC_SERVICE_JOB_EXECUTOR,
+        DIAGNOSTIC_STATUS_VALIDATION,
+        DIAGNOSTIC_CODE_INVALID_INPUT,
+    )
 }
 
 /// The sentence this service states the assume-role requirement with, naming the role it is
@@ -365,7 +394,9 @@ pub fn predicate_logical_required(conditions: usize) -> String {
 /// Any operation whose `JobName`/`Name` names no job definition of the Region it is
 /// served in — a read or a write that addresses a job (`GetJob`, `UpdateJob`,
 /// `GetJobRun`, `GetJobRuns`, `BatchStopJobRun`), and the job an action of a trigger
-/// would run.
+/// would run. NOT the bookmark surface, which addresses a job's CONTINUATION point
+/// rather than its definition and reports its own miss for every name that resolves
+/// none ([`job_continuation_not_found`]).
 ///
 /// Recorded constant: the job-definition miss is FIXED text, trailing period
 /// included, and has no variable part — the refusal names neither the requested job,
@@ -387,51 +418,85 @@ pub const JOB_NOT_FOUND: &str = "Job not found.";
 pub const MAX_CAPACITY_EXCLUDES_WORKERS: &str =
     "Please do not set Max Capacity if using Worker Type and Number of Workers.";
 
-/// `CreateJob` for a `Name` the request's Region already holds a job definition
-/// under, where the definition submitted is the stored one — so the create is a
-/// retry of the one that stored it rather than a second, different job under one
-/// name ([`already_submitted_with_different_configuration`] words that one).
+/// `CreateCrawler` for an S3 target whose `EventQueueArn` (or `DlqEventQueueArn`) names a
+/// queue the crawler's `Role` is shown nothing about: its policies admit no call of that
+/// queue's own service on it ([`super::event_queue_refusal`]).
 ///
-/// NOT recorded, because what the corpus records for this name collision is the
-/// idempotency mismatch: inferred from the recorded `CreateDatabase` duplicate, like
-/// [`CRAWLER_ALREADY_EXISTS`] — 400, `AlreadyExistsException`, and no disclosure of
-/// the requested name, which is also how the recorded job-definition miss above
-/// withholds it.
-pub const JOB_ALREADY_EXISTS: &str = "Job already exists.";
-
-/// `CreateCrawler` for an S3 target whose `EventQueueArn` (or `DlqEventQueueArn`)
-/// names a queue the crawler's `Role` cannot consume ([`super::event_queue_refusal`]).
-/// Recorded template: the refusal names the queue the create could not reach and
-/// states the two things that account for it — no such queue, or no access to it —
-/// without disclosing which, and names neither the role nor the action.
+/// Recorded template, and the WHOLE message: one fixed sentence around one variable part, the
+/// queue ARN exactly as the request supplied it. It CONFLATES the two reasons a crawl could
+/// not read that queue — the queue not being there, and the role not being allowed to reach
+/// it — because a role that may not touch the queue at all cannot be told apart from a queue
+/// that is not there. It names no queue call: there is no grant to ask for on a queue whose
+/// existence this role cannot establish. Glue states its own refusal rather than restating
+/// the queue service's authorization answer: it discloses neither the identity the crawl
+/// would run as, nor which of IAM's rules withheld the grant, so the refusal reads the same
+/// whichever of them it was.
 pub fn event_queue_inaccessible(queue_arn: &str) -> String {
+    format!("SQS queue {queue_arn} does not exist or the role provided does not have access to it.")
+}
+
+/// `CreateCrawler` for an S3 target whose event queue the crawler's `Role` is shown something
+/// about — its policies admit some call of that queue's own service on it — but may not
+/// consume ([`super::event_queue_refusal`]).
+///
+/// Recorded in part: what is pinned is that this refusal NAMES the queue action the role is
+/// missing, so a caller whose role can reach the queue is told which grant to add rather than
+/// sent looking for a queue that is demonstrably there. Stated as the sentence of
+/// [`event_queue_inaccessible`] — which a client matching Glue's refusal on a queue it cannot
+/// read still recognises — followed by the REQUIREMENT the crawl holds that queue to, naming
+/// the queue calls a crawl in event mode makes on it ([`super::EVENT_QUEUE_ACTIONS`], in the
+/// order it makes them). The variable part is the same single one: the queue ARN exactly as
+/// the request supplied it; the identity the crawl would run as is not disclosed here either.
+pub fn event_queue_grant_missing(queue_arn: &str) -> String {
     format!(
-        "SQS queue {queue_arn} does not exist or the role provided does not have \
-             access to it."
+        "{} Please make sure the role has {} permissions on the queue.",
+        event_queue_inaccessible(queue_arn),
+        super::event_queue_actions_clause()
     )
 }
 
-/// A job run addressed by id that the job it was addressed through does not hold —
-/// the read (`GetJobRun`), the retry a start names (`StartJobRun$JobRunId`) and each
-/// entry of a stop the job holds no such run for (`BatchStopJobRun`).
+/// `CreateCrawler`/`UpdateCrawler` for an S3 target whose `Path` names a bucket the object
+/// store does not hold ([`super::s3_target_refusal`]).
+///
+/// NOT recorded verbatim: what is pinned is the behaviour — 400 with the operation's modelled
+/// `InvalidInputException`, nothing stored — and the message states it the way this service
+/// states a refusal its framework raised, with two variable parts: the `Path` the target
+/// named, exactly as the request supplied it, and the store's own answer about it in the
+/// diagnostic clause ([`with_diagnostic`]), which is the 404 a bucket that is not there is
+/// raised with.
+pub fn s3_target_not_found(path: &str) -> String {
+    with_diagnostic(
+        &format!("S3 target {path} does not exist"),
+        DIAGNOSTIC_SERVICE_S3,
+        DIAGNOSTIC_STATUS_NOT_FOUND,
+        DIAGNOSTIC_CODE_NO_SUCH_BUCKET,
+    )
+}
+
+/// A job run addressed by the (job name, run id) PAIR that this endpoint holds no run
+/// under — the read (`GetJobRun`), the retry a start names (`StartJobRun$JobRunId`) and
+/// each entry of a stop the job holds no such run for (`BatchStopJobRun`).
 ///
 /// Recorded CONSTANT, and the whole message: the service states the pair it could not
 /// resolve a run for — the job name and the run id — in fixed words and echoes back
 /// neither of them, so the refusal a client matches on is the same whatever was
 /// asked. Shared by every job-run lookup, so one operation's miss cannot drift from
-/// another's.
+/// another's — and it is the refusal for EITHER half of the pair being unknown to the
+/// read, which resolves the run by the pair rather than the job first
+/// ([`crate::ops::get_job_run`]); only an operation that addresses the job DEFINITION
+/// reports the job itself as missing ([`JOB_NOT_FOUND`]).
 pub const JOB_RUN_NOT_FOUND: &str = "Job run not found for the given job name and runId.";
 
-/// A bookmark operation (`GetJobBookmark`, `ResetJobBookmark`) addressing a job that
-/// has no bookmark: one no run of it has written yet, or one whose run the request's
-/// `RunId` names no run of.
+/// A bookmark operation (`GetJobBookmark`, `ResetJobBookmark`) that resolves no bookmark:
+/// a job no run of has written one yet, a job whose run the request's `RunId` names no run
+/// of, and a `JobName` this Region holds no job definition under at all — the surface
+/// addresses a CONTINUATION point rather than the job, so all three are the one miss.
 ///
-/// NOT recorded: what is pinned is the behaviour — 400 with the operation's modelled
-/// `EntityNotFoundException` — and a sentence following the per-resource template of
-/// [`database_not_found`], built from the job the request addressed, which with the
-/// account and Region is the whole address of a bookmark.
-pub fn job_bookmark_not_found(job_name: &str) -> String {
-    format!("Job bookmark for job {job_name} not found.")
+/// RECORDED template: the fixed text `Continuation for job ` and ` not found` — no trailing
+/// period — around its one variable part, the `JobName` the request sent, taken exactly as
+/// sent.
+pub fn job_continuation_not_found(job_name: &str) -> String {
+    format!("Continuation for job {job_name} not found")
 }
 
 /// `GetDashboardUrl` for a `ResourceType` the operation does not serve a dashboard
@@ -440,6 +505,18 @@ pub fn job_bookmark_not_found(job_name: &str) -> String {
 pub fn dashboard_url_not_supported(resource_type: &str) -> String {
     format!("GetDashboardUrl operation is not supported for {resource_type}")
 }
+
+/// `GetDashboardUrl` for a `ResourceId` that names no resource of the `ResourceType` the
+/// request asked a dashboard for.
+///
+/// RECORDED constant, and the whole message: the sentence is the fixed, generic one this
+/// operation answers a miss with — it names neither the id the request addressed nor the
+/// kind of resource it was looked for as, and carries no trailing period.
+///
+/// It reads the same as the WORKFLOW surface's own miss ([`WORKFLOW_NOT_FOUND`]) and is a
+/// separate constant all the same: the two surfaces are recorded independently, so either
+/// may be re-worded without the other.
+pub const DASHBOARD_URL_RESOURCE_NOT_FOUND: &str = "Entity not found";
 
 /// A session lookup addressed by `Id` for an id this account holds no session under —
 /// `GetSession`'s miss, and the miss of every operation that resolves a session the same
@@ -467,6 +544,22 @@ pub fn session_not_found(id: &str) -> String {
 pub fn session_id_not_found(session_id: &str) -> String {
     format!("Session ID {session_id} not found")
 }
+
+/// `RunStatement` for a `SessionId` that resolves to no session at all — an id nothing
+/// created, and one whose session has been deleted and its record fully removed.
+///
+/// RECORDED constant, and the whole message: the sentence this operation refuses an
+/// unresolvable session with is the service's fixed, generic entity miss. It has NO
+/// variable part — neither the id the request sent nor the member it was sent under
+/// appears in it — and carries no trailing period.
+///
+/// It is therefore neither the session read's own miss ([`session_not_found`]) nor the
+/// statement-listing surface's ([`session_id_not_found`]): this service words the miss per
+/// operation, and the statement RUN is the operation recorded answering the generic
+/// sentence. It reads the same as the WORKFLOW surface's miss ([`WORKFLOW_NOT_FOUND`]) and
+/// is a separate constant all the same, for the same reason that one is: the surfaces are
+/// recorded independently, so either may be re-worded without the other.
+pub const RUN_STATEMENT_SESSION_NOT_FOUND: &str = "Entity not found";
 
 /// A read of the Glue Identity Center configuration of an account that has none
 /// (`GetGlueIdentityCenterConfiguration`), and the delete of the same absent
@@ -608,6 +701,17 @@ const DIAGNOSTIC_SERVICE_JOB_EXECUTOR: &str = "AWSGlueJobExecutor";
 /// The `Error Code` a clause states for a reference that resolved to nothing.
 const DIAGNOSTIC_CODE_ENTITY_NOT_FOUND: &str = "EntityNotFoundException";
 
+/// The component a diagnostic clause names for an answer the OBJECT STORE gave: the
+/// component this service resolves a crawler's Amazon S3 target against
+/// ([`s3_target_not_found`]).
+const DIAGNOSTIC_SERVICE_S3: &str = "Amazon S3";
+
+/// The `Error Code` the object store's own answer carries for a bucket it does not hold,
+/// which is the code the clause of [`s3_target_not_found`] states — and the one answer the
+/// resolution that raises it matches on ([`super::s3_target_refusal`]), so the code the store
+/// is read for and the code the message states cannot diverge.
+pub(super) const DIAGNOSTIC_CODE_NO_SUCH_BUCKET: &str = "NoSuchBucket";
+
 /// The `Error Code` a clause states for a request the service would not accept.
 const DIAGNOSTIC_CODE_INVALID_INPUT: &str = "InvalidInputException";
 
@@ -719,21 +823,67 @@ pub const JOB_METADATA_MISSING: &str = "Failed to start job run due to missing m
 pub const ARN_WRONG_REGION: &str = "Arn passed doesn't belong to this region.";
 
 /// A listing whose `MaxResults` asks for a page smaller than one entry
-/// (`crate::ops::get_tables`). NOT recorded: what is pinned is the behaviour — 400
-/// with the operation's modelled `InvalidInputException` rather than the cross-service
-/// `ValidationException` — and a sentence carrying the value the request sent and the
-/// smallest page the member admits, which the model declares for it.
-pub fn page_size_below_minimum(requested: i32, minimum: i32) -> String {
-    format!("MaxResults {requested} is below the minimum page size of {minimum}")
+/// (`crate::ops::get_tables`).
+///
+/// RECORDED constant: entirely fixed text — neither the value the request sent nor the
+/// bound it missed is interpolated, and the member is named as the service names it
+/// internally rather than as the wire spells it.
+pub const PAGE_SIZE_NOT_POSITIVE: &str = "MaxItems has to be a positive number";
+
+/// A Data Catalog getter handed a `NextToken` the catalog did not issue for that listing
+/// ([`super::pagination`]): `GetTables`.
+///
+/// RECORDED constant: entirely fixed text, with nothing of the value echoed — the token is
+/// the caller's and a refusal that quoted it back would be the only place a forged cursor
+/// is reflected.
+pub const INVALID_TOKEN_VALUE: &str = "Invalid token value";
+
+/// A JOB listing handed a `NextToken` this account's store did not issue for it
+/// (`ListJobs`). RECORDED constant, and deliberately NOT the catalog's sentence above:
+/// Glue words the same refusal differently per operation, so each states its own.
+pub const INVALID_PAGINATION_TOKEN: &str = "Invalid pagination token.";
+
+/// A listing whose `MaxResults` asks for a page LARGER than the service admits at that
+/// member (`crate::ops::get_tables`): refused at the request boundary, as a value outside
+/// a member's range is, rather than served as a bigger page.
+///
+/// RECORDED template, and nothing of it is spelled here: the envelope is the cross-service
+/// one ([`::service_common::validation_message::envelope_over`]) and the clause and its
+/// requirement are the framework's own rendering of a `@range` maximum
+/// (`aws_smithy_schema_server::Violation::message`), so this refusal reads exactly as one
+/// the validating walk could have reported. The variable parts are the value the request
+/// sent, the member it sent it at — spelled as the API spells the parameter — and the
+/// largest page that member admits.
+pub fn page_size_above_maximum(member_path: &str, requested: i32, maximum: i32) -> String {
+    let clause = ::aws_smithy_schema_server::Violation {
+        path: member_path.to_string(),
+        kind: ::aws_smithy_schema_server::ViolationKind::MaxValue(maximum.to_string()),
+        // The clause quotes the value the request carried; `MaxResults` carries no
+        // `@sensitive`, so there is nothing to withhold.
+        value: Some(requested.to_string()),
+        sensitive: false,
+    }
+    .message();
+    ::service_common::validation_message::envelope_over(std::slice::from_ref(&clause))
+        .unwrap_or(clause)
 }
 
 /// Any Data Catalog operation whose `DatabaseName`/`Name` names no database
 /// (`GetDatabase`, `DeleteDatabase`, `UpdateDatabase`, and the parent-database miss
-/// of every table operation: `GetTable`, `GetTables`, `CreateTable`, `UpdateTable`,
-/// `DeleteTable`, `BatchDeleteTable`). Built from the requested name alone — the
+/// of every table operation that names the database it could not resolve:
+/// `GetTables`, `CreateTable`, `UpdateTable`, `DeleteTable`, `BatchDeleteTable`). The
 /// catalog the emulator resolved is not part of the refusal.
+///
+/// RECORDED template: the one variable part is the database the request addressed, and
+/// it is rendered as the catalog KEYS it rather than as the request spelled it — the
+/// Hive-compatible fold every catalog name is stored and looked up under
+/// ([`super::fold_name`]), which the model states for the member ("The name of the
+/// database. For Hive compatibility, this is folded to lowercase when it is stored",
+/// `DatabaseInput$Name`). So a mixed-case
+/// request is refused in the canonical name, and a client matching the refusal against
+/// the name the catalog holds matches.
 pub fn database_not_found(name: &str) -> String {
-    format!("Database {name} not found.")
+    format!("Database {} not found.", super::fold_name(name))
 }
 
 /// `CreateDatabase` (and `UpdateDatabase`, whose rename collides the same way) for
@@ -741,7 +891,7 @@ pub fn database_not_found(name: &str) -> String {
 /// deliberately withheld.
 pub const DATABASE_ALREADY_EXISTS: &str = "Database already exists.";
 
-/// A Data Catalog metadata read of a database the caller holds no Lake Formation
+/// A Data Catalog metadata read of a DATABASE the caller holds no Lake Formation
 /// permission on ([`super::lake_formation`]), refused as unauthorized rather than
 /// answered.
 ///
@@ -751,6 +901,24 @@ pub const DATABASE_ALREADY_EXISTS: &str = "Database already exists.";
 /// metadata read needs, so it is the permission the sentence names.
 pub fn insufficient_lake_formation_describe(database_name: &str) -> String {
     format!("Insufficient Lake Formation permission(s): Required Describe on {database_name}")
+}
+
+/// A Data Catalog metadata read of a TABLE the caller holds no Lake Formation permission on
+/// ([`super::lake_formation`]), refused as unauthorized rather than answered.
+///
+/// RECORDED template, and the same sentence the database-level refusal
+/// ([`insufficient_lake_formation_describe`]) is worded with: the fixed text is
+/// "Insufficient Lake Formation permission(s): Required Describe on " and the one variable
+/// part is the table the request addressed, taken from the request. `Describe` is the Lake
+/// Formation permission a metadata read needs, so it is the permission the sentence names.
+///
+/// The recording is the behavioural unit this wording was taken from — the reader of a
+/// governed catalog calling `GetTable` on a table it holds no grant on, filed as
+/// `issues/.../athena-glue-lakeformation-s3-athena-does-not-enforce-lake-formation-permissions-ungranted.md`,
+/// which states that refusal's fixed text and its one variable part. Kept as a function of
+/// its own, because which RESOURCE a refusal names is the operation's to decide.
+pub fn insufficient_lake_formation_describe_table(table_name: &str) -> String {
+    insufficient_lake_formation_describe(table_name)
 }
 
 /// A read that addresses ONE catalog resource by its `CatalogId` (`GetCatalog`) for a
@@ -800,6 +968,17 @@ pub const CATALOG_ALREADY_EXISTS: &str = "Catalog already exists.";
 pub const CATALOG_NAME_IS_ACCOUNT_ID: &str =
     "Catalog name cannot be the same as the account ID.";
 
+/// `GetCatalogs` that asks for the default catalog while addressing a parent OTHER than the
+/// account's own Data Catalog. Stated by the model: `IncludeRoot` governs "whether to list
+/// the default catalog in the account and region", and "when the `ParentCatalogId` is not
+/// equal to null, and this attribute is passed as `false` or `true`, an
+/// `InvalidInputException` is thrown" — the default catalog is not inside any catalog, so
+/// there is nothing for the flag to decide there. The sentence is that requirement; what is
+/// pinned is the behaviour — 400 with the operation's modelled `InvalidInputException`.
+pub const INCLUDE_ROOT_NEEDS_THE_ACCOUNT_CATALOG: &str =
+    "IncludeRoot is not supported when ParentCatalogId names a catalog other than the \
+     Amazon Web Services account ID.";
+
 /// `CreateCatalog` whose `Name` carries a character the catalog surface forbids
 /// ([`super::is_catalog_name`]).
 ///
@@ -844,16 +1023,26 @@ pub const CONNECTION_NOT_FOUND_FOR_DELETE: &str = "Connection not found";
 /// recorded `CreateDatabase` duplicate does for its own resource.
 pub const CONNECTION_ALREADY_EXISTS: &str = "Connection already exists.";
 
-/// `GetTable` for a table the database does not hold. Recorded constant: this
-/// read's refusal names neither the table nor the database.
+/// `GetTable` for an address it cannot resolve — a table the database does not hold, or
+/// a `DatabaseName` the catalog holds no database under. Recorded constant: this read
+/// answers ONE wording whichever step of the address missed, and it names neither the
+/// table nor the database, which is why the read does not share
+/// [`database_not_found`] with the operations that address a database itself.
 pub const TABLE_ENTITY_NOT_FOUND: &str = "Entity Not Found";
 
-/// `DeleteTable` (and `UpdateTable`, the other write that addresses one table) for a
-/// table the database does not hold. Recorded template, built from the request's
-/// `Name` and naming no database — a different refusal from `GetTable`'s, which is
-/// why the two are not one shared string.
+/// `DeleteTable` (and `UpdateTable`, the other write that addresses one table), the
+/// version listing (`GetTableVersions`) and every partition operation's parent-table
+/// miss, for a table the database does not hold. Recorded template naming no database —
+/// a different refusal from `GetTable`'s, which is why the two are not one shared
+/// string.
+///
+/// Its one variable part is the table the request addressed, rendered in the same
+/// Hive-compatible fold the catalog keys it under as [`database_not_found`] renders its
+/// database — the model states it of this member too ("The table name. For Hive
+/// compatibility, this is folded to lowercase when it is stored", `TableInput$Name`) —
+/// so the refusal names the table the catalog holds, not the casing the request sent.
 pub fn table_not_found(name: &str) -> String {
-    format!("Table {name} not found.")
+    format!("Table {} not found.", super::fold_name(name))
 }
 
 /// `CreateTable` for a table name the database already holds. NOT recorded either:
@@ -914,6 +1103,20 @@ pub const TABLE_VERSION_IS_LATEST: &str = "VersionId cannot be equal to the late
 /// registry name alone, like [`database_not_found`].
 pub fn registry_not_found(name: &str) -> String {
     format!("Registry {name} not found.")
+}
+
+/// The schema READ (`GetSchema`) for a `SchemaId` whose registry this endpoint holds
+/// none of: the registry is resolved before the schema set, so the refusal reports the
+/// container that is missing rather than the schema inside it
+/// ([`ComAmazonawsGlueAwsglueState::schema_or_miss`]).
+///
+/// RECORDED template: the fixed text is "Registry is not found. RegistryName: " and the
+/// one variable part is the registry the `SchemaId` resolved to, taken from the request.
+/// It is a THIRD wording for a registry miss — a different sentence from
+/// [`registry_not_found`], which is what an operation addressing a registry by
+/// `RegistryId` answers — which is why the two are not one string.
+pub fn registry_not_found_for_schema(name: &str) -> String {
+    format!("Registry is not found. RegistryName: {name}")
 }
 
 /// An operation of the integration API family that addresses ONE record by the ARN of
@@ -1000,6 +1203,18 @@ pub const SCHEMA_VERSION_NOT_FOUND: &str = "Schema version is not found.";
 /// property of the schema set and the caller only sent the reference to it.
 pub fn compatibility_does_not_allow_versioning(compatibility: &str, schema_id: &str) -> String {
     format!("Compatibility {compatibility} does not allow versioning. SchemaId: {schema_id}")
+}
+
+/// A `SchemaDefinition` the data format of the schema set it is being registered against
+/// does not accept ([`super::schema_definition_fault`]).
+///
+/// RECORDED template: the fixed text "Schema definition of ", the `DataFormat` of the schema
+/// set, " data format is invalid: ", and what the format's own parser reported about the
+/// document — the position it stops being one at. Only the format and the parser's own
+/// sentence are variable; the service's own parser is not the one that recorded the sentence,
+/// so the wording of that part is this emulator's parser's.
+pub fn schema_definition_invalid(data_format: &str, detail: &str) -> String {
+    format!("Schema definition of {data_format} data format is invalid: {detail}")
 }
 
 /// `CreateSchema` for a `SchemaName` its registry already holds.
@@ -1156,6 +1371,17 @@ pub fn blueprint_has_no_active_definition(name: &str) -> String {
     format!("No active definition found for Blueprint: {name}")
 }
 
+/// `Blueprint$ErrorMessage` for a registration whose published archive could not be read:
+/// "An error message."
+///
+/// RECORDED template: the fixed text "Access denied on object at location: " followed by the
+/// `BlueprintLocation` the registration named, taken verbatim from the request, and a
+/// terminating period. Only the location is variable; the rest is the service's own wording
+/// for an archive it could not fetch.
+pub fn blueprint_location_not_accessible(location: &str) -> String {
+    format!("Access denied on object at location: {location}.")
+}
+
 /// A blueprint run that could not create the workflow it lays out because this account
 /// already holds a workflow of that name: `BlueprintRun$ErrorMessage`, "indicates any
 /// errors that are seen while running the blueprint". NOT recorded: what is pinned is the
@@ -1208,6 +1434,17 @@ pub fn no_workflow_runs_found() -> String {
 pub fn no_starting_trigger(name: &str) -> String {
     format!("Workflow {name} doesn't have any starting trigger.")
 }
+
+/// `StartJobRun` for a job that already has as many runs in flight as its
+/// `ExecutionProperty$MaxConcurrentRuns` admits.
+///
+/// RECORDED constant, and the whole message: the job-run concurrency refusal is FIXED text
+/// with no variable part — it names neither the job, nor how many runs are in flight, nor
+/// the ceiling — so a client recognises the refusal by its wording whatever it started. The
+/// WORKFLOW surface words its own concurrency refusal differently
+/// ([`concurrent_workflow_runs_exceeded`]), which is why this is a second constant and not
+/// that one.
+pub const CONCURRENT_JOB_RUNS_EXCEEDED: &str = "Concurrent runs exceeded.";
 
 /// `StartWorkflowRun` for a workflow already running as many runs as it allows.
 /// DOCUMENTED template: `WorkflowRun$ErrorMessage` states this is the wording — "This
@@ -1384,15 +1621,14 @@ pub fn data_quality_ruleset_already_exists(name: &str) -> String {
 pub const PARTITION_VALUES_REQUIRED: &str = "PartitionInput must specify Values.";
 
 /// A partition create whose value count is not the addressed table's partition-key
-/// count. NOT recorded: what is pinned is the behaviour — `InvalidInputException`,
-/// per item for a batch create — and the sentence carries the two counts the request
-/// and the table disagree on, so a client can see which it got wrong.
-pub fn partition_values_do_not_match_keys(keys: usize, values: usize) -> String {
-    format!(
-        "Partition values must name one value per partition key of the table; the table \
-             has {keys} partition keys and the input carried {values} values"
-    )
-}
+/// count, in EITHER direction (fewer values than keys, or more).
+///
+/// RECORDED constant, and the whole message: the sentence is fixed and has no variable
+/// part at all — it names neither the table, nor the values, nor the two counts that
+/// disagree, so one arity refusal reads the same as every other and a client matching the
+/// text recognises the condition whatever was sent.
+pub const PARTITION_KEYS_DO_NOT_MATCH_VALUES: &str =
+    "The number of partition keys do not match the number of partition values";
 
 /// A partition create for a value list the addressed table already holds a partition
 /// for. NOT recorded: inferred from the recorded `CreateDatabase` duplicate, like

@@ -243,6 +243,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
+        // A source address reaches this pool's threat protection only from an app
+        // client configured to propagate it: "if you don't include
+        // [EnablePropagateAdditionalUserContextData], you can't send the source IP
+        // address to Amazon Cognito threat protection features" (this service's
+        // model), so a request that sends one to any other app client of the pool
+        // sends a value that app client may not use
+        // ([`crate::state::propagated_address_forbidden`]), and nothing is
+        // confirmed.
+        if state.lock().propagated_address_forbidden(
+            &input.client_id,
+            input
+                .user_context_data
+                .as_ref()
+                .and_then(|context| context.ip_address.as_deref()),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::PROPAGATED_ADDRESS_FORBIDDEN_MESSAGE.to_string(),
+            ));
+        }
         // A code's validity is read against the clock, so an expired one is refused
         // whether or not anything has swept it.
         let now = ::std::time::SystemTime::now();
@@ -262,12 +281,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // what resolves the pool the user signed up in.
             let pool = guard
                 .pool_of_client(&input.client_id)
-                .ok_or_else(|| client_not_found(&input.client_id))?;
+                .ok_or_else(client_not_found)?;
             let user_pool_id = pool.id.clone();
             let client = pool
                 .clients
                 .get(&input.client_id)
-                .ok_or_else(|| client_not_found(&input.client_id))?;
+                .ok_or_else(client_not_found)?;
             if let Some(defect) =
                 client.secret_hash_defect(&input.username, input.secret_hash.as_deref())
             {
@@ -431,9 +450,15 @@ fn code_rejected(rejection: crate::state::CodeRejection) -> ConfirmSignUpError {
 }
 
 /// This operation's `ResourceNotFoundException` for a `ClientId` no stored pool holds.
-fn client_not_found(client_id: &str) -> ConfirmSignUpError {
+///
+/// The user this operation acts on is resolved from the `Username` and the `ClientId` of
+/// the request TOGETHER — it models no `UserPoolId` — so an app client no stored pool
+/// holds leaves that PAIR unresolved, and the refusal is the one sentence for a pair that
+/// resolves to nothing ([`crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE`]), which quotes
+/// neither half and says which half failed no more than [`user_not_found`] does.
+fn client_not_found() -> ConfirmSignUpError {
     ConfirmSignUpErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
-        message: Some(crate::state::app_client_not_found_message(client_id)),
+        message: Some(crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE.to_string()),
     })
     .into()
 }
@@ -468,6 +493,17 @@ fn alias_exists(attribute: &str) -> ConfirmSignUpError {
         message: Some(format!(
             "An account with the given {attribute} already exists."
         )),
+    })
+    .into()
+}
+
+/// This operation's `InvalidParameterException`, carrying `message`.
+fn invalid_parameter(message: String) -> ConfirmSignUpError {
+    ConfirmSignUpErrorModeled::InvalidParameterException(InvalidParameterException {
+        message: Some(message),
+        // `reasonCode` is AWS's own classification of the bad parameter and this
+        // service's model documents no value for it, so nothing is invented here.
+        reason_code: None,
     })
     .into()
 }

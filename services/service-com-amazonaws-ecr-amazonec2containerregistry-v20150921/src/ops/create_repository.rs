@@ -256,15 +256,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         crate::state::check_tag_count(&[], &tags).map_err(fault_error)?;
 
         let now = ::std::time::SystemTime::now();
-        // ECR is regional: the ARN names the region the request was signed for. The
-        // repository's URI names no Region — it is the endpoint this emulator serves the
-        // registry at (`crate::state::announced_registry_endpoint`), which serves every
-        // Region.
+        // ECR is regional: the ARN and the repository's URI both name the Region the
+        // request was signed for, since a registry is one account's in one Region
+        // (`crate::state::repository_uri`).
         let region = crate::state::request_region(ctx.parts());
         let name = input.repository_name;
         let mut store = state.lock();
 
-        if store.repositories.contains_key(&name) {
+        if store.repositories.contains_key(&crate::state::repository_key(&region, &name)) {
             return Err(
                 CreateRepositoryErrorModeled::RepositoryAlreadyExistsException(
                     RepositoryAlreadyExistsException {
@@ -295,6 +294,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let mut repo = crate::state::Repo {
             arn: crate::state::repository_arn(&region, &name),
+            // The registry this repository belongs to is this account's IN THIS REGION:
+            // the Region is part of the repository's identity, so it is stored with it
+            // and keys it ([`crate::state::repository_key`]).
+            region: region.clone(),
             registry_id: crate::state::registry_id().to_string(),
             name: name.clone(),
             created_at: now,
@@ -326,9 +329,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // for it rather than two entries for one key.
         repo.merge_tags(tags);
 
-        let repository =
-            repo.to_repository(&crate::state::announced_registry_endpoint(ctx));
-        store.repositories.insert(name, repo);
+        let repository = repo.to_repository(&crate::state::announced_registry_endpoint(ctx));
+        store
+            .repositories
+            .insert(crate::state::repository_key(&region, &name), repo);
 
         Ok(CreateRepositoryOutput {
             repository: Some(repository),

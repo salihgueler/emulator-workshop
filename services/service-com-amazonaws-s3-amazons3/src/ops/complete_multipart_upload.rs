@@ -562,8 +562,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
         // order by part number to create a new object": the object's bytes are the parts'
         // bytes, in the order the list named them, and its entity tag is the multipart tag
         // over those same parts ([`crate::state::multipart_object_etag`]) rather than the
-        // digest of the assembled bytes.
-        let etag = crate::state::multipart_object_etag(&assembled);
+        // digest of the assembled bytes — sealed, where the encryption the upload was
+        // initiated under seals the body, into a tag that is not that digest either
+        // ([`crate::state::stored_object_etag`]), with the `-<parts>` suffix a multipart tag
+        // carries kept.
+        let etag = crate::state::stored_object_etag(
+            &crate::state::multipart_object_etag(&assembled),
+            &upload.encryption,
+        );
         // The checksum the completed object carries: "when you perform a
         // CreateMultipartUpload request, you specify the checksum algorithm" and the
         // checksum type "determines how part-level checksums are combined to create an
@@ -1003,9 +1009,13 @@ fn location_of(
     crate::service::announced_url::announced_bucket_url(ctx, bucket, &path)
 }
 
-/// The version id the object stored at `bucket`/`key` is addressable by, or `None` when it
-/// is the `null` version — one written while the bucket's versioning status was not
-/// `Enabled`, which has no id of its own.
+/// The version id this completion reports for the object it assembled at `bucket`/`key`:
+/// the id the destination bucket GENERATED for it, and `None` where it generated none —
+/// the same member `PutObject` reports for a write of the same object ("If you enable
+/// versioning for a bucket, Amazon S3 automatically generates a unique version ID for the
+/// object being stored. Amazon S3 returns this ID in the response"), so a bucket that is not
+/// versioning-enabled reports none while a later READ of the `null` version it stored names
+/// it by the id it is addressed under ([`crate::state::Bucket::reported_version_id`]).
 fn version_id_of(
     store: &crate::state::ComAmazonawsS3Amazons3State,
     bucket: &str,

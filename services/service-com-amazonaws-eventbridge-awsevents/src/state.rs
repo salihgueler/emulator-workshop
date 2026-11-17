@@ -872,8 +872,11 @@ pub const SERVICE_PRINCIPAL: &str = "events.amazonaws.com";
 pub const FAILED_TO_ASSUME_ROLE: &str = "FAILED_TO_ASSUME_ROLE";
 
 /// The condition EventBridge reports for an event whose target invocation was
-/// refused for want of a permission: the role could be assumed, and the policies
-/// in force on it do not allow the API call the target's invocation makes.
+/// refused for want of a permission: every document in force over that invocation
+/// was read and none of them authorizes it. That is the role's policies where the
+/// target names a role, and the TARGET's own resource policy where it names none —
+/// a queue, a topic, a function or a log group this service may not call — because
+/// what both say is that the resource is there and the call was not allowed on it.
 pub const NO_PERMISSIONS: &str = "NO_PERMISSIONS";
 
 /// The condition EventBridge reports for a delivery that failed for a reason its
@@ -882,6 +885,13 @@ pub const NO_PERMISSIONS: &str = "NO_PERMISSIONS";
 /// not there ([`NO_RESOURCE`]), so what there is to go on is that answer itself,
 /// which the dead letter's `ERROR_MESSAGE` carries beside this condition.
 pub const UNKNOWN_CONDITION: &str = "UNKNOWN";
+
+/// The condition EventBridge reports for a delivery the target itself ANSWERED
+/// and would not take: the call was made and the target rejected what it was
+/// handed, which is a failure of the event rather than of the identity or of the
+/// resource — so it is not retried, and the target's own answer is what the
+/// dead letter's `ERROR_MESSAGE` carries beside this condition.
+pub const INVALID_PARAMETER: &str = "INVALID_PARAMETER";
 
 /// The condition EventBridge reports for a delivery whose own input was not one a
 /// target may be handed: what it had to send is not a JSON document, so no call
@@ -911,6 +921,10 @@ pub const INVOCATIONS_METRIC: &str = "Invocations";
 /// counterpart of [`FAILED_INVOCATIONS_METRIC`] on the attempt series and the
 /// only way a client can tell "delivery succeeded" from "nothing is counted".
 pub const SUCCESSFUL_INVOCATION_ATTEMPTS_METRIC: &str = "SuccessfulInvocationAttempts";
+
+/// The EventBridge metric counting the events a rule's target invocation failed
+/// for that were WRITTEN to that target's dead-letter queue.
+pub const INVOCATIONS_SENT_TO_DLQ_METRIC: &str = "InvocationsSentToDlq";
 
 /// The EventBridge metric counting the events a rule's `EventPattern` matched.
 pub const MATCHED_EVENTS_METRIC: &str = "MatchedEvents";
@@ -2422,6 +2436,10 @@ pub struct ComAmazonawsEventbridgeAwseventsState {
     /// fire on a `ScheduleExpression`, and which clock is driving them
     /// ([`schedule`]).
     pub schedules: schedule::Schedules,
+    /// Which instant the next invocation of each API destination may be made at,
+    /// which is what paces a destination to its own
+    /// `InvocationRateLimitPerSecond` ([`api_destination_pacing`]).
+    pub api_destination_pacing: api_destination_pacing::InvocationPacing,
 }
 
 /// The store comes up holding no bus RECORD at all: the account's `default` bus
@@ -2451,6 +2469,7 @@ impl Default for ComAmazonawsEventbridgeAwseventsState {
             delivered_bytes: 0,
             event_seq: 0,
             schedules: schedule::Schedules::default(),
+            api_destination_pacing: api_destination_pacing::InvocationPacing::default(),
         }
     }
 }
@@ -2458,6 +2477,16 @@ impl Default for ComAmazonawsEventbridgeAwseventsState {
 /// The store's own accessors and the clock-owed transitions a read may finish
 /// live beside the records, in their own file.
 mod store;
+
+/// The RATE an API destination is invoked at: which instant the next invocation
+/// of one may be made, so a destination is paced to its own
+/// `InvocationRateLimitPerSecond` rather than invoked as fast as events match.
+pub mod api_destination_pacing;
+
+/// What a bus whose `LogConfig` asks for logging WRITES about the events it
+/// handles, and the CloudWatch Logs log groups a vended-log delivery of that bus
+/// carries those records into.
+pub mod bus_logs;
 
 
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
@@ -2615,6 +2644,20 @@ pub fn glue_state<Eng: Send + Sync + 'static>(
 /// (EventBridge's published metrics).
 pub fn count_failed_invocation(cloudwatch: &mut CloudWatchState, bus: &str, rule: &str) {
     count_handover(cloudwatch, FAILED_INVOCATIONS_METRIC, bus, rule);
+}
+
+/// Count ONE event a rule's failed target invocation sent to that target's
+/// dead-letter queue, on the rule's `InvocationsSentToDlq` metric.
+///
+/// Counted where the dead letter was really WRITTEN: the metric is what tells a
+/// client that an undeliverable event was parked rather than lost, so an event a
+/// target carrying no dead-letter queue could not be delivered to counts here
+/// not at all, and neither does one whose dead-letter queue refused the write.
+/// It is a fact about a failed TARGET INVOCATION, which is why a handover that
+/// never reached a target invocation does not count here even when its event
+/// reached a dead-letter queue.
+pub fn count_invocation_sent_to_dlq(cloudwatch: &mut CloudWatchState, bus: &str, rule: &str) {
+    count_handover(cloudwatch, INVOCATIONS_SENT_TO_DLQ_METRIC, bus, rule);
 }
 
 /// Count ONE invocation a rule's target accepted, on both counters an accepted
@@ -2882,6 +2925,7 @@ pub const MAX_ROLE_DOCUMENTS: usize = 32;
 /// and a role carrying more documents than [`MAX_ROLE_DOCUMENTS`].
 pub fn delivery_refusal(
     role_arn: Option<&str>,
+    rule_arn: &str,
     attempt: &DeliveryAttempt<'_>,
     iam: &IamState,
 ) -> Option<(String, String)> {
@@ -2892,8 +2936,9 @@ pub fn delivery_refusal(
     // [`role_assumption::assume_role_refusal`], because it is about the role
     // alone — which API call would have followed does not enter into it — so a
     // handover whose target call this emulator does not make is decided by that
-    // step and nothing else.
-    if let Some(refusal) = role_assumption::assume_role_refusal(Some(role_arn), iam) {
+    // step and nothing else. It is decided for the RULE that is invoking, whose
+    // ARN is what a trust policy's own condition is scoped by.
+    if let Some(refusal) = role_assumption::assume_role_refusal(Some(role_arn), rule_arn, iam) {
         return Some(refusal);
     }
     let documents = role_documents(role_arn, iam)?;
@@ -3115,11 +3160,17 @@ const SQS_ACCESS_DENIED_STATUS: u16 = 403;
 /// ([`target_policy_admits`]), and what the delivery SEES when that document
 /// grants nothing is Amazon SQS's own refusal of the `sqs:SendMessage` — the
 /// authorization sentence naming the principal the call was made as, the action
-/// and the queue, followed by the metadata block an AWS error carries. So the
-/// condition names the PERMISSION ([`NO_PERMISSIONS`]), which is what the
-/// delivery failed for: the identity it was made as was not allowed the call,
-/// and the resource was there all along ([`NO_RESOURCE`] is the condition of a
-/// target that is NOT).
+/// and the queue, followed by the metadata block an AWS error carries.
+///
+/// The condition is [`NO_PERMISSIONS`], the one every refusal a target's own
+/// documents decide carries: the queue IS there — it was found and its attributes
+/// were read — and what stopped the delivery is the missing `sqs:SendMessage`
+/// grant for this service's principal, which is a refusal of the identity the call
+/// was made as. [`NO_RESOURCE`] stays reserved for the other class, a target that
+/// is not there to take the event, so the two classes a consumer of a dead-letter
+/// queue triages on are not collapsed into one: a letter saying the target is gone
+/// never names a queue one `SetQueueAttributes` away from receiving. The sentence
+/// beside the condition is where the authorization failure is reported in full.
 ///
 /// The request id is MINTED here and nowhere else: it identifies the one refused
 /// call, so it is drawn fresh rather than derived from the event or the target,
@@ -3309,13 +3360,14 @@ pub fn caller_principal() -> String {
 /// is [`publication_refusal`].
 pub mod authorization;
 
-/// Whether the policies in force let the calling principal CHANGE a rule: a rule
-/// mutator is the action `events:<OperationName>` on the rule's own ARN, decided
+/// Whether the policies in force let the calling principal make a call that
+/// ADDRESSES a rule — a read of one as much as a write: such a call is the action
+/// `events:<OperationName>` on the rule's own ARN, decided
 /// against the caller's identity-based policies with the TARGET rule's tags
 /// published as `aws:ResourceTag/<key>` and the request keys the CALL itself
 /// carries beside them — the ARN of each target a target-attaching call attaches,
 /// as `events:TargetArn`
-/// ([`rule_authorization::rule_mutation_denial`],
+/// ([`rule_authorization::rule_call_denial`],
 /// [`rule_authorization::target_attachment_denial`]).
 pub mod rule_authorization;
 
@@ -4125,6 +4177,12 @@ pub fn target_arn_violation(target: &Target) -> Option<String> {
     .flatten()
     .find(|value| !is_arn(value))
     .map(invalid_arn_violation)
+    // An ARN of the right FORM still has to name a resource a rule can invoke:
+    // for a service EventBridge addresses one kind of resource of, an ARN naming
+    // another kind of it points at nothing invocable
+    // ([`request_validation::uninvocable_target_arn`]), and is refused in the
+    // same words as text that is no ARN at all.
+    .or_else(|| request_validation::uninvocable_target_arn(&target.arn))
 }
 
 /// What a refusal states for an ARN-valued member holding text that is not an
@@ -4750,6 +4808,13 @@ pub mod input_transform;
 /// The operators are the ones the EventBridge event-pattern reference defines:
 /// exact values, `prefix`, `suffix`, `equals-ignore-case`, `wildcard`,
 /// `anything-but`, `numeric`, `cidr`, `exists`, `$or`, and nested objects.
+///
+/// A pattern selects a value by the whole FIELD PATH it sits at: the event is
+/// read as the set of paths its values sit at, where a member of an array sits
+/// at the path its container sits at and a member name carrying a dot spells the
+/// same path that nesting spells. So a nested pattern object names a longer path
+/// rather than a sub-document to search, and a leaf of the same name at another
+/// depth is a different field.
 pub mod event_pattern;
 
 /// What an invocation of an API destination CARRIES: the credentials the
@@ -4791,10 +4856,20 @@ pub mod oauth;
 /// whose own API call never gets made.
 pub mod role_assumption;
 
+/// The two bounds a target's `RetryPolicy` puts on a RETRIED delivery — its
+/// attempt allowance and the event's age — and which of them ended one, which is
+/// what the dead letter reports beside the attempt count.
+pub mod retry_bounds;
+
 /// The submitted VALUES this service refuses: the reserved namespaces, the
 /// service a referenced resource has to belong to, and the members another
 /// member makes required — each stated once, for every operation that writes it.
 pub mod request_validation;
+
+/// Whose ACCOUNT the resources a rule's targets name may belong to — the one
+/// cross-account destination EventBridge delivers to, and the refusal every other
+/// foreign resource earns.
+pub mod target_account;
 
 /// Whether the caller may HAND this service the IAM role a request names — the
 /// `iam:PassRole` pass every operation that takes a role ARN makes.
@@ -4804,6 +4879,10 @@ pub mod pass_role;
 /// key's own policy lets this service use it — asked by every writer of a bus's
 /// `KmsKeyIdentifier`.
 pub mod bus_encryption;
+
+/// The order this service lists an enumerated type's admissible values in when a HANDLER
+/// refuses a value outside that type, beside the other refusal wording above.
+pub mod enum_value_set;
 
 mod replays;
 pub use replays::*;

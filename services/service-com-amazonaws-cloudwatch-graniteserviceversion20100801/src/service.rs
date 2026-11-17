@@ -66,9 +66,11 @@ use smithy_server_runtime::{
 };
 use std::sync::Arc;
 
+pub mod authorization;
 pub mod query_compatible_errors;
 pub mod request_protocol;
 
+use authorization::AuthorizedByIam;
 use query_compatible_errors::{
     QueryCompatibleErrors, MISSING_PARAMETER, PARAMETER_VALUE, VALIDATION,
 };
@@ -117,11 +119,12 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// The operations whose ANSWER this file owns a part of — the one whose accepted response
     /// carries something its body cannot ([`ReportingDroppedEntities`]), the four metric
     /// operations a namespace is submitted to, whose request values are judged by what this
-    /// service enforces ([`JudgingTheValuesThisServiceEnforces`]), and the metric-stream writer
+    /// service enforces ([`JudgingTheValuesThisServiceEnforces`]), the metric-stream writer
     /// whose own parameter-value rules are judged ahead of the boundary walk
-    /// ([`RefusingAValueFirst`]). Each is built from the SAME shared engine
-    /// as the generated table's and keyed by the routing key the protocol resolves, so the
-    /// operation served is the modelled one, and each is METERED ([`Metering`]) like every
+    /// ([`RefusingAValueFirst`]), and the widget renderer whose per-call PAYLOAD limit is judged
+    /// on the body the client sent ([`RefusingAnOversizedPayload`]). Each is built from the SAME
+    /// shared engine as the generated table's and keyed by the routing key the protocol resolves,
+    /// so the operation served is the modelled one, and each is METERED ([`Metering`]) like every
     /// other operation of this service and answers a failure under the class this
     /// `awsQueryCompatible` service names it under ([`QueryCompatibleErrors`]).
     overridden: OperationRoutingTable,
@@ -131,7 +134,7 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// every request passes through rather than a line in each handler. The whole chain sits
     /// inside [`QueryCompatibleErrors`], for the same reason: naming the class of a failure is
     /// owed by every answer, whichever layer built it.
-    metered: ReportingTheRequestId<QueryCompatibleErrors<Metering<Eng, TheModelledOperation>>>,
+    metered: TheWayEveryOperationIsServed<Eng, TheModelledOperation>,
 }
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
@@ -175,17 +178,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         );
         // The other two reads of the metric data plane take a namespace from the caller too —
         // the one a query names and the one a catalogue listing filters by — so they are served
-        // through the same wrapper, with the service-wide wording for every refusal they do
-        // make ([`the_service_wide_refusal`]): what the wrapper adds for them is that a
-        // namespace the service accepts is READ BACK rather than refused, so a series published
-        // into one can be retrieved and listed.
+        // through the same wrapper: what it adds for them is that a namespace the service
+        // accepts is READ BACK rather than refused, so a series published into one can be
+        // retrieved and listed. The metric DATA read words its own refusals as the
+        // request-validation layer in front of the service words them
+        // ([`the_request_validation_fault`]), which is the class its recordings carry.
         overridden.add_operation(
             "GetMetricData",
             served(
                 &engine,
                 JudgingTheValuesThisServiceEnforces::new(
                     crate::ops::get_metric_data::GetMetricData::new(Arc::clone(&engine)),
-                    the_service_wide_refusal,
+                    the_request_validation_fault,
                 ),
             ),
         );
@@ -210,6 +214,22 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 RefusingAValueFirst::new(
                     crate::ops::put_metric_stream::PutMetricStream::new(Arc::clone(&engine)),
                     crate::ops::put_metric_stream::parameter_value_refusal,
+                ),
+            ),
+        );
+        // `GetMetricWidgetImage` publishes a per-call PAYLOAD limit ("Up to 100 KB uncompressed
+        // payload"), which is a bound on the request's own body rather than on any member's
+        // value, so it is judged on the way in and answered in the transport layer's own class
+        // ([`RefusingAnOversizedPayload`]).
+        overridden.add_operation(
+            "GetMetricWidgetImage",
+            served(
+                &engine,
+                RefusingAnOversizedPayload::new(
+                    crate::ops::get_metric_widget_image::GetMetricWidgetImage::new(Arc::clone(
+                        &engine,
+                    )),
+                    crate::state::metric_widget::MAX_PAYLOAD_BYTES,
                 ),
             ),
         );
@@ -255,6 +275,58 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 ),
             ),
         );
+        overridden.add_operation(
+            "GetInsightRuleReport",
+            served(
+                &engine,
+                JudgingTheValuesThisServiceEnforces::new(
+                    crate::ops::get_insight_rule_report::GetInsightRuleReport::new(Arc::clone(
+                        &engine,
+                    )),
+                    report_member_fault,
+                ),
+            ),
+        );
+        // The three BATCH rule operations report one entry of `Failures` per rule name they
+        // could not act on, so they are served through the same wrapper for its OTHER
+        // decision: a `RuleNames` entry whose characters or length the member's own constraints
+        // do not admit is a per-entry outcome of the batch ([`is_unenforced_constraint`]),
+        // judged inside the handler's walk, so the request is SERVED — the rest of the batch
+        // takes effect and the offending entry comes back classified. The refusal they DO make
+        // about one request member is the Contributor Insights coded form every other rule
+        // operation states one in ([`coded_member_fault`]).
+        overridden.add_operation(
+            "EnableInsightRules",
+            served(
+                &engine,
+                JudgingTheValuesThisServiceEnforces::new(
+                    crate::ops::enable_insight_rules::EnableInsightRules::new(Arc::clone(&engine)),
+                    coded_member_fault,
+                ),
+            ),
+        );
+        overridden.add_operation(
+            "DisableInsightRules",
+            served(
+                &engine,
+                JudgingTheValuesThisServiceEnforces::new(
+                    crate::ops::disable_insight_rules::DisableInsightRules::new(Arc::clone(
+                        &engine,
+                    )),
+                    coded_member_fault,
+                ),
+            ),
+        );
+        overridden.add_operation(
+            "DeleteInsightRules",
+            served(
+                &engine,
+                JudgingTheValuesThisServiceEnforces::new(
+                    crate::ops::delete_insight_rules::DeleteInsightRules::new(Arc::clone(&engine)),
+                    coded_member_fault,
+                ),
+            ),
+        );
         Self {
             metered: the_way_every_operation_is_served(Arc::clone(&engine), TheModelledOperation),
             entry: service_common::query_error_envelope::RequestIdEnvelopeDefinition::new(
@@ -265,19 +337,30 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     }
 }
 
-/// `operation` served the way EVERY operation of this service is: counted into the usage
-/// telemetry this service publishes about its own API ([`Metering`]), naming the class of
-/// whatever failure it answers in full ([`QueryCompatibleErrors`]), and naming the request it
-/// answered in the `awsQuery` error envelope ([`ReportingTheRequestId`]).
+/// `operation` served the way EVERY operation of this service is: decided against the
+/// calling principal's own IAM policies before anything is read or written
+/// ([`authorization`]), counted into the usage telemetry this service publishes about its own
+/// API ([`Metering`]), naming the class of whatever failure it answers in full
+/// ([`QueryCompatibleErrors`]), and naming the request it answered in the `awsQuery` error
+/// envelope ([`ReportingTheRequestId`]).
 ///
-/// The three are owed by every answer, whichever layer built it, so the chain is stated here
-/// once rather than at each of the operations whose answer this file owns a part of.
+/// All four are owed by every answer, whichever layer built it, so the chain is stated here
+/// once rather than at each of the operations whose answer this file owns a part of. The
+/// authorization decision sits OUTSIDE the metering, because a call refused before it is
+/// dispatched is not a call this service served; it sits INSIDE the request-id writer, so its
+/// refusal names the request it answered like every other failure.
 fn the_way_every_operation_is_served<Eng: Send + Sync + 'static, O: ErasedOperation>(
     engine: Arc<Eng>,
     operation: O,
-) -> ReportingTheRequestId<QueryCompatibleErrors<Metering<Eng, O>>> {
-    ReportingTheRequestId::new(QueryCompatibleErrors::new(Metering::new(engine, operation)))
+) -> TheWayEveryOperationIsServed<Eng, O> {
+    let metered = QueryCompatibleErrors::new(Metering::new(Arc::clone(&engine), operation));
+    ReportingTheRequestId::new(AuthorizedByIam::new(engine, metered))
 }
+
+/// The chain [`the_way_every_operation_is_served`] builds, named so the field holding it and
+/// that function cannot state it differently.
+type TheWayEveryOperationIsServed<Eng, O> =
+    ReportingTheRequestId<AuthorizedByIam<Eng, QueryCompatibleErrors<Metering<Eng, O>>>>;
 
 /// The same chain as a table entry: [`the_way_every_operation_is_served`] boxed for
 /// [`OperationRoutingTable::add_operation`].
@@ -303,8 +386,9 @@ fn served<Eng: Send + Sync + 'static, O: ErasedOperation + 'static>(
 /// same ones its handlers refuse with), and a client branching on the code reaches its
 /// handler:
 ///
-/// * a `Dimensions` collection longer than its cap, named with the cap it broke
-///   ([`dimension_cap_refusal`]);
+/// * a COLLECTION longer than its cap, named with the cap it broke
+///   ([`collection_cap_refusal`]) — a collection past its maximum is a value the service
+///   cannot use, whichever member carries it;
 /// * a required value submitted EMPTY, which is a parameter the request supplied no value for
 ///   ([`empty_required_value_refusal`]);
 /// * a value inside a LIST that is outside the enumerated type the list's member names — a
@@ -318,6 +402,15 @@ fn served<Eng: Send + Sync + 'static, O: ErasedOperation + 'static>(
 /// LENGTH or range bound is what this service is recorded answering `ValidationException`
 /// for, and a code a client branches on is not changed without a recording that shows it.
 ///
+/// A required member the request OMITTED is one of those others, and deliberately so: the
+/// request-validation layer in front of the service judges the SHAPE of a request before the
+/// service reads any of its values, so a request that names a member no value at all is
+/// refused there, under the request-validation class — where a member the request DID carry,
+/// with no characters in it, is a value the service read and found unusable. Only an
+/// operation whose own refusals are recorded naming the missing-parameter fault states that
+/// class for an omitted member, and it does so where the operation is known
+/// ([`parameter_fault_for`], [`coded_member_fault`]).
+///
 /// This seam cannot see WHICH operation was called, and which validator answers a value
 /// outside an enumerated type is an operation's property: the read whose model declares the
 /// parameter faults answers one of THEM rather than the code above, so it is served through
@@ -328,9 +421,8 @@ fn parameter_fault(refusal: &Refusal) -> Option<Refused> {
     };
     violations
         .iter()
-        .find_map(dimension_cap_refusal)
+        .find_map(collection_cap_refusal)
         .or_else(|| violations.iter().find_map(empty_required_value_refusal))
-        .or_else(|| violations.iter().find_map(omitted_required_member_refusal))
         .or_else(|| violations.iter().find_map(list_element_enum_refusal))
         .or_else(|| scalar_enum_refusal(violations))
 }
@@ -373,9 +465,13 @@ fn empty_required_value_refusal(
 /// ([`empty_required_value_refusal`]): CloudWatch answers the missing-parameter fault naming the
 /// request member path the value was looked for at, and a member the request left out and one it
 /// carried with no characters are both parameters it supplied no value for. Keyed on the CLASS of
-/// violation alone, so it holds for every required member of every operation whose refusals this
-/// service words, at any depth — the `Name` of a dimension FILTER a metric listing is narrowed
+/// violation alone, so it holds for every required member of the operations mounted with a policy
+/// that reaches it, at any depth — the `Name` of a dimension FILTER a metric listing is narrowed
 /// by is the recorded case.
+///
+/// WHICH operations those are is the point: an operation recorded answering the
+/// request-validation class for a member it was not given reaches no policy that words this, and
+/// its refusal stays the one the layer in front of the service makes ([`parameter_fault`]).
 fn omitted_required_member_refusal(
     violation: &aws_smithy_schema_server::Violation,
 ) -> Option<Refused> {
@@ -391,24 +487,107 @@ fn omitted_required_member_refusal(
 }
 
 /// The refusal policy of the metric LISTING: a filter value outside the enumerated type its
-/// member names, in the fixed sentence CloudWatch refuses one with, and nothing else — every
-/// other class keeps the service-wide wording behind it ([`the_service_wide_wording`]).
+/// member names, and a filter value supplied with no characters at all, each in the fixed
+/// sentence CloudWatch refuses one with — every other class keeps the service-wide wording
+/// behind it ([`the_service_wide_wording`]).
 ///
 /// The listing's filters are judged as VALUES rather than as the shape of the request: a window
 /// to filter recent activity by that this service does not offer is a parameter value it cannot
 /// use ([`crate::state::request_parameter_invalid_message`], the parameter named as the wire
-/// spells it), under the parameter-value fault the operation's model declares — which is the
-/// only client error it declares at all
+/// spells it), and so is a filter the request supplied EMPTY
+/// ([`unusable_filter_value_refusal`]) — both under the parameter-value fault the operation's
+/// model declares, which is the only client error it declares at all
 /// (`smithy_query(query="operation",operation="ListMetrics")`).
 fn listing_value_fault(violations: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
-    violations.iter().find_map(|violation| {
-        let aws_smithy_schema_server::ViolationKind::EnumValue(_) = violation.kind else {
-            return None;
-        };
-        Some(Refused {
-            code: PARAMETER_VALUE.shape_name.to_string(),
-            message: crate::state::request_parameter_invalid_message(&violation.path),
+    violations
+        .iter()
+        .find_map(unusable_filter_value_refusal)
+        .or_else(|| violations.iter().find_map(omitted_required_member_refusal))
+        .or_else(|| {
+            violations.iter().find_map(|violation| {
+                let aws_smithy_schema_server::ViolationKind::EnumValue(_) = violation.kind else {
+                    return None;
+                };
+                Some(Refused {
+                    code: PARAMETER_VALUE.shape_name.to_string(),
+                    message: crate::state::request_parameter_invalid_message(&violation.path),
+                })
+            })
         })
+}
+
+/// The refusal of a value the metric LISTING is narrowed by that the request supplied with no
+/// characters, or `None` when `violation` is not one.
+///
+/// Every member of the listing's request is a filter it narrows the catalogue by, and a filter
+/// carrying no characters narrows it by nothing: the listing judges that as the VALUE it is —
+/// the parameter-value fault its model declares, in the sentence this service states an unusable
+/// value in ([`crate::state::value_is_invalid_message`]), naming the request member path the
+/// value arrived on — rather than as the length its member's own minimum declares, which is what
+/// the request-validation layer in front of the service would have stated.
+///
+/// The value half of that sentence is the one the template leaves UNSUBSTITUTED
+/// ([`crate::state::NO_SUBMITTED_VALUE`]): there is no value to state, which is the whole
+/// condition the refusal is about.
+///
+/// Keyed on the CLASS of violation alone — a minimum length the submitted value broke by being
+/// empty — so it holds for every filter of the listing at any depth: the VALUE of one dimension
+/// filter is the recorded case, and the filter's name, the metric name and the namespace are
+/// stated the same way.
+fn unusable_filter_value_refusal(
+    violation: &aws_smithy_schema_server::Violation,
+) -> Option<Refused> {
+    let aws_smithy_schema_server::ViolationKind::MinLength(_) = violation.kind else {
+        return None;
+    };
+    if !violation.value.as_deref().is_some_and(str::is_empty) {
+        return None;
+    }
+    Some(Refused {
+        code: PARAMETER_VALUE.shape_name.to_string(),
+        message: crate::state::value_is_invalid_message(
+            crate::state::NO_SUBMITTED_VALUE,
+            &crate::state::query_parameter_path(&violation.path),
+        ),
+    })
+}
+
+/// The refusal policy of the metric DATA read: every class keeps the REQUEST-VALIDATION class
+/// and the clause the layer in front of the service states it in, with NO value half.
+///
+/// Which class a refusal carries is a property of the OPERATION ([`parameter_fault_for`] states
+/// the other side of it): this read's refusals are the request-validation layer's — a required
+/// member of one of its queries that the request left out is recorded as that layer's not-null
+/// clause rather than as the missing-parameter fault the service-wide wording states
+/// ([`parameter_fault`], which is what the operations recorded answering a parameter fault
+/// reach) — so the policy words them here, where the operation is known, instead of letting the
+/// request fall through to a wording its recordings contradict.
+///
+/// WHICH HALVES the clause carries is a property of the operation too, and this read is the one
+/// that states NO value: `Value at '<member path>' failed to satisfy constraint: <requirement>`,
+/// whichever requirement was broken and whatever the request carried — where every other
+/// operation's clause quotes the submitted value ([`scalar_enum_refusal`]). Only that choice and
+/// the ORDER a value set is listed in are this service's: the envelope, the clauses, the
+/// requirements and the member paths are the shared renderer's and the framework's, so this and
+/// the walk behind it cannot drift.
+fn the_request_validation_fault(
+    violations: &[aws_smithy_schema_server::Violation],
+) -> Option<Refused> {
+    let stated = Refusal::Invalid(
+        violations
+            .iter()
+            .map(service_common::validation_message::in_hashed_enum_order)
+            .collect(),
+    );
+    let message =
+        service_common::validation_message::aws_validation_refusal_withholding_violations(
+            &stated,
+            |_| true,
+        )?
+        .message;
+    Some(Refused {
+        code: VALIDATION.shape_name.to_string(),
+        message,
     })
 }
 
@@ -422,6 +601,37 @@ fn coded_member_fault(violations: &[aws_smithy_schema_server::Violation]) -> Opt
         .iter()
         .find_map(non_positive_page_size_refusal)
         .or_else(|| violations.iter().find_map(missing_required_member_refusal))
+}
+
+/// The refusal policy of the Contributor Insights REPORT read: a page size below the published
+/// minimum of the member that asks for one, exactly as the rule operations state it
+/// ([`non_positive_page_size_refusal`]), and a required member the request did not supply at
+/// all, worded as the SERVICE-WIDE missing-parameter sentence
+/// ([`crate::state::INPUT_MISSING_REQUIRED_PARAMETER`]) rather than in the rule operations'
+/// coded per-member form.
+///
+/// Which sentence a missing member earns is a property of the OPERATION: the coded form names
+/// the member, which is what the operations that act on rules BY NAME state, while this read
+/// answers the one sentence CloudWatch states for a request short of a parameter — the same
+/// sentence the detector writers' recorded refusal carries.
+fn report_member_fault(violations: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
+    violations
+        .iter()
+        .find_map(non_positive_page_size_refusal)
+        .or_else(|| {
+            violations
+                .iter()
+                .find_map(|violation| {
+                    matches!(
+                        violation.kind,
+                        aws_smithy_schema_server::ViolationKind::MissingRequiredMember
+                    )
+                    .then(|| Refused {
+                        code: MISSING_PARAMETER.shape_name.to_string(),
+                        message: crate::state::INPUT_MISSING_REQUIRED_PARAMETER.to_string(),
+                    })
+                })
+        })
 }
 
 /// The refusal of a page size below the published minimum of the member that asks for one, or
@@ -541,8 +751,11 @@ fn unanchored_pattern_refusal(refusal: &Refusal) -> Option<Refused> {
 ///   ([`service_common::validation_message::in_hashed_enum_order`]), which is the order this
 ///   service is recorded listing an enumerated type's values in — neither the model's
 ///   declaration order nor a sorted one;
-/// * the clause quotes the SUBMITTED value for every enumerated type but the ones this service
-///   is recorded naming the member alone for ([`VALUE_WITHHELD_ENUM_TYPES`]).
+/// * the clause quotes the SUBMITTED value, which is what tells a client which of the values it
+///   sent was rejected — a near miss of a declared value (a mis-cased one, say) cannot be told
+///   from an unsupported one without it. WHETHER a clause carries that half is a property of the
+///   OPERATION, not of the type: the one read whose clauses state no value at all words its own
+///   ([`the_request_validation_fault`]).
 fn scalar_enum_refusal(violations: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
     if !violations.iter().any(is_scalar_enum_violation) {
         return None;
@@ -553,51 +766,12 @@ fn scalar_enum_refusal(violations: &[aws_smithy_schema_server::Violation]) -> Op
             .map(service_common::validation_message::in_hashed_enum_order)
             .collect(),
     );
-    // The whole envelope is the shared renderer's; only the CODE and which clauses carry a
-    // value half are this service's.
-    let message =
-        service_common::validation_message::aws_validation_refusal_withholding_violations(
-            &stated,
-            withholds_the_submitted_value,
-        )?
-        .message;
+    // The whole envelope is the shared renderer's; only the CODE and the order a value set is
+    // listed in are this service's.
+    let message = service_common::validation_message::aws_validation_refusal(&stated)?.message;
     Some(Refused {
         code: VALIDATION.shape_name.to_string(),
         message,
-    })
-}
-
-/// The enumerated TYPES whose refusal states NO submitted value, each row holding the values
-/// its type declares.
-///
-/// WHICH HALVES a clause carries — the member path alone (`Value at '<path>'`) or the member
-/// path and the value the request sent (`Value '<value>' at '<path>'`) — is a property of the
-/// enumerated TYPE, exactly as the ORDER that type's values are listed in is
-/// ([`service_common::validation_message::in_hashed_enum_order`]): it is read off what this
-/// service is recorded answering for the type and derives from nothing the model carries, so
-/// one type is stated alike wherever it is carried — whichever operation was called, whichever
-/// member the value arrived on and at whatever depth. One type so far: the SCAN DIRECTION a
-/// read is ordered by, whose refusal names the member alone. A type with no row keeps the value
-/// half the framework's clause carries, which is what tells a client which of the values it
-/// sent was rejected — a near miss of a declared value (a mis-cased one, say) cannot be told
-/// from an unsupported one without it.
-const VALUE_WITHHELD_ENUM_TYPES: &[&[&str]] = &[crate::ops::types::shared_types::SCAN_BY_VALUES];
-
-/// Whether the clause for `violation` states no submitted value: a value outside one of the
-/// enumerated types stated without one ([`VALUE_WITHHELD_ENUM_TYPES`]), and nothing else.
-///
-/// The type is recognised by the values the violation carries, matched as a SET, so a row holds
-/// however the schema presented those values and wherever the value sat in the request — the
-/// member path is not consulted at all.
-fn withholds_the_submitted_value(violation: &aws_smithy_schema_server::Violation) -> bool {
-    let aws_smithy_schema_server::ViolationKind::EnumValue(ref carried) = violation.kind else {
-        return false;
-    };
-    let admissible: std::collections::BTreeSet<&str> =
-        carried.iter().map(String::as_str).collect();
-    VALUE_WITHHELD_ENUM_TYPES.iter().any(|withheld| {
-        withheld.len() == admissible.len()
-            && withheld.iter().all(|value| admissible.contains(value))
     })
 }
 
@@ -611,25 +785,35 @@ fn is_scalar_enum_violation(violation: &aws_smithy_schema_server::Violation) -> 
     ) && !is_list_element(&violation.path)
 }
 
-/// The refusal of a `Dimensions` collection longer than the dimensions it may carry, or
-/// `None` when `violation` is not one.
+/// The refusal of a COLLECTION carrying more entries than its cap, or `None` when `violation`
+/// is not one.
 ///
-/// The cap CloudWatch enforces on a dimension collection is the per-metric dimension maximum
-/// ([`crate::state::MAX_METRIC_DIMENSIONS`]), whatever the operation; `ListMetricsInput`'s own
-/// filter list is modelled BELOW it (`length 0..10`), and a collection inside the per-metric
-/// maximum but outside that member's own bound is refused naming THAT bound — the refusal
-/// names the cap the collection actually broke, and this seam chooses the words of a refusal
-/// rather than whether there is one.
-fn dimension_cap_refusal(violation: &aws_smithy_schema_server::Violation) -> Option<Refused> {
+/// CloudWatch names the collection and the cap it broke and nothing of the entries themselves
+/// ([`crate::state::collection_too_large_message`]), under the parameter-value fault: a
+/// collection past its maximum is a VALUE the service cannot use, which is the class its
+/// handlers refuse one with too (`crate::ops::put_metric_data`,
+/// `crate::ops::put_metric_stream`), so a cap the boundary catches and one a handler catches
+/// read alike. The cap stated is the one the collection ACTUALLY broke — the member's own
+/// modelled maximum, except for a dimension collection, whose cap is the per-metric dimension
+/// maximum this service enforces ([`crate::state::MAX_METRIC_DIMENSIONS`]) wherever such a
+/// collection is submitted: `ListMetricsInput`'s own filter list is modelled BELOW it
+/// (`length 0..10`), and a collection inside the per-metric maximum but outside that member's
+/// own bound is one the service still APPLIES ([`is_applicable_dimension_filter`]).
+///
+/// Keyed on the CLASS of violation alone — a maximum length broken by a value the walk rendered
+/// as a collection's SIZE, which is a rendering no caller can send for a scalar member — so it
+/// holds for every collection of every operation whose refusals this service words, at any
+/// depth: the statistics a metric read asks for and the dimension set it names are the recorded
+/// cases.
+fn collection_cap_refusal(violation: &aws_smithy_schema_server::Violation) -> Option<Refused> {
     let aws_smithy_schema_server::ViolationKind::MaxLength(declared) = violation.kind else {
         return None;
     };
-    if !is_dimension_collection(&violation.path) {
-        return None;
-    }
     let submitted =
         service_common::validation_message::list_item_count(violation.value.as_deref()?)?;
-    let cap = if submitted > crate::state::MAX_METRIC_DIMENSIONS {
+    let cap = if is_dimension_collection(&violation.path)
+        && submitted > crate::state::MAX_METRIC_DIMENSIONS
+    {
         crate::state::MAX_METRIC_DIMENSIONS
     } else {
         usize::try_from(declared).ok()?
@@ -711,19 +895,63 @@ const REFUSAL_STATUS: u16 = 400;
 /// `GetMetricStatistics` declares `InvalidParameterValueException` ("The value of an input
 /// parameter is bad or out-of-range", the class [`PARAMETER_VALUE`]) beside
 /// the combination and missing-parameter faults, so a client of it branches on that code and
-/// the sentence is this service's own: the dimension cap first, then a required value supplied
-/// empty, then a value outside an
-/// enumerated type, in the SAME order as the service-wide seam ([`parameter_fault`]), so one
-/// operation cannot answer a request that breaks two of them differently from every other. An
-/// operation that declares none of those faults keeps the request-validation class
-/// instead ([`scalar_enum_refusal`]).
+/// the sentence is this service's own: a collection over its cap first
+/// ([`collection_cap_refusal`], the same rule the service-wide seam applies), then a required
+/// value supplied
+/// empty, then a required member the request left out, then a granularity that names no span of
+/// time ([`non_positive_period_refusal`]), then a value outside an
+/// enumerated type, in the SAME order as the service-wide seam ([`parameter_fault`]) for the
+/// classes they share, so one operation cannot answer a request that breaks two of them
+/// differently from every other. An operation that declares none of those faults keeps the
+/// request-validation class instead ([`scalar_enum_refusal`],
+/// [`the_request_validation_fault`]).
 fn parameter_fault_for(violations: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
     violations
         .iter()
-        .find_map(dimension_cap_refusal)
+        .find_map(collection_cap_refusal)
         .or_else(|| violations.iter().find_map(empty_required_value_refusal))
         .or_else(|| violations.iter().find_map(omitted_required_member_refusal))
+        .or_else(|| violations.iter().find_map(non_positive_period_refusal))
         .or_else(|| violations.iter().find_map(enum_value_refusal))
+}
+
+/// The refusal of a `Period` that names no span of time at all, or `None` when `violation` is
+/// not one.
+///
+/// A period is a number of SECONDS, so the smallest one there is is a single second — the bound
+/// the member itself declares (`Period`, `range min 1`) — and a value at or below it names no
+/// granularity a series could be folded at. CloudWatch states that against the bound a span has
+/// to be above rather than against the sub-minute set a short period has to come from, by the
+/// one rule every operation that takes a period is judged by
+/// ([`crate::state::period_error`], which the handlers behind this seam call too), under the
+/// parameter-value fault ([`PARAMETER_VALUE`]): the value is one the service read and cannot
+/// use.
+///
+/// Keyed on the CLASS of violation and the member — a range minimum broken by a period — so it
+/// holds wherever that member is submitted, at any depth, and the bound the sentence states is
+/// the member's own.
+fn non_positive_period_refusal(
+    violation: &aws_smithy_schema_server::Violation,
+) -> Option<Refused> {
+    let aws_smithy_schema_server::ViolationKind::MinValue(_) = violation.kind else {
+        return None;
+    };
+    if !is_period(&violation.path) {
+        return None;
+    }
+    let submitted: i32 = violation.value.as_deref()?.trim().parse().ok()?;
+    Some(Refused {
+        code: PARAMETER_VALUE.shape_name.to_string(),
+        message: crate::state::period_error(submitted)?,
+    })
+}
+
+/// Whether `path` points at the member an operation states a metric's granularity on, in the
+/// spelling the validating walk reports — at whatever depth it sits, which is the last segment
+/// of the path the walk builds (`GetMetricStatisticsInput$Period`, `MetricStat$Period`,
+/// `MetricDataQuery$Period`).
+fn is_period(path: &str) -> bool {
+    path.split('.').next_back() == Some("period")
 }
 
 /// Whether `violation` broke a constraint this service does NOT enforce on the wire.
@@ -749,13 +977,22 @@ fn parameter_fault_for(violations: &[aws_smithy_schema_server::Violation]) -> Op
 ///   the per-metric dimension maximum, so a filter list inside it names dimensions a metric can
 ///   actually carry and is APPLIED — a listing filtered by more of them simply matches fewer
 ///   metrics, and the recorded answer to one is an empty listing rather than a refusal.
+/// * a `RuleNames` ENTRY of a batch Contributor Insights rule operation
+///   ([`is_batch_rule_name_entry`]): such an operation reports per-ENTRY outcomes
+///   ("If the operation could not process one of the rules, the following data is returned for
+///   each of those rules.", `PartialFailure`), so the length and the pattern the entry's member
+///   declares are judged inside the handler's per-entry walk — the entry at fault comes back as
+///   one `Failures` entry on the HTTP 200 and every other name in the batch is still applied,
+///   which refusing the request for its shape would make unreachable.
 ///
 /// Each is keyed on the member and the CLASS of violation alone — a pattern broken by the
 /// namespace of a METRIC ([`is_metric_namespace`]) or by the template name of a MANAGED RULE
 /// ([`is_managed_rule_template_name`]), a maximum broken by a dimension COLLECTION
-/// ([`is_dimension_collection`]) — so each holds wherever that member is submitted: for
+/// ([`is_dimension_collection`]), a length or pattern broken by one ENTRY of a batch's rule-name
+/// list — so each holds wherever that member is submitted: for
 /// the namespace, inside a `MetricDataQuery` as well as at the top of a publish; for the
-/// template name, at any position of the `ManagedRules` array.
+/// template name, at any position of the `ManagedRules` array; for the rule name, at any
+/// position of the `RuleNames` array of every batch operation that acts on rules by name.
 fn is_unenforced_constraint(violation: &aws_smithy_schema_server::Violation) -> bool {
     (matches!(
         violation.kind,
@@ -763,6 +1000,28 @@ fn is_unenforced_constraint(violation: &aws_smithy_schema_server::Violation) -> 
     ) && (is_metric_namespace(&violation.path)
         || is_managed_rule_template_name(&violation.path)))
         || is_applicable_dimension_filter(violation)
+        || is_per_entry_rule_name_constraint(violation)
+}
+
+/// Whether `violation` is a constraint of the rule NAME one entry of a batch rule operation
+/// carries — the classes that member declares, which that operation reports per entry rather
+/// than refusing the request for: the characters a name is built from and the number of them.
+fn is_per_entry_rule_name_constraint(violation: &aws_smithy_schema_server::Violation) -> bool {
+    matches!(
+        violation.kind,
+        aws_smithy_schema_server::ViolationKind::Pattern(_)
+            | aws_smithy_schema_server::ViolationKind::MinLength(_)
+            | aws_smithy_schema_server::ViolationKind::MaxLength(_)
+    ) && is_batch_rule_name_entry(&violation.path)
+}
+
+/// Whether `path` points at one ENTRY of a batch rule operation's `RuleNames` array — at any
+/// position of it, which is where the validating walk puts the element's index, and nowhere
+/// else: the member that carries ONE rule name (`GetInsightRuleReportInput$RuleName`,
+/// `PutInsightRuleInput$RuleName`) is not an entry of a batch and keeps its constraints.
+fn is_batch_rule_name_entry(path: &str) -> bool {
+    let mut segments = path.split('.');
+    segments.next() == Some("ruleNames") && is_list_element(path)
 }
 
 /// Whether `violation` is a dimension collection longer than the maximum its own member
@@ -837,7 +1096,8 @@ enum Judgement {
 ///   `Service::override_refusal` is handed the violations alone, with no way to tell which
 ///   operation was called. So the choice is made here, where the operation is known, by the
 ///   `refusal` policy this wrapper is mounted with ([`parameter_fault_for`], or
-///   [`the_service_wide_refusal`] for an operation that keeps the service-wide wording).
+///   [`coded_member_fault`] for an operation that words a refusal about one request member in
+///   the Contributor Insights coded form).
 ///
 /// Nothing else is re-implemented: a request with nothing to decide is handed to the generated
 /// [`ErasedOperation::run`], which owns deserialize -> validate -> handle -> serialize and
@@ -1011,16 +1271,6 @@ fn the_service_wide_wording(refusal: &Refusal) -> Option<Refused> {
     parameter_fault(refusal).or_else(|| unanchored_pattern_refusal(refusal))
 }
 
-/// The refusal policy of an operation that keeps this service's SERVICE-WIDE wording for a
-/// boundary refusal ([`the_service_wide_wording`]): it words nothing of its own.
-///
-/// Mounted on an operation that is served through [`JudgingTheValuesThisServiceEnforces`] for
-/// the other decision that wrapper makes — serving a request past a constraint this service
-/// does not enforce — so that wrapping it changes nothing about how its refusals read.
-fn the_service_wide_refusal(_: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
-    None
-}
-
 /// One modelled operation, served so that this service's own PARAMETER-VALUE rules are
 /// judged BEFORE the framework's constraint walk.
 ///
@@ -1174,6 +1424,115 @@ fn refusal_response(
         .ok()
 }
 
+/// One modelled operation, served so that a request whose PAYLOAD is larger than that
+/// operation's documented per-call limit is refused before anything reads it.
+///
+/// Such a limit is on the call's own payload rather than on any member's value — "Up to 100 KB
+/// uncompressed payload" (`GetMetricWidgetImage`) — so it is decided where the request's body is
+/// still the body the client sent, ahead of the deserialize -> validate -> handle sequence: a
+/// caller that sent too much learns the size it sent and the size it may send, instead of a
+/// refusal of whichever member happened to carry the bulk. The class is the transport's own
+/// ([`ENTITY_TOO_LARGE_CODE`]) and so belongs to no shape of this service's model, which is why
+/// the refusal is worded here rather than in the operation.
+///
+/// Nothing else is re-implemented: a request inside the limit is handed to the generated
+/// [`ErasedOperation::run`], which owns the whole per-request sequence and every modelled error.
+struct RefusingAnOversizedPayload<O> {
+    operation: O,
+    /// The most bytes of payload the wrapped operation documents for ONE call.
+    limit: usize,
+}
+
+impl<O> RefusingAnOversizedPayload<O> {
+    /// Wrap the operation, already constructed from the shared engine, with the payload limit
+    /// its own documentation publishes.
+    fn new(operation: O, limit: usize) -> Self {
+        Self { operation, limit }
+    }
+}
+
+impl<O> ErasedOperation for RefusingAnOversizedPayload<O>
+where
+    O: ErasedOperation,
+{
+    fn run<'r>(
+        &'r self,
+        svc: &'r dyn Service,
+        req: &'r aws_smithy_runtime_api::http::Request,
+        ctx: &'r OperationContext<'r>,
+    ) -> BoxFuture<'r, aws_smithy_runtime_api::http::Response> {
+        Box::pin(async move {
+            // The protocol is read, used and dropped inside this one statement:
+            // `&dyn ErasedServiceDefinition` is not `Sync`, so holding it across the await
+            // below would make this future non-`Send`.
+            let refused = payload_size(req)
+                .filter(|sent| *sent > self.limit)
+                .and_then(|sent| {
+                    let protocol = svc.definition().wire_protocol(req).protocol();
+                    entity_too_large_response(protocol, sent, self.limit)
+                });
+            match refused {
+                Some(response) => response,
+                None => self.operation.run(svc, req, ctx).await,
+            }
+        })
+    }
+
+    /// The wrapped operation's modelled auth schemes: wrapping an operation must not change
+    /// which schemes sign it.
+    fn auth_schemes(&self) -> Option<&'static [&'static str]> {
+        self.operation.auth_schemes()
+    }
+}
+
+/// How many bytes of payload `req` carries, or `None` when this layer cannot tell.
+///
+/// The body the client sent, as it was sent: an error-bodied request is built in memory by the
+/// transport, so its bytes are readable here, and a request whose body is not (a streamed one)
+/// is measured by the length it advertised. A request that states neither is not judged against
+/// the limit at all, which leaves it to the operation.
+fn payload_size(req: &aws_smithy_runtime_api::http::Request) -> Option<usize> {
+    if let Some(bytes) = req.body().bytes() {
+        return Some(bytes.len());
+    }
+    req.headers()
+        .get(CONTENT_LENGTH_HEADER)
+        .and_then(|advertised| advertised.trim().parse().ok())
+}
+
+/// The header a client advertises the length of its body in.
+const CONTENT_LENGTH_HEADER: &str = "content-length";
+
+/// The wire error code a payload past the limit of the call it was sent to is refused with: the
+/// class of the transport layer in front of the service, which no shape of this model declares.
+const ENTITY_TOO_LARGE_CODE: &str = "RequestEntityTooLarge";
+
+/// The status that class carries ("Content Too Large" in the HTTP semantics).
+const ENTITY_TOO_LARGE_STATUS: u16 = 413;
+
+/// A payload of `sent` bytes refused against the `limit` bytes one call carries, in this
+/// service's own error envelope.
+///
+/// The sentence is built from the two sizes that decided the refusal — the one the client sent
+/// and the one it may send — so a caller splitting its request knows by how much; `None` when
+/// the envelope cannot be built, which leaves the request to the operation.
+fn entity_too_large_response(
+    protocol: &dyn ServerHttpProtocol,
+    sent: usize,
+    limit: usize,
+) -> Option<aws_smithy_runtime_api::http::Response> {
+    protocol
+        .serialize_error(
+            &crate::scaffolded::ValidationException::new(format!(
+                "Request size {sent} exceeded {limit} bytes"
+            )),
+            &crate::scaffolded::VALIDATION_EXCEPTION_SCHEMA,
+            ENTITY_TOO_LARGE_CODE,
+            ENTITY_TOO_LARGE_STATUS,
+        )
+        .ok()
+}
+
 /// The response header an ACCEPTED `PutMetricData` reports a dropped entity in.
 ///
 /// `PutMetricDataInput$StrictEntityValidation` documents that such an answer carries "an
@@ -1312,7 +1671,7 @@ where
             // A served call is counted whatever it answered: "every request" includes the
             // refused ones, which are requests the API answered.
             if let Some(operation) = operation {
-                crate::state::usage::count_api_call(&*self.engine, &operation);
+                crate::state::usage::count_api_call(&*self.engine, &operation, ctx).await;
             }
             response
         })

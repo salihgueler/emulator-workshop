@@ -248,15 +248,9 @@ pub async fn role_assume_is_unauthorized_through(
         return false;
     };
     match role_answer(callback, region, role_name).await {
-        RoleAnswer::Held(document) => !document.is_some_and(|document| {
-            crate::iam_trust_policy::grants_service_principal(
-                &document,
-                service_principal,
-                role_arn,
-                context,
-            )
-            .unwrap_or(false)
-        }),
+        RoleAnswer::Held(document) => {
+            grant_withholds(document.as_deref(), service_principal, role_arn, context)
+        }
         RoleAnswer::Absent => true,
         RoleAnswer::Unknown => false,
     }
@@ -286,13 +280,107 @@ pub async fn held_role_is_unassumable(
     role_arn: &str,
     service_principal: &str,
 ) -> bool {
+    held_role_is_unassumable_by_every(ctx, region, role_arn, &[service_principal]).await
+}
+
+/// Whether IAM ANSWERED that `role_arn` is a role it HOLDS that NONE of `service_principals`
+/// can assume: this account holds a role under the name the ARN carries, and the trust policy
+/// that stored role carries admits not one of those principals.
+///
+/// [`held_role_is_unassumable`] is this asked about ONE principal. A service a trust policy may
+/// name under SEVERAL spellings — the global `<service>.amazonaws.com` and the Regional
+/// `<service>.<region>.amazonaws.com` a policy written for one Region's resources names — is
+/// admitted by a document naming ANY of them, because each of them names that same service, so
+/// a caller offers every spelling it is written under and the role is unassumable only when the
+/// document admits none. The rule per principal, the grounds and the non-answers are
+/// [`held_role_is_unassumable`]'s, and the ONE hop to IAM is shared by the spellings.
+///
+/// `false` — do not refuse — for an EMPTY list as well: it asks nothing of the document, so it
+/// establishes nothing about the role.
+pub async fn held_role_is_unassumable_by_every(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    role_arn: &str,
+    service_principals: &[&str],
+) -> bool {
+    if service_principals.is_empty() {
+        return false;
+    }
     let Some(role_name) = role_name(role_arn) else {
         return false;
     };
     match role_answer(ctx.callback(), region, role_name).await {
-        RoleAnswer::Held(document) => trust_withholds(document.as_deref(), service_principal),
+        RoleAnswer::Held(document) => service_principals
+            .iter()
+            .all(|principal| trust_withholds(document.as_deref(), principal)),
         RoleAnswer::Absent | RoleAnswer::Unknown => false,
     }
+}
+
+/// Whether IAM ANSWERED that `role_arn` is a role it HOLDS whose trust policy does not grant
+/// `service_principal` the assume a named piece of work would make — the request whose
+/// condition keys `context` states, as `(key, value)` pairs.
+///
+/// [`held_role_is_unassumable`] asked about ONE assume rather than about the trust relationship
+/// as a whole. A service that takes a role on TO ACT FOR one of its resources presents the
+/// confused-deputy keys of that work when it assumes the role (`aws:SourceArn`,
+/// `aws:SourceAccount`, naming the resource the work is for), so a statement's `Condition` is
+/// part of its grant: a role whose trust is narrowed to one resource is a role the service
+/// cannot assume for another, and a configuration naming it for that other resource could
+/// never work. That is why a service validating such a configuration reads the question here —
+/// the strongest reading it can take of a role it will later have to assume — and refuses only
+/// what the stored trust document itself withholds for THAT resource.
+///
+/// The rule over one document is [`crate::iam_trust_policy::grants_service_principal`]'s, and
+/// the keys the assume carries are the caller's to state: nothing is guessed for a key it does
+/// not, so a clause the request cannot be shown to satisfy is no grant.
+///
+/// `false` — do not refuse — in exactly the cases [`held_role_is_unassumable`] answers it: a
+/// value that names no role of this account, a role this account's IAM holds nothing under (no
+/// evidence about a role provisioned out of band), an answer this emulator could not read, and
+/// an emulator with no IAM mounted at all.
+pub async fn held_role_assume_is_unauthorized(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    role_arn: &str,
+    service_principal: &str,
+    context: &[(String, String)],
+) -> bool {
+    let Some(role_name) = role_name(role_arn) else {
+        return false;
+    };
+    match role_answer(ctx.callback(), region, role_name).await {
+        RoleAnswer::Held(document) => {
+            grant_withholds(document.as_deref(), service_principal, role_arn, context)
+        }
+        RoleAnswer::Absent | RoleAnswer::Unknown => false,
+    }
+}
+
+/// Whether IAM ANSWERED that this account holds no role under the name `role_arn` carries.
+///
+/// The EXISTENCE half of the question the readings above answer, on its own: a service that
+/// has to tell a value naming no role of this account apart from one naming a role it may
+/// not be given — because its API answers the two with different modelled errors — asks this
+/// first and takes the other reading afterwards.
+///
+/// `false` — establish nothing — for every answer that is NOT IAM reporting the role absent:
+/// a value that names no role of THIS account (another account's IAM is not this emulator's
+/// to ask, and whether such a value may be passed at all is the pass-role question), an
+/// answer this emulator could not read, and an emulator with no IAM mounted to ask. A
+/// refusal has to be grounded in what IAM said.
+pub async fn role_is_absent(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    role_arn: &str,
+) -> bool {
+    let Some(role_name) = role_name(role_arn) else {
+        return false;
+    };
+    matches!(
+        role_answer(ctx.callback(), region, role_name).await,
+        RoleAnswer::Absent
+    )
 }
 
 /// Whether the trust document IAM reported for a role it HOLDS withholds `service_principal`:
@@ -306,6 +394,33 @@ fn trust_withholds(document: Option<&str>, service_principal: &str) -> bool {
     !document.is_some_and(|document| {
         crate::iam_trust_policy::admits_service_principal(document, service_principal)
             .unwrap_or(false)
+    })
+}
+
+/// Whether the trust document IAM reported for a role it HOLDS withholds `service_principal`
+/// the ONE assume the request `context` describes: the ONE reading of a stored trust document
+/// every CONTEXT-AWARE reading here takes, so a role IAM answered about is judged the same way
+/// whichever of them asked.
+///
+/// [`trust_withholds`] is this question asked of the trust RELATIONSHIP rather than of one
+/// assume; the two differ only in how much of the request the document is read against
+/// ([`crate::iam_trust_policy`]). The non-answers are the same: a document IAM carried none of,
+/// and one this emulator cannot read as a policy, carry no grant that can be acted on, so they
+/// withhold it.
+fn grant_withholds(
+    document: Option<&str>,
+    service_principal: &str,
+    role_arn: &str,
+    context: &[(String, String)],
+) -> bool {
+    !document.is_some_and(|document| {
+        crate::iam_trust_policy::grants_service_principal(
+            document,
+            service_principal,
+            role_arn,
+            context,
+        )
+        .unwrap_or(false)
     })
 }
 
@@ -340,15 +455,9 @@ pub async fn role_pass_is_unauthorized(
         return true;
     };
     match role_answer(ctx.callback(), region, role_name).await {
-        RoleAnswer::Held(document) => !document.is_some_and(|document| {
-            crate::iam_trust_policy::grants_service_principal(
-                &document,
-                service_principal,
-                role_arn,
-                context,
-            )
-            .unwrap_or(false)
-        }),
+        RoleAnswer::Held(document) => {
+            grant_withholds(document.as_deref(), service_principal, role_arn, context)
+        }
         RoleAnswer::Absent => true,
         RoleAnswer::Unknown => false,
     }
@@ -464,10 +573,27 @@ pub async fn role_denies_action(
     action: &str,
     resource: &str,
 ) -> bool {
+    role_denies_action_through(ctx.callback(), region, role_arn, action, resource).await
+}
+
+/// [`role_denies_action`] from the emulator callback itself rather than from a request's own
+/// context.
+///
+/// The question is the same and so is the hop; what differs is who is asking, exactly as for
+/// [`role_withholds_action_through`] — a service that acts under a caller-supplied role
+/// OUTSIDE the request that named it (on a task it spawned, or on work the clock made due)
+/// asks through this, so there is still one route to that answer.
+pub async fn role_denies_action_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role_arn: &str,
+    action: &str,
+    resource: &str,
+) -> bool {
     if role_name(role_arn).is_none() {
         return false;
     }
-    let answer = crate::iam_client::iam_client(ctx, region)
+    let answer = crate::iam_client::iam_client_through(callback, region)
         .simulate_principal_policy()
         .policy_source_arn(role_arn)
         .action_names(action)
@@ -513,10 +639,23 @@ pub async fn role_states_permissions(
     region: &str,
     role_arn: &str,
 ) -> bool {
+    role_states_permissions_through(ctx.callback(), region, role_arn).await
+}
+
+/// [`role_states_permissions`] from the emulator callback itself rather than from a request's
+/// own context.
+///
+/// The question is the same and so are the two hops; what differs is who is asking, exactly as
+/// for [`role_withholds_action_through`].
+pub async fn role_states_permissions_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role_arn: &str,
+) -> bool {
     let Some(role) = role_name(role_arn) else {
         return false;
     };
-    let client = crate::iam_client::iam_client(ctx, region);
+    let client = crate::iam_client::iam_client_through(callback, region);
     let inline = client
         .list_role_policies()
         .role_name(role)

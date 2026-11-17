@@ -11,15 +11,26 @@ use super::*;
 /// `ERROR`).
 pub const WORKFLOW_RUN_STATUS_RUNNING: &str = "RUNNING";
 
-/// The `WorkflowRunStatus` of a run that finished having errored. See
-/// [`WORKFLOW_RUN_STATUS_RUNNING`].
+/// The `WorkflowRunStatus` of a run that finished: "COMPLETED" names a run whose actions
+/// have run their course, whatever each of them came to — what became of an individual
+/// action is reported by the run's own statistics ([`WorkflowRunStatistics`]) and not by
+/// this status. See [`WORKFLOW_RUN_STATUS_RUNNING`].
+pub const WORKFLOW_RUN_STATUS_COMPLETED: &str = "COMPLETED";
+
+/// The `WorkflowRunStatus` of a run that finished having errored. `WorkflowRun$ErrorMessage`
+/// "describes any error that may have occurred in STARTING the workflow run", so this status
+/// is what a run that could not be started comes to rest in — not one whose actions failed,
+/// which is a completed run with failed actions. See [`WORKFLOW_RUN_STATUS_RUNNING`].
 pub const WORKFLOW_RUN_STATUS_ERROR: &str = "ERROR";
 
 /// The `WorkflowRunStatus` values a run never moves out of again: of the modelled enum
 /// quoted on [`WORKFLOW_RUN_STATUS_RUNNING`], the ones that name a finished run. The other
 /// two (`RUNNING`, `STOPPING`) each still owe a further status.
-pub const TERMINAL_WORKFLOW_RUN_STATUSES: [&str; 3] =
-    ["COMPLETED", "STOPPED", WORKFLOW_RUN_STATUS_ERROR];
+pub const TERMINAL_WORKFLOW_RUN_STATUSES: [&str; 3] = [
+    WORKFLOW_RUN_STATUS_COMPLETED,
+    "STOPPED",
+    WORKFLOW_RUN_STATUS_ERROR,
+];
 
 /// How long a workflow run stays in the status the call that started it put it in before
 /// the clock owes it the next one.
@@ -27,19 +38,11 @@ pub const TERMINAL_WORKFLOW_RUN_STATUSES: [&str; 3] =
 /// CHOSEN, not documented: Glue publishes no duration for a workflow run, so this is the
 /// emulator's own span — deliberately not zero, so a caller that polls `GetWorkflowRun`
 /// straight after `StartWorkflowRun` still observes the run in flight, and the concurrency
-/// ceiling that goes with it. The due instant is stored on the run and materialised by
-/// whichever later call reads it; nothing sleeps.
+/// ceiling that goes with it. A run whose actions are still owed a state of their own waits
+/// for them past this span
+/// ([`ComAmazonawsGlueAwsglueState::settle_due_workflow_runs`]). The due instant is stored
+/// on the run and materialised by whichever later call reads it; nothing sleeps.
 pub const WORKFLOW_RUN_SETTLES_AFTER: Duration = Duration::from_millis(500);
-
-/// `WorkflowRun$ErrorMessage` for the terminal status the clock owes every run.
-///
-/// This emulator is the Glue control plane: it records a workflow run faithfully, but
-/// nothing here runs the jobs and crawlers the workflow's triggers initiate, so a run can
-/// never reach `COMPLETED` — it comes to rest in the modelled error status carrying a
-/// reason that says exactly that, rather than reporting a result nothing computed.
-pub const WORKFLOW_RUN_NOT_EXECUTED_MESSAGE: &str =
-    "This emulator records workflow runs but runs no job or crawler, so the workflow run \
-     ended without any action being executed.";
 
 /// The prefix a Glue workflow run id carries, which is what makes an `IdString`
 /// recognisable as a workflow run id rather than any other id the service mints.
@@ -175,9 +178,17 @@ impl WorkflowRunEntry {
                 now.checked_add(WORKFLOW_RUN_SETTLES_AFTER)
                     .unwrap_or(now),
             ),
-            // Nothing here runs the actions the workflow's triggers initiate, so the
-            // status the clock owes a run that nobody stops is the modelled error status.
-            settles_to: WORKFLOW_RUN_STATUS_ERROR.to_string(),
+            // The actions a run initiates are runs of jobs this emulator really executes,
+            // so the status the clock owes a run nobody stops is the one a run whose actions
+            // have run their course comes to rest in; what each action came to is reported
+            // by the run's statistics rather than by its status.
+            //
+            // An action naming a CRAWLER initiates no execution here — this crate records no
+            // crawl — and nothing claims one ran: no counter of the run's statistics moves
+            // for it ([`ComAmazonawsGlueAwsglueState::workflow_run_statistics`]) and the
+            // crawl node of the graph reports no crawls, so a reader sees the action counted
+            // among the run's total and no outcome asserted for it.
+            settles_to: WORKFLOW_RUN_STATUS_COMPLETED.to_string(),
             // Nothing has gone wrong yet: a run carries an error message only once it has.
             error_message: None,
             total_actions,
@@ -216,12 +227,6 @@ impl WorkflowRunEntry {
         }
         self.settles_at = None;
         self.status = self.settles_to.clone();
-        // "This error message describes any error that may have occurred in starting the
-        // workflow run": the run that comes to rest in the error status carries the reason
-        // nothing executed, while one a stop brought to rest errored at nothing.
-        if self.status == WORKFLOW_RUN_STATUS_ERROR {
-            self.error_message = Some(WORKFLOW_RUN_NOT_EXECUTED_MESSAGE.to_string());
-        }
         if self.is_terminal() {
             self.completed_on = Some(due);
         }
@@ -269,6 +274,9 @@ impl WorkflowRunEntry {
 /// store.
 #[derive(Debug, Default)]
 pub(super) struct WorkflowGraphBuilder {
+    /// The workflow whose graph is being built, which is part of what identifies each of
+    /// its nodes ([`workflow_node_id`]).
+    pub(super) workflow_name: String,
     /// "A list of the the Glue components belong to the workflow represented as nodes."
     pub(super) nodes: Vec<Node>,
     /// "A list of all the directed connections between the nodes belonging to the
@@ -278,6 +286,16 @@ pub(super) struct WorkflowGraphBuilder {
     pub(super) placed_nodes: HashSet<String>,
     /// The `(SourceId, DestinationId)` of every edge already placed.
     pub(super) placed_edges: HashSet<(String, String)>,
+}
+
+impl WorkflowGraphBuilder {
+    /// A graph of the workflow `workflow_name`, with nothing placed yet.
+    pub(super) fn for_workflow(workflow_name: &str) -> Self {
+        Self {
+            workflow_name: workflow_name.to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 impl WorkflowGraphBuilder {
@@ -303,7 +321,7 @@ impl WorkflowGraphBuilder {
         trigger: Option<&TriggerEntry>,
         job_runs: &[JobRun],
     ) -> String {
-        let unique_id = workflow_node_id(node_type, name);
+        let unique_id = workflow_node_id(&self.workflow_name, node_type, name);
         if self.placed_nodes.insert(unique_id.clone()) {
             self.nodes.push(Node {
                 r#type: Some(node_type.to_string()),
@@ -370,35 +388,35 @@ pub(super) fn named_components<'a>(
 
 /// `Node$UniqueId`: "the unique Id assigned to the node within the workflow."
 ///
-/// Derived from what identifies the component inside the workflow — its type and its name
-/// — so every read of the graph reports the same id for it, and a job and a trigger of the
-/// same name are still two nodes. `Node$UniqueId` is itself a `NameString`, so a component
-/// named at that bound leaves no room for the type: such a name keeps as much of itself as
-/// there IS room for, followed by a digest of the whole name, so two components whose names
-/// agree only on the part that fits still get two ids.
-pub(super) fn workflow_node_id(node_type: &str, name: &str) -> String {
-    let prefix = format!("{}_", node_type.to_ascii_lowercase());
-    let room = MAX_NAME_STRING_CHARS.saturating_sub(prefix.chars().count());
-    if name.chars().count() <= room {
-        return format!("{prefix}{name}");
-    }
-    let digest = format!("_{:016x}", name_digest(name));
-    let held: String = name
-        .chars()
-        .take(room.saturating_sub(digest.chars().count()))
-        .collect();
-    format!("{prefix}{held}{digest}")
+/// An OPAQUE id: a client correlates nodes with the graph's edges by it and reads nothing
+/// out of it, so it carries neither the kind of the component nor its name. It is DERIVED
+/// from what identifies the node — the workflow it belongs to and the type and name of the
+/// component it stands for — rather than minted per call, which is what makes every read of
+/// an unchanged graph report the same id for a node while two nodes never share one: a job
+/// and a trigger of the same name are two nodes, and the same component in two workflows is
+/// two nodes as well.
+///
+/// Spelled as 32 lowercase hexadecimal characters — 128 bits, the width every opaque id this
+/// crate hands out has ([`mint_hex_id`]) — which is inside `NameString`'s "len 1..255"
+/// however long the component's name is. The bits are the leading half of a SHA-256 of the
+/// three parts, each length-prefixed so no pair of triples can be spelled the same way. Not a
+/// credential and not a digest anything is authenticated by.
+pub(super) fn workflow_node_id(workflow_name: &str, node_type: &str, name: &str) -> String {
+    use ::sha2::Digest;
+
+    let keyed = format!(
+        "{}:{workflow_name}:{}:{node_type}:{}:{name}",
+        workflow_name.len(),
+        node_type.len(),
+        name.len()
+    );
+    let digest = ::sha2::Sha256::digest(keyed.as_bytes());
+    ::hex::encode(&digest[..NODE_ID_BYTES])
 }
 
-/// A 64-bit digest of `name`, which is what keeps two long component names apart in
-/// [`workflow_node_id`]. The standard library's own hasher, so nothing here hand-rolls one;
-/// it answers the same value for the same name throughout a process, which is what a stable
-/// id needs. NOT a cryptographic hash, and nothing here uses it as one.
-pub(super) fn name_digest(name: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    hasher.finish()
-}
+/// How many bytes of the digest a node id carries: sixteen, i.e. 128 bits rendered as 32
+/// lowercase hexadecimal characters.
+const NODE_ID_BYTES: usize = 16;
 
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
 ///
@@ -741,6 +759,60 @@ impl DataQualityRuleRecommendationRunEntry {
         );
         true
     }
+
+    /// This run's place in a listing of runs, as that listing's continuation token renders
+    /// it: the shared history cursor ([`history_page_cursor`]) over the instant the run
+    /// started and its own id, exactly as this service's other run histories page.
+    pub fn page_cursor(&self) -> String {
+        history_page_cursor(self.started_on, &self.id)
+    }
+
+    /// Rebuild the modelled `DataQualityRuleRecommendationRunDescription` from what is stored,
+    /// so a listing reports the same run the single-run read does.
+    pub fn to_run_description(&self) -> DataQualityRuleRecommendationRunDescription {
+        DataQualityRuleRecommendationRunDescription {
+            run_id: Some(self.id.clone()),
+            status: Some(self.status.clone()),
+            started_on: Some(to_date_time(self.started_on)),
+            data_source: Some(self.data_source.clone()),
+            created_ruleset_name: self.created_ruleset_name.clone(),
+            recommendation_mode: Some(self.recommendation_mode.clone()),
+        }
+    }
+
+    /// Whether this run satisfies every criterion `filter` names.
+    ///
+    /// A `DataQualityRuleRecommendationRunFilter` is "a filter for listing data quality
+    /// recommendation runs": a conjunction in which each member it carries narrows the
+    /// listing and a member it leaves out narrows nothing. `DataSource` is `@required` and
+    /// filters "based on a specified data source (Glue table)", so it is matched on the table
+    /// this run's own data source covers — with the names folded the way the catalog stores
+    /// them, so another casing of the same table still matches. The instant pair bounds the
+    /// window the criteria describe ([`instant_window_admits`], the one reading this service's
+    /// filtered listings share).
+    ///
+    /// `wanted` is the table the filter's `DataSource` addresses, already resolved into the
+    /// catalog that serves it — the caller resolves it once rather than per run, and a
+    /// `DataSource` addressing no table at all is refused before this is reached.
+    pub fn matches(
+        &self,
+        filter: &DataQualityRuleRecommendationRunFilter,
+        wanted: &EvaluatedTable,
+    ) -> bool {
+        let covered = EvaluatedTable {
+            catalog_id: self.catalog_id.clone(),
+            database_name: self.database_name.clone(),
+            table_name: self.table_name.clone(),
+        };
+        if !covered.addresses_same_table(wanted) {
+            return false;
+        }
+        instant_window_admits(
+            self.started_on,
+            filter.started_before.as_ref(),
+            filter.started_after.as_ref(),
+        )
+    }
 }
 
 /// How long a data quality run that started at `started_on` consumed resources, in whole
@@ -827,6 +899,18 @@ impl EvaluatedTable {
             database_name: table.database_name.clone(),
             table_name: table.table_name.clone(),
         }
+    }
+
+    /// Whether this address and `other` name the SAME catalog table.
+    ///
+    /// The two names are kept as the request spelled them, so they are compared folded the
+    /// way the catalog stores a name ([`fold_name`]) — another casing of a stored table
+    /// addresses that same table. The catalog is already resolved on both sides
+    /// ([`resolve_catalog_id`]), so it is compared as it stands.
+    pub fn addresses_same_table(&self, other: &Self) -> bool {
+        self.catalog_id == other.catalog_id
+            && fold_name(&self.database_name) == fold_name(&other.database_name)
+            && fold_name(&self.table_name) == fold_name(&other.table_name)
     }
 }
 
@@ -954,6 +1038,73 @@ impl DataQualityRulesetEvaluationRunEntry {
     /// of time (in seconds) that the run consumed resources".
     pub fn execution_time_seconds(&self) -> i32 {
         data_quality_run_execution_time_seconds(self.started_on, self.completed_on)
+    }
+
+    /// Whether this run satisfies every criterion `filter` names.
+    ///
+    /// A `DataQualityRulesetEvaluationRunFilter` is "the filter criteria": a conjunction in
+    /// which each member it carries narrows the listing and a member it leaves out narrows
+    /// nothing. `DataSource` is "a data source (an Glue table) associated with the run", so
+    /// it is matched on the table the run's OWN `DataSource` addresses — with the names folded
+    /// the way the catalog stores them, so another casing of the same table still matches, and
+    /// whichever of the two members of a `DataSource` carries the table, since both address
+    /// one the same way.
+    ///
+    /// The run's `DataSource` is the ONLY member either side documents as "the data source (an
+    /// Glue table) associated with the run" — singular, and the one member a listed run
+    /// reports ([`Self::to_run_description`]), so it is what the criteria's own `DataSource`
+    /// names. The tables of its `AdditionalDataSources` are "additional data sources you can
+    /// specify for an evaluation run", which the criteria carry no member for and a listed run
+    /// does not report, so a run is not admitted by a table it reads only as an additional
+    /// source; what it reads in full is reported by the single-run read.
+    ///
+    /// `RulesetName` is "the name of the ruleset", so a run
+    /// qualifies when it evaluates a ruleset under that name; the model documents no matching
+    /// mode, so the name is compared whole, the way this service's other filtered listings
+    /// compare a name. The instant pair bounds the window the criteria describe
+    /// ([`instant_window_admits`], the one reading this service's filtered listings share).
+    ///
+    /// `wanted` is the table the filter's `DataSource` addresses, already resolved into the
+    /// catalog that serves it — the caller resolves it once rather than per run, and a
+    /// `DataSource` addressing no table at all is refused before this is reached.
+    pub fn matches(
+        &self,
+        filter: &DataQualityRulesetEvaluationRunFilter,
+        wanted: &EvaluatedTable,
+    ) -> bool {
+        if !self.primary_table.addresses_same_table(wanted) {
+            return false;
+        }
+        if filter
+            .ruleset_name
+            .as_deref()
+            .is_some_and(|name| !self.ruleset_names.iter().any(|named| named == name))
+        {
+            return false;
+        }
+        instant_window_admits(
+            self.started_on,
+            filter.started_before.as_ref(),
+            filter.started_after.as_ref(),
+        )
+    }
+
+    /// This run's place in a listing of runs, as that listing's continuation token renders
+    /// it: the shared history cursor ([`history_page_cursor`]) over the instant the run
+    /// started and its own id, exactly as this service's other run histories page.
+    pub fn page_cursor(&self) -> String {
+        history_page_cursor(self.started_on, &self.id)
+    }
+
+    /// Rebuild the modelled `DataQualityRulesetEvaluationRunDescription` from what is stored,
+    /// so a listing reports the same run the single-run read does.
+    pub fn to_run_description(&self) -> DataQualityRulesetEvaluationRunDescription {
+        DataQualityRulesetEvaluationRunDescription {
+            run_id: Some(self.id.clone()),
+            status: Some(self.status.clone()),
+            started_on: Some(to_date_time(self.started_on)),
+            data_source: Some(self.data_source.clone()),
+        }
     }
 
     /// Move this run into the status the clock owed it: it was due to leave

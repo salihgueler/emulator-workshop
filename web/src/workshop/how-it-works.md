@@ -6,9 +6,9 @@ The workshops on this site run AWS services in your browser tab. The commands yo
 
 [AWS Emulator](https://github.com/aws/aws-emulator) is a local emulator of the AWS APIs, written in Rust. This site uses its code for DynamoDB, DynamoDB Streams, S3, SQS, EventBridge and CloudWatch. IAM and STS come with them, because those services ask IAM and STS who sent a request and what it may do.
 
-Cargo compiles that code to one WebAssembly module for the `wasm32-wasip1` target. The module is about 21 MB, and the site ships it gzipped at 5.3 MB. Your browser unpacks it with `DecompressionStream` when a workshop opens.
+Cargo compiles that code to one WebAssembly module for the `wasm32-wasip1` target. The module is about 23 MB, and the site ships it gzipped at 5.7 MB. Your browser unpacks it with `DecompressionStream` when a workshop opens.
 
-A browser tab cannot open network sockets, start threads or load a native crypto library. A small patch changes the emulator's code for the WebAssembly build only. It leaves out the HTTPS server, telemetry and KMS, whose key code needs native crypto. Newer emulator versions also connect DynamoDB to Kinesis, EventBridge to Glue and STS to Amazon Cognito, and the patch cuts those links too. A native build of the same code keeps all of it.
+A browser tab cannot open network sockets, start threads or load a native crypto library. A small patch changes the emulator's code for the WebAssembly build only. It leaves out the HTTPS server, telemetry and KMS, whose key code needs native crypto. Newer emulator versions also connect DynamoDB to Kinesis, EventBridge to Glue, STS to Amazon Cognito, and DynamoDB and EventBridge to CloudWatch Logs, and the patch cuts those links too. A native build of the same code keeps all of it.
 
 ## The path of a request
 
@@ -36,6 +36,8 @@ You can also type your own commands. Any AWS CLI command for the services in the
 
 - **No KMS.** Queues, buckets, tables and event buses on a customer managed key are accepted without key checks.
 - **No Kinesis, Glue or Amazon Cognito.** A DynamoDB Kinesis streaming destination never becomes active. An EventBridge target that is a Glue workflow gets no events. STS verifies no web identity token from a Cognito user pool.
+- **No CloudWatch Logs.** An EventBridge bus with log delivery writes no logs, and a DynamoDB table import writes no import log group.
+- **No outbound web identity federation.** IAM and STS cannot sign a web identity token, because the signing key code needs native crypto.
 - **No SQS long polling.** A `ReceiveMessage` with `WaitTimeSeconds` above 0 holds the worker for the whole wait, and other calls wait behind it.
 - **No Lambda, and no service outside the build.** Commands for those services answer "not in this build".
 - **No saved state.** Everything is in memory and is gone after a reload.

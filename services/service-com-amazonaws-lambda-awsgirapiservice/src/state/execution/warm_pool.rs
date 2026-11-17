@@ -47,6 +47,7 @@ use std::sync::mpsc::{channel, Receiver, SendError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::super::durable_steps::DurableStepJournal;
 use super::aws_api::AwsAccess;
 use super::outcome::{Budget, Completion, Finished};
 use super::package::PackageModule;
@@ -152,6 +153,9 @@ pub struct Served {
     pub handler: String,
     /// The environment this invocation runs with.
     pub environment: BTreeMap<String, String>,
+    /// The `Architectures` entry the function is configured for, which the run reports as
+    /// the machine its execution environment has.
+    pub architecture: String,
     /// The event payload, as the caller sent it.
     pub event: Option<String>,
     /// This invocation's request id.
@@ -166,6 +170,10 @@ pub struct Served {
     pub budget: Budget,
     /// How its handler reaches the rest of this emulator.
     pub aws: Option<AwsAccess>,
+    /// Where it reports the STEPS of the durable execution it is the run of
+    /// ([`super::super::durable_steps`]), and `None` for an invocation that is no durable
+    /// execution's run.
+    pub durable: Option<DurableStepJournal>,
 }
 
 impl Served {
@@ -175,6 +183,7 @@ impl Served {
             modules: &self.modules,
             handler: &self.handler,
             environment: &self.environment,
+            architecture: &self.architecture,
             event: self.event.as_deref(),
             request_id: &self.request_id,
             invoked_function_arn: &self.invoked_function_arn,
@@ -182,6 +191,7 @@ impl Served {
             tenant_id: self.tenant_id.as_deref(),
             budget: self.budget,
             aws: self.aws.as_ref(),
+            durable: self.durable.as_ref(),
         }
     }
 }
@@ -246,7 +256,10 @@ fn reported(why: String) -> Finished {
     Finished {
         completion: Completion::Internal(why),
         log: String::new(),
+        log_records: Vec::new(),
         elapsed: Duration::ZERO,
+        // Nothing ran, so no reading of a run's memory was taken.
+        max_memory_bytes: None,
     }
 }
 

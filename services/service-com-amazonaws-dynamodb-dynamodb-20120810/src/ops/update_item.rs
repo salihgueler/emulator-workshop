@@ -9,7 +9,9 @@
 //! `AttributeUpdates` map, never both; the write is conditional on
 //! `ConditionExpression` or the legacy `Expected`/`ConditionalOperator`, and an unmet
 //! condition is `ConditionalCheckFailedException` (carrying the item when
-//! `ReturnValuesOnConditionCheckFailure=ALL_OLD`). `ReturnValues` reports the item
+//! `ReturnValuesOnConditionCheckFailure=ALL_OLD`) — a refused update writes nothing and
+//! reports no `ConsumedCapacity`, and is metered like the write it would have made
+//! ([`crate::state::charge_refused_conditional_write`]). `ReturnValues` reports the item
 //! before or after the write, whole or projected to the attributes the update touched.
 //! An unknown — or not yet `ACTIVE` — table is `ResourceNotFoundException`.
 //!
@@ -363,10 +365,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ],
         )
         .map_err(lift)?;
-        // Every token the request DEFINES must be one an expression uses: an unused
-        // entry of either substitution table makes the whole request invalid.
+        // What each substitution table the request SENT says about ITSELF — its keys are
+        // tokens, it carries an expression they could go into, it defines something — is
+        // read before the values below: a table that is no substitution table at all is
+        // the defect whatever those values hold
+        // ([`crate::state::Substitutions::check_tables_well_formed`]).
         substitutions
-            .check_all_referenced(&[
+            .check_tables_well_formed(&[
                 ("UpdateExpression", input.update_expression.as_deref()),
                 ("ConditionExpression", input.condition_expression.as_deref()),
             ])
@@ -378,21 +383,42 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // A value a condition compares against, or a value the update writes, is held
         // to the same limits a stored value is: the documented nesting depth, and this
         // emulator's own ceiling on the members one set may carry. Both bound the work
-        // this request can ask for, and both come from the request.
+        // this request can ask for, and both come from the request. A value past the
+        // documented item ceiling is worded as the UPDATE path words that quota
+        // ([`crate::state::stated_for_an_update`]).
+        //
+        // Every value the request CARRIES is bounded BEFORE its expressions are held to
+        // the substitution tables beside them: a value outside those limits is outside
+        // them whichever expression would have substituted it, and whether any expression
+        // references the entry it sits under does not make it admissible — so the caller
+        // is told about the value rather than about an entry it would still have to fix
+        // the value of.
         for (placeholder, value) in input.expression_attribute_values.iter().flatten() {
-            crate::state::check_attribute_value(placeholder, value).map_err(lift)?;
+            crate::state::check_attribute_value(placeholder, value)
+                .map_err(crate::state::stated_for_an_update)
+                .map_err(lift)?;
         }
         for (attribute, value) in &input.key {
             crate::state::check_attribute_value(attribute, value).map_err(lift)?;
         }
         for update in input.attribute_updates.iter().flatten() {
             if let Some(value) = update.1.value.as_ref() {
-                crate::state::check_attribute_value(update.0, value).map_err(lift)?;
+                crate::state::check_attribute_value(update.0, value)
+                    .map_err(crate::state::stated_for_an_update)
+                    .map_err(lift)?;
             }
         }
         // The legacy `Expected` map carries values the same way, so it is bounded here
         // beside the others rather than only where the condition is read.
         crate::state::check_expected_condition_values(input.expected.as_ref()).map_err(lift)?;
+        // Every token the request DEFINES must be one an expression uses: an unused
+        // entry of either substitution table makes the whole request invalid.
+        substitutions
+            .check_tokens_referenced(&[
+                ("UpdateExpression", input.update_expression.as_deref()),
+                ("ConditionExpression", input.condition_expression.as_deref()),
+            ])
+            .map_err(lift)?;
 
         // "This is a legacy parameter. Use UpdateExpression instead"
         // (`UpdateItem$AttributeUpdates`): a request states its update one way or the
@@ -479,6 +505,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(lift)?;
         if !satisfied {
+            // The update is refused and nothing is written, but it is METERED like the put
+            // of the same item: a conditional write that fails still consumes the write
+            // capacity the stored item costs
+            // ([`crate::state::charge_refused_conditional_write`]).
+            crate::state::charge_refused_conditional_write(
+                &mut store,
+                &region,
+                &name,
+                &key.partition,
+                before.as_ref(),
+                now,
+            );
             return Err(UpdateItemErrorModeled::ConditionalCheckFailedException(
                 ConditionalCheckFailedException {
                     message: Some(crate::state::CONDITION_FAILED_MESSAGE.to_string()),
@@ -521,18 +559,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The result is held to the same bounds a `PutItem` of it would be: the
         // documented 32 levels of nesting, this emulator's collection-member ceiling
-        // and the documented 400 KB item size. Its numbers are canonicalized here too,
-        // before the item is sized or reported, so what `ReturnValues` echoes is the
-        // item as STORED rather than the lexemes the request spelled; the store
-        // canonicalizes again at its write site, which is idempotent.
+        // and the documented 400 KB item size — the last of them worded as the UPDATE
+        // path states that quota, because the item that crossed it is the one this
+        // change would leave behind rather than one the request carried
+        // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]). Its numbers are
+        // canonicalized here too, before the item is sized or reported, so what
+        // `ReturnValues` echoes is the item as STORED rather than the lexemes the
+        // request spelled; the store canonicalizes again at its write site, which is
+        // idempotent.
         for (attribute, value) in &item {
-            crate::state::check_attribute_value(attribute, value).map_err(lift)?;
+            crate::state::check_attribute_value(attribute, value)
+                .map_err(crate::state::stated_for_an_update)
+                .map_err(lift)?;
         }
         crate::state::canonicalize_item(&mut item).map_err(lift)?;
-        let size = crate::state::item_size(&item);
+        // What the update ASKED FOR is sized, not only what it leaves behind: the stored
+        // item plus the frame each clause of the request costs
+        // ([`crate::state::ParsedUpdate::request_shape_charge`]), so the largest operand
+        // one write may carry moves with the clauses stated beside it.
+        let size = crate::state::item_size(&item) + update.request_shape_charge();
         if size > crate::state::MAX_ITEM_SIZE_BYTES {
             return Err(crate::scaffolded::Scaffolded::validation(
-                crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
             ));
         }
         // The item the update leaves is held to the declared type and the documented

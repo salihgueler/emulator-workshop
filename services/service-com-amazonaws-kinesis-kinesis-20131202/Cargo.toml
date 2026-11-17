@@ -21,6 +21,12 @@ bytes = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+# Reads the top-level members of a request body in the CBOR representation of this service's
+# protocol: the CBOR implementation the framework's own codec is built on, pinned to the same
+# release that codec carries so the two cannot disagree about where one item ends and the next
+# begins (`crate::service::unreadable_values`), and the encoder the CBOR suite builds request
+# bodies with.
+aws-smithy-cbor = "=0.62.2"
 # Encodes the opaque pagination token a truncated shard listing hands back.
 hex = { workspace = true }
 # The hash that places a data record in a shard: "an MD5 hash function is used to map
@@ -33,9 +39,31 @@ sha2 = { workspace = true }
 # Resolves the `KeyId` a `StartStreamEncryption` request names against KMS, over the
 # emulator's own in-process transport, before the stream is reported as encrypted under it.
 aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The AWS SDK for Amazon S3, driven over the same in-process callback: a channel with a
+# general purpose bucket destination writes the objects it delivers through Amazon S3's own
+# data plane, which is the one object store in this emulator
+# (`crate::state::channel_delivery`).
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The UTC calendar fields the key of a delivered object carries, read from a maintained date
+# library rather than computed here.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# The `GZIP` compression a destination's `CompressionType` can ask a delivered object for.
+flate2 = "1"
+# The `ZSTD` compression it can ask for. Pure Rust, like `flate2`: the emulator links no
+# native compression library.
+ruzstd = "0.9"
 # The one place this tree states the Region LABEL grammar, for the caller-supplied region
 # that ends up in the authority of the KMS endpoint the lookup above is routed on.
 service-common = { path = "../common" }
+# A channel with a streaming table destination creates that table in S3 Tables, which owns
+# every table record: the create writes it through that service's own state.
+service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
+# Who a request's credential speaks for: the session the token service minted that access key
+# id for, which is what an authorization decision is taken about.
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+# What that principal may do: the identity-based policy documents and the permissions
+# boundary IAM holds for it, read through IAM's own accessors.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

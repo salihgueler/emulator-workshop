@@ -7,26 +7,33 @@
 //! answers with. `GetJobRun` then reports the run until it reaches a terminal
 //! `JobRunState`.
 //!
-//! The run is recorded in `STARTING`, and the clock owes it its next state one span
-//! later ([`crate::state::JOB_RUN_SETTLES_AFTER`]) — so a caller that polls straight
-//! after this call still sees the run in flight, and a second start of a job already at
-//! its `MaxConcurrentRuns` is refused.
+//! The run is recorded in `STARTING`, and the clock owes it `RUNNING` one span later
+//! ([`crate::state::JOB_RUN_SETTLES_AFTER`]) — so a caller that polls straight after this
+//! call still sees the run starting, and a second start of a job already at its
+//! `MaxConcurrentRuns` is refused.
 //!
-//! The job's SCRIPT is then executed ([`crate::state::perform_owed_job_runs`]): a run of a
+//! The job's SCRIPT is then handed off ([`crate::state::perform_owed_job_runs`]): a run of a
 //! job is one execution of the script its `JobCommand$ScriptLocation` names, with this
 //! request's `Arguments` on its command line, so the state the run comes to rest in is
 //! whatever that execution came to — `SUCCEEDED` for a script that exited cleanly, and the
-//! modelled failure state carrying the script's own error for one that raised.
+//! modelled failure state carrying the script's own error for one that raised. That state is
+//! owed one span after the run has been `RUNNING`, and never before one span after the
+//! execution answered, so the run PASSES THROUGH `RUNNING` for as long as its script takes
+//! and a client polling `GetJobRun` for progress observes every state it goes through.
+//!
+//! The execution is the RUN's work rather than this request's: it is performed on a TASK of
+//! this process, so this call answers with the run's id as soon as the run is recorded —
+//! `StartJobRun` "starts a job run", it does not wait for one — and a client that polls
+//! straight afterwards observes the run while its script is still running.
 //!
 //! That execution happens IN THIS PROCESS and reaches nothing of the host: the script is
 //! compiled and run by the embedded Python interpreter ([`crate::state::job_script`]), so no
 //! process is spawned, no shell is involved, no host path is resolved, and the script can
 //! reach no host socket, process, library, file or environment variable — the one
 //! destination its AWS SDK calls have is this same emulator, over the framework's in-process
-//! callback. It is awaited with NO store guard held and bounded before anything runs: one
-//! script at a time out of [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`], at most
-//! [`crate::state::MAX_JOB_SCRIPT_RUNS_PER_CALL`] per call with nothing further started past
-//! [`crate::state::JOB_SCRIPT_CALL_CEILING`], each script stopped at
+//! callback. It is bounded before anything runs: one script at a time out of
+//! [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`], at most
+//! [`crate::state::MAX_JOB_SCRIPT_RUNS_PER_CALL`] handed off per call, each script stopped at
 //! [`crate::state::JOB_SCRIPT_RUN_CEILING`] (which clamps the job's own `Timeout` down), and
 //! inside the step, memory, recursion and output ceilings the interpreter is given.
 //!
@@ -351,18 +358,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // `ExecutionProperty$MaxConcurrentRuns` is "the maximum number of concurrent
             // runs allowed for this job", so a start that would exceed it is refused with
             // this operation's own modelled error ("Too many jobs are being run
-            // concurrently") rather than admitted.
+            // concurrently") rather than admitted. The refusal states the ceiling was
+            // reached in the service's own fixed words and discloses neither the job nor
+            // the figures ([`crate::state::messages::CONCURRENT_JOB_RUNS_EXCEEDED`]).
             let in_flight = job.runs_in_flight();
             let allowed = job.max_concurrent_runs();
             if in_flight >= usize::try_from(allowed).unwrap_or(usize::MAX) {
                 return Err(
                     StartJobRunErrorModeled::ConcurrentRunsExceededException(
                         ConcurrentRunsExceededException {
-                            message: Some(format!(
-                                "Job {} already has {in_flight} of {allowed} concurrent runs \
-                                 in flight",
-                                input.job_name
-                            )),
+                            message: Some(
+                                crate::state::messages::CONCURRENT_JOB_RUNS_EXCEEDED.to_string(),
+                            ),
                         },
                     )
                     .into(),
@@ -390,23 +397,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             run_id
         };
 
-        // The run's own work: ONE execution of the job's script with this run's arguments.
-        // The script is compiled and run INSIDE this process by the embedded Python
-        // interpreter ([`crate::state::job_script`]) — no process is spawned, no shell is
-        // involved, no host path is resolved and the script can reach no host socket,
-        // process, library, file or environment variable: the only destination its AWS SDK
-        // calls have is this same emulator, over the in-process callback. What this request
-        // spends is bounded before anything runs: one script at a time out of
-        // [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`] with a bounded wait, at most
-        // [`crate::state::MAX_JOB_SCRIPT_RUNS_PER_CALL`] scripts and no further one started
-        // past [`crate::state::JOB_SCRIPT_CALL_CEILING`], each script stopped at
-        // [`crate::state::JOB_SCRIPT_RUN_CEILING`] (which clamps the job's own `Timeout`
-        // down) and inside the step, memory, recursion and output ceilings the interpreter
-        // is given. An attempt the job's retry policy owes this run is performed by a LATER
-        // call, once this attempt has come to rest, so one start runs one script.
+        // The run's own work: ONE execution of the job's script with this run's arguments,
+        // handed to a TASK of this process rather than performed inside this call — the run
+        // goes on after this request is answered, which is what lets a client observe it
+        // while its script is still running. The script is compiled and run INSIDE this
+        // process by the embedded Python interpreter ([`crate::state::job_script`]) — no
+        // process is spawned, no shell is involved, no host path is resolved and the script
+        // can reach no host socket, process, library, file or environment variable: the only
+        // destination its AWS SDK calls have is this same emulator, over the in-process
+        // callback. What one run spends is bounded before anything runs: one script at a time
+        // out of [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`], whose permit is taken
+        // before anything is handed off, at
+        // most [`crate::state::MAX_JOB_SCRIPT_RUNS_PER_CALL`] handed off per call, each
+        // script stopped at [`crate::state::JOB_SCRIPT_RUN_CEILING`] (which clamps the job's
+        // own `Timeout` down) and inside the step, memory, recursion and output ceilings the
+        // interpreter is given. An attempt the job's retry policy owes this run is performed
+        // by a LATER call, once this attempt has come to rest, so one start runs one script.
         //
-        // What each execution came to is recorded on the run it belongs to, which is what
-        // the state the clock owes that run then reports.
+        // What each execution came to is recorded on the run it belongs to as the state that
+        // run comes to REST in — owed one span after the run has been `RUNNING`, and never
+        // before one span after the execution answered — so the run passes through every
+        // state of its lifecycle rather than from its start to its end.
         crate::state::perform_owed_job_runs(
             &*self.engine,
             ctx,

@@ -27,7 +27,9 @@
 //! policy is attached to the ARN the permission names, so [`FunctionRecord::policies`]
 //! holds one [`PolicyRecord`] per qualifier a statement was added to — the
 //! function-level policy under [`VERSION_LATEST`], and one per published version or
-//! alias. `AddPermission` appends exactly the statement its request described and
+//! alias. The unpublished version named EXPLICITLY is not one of those identities and
+//! holds no policy of its own ([`policy_identity`]). `AddPermission` appends exactly the
+//! statement its request described and
 //! `GetPolicy` reports the document those statements make up, so a statement is never
 //! echoed back out of a request body. `PutResourcePolicy` addresses the same policy by
 //! ARN and supplies the WHOLE document instead ("This operation replaces any existing
@@ -194,13 +196,14 @@ use crate::ops::types::{
     CapacityProviderConfig, CapacityProviderPermissionsConfig, CapacityProviderScalingConfig,
     CapacityProviderTelemetryConfig, CapacityProviderVpcConfig, CodeSigningConfig,
     CodeSigningPolicies, Cors, CreateFunctionOutput, DeadLetterConfig, DurableConfig, Environment,
-    ErrorObject, Event, EventError, EventInput, EventResult, ExecutionFailedDetails,
-    ExecutionStoppedDetails, ExecutionSucceededDetails, ExecutionTimedOutDetails,
-    FileSystemConfig, FunctionScalingConfig, GetFunctionScalingConfigOutput, GetLayerVersionOutput,
-    GetProvisionedConcurrencyConfigOutput, ImageConfig, InstanceRequirements,
-    LayerVersionContentOutput, LayerVersionsListItem, LoggingConfig, PropagateTags,
-    ProvisionedConcurrencyConfigListItem, ResolvedS3Object, SelfManagedEventSource, TenancyConfig,
-    VpcConfig,
+    EphemeralStorage, ErrorObject, Event, EventError, EventInput, EventResult,
+    ExecutionFailedDetails, ExecutionStoppedDetails, ExecutionSucceededDetails,
+    ExecutionTimedOutDetails, FileSystemConfig, FunctionScalingConfig,
+    GetFunctionScalingConfigOutput, GetLayerVersionOutput, GetProvisionedConcurrencyConfigOutput,
+    ImageConfig, InstanceRequirements, LayerVersionContentOutput, LayerVersionsListItem,
+    LoggingConfig, PropagateTags, ProvisionedConcurrencyConfigListItem, ResolvedS3Object,
+    RetryDetails, SelfManagedEventSource, StepFailedDetails, StepStartedDetails,
+    StepSucceededDetails, TenancyConfig, VpcConfig,
 };
 
 /// The ARN namespace this service stamps into every ARN it mints
@@ -243,6 +246,13 @@ pub use sqs_poller::{
     POLL_INTERVAL,
 };
 
+/// Which records of a source a mapping's `FilterCriteria` admit — the one decision BOTH
+/// pollers above take about each record they polled — lives in [`event_source_filter`],
+/// beside them, and is re-exported here for the same reason as [`capacity_provider`]: the
+/// mapping record carrying those criteria stays in this module.
+pub mod event_source_filter;
+pub use event_source_filter::criteria_carry_no_filter;
+
 /// Which records of a batch the function it was handed to reported it did not process — the
 /// ONE reading of a partial batch response, which both pollers above decide what to consume
 /// by — lives in [`batch_item_failures`], beside them. It is re-exported here for the same
@@ -273,6 +283,23 @@ pub use event_source_resource_policy::SourcePolicies;
 /// same reason: a handler names it as `crate::state::…`.
 pub mod vpc_attachment_authorization;
 pub use vpc_attachment_authorization::unattachable_vpc_config;
+
+/// Whether the file system a configuration mounts can be reached from where the function
+/// runs — the other half of what a VPC configuration decides — lives in
+/// [`file_system_attachment`], beside the reading above, and is re-exported for the same
+/// reason: a handler names it as `crate::state::…`.
+pub mod file_system_attachment;
+pub use file_system_attachment::unreachable_file_system_refusal;
+
+/// The attachment itself — the elastic network interfaces Lambda stands up in the account's
+/// EC2 inventory for a function's configured subnets, and the VPC those subnets resolve to —
+/// lives in [`vpc_interfaces`], beside the authorization above that gates it, and is
+/// re-exported for the same reason: a handler names it as `crate::state::…`.
+pub mod vpc_interfaces;
+pub use vpc_interfaces::{
+    place_function_interfaces, reconcile_function_interfaces, release_function_interfaces,
+    VpcAttachment,
+};
 
 /// Following a container-image package's reference into the Amazon ECR registry — whether
 /// it names an image at all, whether that registry lets this service pull it, and which
@@ -315,6 +342,14 @@ pub use invoke_authorization::{
 pub mod caller_authorization;
 pub use caller_authorization::authorize_caller;
 
+/// Whether a request may address a layer that belongs to ANOTHER account — the decision every
+/// operation on a layer takes before it resolves the name it was given — lives in
+/// [`layer_authorization`], beside the two gates above whose reading of the request's
+/// principal it shares. It is re-exported here for the same reason as [`capacity_provider`]: a
+/// handler names it as `crate::state::…`.
+pub mod layer_authorization;
+pub use layer_authorization::{authorize_layer_access, GET_LAYER_VERSION_ACTION};
+
 /// The ASYNCHRONOUS-INVOCATION CONFIGURATION of a function, version or alias — the record
 /// the `…FunctionEventInvokeConfig` operations read and write, and whether the function's
 /// execution role lets Lambda deliver a record to the destinations one names — lives in
@@ -326,6 +361,14 @@ pub use event_invoke_config::{
     configured_function_arn, no_event_invoke_config_message, requested_destinations,
     unwritable_destination, EventInvokeConfigRecord,
 };
+
+/// A function's DEAD-LETTER TARGET is a destination of that same kind — the one a failed
+/// asynchronous invocation's event is written to — so whether the function's execution role
+/// lets Lambda write it is the reading above asked about that target, and lives in
+/// [`dead_letter_target`] beside it. It is re-exported here for the same reason: the two
+/// calls that write a `DeadLetterConfig` name it as `crate::state::…`.
+pub mod dead_letter_target;
+pub use dead_letter_target::{dead_letter_targets, unwritable_dead_letter_target};
 
 /// What the account's CONCURRENCY does with no client action at all — the series Lambda
 /// publishes about how much of the Region's capacity the account has claimed, and how much
@@ -359,9 +402,10 @@ pub use recursion::{
 pub mod execution;
 pub use execution::{
     durable_data_key_fault, engine_for, environment_key_fault, function_sdk_access,
-    invocation_trace_context, layer_archives, log_target, mint_request_id, run_invocation,
-    runs_handler, supplied_trace_header, AwsAccess, Engine, EnvironmentKeyFault, Invocation,
-    Invoked, LogTarget, Unrunnable, FUNCTION_ERROR_UNHANDLED,
+    invocation_trace_context, layer_archives, log_target, mint_request_id,
+    report_environment_key_fault, run_invocation, runs_handler, supplied_trace_header, AwsAccess,
+    Engine, EnvironmentKeyFault, Invocation, Invoked, LogTarget, Unrunnable,
+    FUNCTION_ERROR_UNHANDLED,
 };
 
 /// How large a stored .zip archive is once EXPANDED — the second size Lambda reports for a
@@ -379,18 +423,28 @@ pub use archive::{is_over_the_unzipped_limit, unzipped_bytes, unzipped_limit_mes
 pub mod invocation_payload;
 pub use invocation_payload::unparseable_payload_message;
 
-/// WHERE a function's invocations are logged — the one reading of `LoggingConfig$LogGroup`
-/// and of the default group — lives in [`invocation_logs`], between the read that REPORTS
-/// that group and the delivery that WRITES to it. It is re-exported here for the same reason
+/// WHERE a function's invocations are logged and IN WHICH FORM — the one reading of
+/// `LoggingConfig$LogGroup` and of the default group, and of `LoggingConfig$LogFormat` and the
+/// default format — lives in [`invocation_logs`], between the read that REPORTS them and the
+/// delivery that WRITES by them. It is re-exported here for the same reason
 /// as [`capacity_provider`]: both of those name it as `crate::state::…`.
 pub mod invocation_logs;
-pub use invocation_logs::configured_log_group;
+pub use invocation_logs::{
+    configured_application_log_level, configured_log_format, configured_log_group,
+    configured_system_log_level, delivers_json_records,
+};
 
 /// What the RUN of a durable function's invocation does to the EXECUTION that invocation
 /// started lives in [`durable_run`], beside the running of the invocation in [`execution`]
 /// and the queue that drives it in [`async_invocation`]. The record it settles stays in this
 /// module.
 pub mod durable_run;
+
+/// The step CHECKPOINTS the run of a durable function writes into the execution's history
+/// live in [`durable_steps`], beside the run that writes them: the journal a run reports each
+/// step through, and the history events it appends.
+pub mod durable_steps;
+pub use durable_steps::DurableStepJournal;
 
 /// The EventBridge events a durable execution's status changes OWE the account's default
 /// event bus live in [`durable_events`], beside the record whose statuses they report: one
@@ -406,12 +460,23 @@ pub mod durable_events;
 pub mod function_url;
 pub use function_url::{AddressedFunctionUrl, FunctionUrlTarget};
 
+/// The ADDRESS one function URL is published on, and the listener that answers there: a
+/// function URL's identity belongs in the HOST a client is handed, because a consumer of a
+/// published endpoint carries a host and supplies the path itself. A SUBMODULE for the same
+/// reason as [`function_url`], re-exported here so a handler names it as `crate::state::…`.
+pub mod function_url_endpoint;
+pub use function_url_endpoint::{open_function_url_endpoint, FunctionUrlEndpoint};
+
 /// The workspace's one reading of an authenticated pagination token, which this store's
-/// paginated reads mint their `NextMarker` with
-/// ([`function_url::function_url_marker`]): the secret lives on the store
-/// ([`ComAmazonawsLambdaAwsgirapiserviceState::page_token_key`]), so a token one store
-/// issued is the only one it reads back.
+/// paginated reads mint their `NextMarker` with ([`page_marker`]): the secret lives on the
+/// store ([`ComAmazonawsLambdaAwsgirapiserviceState::page_token_key`]), so a token one
+/// store issued is the only one it reads back.
 pub use ::service_common::page_tokens::PageTokenKey;
+
+/// The SPELLING a `Marker` this store issued has on the wire, shared by every paginated
+/// listing that hands one out; see the module's own header.
+pub mod page_marker;
+pub use page_marker::{marker_cursor, minted_marker};
 
 /// The region an ARN carries when the request is unsigned and therefore names no
 /// SigV4 credential scope to read a region from.
@@ -545,28 +610,29 @@ pub const MAX_MEMORY_SIZE_MB: i32 = 10_240;
 
 /// How one over-quota member is refused: the sentence it carries.
 ///
-/// Both quotas are NARROWER than the ranges this model declares (`Timeout` 1..5400,
-/// `MemorySize` 128..32768), so the request walk's boundary validator lets an over-quota
-/// value through and the handler is the only place that can refuse it: every operation
-/// that accepts either member judges it here, before anything is stored, so a
-/// configuration no function could run is never persisted and a later read never reports
-/// one.
+/// All three quotas are NARROWER than the ranges this model declares (`Timeout` 1..5400,
+/// `MemorySize` 128..32768, `EphemeralStorageSize` 512..32768), so the request walk's
+/// boundary validator lets an over-quota value through and the handler is the only place that
+/// can refuse it: every operation that accepts any of these members judges it here, before
+/// anything is stored, so a configuration no function could run is never persisted and a
+/// later read never reports one.
 ///
 /// Each member keeps the wording the service answers for its own ceiling: the `Timeout`
 /// clause quotes the rejected value and names the member path and the bound, while the
-/// `MemorySize` sentence names the member. Neither carries the `N validation error(s)
-/// detected: ` envelope the boundary walk builds when it aggregates the violations of one
-/// request, because neither of these is a bound the model declares for that walk to
-/// collect (see [`pattern_violation_message`] for the refusals that are) — but both state
-/// a bound on the VALUE of a member, so both are answered through the same channel that
-/// walk answers through: a 400 `ValidationException`
+/// `MemorySize` and `EphemeralStorage.Size` sentences name the member. None carries the
+/// `N validation error(s) detected: ` envelope the boundary walk builds when it aggregates
+/// the violations of one request, because none of these is a bound the model declares for
+/// that walk to collect (see [`pattern_violation_message`] for the refusals that are) — but
+/// all state a bound on the VALUE of a member, so all are answered through the same channel
+/// that walk answers through: a 400 `ValidationException`
 /// ([`crate::scaffolded::Scaffolded::validation`]).
 ///
-/// Answers `None` when both members are inside their quota.
+/// Answers `None` when every member named is inside its quota.
 #[must_use]
 pub fn configuration_quota_refusal(
     timeout: Option<i32>,
     memory_size: Option<i32>,
+    ephemeral_storage: Option<&EphemeralStorage>,
 ) -> Option<String> {
     if let Some(timeout) = timeout.filter(|seconds| *seconds > MAX_TIMEOUT_SECONDS) {
         return Some(format!(
@@ -578,6 +644,12 @@ pub fn configuration_quota_refusal(
         return Some(format!(
             "'MemorySize' value failed to satisfy constraint: Member must have value less \
              than or equal to {MAX_MEMORY_SIZE_MB}"
+        ));
+    }
+    if ephemeral_storage.is_some_and(|storage| storage.size > MAX_EPHEMERAL_STORAGE_MB) {
+        return Some(format!(
+            "'EphemeralStorage.Size' value failed to satisfy constraint: Member must have \
+             value less than or equal to {MAX_EPHEMERAL_STORAGE_MB}"
         ));
     }
     None
@@ -613,6 +685,14 @@ pub const SNAP_START_APPLY_ON_NONE: &str = "None";
 /// documentation states: "The default value is 512, but can be any whole number
 /// between 512 and 10,240 MB."
 pub const DEFAULT_EPHEMERAL_STORAGE_MB: i32 = 512;
+
+/// The largest `EphemeralStorage` size a function may carry, in MB, which the same member
+/// documentation states: "can be any whole number between 512 and 10,240 MB".
+///
+/// The model's `EphemeralStorageSize` range is wider (512..32768), so this is the narrower
+/// of the two and the one a request is refused against, exactly as [`MAX_MEMORY_SIZE_MB`] is
+/// for `MemorySize`.
+pub const MAX_EPHEMERAL_STORAGE_MB: i32 = 10_240;
 
 /// The default `Architectures` entry, which the model's own member documentation
 /// states: "Enter a string array with one of the valid values (arm64 or x86_64). The
@@ -944,6 +1024,31 @@ pub const STATEMENT_EFFECT_ALLOW: &str = "Allow";
 /// is too large") for a call that would push the policy past it. Not adjustable.
 pub const MAX_POLICY_SIZE_BYTES: usize = 20_480;
 
+/// What the policy-size accounting counts for each statement a policy holds, on top of
+/// that statement's own serialized JSON.
+///
+/// The size a grant is refused over is NOT the length of the document a read gives back:
+/// the quota accounting counts a cost beyond each statement's compact JSON, so the figure
+/// the refusal states — and the figure the quota is applied to — grows with how many
+/// statements the policy holds as well as with how long they are. The corpus unit
+/// `lam-err-policy-length-exceeded` is what pins the cost: it builds a five-statement
+/// document whose compact bytes this service renders exactly as the recorded `GetPolicy`
+/// answer and the recorded `AddPermission` statements do, and the recorded refusal states a
+/// final size 25 bytes above those bytes — five per statement.
+///
+/// That one five-statement sample is the whole of the evidence, so reading the 25 bytes as
+/// a PER-STATEMENT cost is a hypothesis: the same sample is equally consistent with a flat
+/// 25 bytes per document. It is read per statement because the quantity the accounting
+/// measures is built out of statements, so a cost that scales with them tracks the quota
+/// boundary for a policy of any shape rather than only for one of five. Applying the quota
+/// to this measure — rather than only STATING it, which is all the recorded refusal shows,
+/// since that call was refused on its document's bytes alone either way — is part of the
+/// same hypothesis: it is what makes the figure the refusal names the figure the refusal is
+/// decided by, and it moves the boundary in by this cost per statement. A second recorded
+/// refusal over a policy of a different statement count would settle both halves, and this
+/// is the constant to revisit when one turns up.
+pub const POLICY_SIZE_STATEMENT_OVERHEAD_BYTES: usize = 5;
+
 /// The refusal a grant that would push a resource policy past [`MAX_POLICY_SIZE_BYTES`]
 /// gets: the fixed sentence `PolicyLengthExceededException` carries, whose variables are
 /// the size the policy WOULD have reached and the quota it may not pass.
@@ -1102,6 +1207,12 @@ pub struct FunctionConfig {
     pub revision_id: String,
     /// The VPC the function is attached to, when the caller named one.
     pub vpc_config: Option<VpcConfig>,
+    /// `VpcConfigResponse$VpcId`: the VPC the subnets of [`Self::vpc_config`] belong to,
+    /// resolved against the account's EC2 inventory by the write that applied the
+    /// configuration ([`crate::state::vpc_interfaces`]). `None` for a function attached to no
+    /// VPC, and for subnets this emulator's EC2 holds no record of — a reported id is one
+    /// that was looked up.
+    pub vpc_id: Option<String>,
     /// The dead-letter queue for failed asynchronous invocations, when the caller named
     /// one.
     pub dead_letter_config: Option<DeadLetterConfig>,
@@ -1181,328 +1292,6 @@ pub use policy_principal::{
     is_account_id, is_grantable_principal, is_service_principal, EVERY_PRINCIPAL,
     INVALID_PRINCIPAL_MESSAGE,
 };
-
-/// The `Principal` of a policy statement for the principal `AddPermission` was given.
-///
-/// The model documents the forms the member takes — "The Amazon Web Services service,
-/// Amazon Web Services account, IAM user, or IAM role that invokes the function", where
-/// "For Amazon Web Services services, the principal is a domain-style identifier that
-/// the service defines, such as s3.amazonaws.com" — and the policy language spells each
-/// of them differently:
-///
-/// * an account id is that account's root principal, written as its ARN;
-/// * an IAM user or role is already an ARN, and is used as given;
-/// * anything else is the domain-style identifier of a service principal;
-/// * `*` is every principal, which the language writes as the bare string.
-///
-/// Which of those forms a value IS is read by [`policy_principal`], the same reading that
-/// decides whether a grant may name it at all, so what is admitted and what is written
-/// here cannot disagree.
-#[must_use]
-pub fn principal_json(principal: &str) -> String {
-    if principal == EVERY_PRINCIPAL {
-        return json_string(principal);
-    }
-    if is_account_id(principal) {
-        return json_object(&[(
-            "AWS",
-            json_string(&format!("arn:aws:iam::{principal}:root")),
-        )]);
-    }
-    if principal.starts_with("arn:") {
-        return json_object(&[("AWS", json_string(principal))]);
-    }
-    json_object(&[("Service", json_string(principal))])
-}
-
-/// One statement of a function's resource-based policy: exactly the grant one
-/// `AddPermission` call described, plus the ARN it was granted on.
-#[derive(Debug, Clone)]
-pub struct PolicyStatement {
-    /// The `StatementId`, which "differentiates the statement from others in the same
-    /// policy" and is the statement's `Sid`.
-    pub sid: String,
-    /// The action the principal may use on the function.
-    pub action: String,
-    /// The principal, as supplied; [`principal_json`] renders it.
-    pub principal: String,
-    /// The ARN the permission is granted on: the function's unqualified ARN for a
-    /// function-level statement, and the qualified one for a version or alias.
-    pub resource: String,
-    /// `SourceArn`, when the caller limited the grant to one invoking resource.
-    pub source_arn: Option<String>,
-    /// `SourceAccount`, when the caller limited the grant to one owning account.
-    pub source_account: Option<String>,
-    /// `PrincipalOrgID`, when the caller limited the grant to one organization.
-    pub principal_org_id: Option<String>,
-    /// `EventSourceToken`, when the caller required one.
-    pub event_source_token: Option<String>,
-    /// `FunctionUrlAuthType`, when the grant is about a function URL.
-    pub function_url_auth_type: Option<String>,
-    /// `InvokedViaFunctionUrl`, when the caller restricted the grant to invocations
-    /// that come through a function URL.
-    pub invoked_via_function_url: Option<bool>,
-}
-
-impl PolicyStatement {
-    /// The `Condition` block of this statement, or `None` when the grant carries no
-    /// restriction at all.
-    ///
-    /// Each optional member of the request restricts the grant, and each is written as
-    /// the IAM condition key that expresses it. `SourceArn` is compared as an ARN — the
-    /// model's note "Lambda configures the comparison using the `StringLike` operator"
-    /// is why wildcards in the ARN match, which is what the ARN-typed `ArnLike` operator
-    /// does — the remaining string-valued keys are compared for equality, and the
-    /// boolean one with `Bool`.
-    fn condition_json(&self) -> Option<String> {
-        let mut operators: Vec<(&str, String)> = Vec::new();
-        if let Some(source_arn) = &self.source_arn {
-            operators.push((
-                "ArnLike",
-                json_object(&[("AWS:SourceArn", json_string(source_arn))]),
-            ));
-        }
-
-        let mut equals: Vec<(&str, String)> = Vec::new();
-        if let Some(source_account) = &self.source_account {
-            equals.push(("AWS:SourceAccount", json_string(source_account)));
-        }
-        if let Some(org_id) = &self.principal_org_id {
-            equals.push(("aws:PrincipalOrgID", json_string(org_id)));
-        }
-        if let Some(token) = &self.event_source_token {
-            equals.push(("lambda:EventSourceToken", json_string(token)));
-        }
-        if let Some(auth_type) = &self.function_url_auth_type {
-            equals.push(("lambda:FunctionUrlAuthType", json_string(auth_type)));
-        }
-        if !equals.is_empty() {
-            operators.push(("StringEquals", json_object(&equals)));
-        }
-
-        if let Some(via_function_url) = self.invoked_via_function_url {
-            operators.push((
-                "Bool",
-                json_object(&[(
-                    "lambda:InvokedViaFunctionUrl",
-                    json_string(&via_function_url.to_string()),
-                )]),
-            ));
-        }
-
-        (!operators.is_empty()).then(|| json_object(&operators))
-    }
-
-    /// This statement as the JSON `AddPermission` answers with and `GetPolicy` embeds:
-    /// "The permission statement that's added to the function policy".
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        let mut members = vec![
-            ("Sid", json_string(&self.sid)),
-            ("Effect", json_string(STATEMENT_EFFECT_ALLOW)),
-            ("Principal", principal_json(&self.principal)),
-            ("Action", json_string(&self.action)),
-            ("Resource", json_string(&self.resource)),
-        ];
-        if let Some(condition) = self.condition_json() {
-            members.push(("Condition", condition));
-        }
-        json_object(&members)
-    }
-}
-
-/// The member of a policy document that carries its statements, as the IAM policy
-/// language names it.
-const POLICY_STATEMENT_MEMBER: &str = "Statement";
-
-/// The member of a policy statement that carries its id, as the IAM policy language
-/// names it; it is the `StatementId` an `AddPermission` grant was made under.
-const STATEMENT_ID_MEMBER: &str = "Sid";
-
-/// The refusal a value that is not a policy document gets, on the operations that take one
-/// as a string member.
-///
-/// The `Policy` member is "formatted as a JSON string", and what is wrong with a value that
-/// is not one is that it does not PARSE as the policy language's document: the sentence
-/// states that and nothing of the request, so it reads the same whatever was submitted.
-pub const POLICY_SYNTAX_ERROR_MESSAGE: &str = "Policy has syntax errors.";
-
-/// Whether `document` is a policy document.
-///
-/// The `ResourcePolicy` member is "formatted as a JSON string", and the policy language
-/// writes a policy as a JSON OBJECT (a `Version` and the statements under
-/// [`POLICY_STATEMENT_MEMBER`]), so a value that is not one is no policy at all.
-#[must_use]
-pub fn is_policy_document(document: &str) -> bool {
-    ::serde_json::from_str::<::serde_json::Value>(document).is_ok_and(|parsed| parsed.is_object())
-}
-
-/// The `Sid` of the rendered policy statement `statement`, when it carries one.
-fn statement_id_of(statement: &::serde_json::Value) -> Option<&str> {
-    statement
-        .get(STATEMENT_ID_MEMBER)
-        .and_then(::serde_json::Value::as_str)
-}
-
-/// `document` with `statement` — one rendered policy statement — appended to the
-/// statements it carries, or `None` when the two cannot be merged at all.
-///
-/// A document this store holds was accepted as a JSON object and a statement is rendered
-/// here, so both parse and the merge is always made; `None` is the answer for a value
-/// that is somehow neither, which lets the caller keep the statement rather than report a
-/// grant it did not store (see [`PolicyRecord::add_statement`]).
-///
-/// The merged document is RE-SERIALIZED, so a document that carried its members in
-/// another order, or any whitespace, is reported in this one afterwards: the policy is
-/// the same policy, but only a document nobody has added a statement to since is reported
-/// byte for byte as it was supplied.
-fn document_with_statement(document: &str, statement: &str) -> Option<String> {
-    let (Ok(mut parsed), Ok(added)) = (
-        ::serde_json::from_str::<::serde_json::Value>(document),
-        ::serde_json::from_str::<::serde_json::Value>(statement),
-    ) else {
-        return None;
-    };
-    let members = parsed.as_object_mut()?;
-    let held = members
-        .entry(POLICY_STATEMENT_MEMBER)
-        .or_insert_with(|| ::serde_json::Value::Array(Vec::new()));
-    match held {
-        // The language admits a single statement as well as a list of them, so a
-        // document carrying one becomes a document carrying both.
-        ::serde_json::Value::Array(statements) => statements.push(added),
-        single => {
-            let first = single.take();
-            *single = ::serde_json::Value::Array(vec![first, added]);
-        }
-    }
-    Some(parsed.to_string())
-}
-
-/// The resource-based policy of one function, version or alias: the statements
-/// `AddPermission` has added to it, or the document a `PutResourcePolicy` stored, and
-/// the revision they are at.
-#[derive(Debug, Clone)]
-pub struct PolicyRecord {
-    /// The statements, in the order they were added, so the document reports them
-    /// deterministically. Empty for a policy held as a whole [`PolicyRecord::document`].
-    pub statements: Vec<PolicyStatement>,
-    /// The whole policy document a caller supplied, in the form this service reports it.
-    ///
-    /// `PutResourcePolicy` "replaces any existing policy on the Lambda resource. If you
-    /// previously added permissions using the AddPermission operation, the new policy
-    /// overwrites those permissions", so a policy stored that way IS that document: the
-    /// statements above are then empty and a later grant is merged into it (see
-    /// [`PolicyRecord::add_statement`]). `None` for a policy made up of statements.
-    pub document: Option<String>,
-    /// The revision this policy is at. `GetPolicy` reports it, and `AddPermission`'s
-    /// `RevisionId` precondition is checked against it ("For AddPermission and
-    /// RemovePermission API operations: Call GetPolicy to retrieve the latest RevisionId
-    /// for your resource"); a fresh one is minted on every change.
-    pub revision_id: String,
-}
-
-impl Default for PolicyRecord {
-    fn default() -> Self {
-        Self {
-            statements: Vec::new(),
-            document: None,
-            revision_id: mint_revision_id(),
-        }
-    }
-}
-
-impl PolicyRecord {
-    /// The policy a caller supplied as a whole document, at a fresh revision.
-    ///
-    /// The document is STORED as this service reports it, which is not the caller's bytes:
-    /// a resource policy is reported in the one rendering every service that attaches an
-    /// IAM policy document reports it in (`service_common::iam_policy_rendering`) — the
-    /// insignificant whitespace between its JSON tokens dropped, and an element the policy
-    /// language types as a string or an array of them written as the string when the caller
-    /// wrote a one-element array. Everything else is the caller's: member order, the
-    /// spelling of every value, and every byte inside a string literal. So the policy a
-    /// caller reads back is the same text whatever layout it was submitted in, and putting
-    /// back what was read stores the same bytes again.
-    #[must_use]
-    pub fn of_document(document: String) -> Self {
-        Self {
-            statements: Vec::new(),
-            document: Some(::service_common::iam_policy_rendering::rendered(&document)),
-            revision_id: mint_revision_id(),
-        }
-    }
-
-    /// Whether this policy already holds a statement with `sid` — among the statements
-    /// `AddPermission` added, or among those the stored document carries.
-    #[must_use]
-    pub fn holds(&self, sid: &str) -> bool {
-        if self.statements.iter().any(|statement| statement.sid == sid) {
-            return true;
-        }
-        let Some(document) = &self.document else {
-            return false;
-        };
-        let Ok(parsed) = ::serde_json::from_str::<::serde_json::Value>(document) else {
-            return false;
-        };
-        match parsed.get(POLICY_STATEMENT_MEMBER) {
-            Some(::serde_json::Value::Array(statements)) => statements
-                .iter()
-                .any(|statement| statement_id_of(statement) == Some(sid)),
-            Some(single) => statement_id_of(single) == Some(sid),
-            None => false,
-        }
-    }
-
-    /// Add `statement` to this policy, which is what `AddPermission` appends to it.
-    ///
-    /// A policy held as a caller-supplied document keeps being that document, so the
-    /// statement joins the statements that document carries; otherwise it joins the
-    /// statements this record holds.
-    ///
-    /// A statement merged into a document is part of the document from then on, so
-    /// `RemovePermission` — which retains over the statements this record holds
-    /// structured — cannot take it back out again, and refuses with the statement id it
-    /// cannot find rather than reporting a removal it did not make. Removing from a
-    /// stored document is the remaining half of that operation's own slice.
-    pub fn add_statement(&mut self, statement: PolicyStatement) {
-        // The document is taken out first, so a value that cannot carry the statement at
-        // all (one that is somehow not the JSON object a stored document was accepted as)
-        // leaves this record holding the statement structured rather than reporting a
-        // grant it stored nowhere.
-        match self
-            .document
-            .take()
-            .and_then(|document| document_with_statement(&document, &statement.to_json()))
-        {
-            Some(merged) => self.document = Some(merged),
-            None => self.statements.push(statement),
-        }
-    }
-
-    /// The whole policy document, which is what `GetPolicy`'s and
-    /// `GetResourcePolicy`'s `Policy` member carries.
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        if let Some(document) = &self.document {
-            return document.clone();
-        }
-        let statements: Vec<String> = self
-            .statements
-            .iter()
-            .map(PolicyStatement::to_json)
-            .collect();
-        json_object(&[
-            ("Version", json_string(POLICY_LANGUAGE_VERSION)),
-            ("Id", json_string(POLICY_ID)),
-            (
-                POLICY_STATEMENT_MEMBER,
-                format!("[{}]", statements.join(",")),
-            ),
-        ])
-    }
-}
 
 /// The `InvokeMode` a function URL SERVES IN when no caller ever configured one, which
 /// the model's own member documentation states: "BUFFERED – This is the default option.
@@ -1683,10 +1472,12 @@ pub const RESOURCE_NOT_FOUND_MESSAGE: &str = "The resource you requested does no
 /// (`smithy_query(query="doc", shape="PreconditionFailedException")`): the revision
 /// supplied is not the latest one, and the caller is told which API reports the latest —
 /// "For AddPermission and RemovePermission API operations: Call `GetPolicy`"; "For all
-/// other API operations: Call `GetFunction` or `GetAlias`". So there are exactly TWO fixed
-/// sentences, one per branch of that rule, and neither carries anything of the request:
-/// not the id the caller supplied, not the resource it addressed. This is the first
-/// branch; [`CONFIGURATION_REVISION_PRECONDITION_MESSAGE`] is the second.
+/// other API operations: Call `GetFunction` or `GetAlias`". So the sentence names the API
+/// that reports the latest revision of the resource the call addressed, and carries nothing
+/// of the request: not the id the caller supplied, not the resource it addressed. This is
+/// the permission branch for a FUNCTION's policy;
+/// [`LAYER_VERSION_REVISION_PRECONDITION_MESSAGE`] is the same branch for a layer version's,
+/// and [`CONFIGURATION_REVISION_PRECONDITION_MESSAGE`] is the other branch of the rule.
 pub const POLICY_REVISION_PRECONDITION_MESSAGE: &str =
     "The Revision Id provided does not match the latest Revision Id. Call the GetPolicy \
      API to retrieve the latest Revision Id";
@@ -1698,16 +1489,18 @@ pub const CONFIGURATION_REVISION_PRECONDITION_MESSAGE: &str =
     "The Revision Id provided does not match the latest Revision Id. Call the \
      GetFunction/GetAlias API to retrieve the latest Revision Id";
 
-/// The same refusal on the operations whose resource is a LAYER VERSION
+/// The same refusal on the PERMISSION operations whose resource is a LAYER VERSION
 /// (`AddLayerVersionPermission`, `RemoveLayerVersionPermission`).
 ///
-/// The rule `PreconditionFailedException` documents is "call the API that reports the
-/// latest revision of the resource you addressed", and for a layer version's policy that
-/// API is `GetLayerVersion` rather than `GetFunction`/`GetAlias` — so the sentence names
-/// the resource it is about and that API, and carries nothing of the request.
+/// The rule `PreconditionFailedException` documents for a permission operation is "call
+/// `GetPolicy` to retrieve the latest RevisionId for your resource", and the API that
+/// reports the latest revision of a LAYER VERSION's permissions policy is the layer
+/// policy read rather than the function one — so the sentence is
+/// [`POLICY_REVISION_PRECONDITION_MESSAGE`] with that API named in it, and carries
+/// nothing of the request and nothing of the resource either.
 pub const LAYER_VERSION_REVISION_PRECONDITION_MESSAGE: &str =
-    "The Revision Id provided does not match the latest Revision Id for the layer version. \
-     Call the GetLayerVersion API to retrieve the latest Revision Id";
+    "The Revision Id provided does not match the latest Revision Id. Call the GetLayerPolicy \
+     API to retrieve the latest Revision Id";
 
 /// The qualifier a `FunctionName`/`Qualifier` pair NAMES, as opposed to the
 /// [`VERSION_LATEST`] an unqualified request resolves to. It may come from either, and
@@ -1719,6 +1512,15 @@ pub fn named_qualifier(function_name: &str, qualifier: Option<&str>) -> Option<S
         .or_else(|| parse_function_reference(function_name).and_then(|reference| reference.qualifier))
         .filter(|named| !named.is_empty())
 }
+
+/// How many PUBLISHED function URL addresses one store keeps open at once.
+///
+/// Each is a socket this process holds, and an address outlives the configuration published
+/// on it (see
+/// [`ComAmazonawsLambdaAwsgirapiserviceState::make_room_for_a_function_url_endpoint`]), so
+/// this is the ceiling on what a caller creating and deleting function URLs can hold open.
+/// An EMULATOR bound: AWS publishes a host per function URL and holds no socket for one.
+const MAX_PUBLISHED_FUNCTION_URL_ADDRESSES: usize = 256;
 
 /// One Lambda function URL: "a dedicated HTTP(S) endpoint that you can use to invoke
 /// your function", with the configuration the caller gave it.
@@ -1737,6 +1539,13 @@ pub struct FunctionUrlConfigRecord {
     /// `UpdateFunctionUrlConfig` and `ListFunctionUrlConfigs` cannot report the same
     /// function URL at two different addresses.
     pub url: String,
+    /// The `host:port` of the LISTENER this URL is published on
+    /// ([`function_url_endpoint`]), when one was opened for it: the authority of
+    /// [`Self::url`], held on its own so a request addressed at that authority alone — which
+    /// is how a consumer handed this endpoint addresses it, carrying a path of its own —
+    /// resolves to this URL. Absent for a URL published on the emulator's own shared
+    /// endpoint, whose authority names no function URL and must never be read as one.
+    pub endpoint_authority: Option<String>,
     /// The `FunctionUrlAuthType` the URL enforces (`AWS_IAM` or `NONE`), as supplied.
     pub auth_type: String,
     /// The CORS settings, exactly as configured; absent when the caller configured
@@ -2227,16 +2036,18 @@ pub struct DurableExecutionRecord {
     /// during the execution."
     ///
     /// The log is APPEND-ONLY and it is the only record of what happened: an event is
-    /// appended by the call that made it happen (the start, and the stop), or by the clock
+    /// appended by the call that made it happen (the start, and the stop), by the RUN of the
+    /// execution as it takes each step ([`durable_steps`]), or by the clock
     /// transition that fell due ([`DurableExecutionRecord::materialize`]), so nothing
     /// reading the history ever invents an event. `EventId` is "the unique identifier for
     /// this event. Event IDs increment sequentially", which is the position in this
     /// vector, counted from 1 ([`DurableExecutionRecord::next_event`]).
     ///
-    /// It is bounded by what can append to it: one event for the start, and one for the
+    /// It is bounded by what can append to it: one event for the start, one for the
     /// TERMINAL transition — the timeout the clock owes, or the stop a caller makes —
     /// which can happen only once, because neither moves an execution that has already
-    /// ended.
+    /// ended, and the step checkpoints of its run, which stop at
+    /// [`durable_steps::MAX_STEP_EVENTS`].
     pub history: Vec<Event>,
 }
 
@@ -2284,6 +2095,9 @@ impl DurableExecutionRecord {
         if self.status != EXECUTION_STATUS_RUNNING {
             return;
         }
+        // The instant the execution ended, at the resolution every report of it shares
+        // ([`execution_instant`]).
+        let now = execution_instant(now);
         self.ended = Some(now);
         self.timeout_due = None;
         // The history records what happened, so the terminal transition is appended as the
@@ -2332,6 +2146,10 @@ impl DurableExecutionRecord {
     /// really ended at, so a repeat of the same stop answers the same `StopTimestamp` as
     /// the stop that performed it.
     pub fn stop(&mut self, error: Option<ErrorObject>, now: SystemTime) -> SystemTime {
+        // The instant the execution ended, at the resolution every report of it shares
+        // ([`execution_instant`]): the `StopTimestamp` answered here and the end instant
+        // the `STOPPED` status-change event carries are one instant.
+        let now = execution_instant(now);
         if self.status != EXECUTION_STATUS_RUNNING {
             return self.ended.unwrap_or(now);
         }
@@ -2404,6 +2222,31 @@ pub fn event_payload(payload: &[u8]) -> EventInput {
             .filter(|payload| !payload.is_empty()),
         truncated: Some(false),
     }
+}
+
+/// `instant` at the resolution every report of a durable execution's instants shares.
+///
+/// An execution's start and end instants are each reported TWICE: as the modelled
+/// timestamps of a read (`GetDurableExecution$StartTimestamp` / `$EndTimestamp`) and of the
+/// call that ended it (`StopDurableExecution$StopTimestamp`), and as the instants the
+/// status-change event of the same move carries, which that event reports as whole
+/// milliseconds since the epoch ([`durable_events::StatusChange::detail`]). One instant has
+/// ONE value, so it is recorded at the resolution those reports share: a finer reading of
+/// the clock would leave the two reports of the same instant disagreeing below the
+/// millisecond, and a client that compares the `StopTimestamp` it was answered with the end
+/// instant the event carried would read them as two different instants.
+///
+/// An instant before the epoch — which no clock this service reads produces — is kept as it
+/// is rather than moved.
+#[must_use]
+pub fn execution_instant(instant: SystemTime) -> SystemTime {
+    let Ok(since_epoch) = instant.duration_since(SystemTime::UNIX_EPOCH) else {
+        return instant;
+    };
+    let millis = u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX);
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_millis(millis))
+        .unwrap_or(instant)
 }
 
 /// A fresh durable execution id.
@@ -2662,286 +2505,6 @@ pub use execution_slot::{
 pub mod function_record;
 pub use function_record::FunctionRecord;
 
-/// The `S3ObjectStorageMode` a layer archive is stored with when the caller names
-/// none, from the member's own documentation: "`COPY` (default) – Uploads a copy of
-/// your layer archive to Lambda."
-pub const S3_OBJECT_STORAGE_MODE_COPY: &str = "COPY";
-
-/// The `S3ObjectStorageMode` that leaves the archive where the caller put it:
-/// "`REFERENCE` – Lambda references the layer archive from the specified Amazon S3
-/// bucket."
-pub const S3_OBJECT_STORAGE_MODE_REFERENCE: &str = "REFERENCE";
-
-/// The most layers this emulator keeps.
-///
-/// An EMULATOR-CHOSEN ceiling for the same reason as [`MAX_FUNCTIONS`]: the store is in
-/// memory and every `PublishLayerVersion` adds to it, so past this point the slice
-/// answers the modelled `CodeStorageExceededException` rather than growing without
-/// bound. AWS bounds layers by the account's code-storage quota instead, and answers the
-/// same modelled error.
-pub const MAX_LAYERS: usize = 1_000;
-
-/// The most versions this emulator keeps for one layer, bounding the store exactly as
-/// [`MAX_FUNCTION_VERSIONS`] bounds a function's versions.
-pub const MAX_LAYER_VERSIONS: usize = 500;
-
-/// Where the archive of one layer version came from.
-///
-/// `zip_bytes` is the only variant whose bytes this emulator holds, so it is the only
-/// one a size and a digest can be computed from; an S3 object is a reference this
-/// emulator does not resolve, and nothing is reported for it that was not computed.
-#[derive(Debug, Clone, Default)]
-pub struct LayerArchiveRecord {
-    /// The layer archive bytes, when the caller uploaded them inline.
-    pub zip_bytes: Option<Vec<u8>>,
-    /// The S3 bucket holding the layer archive, when the caller named one.
-    pub s3_bucket: Option<String>,
-    /// The S3 key of the layer archive.
-    pub s3_key: Option<String>,
-    /// The S3 object version of the layer archive.
-    pub s3_object_version: Option<String>,
-    /// How the archive is stored: [`S3_OBJECT_STORAGE_MODE_COPY`] or
-    /// [`S3_OBJECT_STORAGE_MODE_REFERENCE`].
-    pub s3_object_storage_mode: String,
-}
-
-/// One version of a layer: the archive it was published from, the metadata the request
-/// carried and when it was published.
-///
-/// "Each time you call PublishLayerVersion with the same layer name, a new version is
-/// created" (the model's own `PublishLayerVersion` documentation), so a version is
-/// immutable once stored and keeps its own copy of everything a read reports.
-#[derive(Debug, Clone)]
-pub struct LayerVersionRecord {
-    /// The version number, counting from 1 upwards.
-    pub version: i64,
-    /// The description of the version, when the caller gave one.
-    pub description: Option<String>,
-    /// The layer's software license, when the caller gave one.
-    pub license_info: Option<String>,
-    /// The runtimes the version declares itself compatible with, in the order given.
-    pub compatible_runtimes: Vec<String>,
-    /// The architectures the version declares itself compatible with, in the order
-    /// given.
-    pub compatible_architectures: Vec<String>,
-    /// Where the archive came from.
-    pub archive: LayerArchiveRecord,
-    /// The size of the stored archive, in bytes; 0 when this emulator holds no bytes
-    /// for it (an S3 object it does not resolve).
-    pub code_size: i64,
-    /// The base64 SHA-256 of the stored archive bytes; absent when this emulator holds
-    /// no bytes to hash.
-    pub code_sha256: Option<String>,
-    /// ISO-8601 instant the version was published.
-    pub created: String,
-    /// The resource-based policy of this version, once a statement has been added to
-    /// it.
-    ///
-    /// `AddLayerVersionPermission` "Adds permissions to the resource-based policy of a
-    /// version of an Lambda layer", so the policy belongs to the single version the call
-    /// addressed rather than to the layer as a whole, and `GetLayerVersionPolicy` reports
-    /// exactly the statements that were added.
-    ///
-    /// The policy is a RECORD the first grant creates, and it outlives its last
-    /// statement: removing every statement leaves the version holding an EMPTY policy
-    /// rather than none at all. The two states are distinguishable — a version nobody has
-    /// granted anything on has no policy record, and a READ of each answers its own
-    /// refusal (see [`LayerVersionRecord::policy_read_absence_message`]) — so a caller can
-    /// tell a version that never had a policy from one whose statements have all been
-    /// taken out. Neither state is reported as a policy: both are the read's 404.
-    pub policy: Option<PolicyRecord>,
-}
-
-impl LayerVersionRecord {
-    /// Why a READ of this version's resource-based policy has nothing to report, as the
-    /// message of its refusal — and `None` when the version holds one.
-    ///
-    /// The version itself EXISTS in both cases (it was resolved out of the store), so
-    /// neither message is the one for an absent layer version, which is what lets a
-    /// caller tell "no policy yet" (add one) from "wrong ARN" (fix the ARN). The two no-
-    /// policy states are distinguished by whether the version has a policy RECORD at all:
-    /// a version nobody has granted anything on has none, and one whose statements have
-    /// all been removed has an empty one, which the read names the version for.
-    #[must_use]
-    pub fn policy_read_absence_message(&self, layer_version_arn: &str) -> Option<String> {
-        match &self.policy {
-            None => Some(NO_POLICY_MESSAGE.to_string()),
-            Some(policy) if policy.statements.is_empty() => Some(
-                layer_version_without_policy_message(layer_version_arn),
-            ),
-            Some(_) => None,
-        }
-    }
-
-    /// The size of this version's archive once EXPANDED, in bytes: the quantity Lambda
-    /// measures a function's layers against its unzipped-size limit, measured off the
-    /// stored archive by [`unzipped_bytes`] rather than held as a second copy of a number
-    /// the archive itself carries. 0 for a version whose bytes this emulator does not hold,
-    /// exactly as [`LayerVersionRecord::code_size`] is.
-    #[must_use]
-    pub fn unzipped_code_size(&self) -> i64 {
-        unzipped_bytes(self.archive.zip_bytes.as_deref())
-    }
-
-    /// The `LayerVersionContentOutput` a read reports for this version's archive,
-    /// `location` being the link into the Lambda-held copy of it.
-    #[must_use]
-    pub fn content(&self, location: String) -> LayerVersionContentOutput {
-        LayerVersionContentOutput {
-            location: Some(location),
-            code_sha256: self.code_sha256.clone(),
-            code_size: self.code_size,
-            // `UncompressedCodeSize` is the size of the archive's contents as Lambda has
-            // EXPANDED them, and a layer archive is stored exactly as it was uploaded —
-            // neither storage mode unpacks it — so no expanded copy of it exists to
-            // measure and the member carries its own default. RECORDED: AWS carries the
-            // member on every layer version it reports, with the value 0.
-            uncompressed_code_size: 0,
-            // "The resolved Amazon S3 object that contains the layer archive" — in
-            // `REFERENCE` mode that object is the caller's, because "Lambda references
-            // the layer archive from the specified Amazon S3 bucket". In the default
-            // `COPY` mode Lambda holds a copy of its own and the caller's object is no
-            // longer where the archive is served from, so none is reported.
-            resolved_s3_object: self
-                .archive
-                .s3_bucket
-                .clone()
-                .filter(|_| self.archive.s3_object_storage_mode == S3_OBJECT_STORAGE_MODE_REFERENCE)
-                .map(|bucket| ResolvedS3Object {
-                    s3_bucket: Some(bucket),
-                    s3_key: self.archive.s3_key.clone(),
-                    s3_object_version: self.archive.s3_object_version.clone(),
-                }),
-            ..LayerVersionContentOutput::default()
-        }
-    }
-
-    /// Whether this version declares itself compatible with `runtime` and with
-    /// `architecture`, which is the filter `ListLayers` and `ListLayerVersions` share:
-    /// "Specify a runtime identifier to list only layers that indicate that they're
-    /// compatible with that runtime. Specify a compatible architecture to include only
-    /// layers that are compatible with that instruction set architecture."
-    ///
-    /// A filter the caller did not name matches every version. A version that declares
-    /// no compatible runtime (or architecture) at all indicates compatibility with
-    /// none, so a request filtered to one does not match it.
-    #[must_use]
-    pub fn is_compatible_with(&self, runtime: Option<&str>, architecture: Option<&str>) -> bool {
-        runtime.is_none_or(|runtime| {
-            self.compatible_runtimes
-                .iter()
-                .any(|declared| declared == runtime)
-        }) && architecture.is_none_or(|architecture| {
-            self.compatible_architectures
-                .iter()
-                .any(|declared| declared == architecture)
-        })
-    }
-}
-
-/// One layer and every version published under its name.
-#[derive(Debug, Clone)]
-pub struct LayerRecord {
-    /// The layer's own ARN, which carries no version.
-    pub arn: String,
-    /// The region the layer was published in, which its ARNs carry.
-    pub region: String,
-    /// The bare layer name (never an ARN).
-    pub name: String,
-    /// The highest version number ever published under this name; a number is never
-    /// reused, so the next version follows this one rather than the count held.
-    pub latest_version: i64,
-    /// Every version this emulator holds, keyed by version number so a read of a
-    /// layer's versions is ordered.
-    pub versions: BTreeMap<i64, LayerVersionRecord>,
-}
-
-impl LayerRecord {
-    /// The ARN of `version` of this layer: the layer ARN with the version appended, as
-    /// the model's `LayerVersionArn` pattern requires.
-    #[must_use]
-    pub fn version_arn(&self, version: i64) -> String {
-        format!("{}:{version}", self.arn)
-    }
-
-    /// The `GetLayerVersionResponse` the wire reports for one of this layer's versions,
-    /// built entirely out of what is stored.
-    ///
-    /// `ctx` is what the archive's `Content$Location` is announced against: the link is one
-    /// the caller follows, so it is presigned for the base URL this emulator is reached on
-    /// (see [`layer_archive_location`]).
-    #[must_use]
-    pub fn version_detail(
-        &self,
-        ctx: &smithy_server_runtime::OperationContext<'_>,
-        version: &LayerVersionRecord,
-    ) -> GetLayerVersionOutput {
-        GetLayerVersionOutput {
-            content: Some(version.content(layer_archive_location(
-                ctx,
-                &self.region,
-                &self.name,
-                version.version,
-            ))),
-            layer_arn: Some(self.arn.clone()),
-            layer_version_arn: Some(self.version_arn(version.version)),
-            // `Description` is a member of every layer version AWS reports from the
-            // version's OWN read: a version published without one carries it as the empty
-            // string rather than not at all, exactly as a function configuration does
-            // (see [`FunctionRecord::configuration`]), so a client can read the member
-            // unconditionally. A LISTING entry is the other way round — see
-            // [`LayerRecord::version_summary`].
-            description: Some(version.description.clone().unwrap_or_default()),
-            created_date: Some(version.created.clone()),
-            version: version.version,
-            // A list the caller named nothing in is absent from the answer rather than
-            // reported empty: the model gives neither member a default, so an unnamed
-            // one is a member this version carries no value for.
-            compatible_architectures: (!version.compatible_architectures.is_empty())
-                .then(|| version.compatible_architectures.clone()),
-            compatible_runtimes: (!version.compatible_runtimes.is_empty())
-                .then(|| version.compatible_runtimes.clone()),
-            license_info: version.license_info.clone(),
-        }
-    }
-
-    /// The newest version of this layer the store still holds, or `None` once every
-    /// version published under the name has been deleted.
-    ///
-    /// This is NOT [`LayerRecord::latest_version`], which is the highest number ever
-    /// published so a number is never handed out twice: `DeleteLayerVersion` takes a
-    /// version out of [`LayerRecord::versions`] and leaves that counter where it is, so
-    /// the newest version a read can report is the highest one still stored.
-    #[must_use]
-    pub fn latest_held_version(&self) -> Option<&LayerVersionRecord> {
-        self.versions.values().next_back()
-    }
-
-    /// The `LayerVersionsListItem` a listing reports for one of this layer's versions,
-    /// built entirely out of what is stored.
-    #[must_use]
-    pub fn version_summary(&self, version: &LayerVersionRecord) -> LayerVersionsListItem {
-        LayerVersionsListItem {
-            layer_version_arn: Some(self.version_arn(version.version)),
-            version: version.version,
-            // A LISTING reports only what the version carries: an omitted description is
-            // absent from the entry, while the version's own read defaults it to the
-            // empty string (see [`LayerRecord::version_detail`]). RECORDED: AWS's
-            // `ListLayerVersions` entry for a version published with no optional member
-            // at all carries exactly `CreatedDate`, `LayerVersionArn` and `Version`.
-            description: version.description.clone(),
-            created_date: Some(version.created.clone()),
-            // A list the caller named nothing in is absent from the answer rather than
-            // reported empty, exactly as [`LayerRecord::version_detail`] reports it.
-            compatible_architectures: (!version.compatible_architectures.is_empty())
-                .then(|| version.compatible_architectures.clone()),
-            compatible_runtimes: (!version.compatible_runtimes.is_empty())
-                .then(|| version.compatible_runtimes.clone()),
-            license_info: version.license_info.clone(),
-        }
-    }
-}
-
 /// `CapacityProviderState` values this slice moves a capacity provider through, from
 /// the model's `CapacityProviderState` enum (`Pending | Active | Failed | Deleting`).
 pub const CAPACITY_PROVIDER_STATE_PENDING: &str = "Pending";
@@ -3122,25 +2685,41 @@ pub mod async_completion_delivery;
 pub use async_completion_delivery::{deliver_completion, Completion, Ending};
 pub use event_source_mapping::{
     created_event_source_mapping_state, default_batch_size, default_batching_window_seconds,
-    event_source_is_mappable_by_this_account, event_source_mapping_arn, event_source_vendor,
-    is_kafka_source, is_shard_source, is_stream_source, metrics_config_refusal,
-    mint_event_source_mapping_uuid, names_event_source, queue_visibility_refusal,
-    queue_visibility_timeout_seconds, supports_at_timestamp, DEFAULT_BATCHING_WINDOW_SECONDS,
+    event_source_is_mappable_by_this_account, event_source_mapping_arn,
+    event_source_mapping_transition_reason, event_source_vendor, is_kafka_source, is_shard_source,
+    is_stream_source, metrics_config_refusal, mint_event_source_mapping_uuid, names_event_source,
+    queue_visibility_refusal, queue_visibility_timeout_seconds, supports_at_timestamp,
+    DEFAULT_BATCHING_WINDOW_SECONDS,
     DEFAULT_BATCH_SIZE_QUEUE, DEFAULT_BATCH_SIZE_STREAM, DEFAULT_PARALLELIZATION_FACTOR,
     DYNAMODB_STREAM_SEGMENT, EVENT_SOURCE_MAPPING_DELETE_DELAY,
     EVENT_SOURCE_MAPPING_DELETE_IN_USE_MESSAGE, EVENT_SOURCE_MAPPING_SETTLE_DELAY,
     EVENT_SOURCE_MAPPING_STATE_CREATING, EVENT_SOURCE_MAPPING_STATE_DELETING,
     EVENT_SOURCE_MAPPING_STATE_DISABLED, EVENT_SOURCE_MAPPING_STATE_ENABLED,
-    EVENT_SOURCE_MAPPING_STATE_UPDATING, EVENT_SOURCE_MAPPING_USER_INITIATED,
+    EVENT_SOURCE_MAPPING_STATE_UPDATING, EVENT_SOURCE_MAPPING_USER_ACTION,
+    EVENT_SOURCE_MAPPING_USER_INITIATED,
     EVENT_SOURCE_RESOURCE_BROKER, EVENT_SOURCE_RESOURCE_CLUSTER, EVENT_SOURCE_RESOURCE_STREAM,
     EVENT_SOURCE_RESOURCE_TABLE, EVENT_SOURCE_RESOURCE_VPC_CONNECTION,
     EVENT_SOURCE_VENDOR_DOCUMENT_DB, EVENT_SOURCE_VENDOR_DYNAMODB, EVENT_SOURCE_VENDOR_KAFKA,
     EVENT_SOURCE_VENDOR_KINESIS, EVENT_SOURCE_VENDOR_MQ, EVENT_SOURCE_VENDOR_QUEUE,
-    INFINITE_RETENTION, LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED, LAST_PROCESSING_RESULT_OK,
+    INFINITE_RETENTION, LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+    LAST_PROCESSING_RESULT_NO_RECORDS, LAST_PROCESSING_RESULT_OK,
     MAX_EVENT_SOURCE_MAPPINGS, MAX_EVENT_SOURCE_MAPPING_PAGE_SIZE,
     STARTING_POSITION_AT_TIMESTAMP, STARTING_POSITION_LATEST, STARTING_POSITION_TRIM_HORIZON,
 };
 pub use event_source_mapping::{EventSourceMappingRecord, ShardCursor, ShardSource};
+
+/// What a request ABOUT a mapping has to state — the event source its `EventSourceArn`
+/// names, the batch a queue may be read in, and whether its `FilterCriteria` can decide
+/// anything — lives in [`event_source_request`], because the create, the update and the
+/// listing each state some of it and no two of them may read a member differently. Every
+/// item is re-exported here, so a handler names them as `crate::state::…`.
+pub mod event_source_request;
+pub use event_source_request::{
+    absent_event_source_message, event_source_arn_refusal, filter_criteria_refusal,
+    names_fifo_queue, queue_batch_window_refusal, unrecognized_event_source,
+    ABSENT_BROKER_MESSAGE, FIFO_BATCHING_WINDOW_MESSAGE, INVALID_FILTER_PATTERN_MESSAGE,
+    MAX_QUEUE_BATCH_SIZE_WITHOUT_WINDOW, QUEUE_BATCH_WINDOW_MESSAGE,
+};
 
 /// WHICH destinations such a mapping may hand a record of a failed batch to lives in
 /// [`event_source_mapping_destination`], beside the slice above, and is re-exported here for
@@ -3149,7 +2728,7 @@ pub use event_source_mapping::{EventSourceMappingRecord, ShardCursor, ShardSourc
 pub mod event_source_mapping_destination;
 pub use event_source_mapping_destination::{
     is_supported_mapping_destination, unsupported_mapping_destination,
-    UNSUPPORTED_MAPPING_DESTINATION_MESSAGE,
+    unwritable_mapping_destination, UNSUPPORTED_MAPPING_DESTINATION_MESSAGE,
 };
 
 /// Which functions Lambda SnapStart can be applied to, and the refusals for asking for it
@@ -3232,6 +2811,19 @@ pub struct ComAmazonawsLambdaAwsgirapiserviceState {
     /// tell a `Marker` it ISSUED from one a caller assembled; see
     /// [`function_url::function_url_marker`].
     pub page_token_key: PageTokenKey,
+    /// The listener each published function URL is served on, keyed by its url id
+    /// ([`function_url_endpoint`]). Held here because dropping the handle closes the port.
+    ///
+    /// An address OUTLIVES the configuration published on it, as a function URL's own host
+    /// does: AWS answers a request to a deleted function URL's address rather than nothing,
+    /// so the handle stays until the room it holds is needed
+    /// ([`Self::make_room_for_a_function_url_endpoint`]).
+    pub function_url_endpoints: BTreeMap<String, FunctionUrlEndpoint>,
+    /// How many published function URL addresses a create has RESERVED and not yet handed to
+    /// [`Self::function_url_endpoints`]: a socket is opened with no guard held, so this is
+    /// what makes the cap on those addresses bound the opens in flight as well as the ones
+    /// this store holds ([`Self::make_room_for_a_function_url_endpoint`]).
+    pub function_url_endpoint_reservations: usize,
 }
 
 /// One code-signing configuration.
@@ -3356,6 +2948,92 @@ impl ComAmazonawsLambdaAwsgirapiserviceState {
         for mapping in self.event_source_mappings.values_mut() {
             mapping.materialize(now);
         }
+    }
+
+    /// Whether this store ANSWERS at the authority `host` names: an address a function URL of
+    /// this store was published on ([`function_url_endpoint`]).
+    ///
+    /// An address stays this plane's while the handle is held, whether or not a configuration
+    /// still sits behind it: a function URL whose configuration was deleted is still an
+    /// address of this service, and what a caller reading it is told is this service's to say
+    /// — the refusal of a caller no configuration admits, which is the answer AWS gives at a
+    /// deleted function URL's own host.
+    #[must_use]
+    pub fn answers_at_published_authority(&self, host: &str) -> bool {
+        let authority = host.rsplit('@').next().unwrap_or(host);
+        self.function_url_endpoints
+            .values()
+            .any(|endpoint| endpoint.authority().eq_ignore_ascii_case(authority))
+    }
+
+    /// RESERVE room for one more published function URL address, and report whether there IS
+    /// room for one: the addresses of the configurations this store no longer holds are closed
+    /// once the addresses held reach [`MAX_PUBLISHED_FUNCTION_URL_ADDRESSES`], and `false`
+    /// says the cap is reached by LIVE addresses alone.
+    ///
+    /// Each address is an open socket, so what a caller can drive up is bounded here and not
+    /// by how many function URLs it creates: a deleted URL's address keeps answering until the
+    /// room it holds is needed, and a create past the cap opens no socket at all — that URL is
+    /// published on the emulator's own endpoint instead, which serves it by path
+    /// ([`function_url::announced_function_url`]). A configuration this store still holds is
+    /// never closed: that address is live.
+    ///
+    /// `true` COUNTS the address this caller is about to open
+    /// ([`Self::function_url_endpoint_reservations`]), because the socket is opened with no
+    /// guard held: without that, every create in flight at once would read the same room and
+    /// each open one, and the cap would bound nothing. The caller releases its reservation
+    /// under the guard it inserts the handle under ([`Self::took_a_function_url_endpoint`]),
+    /// so the count is the open sockets plus the opens in flight.
+    ///
+    /// Called from the create that would open one; nothing a read does reaches it.
+    pub fn make_room_for_a_function_url_endpoint(&mut self) -> bool {
+        if self.reserved_function_url_addresses() < MAX_PUBLISHED_FUNCTION_URL_ADDRESSES {
+            self.function_url_endpoint_reservations += 1;
+            return true;
+        }
+        let held: BTreeSet<String> = self
+            .functions
+            .values()
+            .flat_map(|function| function.url_configs.values())
+            .map(|config| config.url_id.clone())
+            .collect();
+        let retired: Vec<String> = self
+            .function_url_endpoints
+            .keys()
+            .filter(|url_id| !held.contains(*url_id))
+            .cloned()
+            .collect();
+        for url_id in retired {
+            if self.reserved_function_url_addresses() < MAX_PUBLISHED_FUNCTION_URL_ADDRESSES {
+                self.function_url_endpoint_reservations += 1;
+                return true;
+            }
+            self.function_url_endpoints.remove(&url_id);
+        }
+        let room = self.reserved_function_url_addresses() < MAX_PUBLISHED_FUNCTION_URL_ADDRESSES;
+        if room {
+            self.function_url_endpoint_reservations += 1;
+        }
+        room
+    }
+
+    /// The addresses this store accounts for: the sockets it holds open, plus the opens a
+    /// create has reserved and not yet handed over.
+    fn reserved_function_url_addresses(&self) -> usize {
+        self.function_url_endpoints
+            .len()
+            .saturating_add(self.function_url_endpoint_reservations)
+    }
+
+    /// Release the reservation [`Self::make_room_for_a_function_url_endpoint`] took, now that
+    /// the address it was taken for is accounted for — held on this store, or closed because
+    /// the create that opened it answered nothing.
+    ///
+    /// Called under the guard the handle is inserted under, so the count never falls below
+    /// what is open.
+    pub fn took_a_function_url_endpoint(&mut self) {
+        self.function_url_endpoint_reservations =
+            self.function_url_endpoint_reservations.saturating_sub(1);
     }
 
     /// Claim the ONE poller of the mapping `uuid` names, reporting whether this caller got
@@ -3653,14 +3331,19 @@ impl ComAmazonawsLambdaAwsgirapiserviceState {
     }
 }
 
-/// Drop the members `ListFunctions` does not report.
+/// Drop the members a LISTING of function configurations does not report.
 ///
-/// The model's own `ListFunctions` documentation states which they are: "The
-/// ListFunctions operation returns a subset of the FunctionConfiguration fields. To get
-/// the additional fields (State, StateReasonCode, StateReason, LastUpdateStatus,
-/// LastUpdateStatusReason, LastUpdateStatusReasonCode, RuntimeVersionConfig) for a
-/// function or version, use GetFunction."
-fn listed_configuration(mut configuration: CreateFunctionOutput) -> CreateFunctionOutput {
+/// The model's own `ListFunctions` documentation states which they are, and for which
+/// subjects: "The ListFunctions operation returns a subset of the FunctionConfiguration
+/// fields. To get the additional fields (State, StateReasonCode, StateReason,
+/// LastUpdateStatus, LastUpdateStatusReason, LastUpdateStatusReasonCode,
+/// RuntimeVersionConfig) for a function or version, use GetFunction." They are the LIVE
+/// members — where the resource stands right now and which runtime build it is pinned to —
+/// and they are read one resource at a time, so an entry of the `FunctionList` the model
+/// returns from both `ListFunctions` and `ListVersionsByFunction` carries none of them,
+/// whether that entry is a function's unpublished configuration or a published version.
+#[must_use]
+pub fn listed_configuration(mut configuration: CreateFunctionOutput) -> CreateFunctionOutput {
     configuration.state = None;
     configuration.state_reason = None;
     configuration.state_reason_code = None;
@@ -3687,6 +3370,22 @@ pub fn service_state<Eng: Send + Sync + 'static>(
 #[must_use]
 pub fn function_arn(region: &str, name: &str) -> String {
     ::engine::emulator_arn(ARN_NAMESPACE, region, &format!("function:{name}"))
+}
+
+/// One spelling of a function ARN AT a version: the unqualified ARN itself for the
+/// unpublished version, and the `:<version>`-suffixed one for any other qualifier, exactly
+/// as the model's `NameSpacedFunctionArn` pattern allows.
+///
+/// Shared by the record that HOLDS a function ([`FunctionRecord::versioned_arn`]) and by the
+/// resolution that found none ([`resolve_function`]), so the resource a refusal names is
+/// spelled the same way whether or not the function exists.
+#[must_use]
+pub fn qualified_arn(function_arn: &str, version: &str) -> String {
+    if version == VERSION_LATEST {
+        function_arn.to_string()
+    } else {
+        format!("{function_arn}:{version}")
+    }
 }
 
 /// The ARN resource type a code-signing configuration carries, from the model's
@@ -3727,19 +3426,33 @@ pub fn default_log_group(name: &str) -> String {
 }
 
 /// The ARN of the managed runtime version a function is pinned to:
-/// `arn:aws:lambda:<region>::runtime:<id>`, the first form the model's
+/// `arn:aws:lambda:<region>::runtime:<digest>`, the first form the model's
 /// `RuntimeVersionArn` pattern admits.
 ///
-/// The id identifies the runtime BUILD, so it is DERIVED from the runtime identifier
-/// through `service_common::stable_hex_id`: two reads of a function on one runtime report
-/// the same runtime version, two runtimes report different ones, and nothing is taken
-/// from the clock or from the request.
+/// The resource position of that form holds the SHA-256 DIGEST of the runtime build the
+/// version is, which AWS reports in full: 64 lowercase hexadecimal digits, the width a
+/// client that pins or compares a runtime version (runtime-management configuration, drift
+/// detection) reads it at. So it is the whole digest rather than a prefix of one, and it is
+/// DERIVED from the runtime identifier — two reads of a function on one runtime report the
+/// same runtime version, two runtimes report different ones, and nothing is taken from the
+/// clock or from the request.
 #[must_use]
 pub fn runtime_version_arn(region: &str, runtime: &str) -> String {
     format!(
         "arn:aws:lambda:{region}::runtime:{}",
-        ::service_common::stable_hex_id(&[runtime])
+        runtime_version_digest(runtime)
     )
+}
+
+/// The 64 lowercase hexadecimal digits of the runtime build `runtime` names: the SHA-256
+/// of the identifier, rendered whole.
+///
+/// The digest comes from the maintained `sha2` crate and its hexadecimal from `hex`, so
+/// neither is written out here; it is the one place the width of a runtime-version digest
+/// is decided.
+#[must_use]
+pub fn runtime_version_digest(runtime: &str) -> String {
+    ::hex::encode(sha2::Sha256::digest(runtime.as_bytes()))
 }
 
 /// The unqualified ARN of a layer: `arn:aws:lambda:<region>:<account>:layer:<name>`,
@@ -4160,11 +3873,16 @@ pub fn layer_version_without_policy_message(layer_version_arn: &str) -> String {
 /// ("in ISO-8601 format (YYYY-MM-DDThh:mm:ss.sTZD)"), whose `TZD` is that designator. So
 /// one rendering serves them all, and a caller parsing any of them with the offset form
 /// reads every one of them.
+///
+/// A function URL's own instants are the one exception, and a recorded one: see
+/// [`function_url::FUNCTION_URL_UTC_DESIGNATOR`].
 pub const UTC_DESIGNATOR: &str = "+0000";
 
-/// `at` as the ISO-8601 instant the model's `LastModified` member describes
-/// ("in ISO-8601 format (YYYY-MM-DDThh:mm:ss.sTZD)"), with the designator
-/// [`UTC_DESIGNATOR`] spells.
+/// `at` as an ISO-8601 instant ("in ISO-8601 format (YYYY-MM-DDThh:mm:ss.sTZD)") whose
+/// time-zone designator is `designator` — the ONE rendering of an instant this service
+/// has, so the two designators it reports an instant under
+/// ([`UTC_DESIGNATOR`], [`function_url::FUNCTION_URL_UTC_DESIGNATOR`]) cannot differ in
+/// anything else.
 ///
 /// The subsecond field is TRUNCATED to whole milliseconds and rendered at a fixed three
 /// digits, so two instants this service reports always compare the same way as strings
@@ -4172,19 +3890,25 @@ pub const UTC_DESIGNATOR: &str = "+0000";
 /// string, so the order is not strict, but it is never reversed. The `DateTime`
 /// formatter trims trailing zeros instead, which makes one rendering a PREFIX of another
 /// (`…:43.848` against `…:43.848766`) and so reverses their order under a string
-/// comparison, and a caller reading `LastModified` of one resource twice, or of two
+/// comparison, and a caller reading such a member of one resource twice, or of two
 /// resources, has only the string to order them by.
-#[must_use]
-pub fn iso8601(at: SystemTime) -> String {
+fn designated_iso8601(at: SystemTime, designator: &str) -> String {
     let instant = ::aws_smithy_types::DateTime::from(at);
     let seconds = ::aws_smithy_types::DateTime::from_secs(instant.secs())
         .fmt(::aws_smithy_types::date_time::Format::DateTime)
         .unwrap_or_default();
     let millis = instant.subsec_nanos() / 1_000_000;
     format!(
-        "{}.{millis:03}{UTC_DESIGNATOR}",
+        "{}.{millis:03}{designator}",
         seconds.trim_end_matches('Z')
     )
+}
+
+/// `at` as the ISO-8601 instant the model's `LastModified` member describes, with the
+/// designator [`UTC_DESIGNATOR`] spells ([`designated_iso8601`] renders it).
+#[must_use]
+pub fn iso8601(at: SystemTime) -> String {
+    designated_iso8601(at, UTC_DESIGNATOR)
 }
 
 /// The base64-encoded SHA-256 of `bytes`, which is what the model's `CodeSha256`
@@ -4691,10 +4415,17 @@ pub fn resolve_function<'a>(
         return Err(ResolveFailure::NotFound(message));
     }
 
+    // The resource one of these requests addresses is a function AT a version, so a pair
+    // that resolves to nothing names the ARN it RESOLVED: the function the name addresses,
+    // qualified by the version the pair named — in the name or in the `Qualifier` parameter —
+    // and left unqualified where it named none, which is how this service spells the
+    // unpublished version wherever it reports one ([`qualified_arn`]). A request naming a
+    // version of a function this store does not hold is therefore refused with the same
+    // resource a request naming a version the function does not hold is.
     let Some(record) = store.functions.get_mut(&reference.name) else {
         return Err(ResolveFailure::NotFound(format!(
             "Function not found: {}",
-            function_arn(region, &reference.name)
+            qualified_arn(&function_arn(region, &reference.name), &version)
         )));
     };
     record.materialize(now);
@@ -4796,6 +4527,11 @@ pub fn resolve_layer_version<'a>(
     version_number: i64,
     region: &str,
 ) -> Result<ResolvedLayerVersion<'a>, ResolveFailure> {
+    // The pair is read as a REQUEST first and as a resource second: a version number below
+    // the first one a publish assigns names no version that could exist, so it is refused
+    // ahead of the lookup rather than reported absent (see
+    // [`layer_version_at_or_above_first`]).
+    layer_version_at_or_above_first(version_number).map_err(ResolveFailure::Malformed)?;
     // A layer is a REGIONAL resource, so the record is the one published in the Region
     // this request addressed; a layer of any other Region is not held here at all, and a
     // `LayerName` that NAMES another Region is refused rather than read as this one's.
@@ -4819,6 +4555,8 @@ pub fn resolve_layer_version_ref<'a>(
     version_number: i64,
     region: &str,
 ) -> Result<ResolvedLayerVersionRef<'a>, ResolveFailure> {
+    // Judged as a REQUEST first, for the same reason as [`resolve_layer_version`].
+    layer_version_at_or_above_first(version_number).map_err(ResolveFailure::Malformed)?;
     // Region-scoped for the same reason as [`resolve_layer_version`].
     let name = layer_name_of(layer_name, region)?;
     let record = store
@@ -4862,15 +4600,39 @@ pub use tag_key_shape::{is_shaped_tag_key, tag_key_shape_refusal};
 mod log_level_format;
 pub use log_level_format::{log_level_format_refusal, LOG_LEVELS_NEED_JSON_MESSAGE};
 
+/// The FORM a request has to have before anything is looked up — a `FunctionName` that
+/// names the function itself where that is all the operation addresses, and a `Marker` this
+/// service issued; see the module's own header.
+mod request_form;
+pub use request_form::*;
+
 /// WHERE a layer version's archive and a function's deployment package are downloaded
 /// from: the presigned URL a read announces for one, and the object a request to that URL
 /// names; see the module's own header.
 pub mod download_location;
 pub use download_location::*;
 
+/// WHICH identity a function's resource-based policy belongs to — the function, a published
+/// version or an alias — and why the unpublished version named explicitly holds none; see
+/// the module's own header.
+pub mod policy_identity;
+pub use policy_identity::{
+    names_unpublished_version, policy_bearing_version, unpublished_version_grant_message,
+};
+
 /// What the code-signing configuration a function is attached to does to a DEPLOYMENT of a
 /// package to it; see the module's own header.
 mod code_signing;
+/// The LAYER records: a layer, its versions and where each version's archive came from; see
+/// the module's own header.
+mod layer_records;
+/// The RESOURCE-BASED POLICY document a function, version, alias or layer version holds —
+/// its principals, its statements and the record this state keeps it as; see the module's own
+/// header. Split out of this root so the document has a file of its own, and re-exported
+/// here, as [`capacity_provider`] is: callers name these items as `crate::state::…`.
+mod policy_record;
+pub use policy_record::*;
+pub use layer_records::*;
 pub use code_signing::{
     code_verification_failed_message, untrusted_deployment_refusal, DeployedArtifact,
     CODE_SIGNING_POLICY_ENFORCE,

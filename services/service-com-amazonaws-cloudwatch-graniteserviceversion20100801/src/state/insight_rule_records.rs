@@ -289,6 +289,124 @@ pub fn invalid_insight_rule_name(rule_name: &str) -> String {
     format!("{INSIGHT_RULE_NAME_FAILURE_CODE}: {rule_name}")
 }
 
+/// The `ExceptionType` such an operation reports a `RuleNames` member that is not a rule NAME
+/// at all under: "The type of error." (`PartialFailure$ExceptionType`) — the value itself is
+/// the fault, which is the invalid-parameter class, and the two classes are what a batch caller
+/// branches on: a name that is legal but addresses nothing says "create the rule", a value this
+/// member may not carry says "repair the request".
+const INVALID_INSIGHT_RULE_NAME_EXCEPTION: &str = "InvalidParameterException";
+
+/// The `FailureCode` beside it: "The code of the error." (`PartialFailure$FailureCode`) — the
+/// rule name the request carried, reported as the INVALID value it is rather than as the member
+/// alone ([`INSIGHT_RULE_NAME_FAILURE_CODE`], which codes a name that is merely unknown).
+const INVALID_INSIGHT_RULE_NAME_FAILURE_CODE: &str = "INVALID_RULE_NAME";
+
+/// The characters a Contributor Insights rule name may be built from, as the expression a
+/// client re-validates a name against, rendered without the anchors Smithy wraps a whole-value
+/// match in (`service_common::validation::unanchored`).
+///
+/// This is the SERVICE's own rule-name syntax, which is narrower than the member constraint
+/// `InsightRuleName` declares (`@pattern ^[\x20-\x7E]+$`,
+/// `smithy_query(query="shape",shape="InsightRuleName")`): that pattern admits any printable
+/// character, where a name CloudWatch holds a rule under opens and closes on a letter or a
+/// digit and carries only letters, digits, dashes, underscores and dots between them. A value
+/// outside it is not a name this service could hold a rule under — it is reported back as the
+/// invalid value it is, quoting this expression, rather than refused by the model's constraint.
+const INSIGHT_RULE_NAME_PATTERN: &str = r"^[A-Za-z0-9][A-Za-z0-9\-\_\.]{0,126}[A-Za-z0-9]$";
+
+/// How CloudWatch states a rule name carrying no characters at all: wholly fixed text, nothing
+/// of the member interpolated — there is no value to echo.
+pub const EMPTY_INSIGHT_RULE_NAME: &str = "RuleName cannot be an empty string.";
+
+/// Why `rule_name` is not a Contributor Insights rule NAME, or `None` when it is one.
+///
+/// The legality of a rule name is ONE grammar — at most 128 characters, opening and closing on
+/// a letter or a digit, with letters, digits, dashes, underscores and dots between them
+/// ([`INSIGHT_RULE_NAME_PATTERN`]) — so a value outside it is not a name this service could
+/// hold a rule under, whichever member carried it and whichever operation was called. Each of
+/// the three ways a value misses that grammar is stated as the class it is: no characters at
+/// all ([`EMPTY_INSIGHT_RULE_NAME`]), more characters than a name may carry, and a value the
+/// grammar does not admit — the last quoting the expression a client re-validates against,
+/// which is what locates the repair.
+#[must_use]
+pub fn insight_rule_name_fault(rule_name: &str) -> Option<String> {
+    if rule_name.is_empty() {
+        return Some(EMPTY_INSIGHT_RULE_NAME.to_string());
+    }
+    if rule_name.chars().count() > MAX_INSIGHT_RULE_NAME_LEN {
+        return Some(format!(
+            "RuleName cannot be longer than {MAX_INSIGHT_RULE_NAME_LEN} characters."
+        ));
+    }
+    if !is_insight_rule_name(rule_name) {
+        return Some(format!(
+            "RuleName \"{rule_name}\" does not match the pattern: {}",
+            ::service_common::validation::unanchored(INSIGHT_RULE_NAME_PATTERN)
+        ));
+    }
+    None
+}
+
+/// Whether `rule_name` matches that grammar as a WHOLE value: a letter or digit at each end,
+/// and between them only the characters the expression's middle class admits — at most the 126
+/// it bounds that class by, which a name no longer than
+/// [`MAX_INSIGHT_RULE_NAME_LEN`] already satisfies.
+///
+/// A value of fewer than two characters matches no such expression: the grammar names a first
+/// and a last character, so the shortest name there is carries both.
+fn is_insight_rule_name(rule_name: &str) -> bool {
+    let characters: Vec<char> = rule_name.chars().collect();
+    let [first, between @ .., last] = characters.as_slice() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && between.len() <= MAX_INSIGHT_RULE_NAME_LEN - 2
+        && between
+            .iter()
+            .all(|character| is_insight_rule_name_character(*character))
+}
+
+/// Whether `character` is one the middle of that grammar admits: a letter, a digit, a dash, an
+/// underscore or a dot, and nothing else (no space, no control byte, no character outside
+/// ASCII).
+fn is_insight_rule_name_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+}
+
+/// How CloudWatch refuses a request that WRITES a Contributor Insights rule under a value that
+/// is not a rule name ([`insight_rule_name_fault`]), or `None` when the value is one.
+///
+/// Such a write names a rule the service could never hold, so it is refused as a bad value for
+/// the member that carried the name — stated in the coded form this service's Contributor
+/// Insights refusals use ([`EMPTY_RULE_NAMES`], `INVALID_RULE_BODY`): the condition's own code,
+/// which here is the one a batch operation reports the same fault under
+/// ([`INVALID_INSIGHT_RULE_NAME_FAILURE_CODE`]), then why the value is not a name.
+///
+/// Refusing the write is what keeps the two reports consistent: no rule is ever stored under a
+/// name a batch operation would then report back as unusable.
+#[must_use]
+pub fn insight_rule_name_refusal(rule_name: &str) -> Option<String> {
+    insight_rule_name_fault(rule_name)
+        .map(|fault| format!("{INVALID_INSIGHT_RULE_NAME_FAILURE_CODE}: {fault}"))
+}
+
+/// The one `Failures` entry a batch Contributor Insights rule operation reports for a member
+/// that is not a rule name at all, described by the fault the value has
+/// ([`insight_rule_name_fault`]).
+///
+/// "If the operation could not process one of the rules, the following data is returned for
+/// each of those rules." (`PartialFailure`) — the entry carries the member VERBATIM, whatever
+/// bytes it was sent with, so a client can match the entry to the element it submitted.
+fn illegal_insight_rule_name_failure(rule_name: &str, fault: String) -> PartialFailure {
+    PartialFailure {
+        failure_resource: Some(rule_name.to_string()),
+        exception_type: Some(INVALID_INSIGHT_RULE_NAME_EXCEPTION.to_string()),
+        failure_code: Some(INVALID_INSIGHT_RULE_NAME_FAILURE_CODE.to_string()),
+        failure_description: Some(fault),
+    }
+}
+
 /// The one `Failures` entry a batch Contributor Insights rule operation reports for a name
 /// this store holds no rule for: "An array listing the rules that could not be deleted."
 /// (`DeleteInsightRulesOutput$Failures`), worded and coded identically whichever of those
@@ -647,13 +765,24 @@ fn names_a_resource_of_its_type(resource: &str) -> bool {
         .is_none_or(|(_, id)| !id.is_empty())
 }
 
-/// The largest number of Contributor Insights rules this in-memory store holds.
+/// CloudWatch's published quota for Contributor Insights rules: 100 per Region per account.
 ///
-/// A capacity bound, not an AWS quota: the rule records live in this process's memory, so
-/// their number has to be finite. `PutInsightRule` answers its modelled `LimitExceededException`
-/// ("The operation exceeded one or more limits.") rather than growing without limit once it is
-/// reached; updating a rule that already exists adds none, so it is unaffected.
-pub const MAX_INSIGHT_RULES: usize = 10_000;
+/// `PutInsightRule` answers its modelled `LimitExceededException` ("The operation exceeded one
+/// or more limits.") once it is reached; updating a rule that already exists adds none, so it
+/// is unaffected. It bounds what this in-memory store holds as well, which is why the rule
+/// records are finite without a capacity bound of their own.
+pub const MAX_INSIGHT_RULES: usize = 100;
+
+/// How CloudWatch states that the rule quota is full: the coded form its Contributor Insights
+/// refusals state a condition in ([`EMPTY_RULE_NAMES`]) — the condition's code, then fixed text
+/// naming the limit the write would have gone past.
+///
+/// The limit is a constant OF THAT RULE ([`MAX_INSIGHT_RULES`]) rather than a value of the
+/// request, and nothing the request carried is part of the sentence.
+#[must_use]
+pub fn insight_rule_quota_message() -> String {
+    format!("TOTAL_RULES_EXCEEDED: Put would exceed the total rule limit of {MAX_INSIGHT_RULES}.")
+}
 
 impl State {
     /// Whether the catalog publishes a template named `template_name` at all — for ANY resource.
@@ -865,13 +994,20 @@ impl State {
     }
 
     /// Move every Contributor Insights rule `rule_names` names to `rule_state`, reporting back
-    /// one entry per name this store holds no rule for.
+    /// one entry per name this store could not write that state on.
     ///
     /// "An array listing the rules that could not be disabled."
     /// (`DisableInsightRulesOutput$Failures`) — a name no rule answers to is reported as an
     /// entry of that array and the rest of the request still takes effect, rather than the
     /// whole call failing. "This array is empty if the API operation was successful for all
     /// the rules specified in the request." (`PartialFailure`)
+    ///
+    /// Each name is judged ON ITS OWN, in two steps, so one unusable entry costs the batch
+    /// nothing else: a value that is not a rule NAME at all is reported as the invalid value it
+    /// is ([`insight_rule_name_fault`]), and a name that is legal but addresses no rule of this
+    /// store is reported as the resource that is not there
+    /// ([`unknown_insight_rule_failure`]) — which is what lets a client tell "repair this
+    /// value" from "create this rule" and keeps every other name in the request applied.
     ///
     /// The state a rule moves to is the only thing that differs between the operations that
     /// enable and disable rules, so the walk lives here and neither can drift from the other.
@@ -884,6 +1020,10 @@ impl State {
     ) -> Vec<PartialFailure> {
         let mut failures: Vec<PartialFailure> = Vec::new();
         for rule_name in rule_names {
+            if let Some(fault) = insight_rule_name_fault(rule_name) {
+                failures.push(illegal_insight_rule_name_failure(rule_name, fault));
+                continue;
+            }
             match self.insight_rules.get_mut(rule_name) {
                 Some(stored) => stored.rule.state = rule_state.to_string(),
                 None => failures.push(unknown_insight_rule_failure(rule_name)),
@@ -906,20 +1046,28 @@ impl State {
     /// for one deletion. A rule `PutManagedInsightRules` enabled is removed by the same walk:
     /// "The rules can be enabled, disabled, and deleted using EnableInsightRules,
     /// DisableInsightRules, and DeleteInsightRules." (`PutManagedInsightRules`).
+    ///
+    /// Each name is judged ON ITS OWN, exactly as the walk that moves a rule's state judges one
+    /// ([`State::set_insight_rule_state`]), which is what separates the three outcomes a
+    /// per-entry report exists to distinguish:
+    ///
+    /// * a value that is not a rule NAME at all ([`insight_rule_name_fault`]) deletes nothing
+    ///   and is reported as the invalid value it is ([`illegal_insight_rule_name_failure`]) —
+    ///   the request carries a fault the client has to repair;
+    /// * a legal name this store holds a rule under is deleted, with no entry;
+    /// * a legal name this store holds no rule for is no entry either: a name that names
+    ///   nothing is already in the end state the request asks for, which is why this walk
+    ///   reports nothing where the state-moving one reports the resource that is not there (a
+    ///   state cannot be written on a rule that is not there, while a deletion of one is done).
     pub fn delete_insight_rules(&mut self, rule_names: &[String]) -> Vec<PartialFailure> {
+        let mut failures: Vec<PartialFailure> = Vec::new();
         for rule_name in rule_names {
+            if let Some(fault) = insight_rule_name_fault(rule_name) {
+                failures.push(illegal_insight_rule_name_failure(rule_name, fault));
+                continue;
+            }
             self.insight_rules.remove(rule_name);
         }
-        // "An array listing the rules that could not be deleted. You cannot delete built-in
-        // rules." (`DeleteInsightRulesOutput$Failures`) — a DELETE is reported on by what it
-        // left behind, not by what it found: a name this store holds no rule for already names
-        // nothing, which is the end state the request asks for, so the walk above reached it
-        // and there is no failure to report. Every rule this store does hold was put by a
-        // caller or enabled from a managed-rule template, and this operation deletes all of
-        // those, so nothing a request names is a rule it could not delete. That is why the
-        // operations that MOVE a rule's state report the same name as a failure
-        // ([`State::set_insight_rule_state`]) and this one does not: a state cannot be written
-        // on a rule that is not there, while a deletion of one is already done.
-        Vec::new()
+        failures
     }
 }

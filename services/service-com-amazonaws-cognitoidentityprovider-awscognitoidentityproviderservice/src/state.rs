@@ -25,6 +25,12 @@ mod pool_resources;
 /// The cross-member preconditions a user-pool write has to satisfy before the
 /// pool is stored.
 mod pool_preconditions;
+/// The cross-member preconditions an app-client write has to satisfy before the
+/// client is stored.
+mod client_preconditions;
+/// The always-block address ranges a pool's threat protection evaluates an
+/// authentication request against.
+mod risk_exceptions;
 /// The stored user of a pool, and the import jobs that create users in bulk.
 mod users;
 /// A pool's third-party identity providers and its managed login branding.
@@ -33,6 +39,12 @@ mod identity_providers;
 mod attributes;
 /// The column order a pool's user-import CSV template carries.
 mod csv_header;
+/// Consuming the CSV file a user import job was handed: the import format's own
+/// columns, and the rule that turns one uploaded file into users of the pool.
+mod user_import;
+/// The CloudWatch Logs role a user import job runs under, and whether this
+/// service can take it on.
+mod user_import_role;
 /// The tokens a pool issues, and the key its JWTs are signed with.
 mod tokens;
 /// The X.509 certificate a pool signs its SAML 2.0 federation traffic with, and
@@ -53,18 +65,35 @@ mod token_validity;
 /// The software token a user sets up as a TOTP authenticator: the private key an
 /// association mints for it and the one-time password a registration presents.
 mod software_tokens;
+/// Which call handed a challenge session out, and which sessions an operation
+/// that takes one resolves.
+mod sessions;
+/// Answering the `NEW_PASSWORD_REQUIRED` challenge: the password a user chooses
+/// for it and the attributes it asked for, checked and stored in one place for
+/// both of the operations that carry such a response.
+mod new_password_challenge;
+/// The second factor a sign-in presents: which MFA challenge a user owes, what
+/// answers it, and what satisfying it leaves behind.
+mod mfa_challenge;
 pub use attributes::*;
+pub use client_preconditions::*;
+pub use new_password_challenge::*;
+pub use risk_exceptions::*;
 pub use csv_header::*;
 pub use presented_tokens::*;
 pub use identity_providers::*;
+pub use mfa_challenge::*;
 pub use openid_discovery::*;
 pub use pool_preconditions::*;
 pub use pool_resources::*;
 pub use refresh_token_jwe::*;
 pub use saml_signing_certificate::*;
+pub use sessions::*;
 pub use software_tokens::*;
 pub use token_validity::*;
 pub use tokens::*;
+pub use user_import::*;
+pub use user_import_role::*;
 pub use user_pool::*;
 pub use users::*;
 
@@ -79,7 +108,7 @@ use crate::ops::types::{
     CodeDeliveryDetailsType, CompromisedCredentialsRiskConfigurationType, CustomDomainConfigType,
     DeviceConfigurationType, DeviceSecretVerifierConfigType, DeviceType, DomainDescriptionType,
     EmailConfigurationType, EmailMfaConfigType, GroupType, IdentityProviderType,
-    IssuerConfigurationType,
+    IssuerConfigurationType, ISSUER_TYPE_VALUES,
     KeyConfigurationType, LambdaConfigType, LimitDefinitionType, LimitType,
     LogConfigurationType, LogDeliveryConfigurationType,
     MFAOptionType, NewDeviceMetadataType,
@@ -340,19 +369,7 @@ pub fn mfa_setup_challenge_parameters(
     username: &str,
     settings_can_setup: &[String],
 ) -> HashMap<String, String> {
-    let mut parameters = HashMap::new();
-    parameters.insert(USER_ID_FOR_SRP.to_string(), username.to_string());
-    parameters.insert(
-        MFAS_CAN_SETUP.to_string(),
-        ::serde_json::Value::Array(
-            settings_can_setup
-                .iter()
-                .map(|setting| ::serde_json::Value::String(setting.clone()))
-                .collect(),
-        )
-        .to_string(),
-    );
-    parameters
+    challenge_parameters_listing(username, MFAS_CAN_SETUP, settings_can_setup)
 }
 
 /// the user it is for, the attributes the challenge response must supply, and the
@@ -558,16 +575,41 @@ const DEFAULT_PREVENT_USER_EXISTENCE_ERRORS: &str = "LEGACY";
 /// [`USERNAME_CLIENT_NOT_FOUND_MESSAGE`].
 pub const USER_NOT_FOUND_MESSAGE: &str = "User does not exist.";
 
-/// The message a `UserNotFoundException` carries for an operation that resolves
-/// the user from the `Username` and the `ClientId` of the request TOGETHER.
+/// The message the refusal of an operation that resolves the user it acts on
+/// from the `Username` and the `ClientId` of the request TOGETHER carries, for a
+/// pair that resolves to no user.
 ///
-/// The public sign-up and password-recovery operations — the ones whose input
-/// models a required `Username` beside a required `ClientId` and no
+/// The public password-recovery and sign-up-confirmation operations — the ones
+/// whose input models a required `Username` beside a required `ClientId` and no
 /// `UserPoolId`, so the app client is what names the pool to look in — report an
 /// unresolved user as the combination of the two not being found, rather than as
 /// a statement about the username alone. Like [`USER_NOT_FOUND_MESSAGE`] it is
 /// one fixed sentence that quotes neither the username nor the client id.
+///
+/// It is the sentence for a pair that does not resolve WHICHEVER HALF of it
+/// failed: an app client no stored pool holds leaves the pair unresolved exactly
+/// as a username no pool of that client holds does, so the refusal reports the
+/// combination rather than the half that failed — and an app client's id is
+/// `@sensitive` (`smithy_query(query="shape",shape="ClientIdType")`), so a
+/// sentence naming the id a request carried would both say which half was wrong
+/// and quote that id back. The operations that ADDRESS an app client as the
+/// resource they work on name it instead
+/// ([`app_client_not_found_message`]): there is no pair to resolve, and the app
+/// client is what the request asked for.
 pub const USERNAME_CLIENT_NOT_FOUND_MESSAGE: &str = "Username/client id combination not found.";
+
+/// The message a `NotAuthorizedException` carries when a call is refused on the
+/// CREDENTIAL it presented for a user rather than on what it asked for.
+///
+/// One fixed sentence that quotes neither the username nor the secret, and that
+/// does not say which of the two was wrong: the refusal is the same whether the
+/// pool holds no such user or holds one that does not hold that credential, so
+/// it reports that the pair was not accepted and discloses no pool membership.
+/// Every surface that judges a user's credential answers it — the password
+/// sign-ins, the self-service password change, and the administrative
+/// submission of threat-protection feedback, which resolves the user it leaves
+/// feedback for.
+pub const INCORRECT_CREDENTIALS_MESSAGE: &str = "Incorrect username or password.";
 
 /// The message a device operation's `ResourceNotFoundException` carries for a
 /// `DeviceKey` the signed-in user holds no confirmed device for. Like
@@ -1474,6 +1516,14 @@ pub const JOB_STATUS_STOPPING: &str = "Stopping";
 /// users" (`UserImportJobType.Status`).
 pub const JOB_STATUS_STOPPED: &str = "Stopped";
 
+/// "`Succeeded` - The job has completed successfully"
+/// (`UserImportJobType.Status`).
+pub const JOB_STATUS_SUCCEEDED: &str = "Succeeded";
+
+/// "`Failed` - The job has stopped due to an error"
+/// (`UserImportJobType.Status`).
+pub const JOB_STATUS_FAILED: &str = "Failed";
+
 /// "`Expired` - You created a job, but did not start the job within 24-48
 /// hours" (`UserImportJobType.Status`).
 pub const JOB_STATUS_EXPIRED: &str = "Expired";
@@ -1487,6 +1537,51 @@ pub const JOB_STATUS_EXPIRED: &str = "Expired";
 /// `StartUserImportJob` returns. Never zero, so a caller reading the job right
 /// after starting it still sees the transient status.
 pub const JOB_START_SPAN: Duration = Duration::from_millis(500);
+
+/// How long after the start the clock owes a started job its TERMINAL status —
+/// `Succeeded` for a run that read the uploaded file, `Failed` for one that could
+/// not ([`ImportOutcome::terminal_status`]).
+///
+/// A chosen span, not a documented duration: `InProgress` is "the job has
+/// started, and users are being imported" (`UserImportJobType.Status`), so a job
+/// is still importing for a while after it was started. Longer than
+/// [`JOB_START_SPAN`], so a started job passes through `Pending` and `InProgress`
+/// in that order, and never zero, so a caller reading the job right after
+/// starting it still sees a transient status.
+pub const JOB_IMPORT_SPAN: Duration = Duration::from_secs(3);
+
+/// The most bytes of one upload a user import job holds, so the file this
+/// emulator keeps in memory for a job is bounded. A larger body is not a file a
+/// job can hold, so the upload target refuses it rather than keeping part of it.
+///
+/// One import places at most [`MAX_USERS_PER_POOL`] users, and a CSV row naming
+/// one user is a few hundred bytes of the pool's columns, so a file past this
+/// bound cannot name more users than the pool can hold anyway. The job RELEASES
+/// the file once the import has read it ([`run_user_import`]), so the bound is
+/// what one job holds between its upload and its start.
+pub const MAX_USER_IMPORT_CSV_BYTES: usize = 4 * 1024 * 1024;
+
+/// The sentence the CSV upload target answers a body larger than
+/// [`MAX_USER_IMPORT_CSV_BYTES`] with, which states the bound it broke.
+pub fn csv_upload_too_large_message() -> String {
+    format!("A user import job holds a CSV file of at most {MAX_USER_IMPORT_CSV_BYTES} bytes.")
+}
+
+/// The most bytes of UNIMPORTED CSV one user pool retains across all of its
+/// import jobs, which bounds what the pool holds rather than only what one
+/// upload carries: a pool's jobs are started one at a time, so one maximal file
+/// waiting to be imported is what a pool needs to hold, and an upload that would
+/// take it past this is refused rather than kept beside the files already there.
+pub const MAX_USER_IMPORT_CSV_BYTES_PER_POOL: usize = MAX_USER_IMPORT_CSV_BYTES;
+
+/// The sentence the CSV upload target answers a body that would take the pool
+/// past [`MAX_USER_IMPORT_CSV_BYTES_PER_POOL`] with, which states that bound.
+pub fn pool_csv_retention_exceeded_message() -> String {
+    format!(
+        "A user pool holds at most {MAX_USER_IMPORT_CSV_BYTES_PER_POOL} bytes of uploaded CSV \
+         across its user import jobs; start or let expire a job before uploading another file."
+    )
+}
 
 /// The sentence a start refused because the job's CSV file was never uploaded
 /// carries: a job "imports users from a CSV file" that the client writes to the
@@ -1524,6 +1619,18 @@ pub const JOB_EXPIRY_SPAN: Duration = Duration::from_secs(24 * 60 * 60);
 /// unresolved job with the same sentence.
 pub fn import_job_not_found_message(job_id: &str) -> String {
     format!("The import job {job_id} does not exist")
+}
+
+/// The sentence `StartUserImportJob` answers for a job that is no longer waiting
+/// to be started: "the ID of a user import job that you previously created"
+/// (`StartUserImportJob.JobId`), so only a job still in the created state has an
+/// import to begin.
+///
+/// The variable part LEADS the sentence and is the `JobId` the REQUEST carried,
+/// followed by the fixed ` is not in the created state.`; the status the job is
+/// actually in does not appear.
+pub fn job_not_in_created_state_message(job_id: &str) -> String {
+    format!("{job_id} is not in the created state.")
 }
 
 /// The sentence `StopUserImportJob` answers for a job that is not running:
@@ -1978,6 +2085,43 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         }
     }
 
+    /// Record that every refresh token of the sign-in `lineage` OTHER than
+    /// `submitted` stops authorizing a token refresh at `invalid_from`, because a
+    /// RETRY of the refresh those tokens came from has replaced them.
+    ///
+    /// The retry grace period is there so that "the original refresh token that
+    /// you're rotating out can remain valid for a period of time ... This allows
+    /// for client-side retries"
+    /// (`RefreshTokenRotationType.RetryGracePeriodSeconds` in this service's
+    /// model): a caller retries because it did not get the first attempt's
+    /// answer, so the refresh token that attempt issued is one nobody holds. The
+    /// retry issues the token that takes its place, and that earlier successor is
+    /// superseded the instant it does — leaving ONE refresh token of the sign-in
+    /// authorizing a refresh, so a replay of a superseded one is answered as the
+    /// reuse it is instead of renewing a second session in parallel. The
+    /// `submitted` token is left out: the grace period it is still inside is its
+    /// own.
+    pub fn supersede_refresh_token_lineage(
+        &mut self,
+        lineage: &str,
+        submitted: &str,
+        invalid_from: SystemTime,
+    ) {
+        let superseded: Vec<String> = self
+            .issued_tokens
+            .iter()
+            .filter(|(token, record)| {
+                record.kind == TokenKind::Refresh
+                    && record.origin == lineage
+                    && token.as_str() != submitted
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in superseded {
+            self.rotate_out_refresh_token(&token, invalid_from);
+        }
+    }
+
     /// The stored pool and user that an ACCESS token identifies as the currently
     /// signed-in user, as of `now`.
     ///
@@ -2058,9 +2202,9 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     ///
     /// Every claim comes from stored state: the `sub` and `username` from the
     /// stored user, its `cognito:groups` from the groups the stored user belongs
-    /// to, `client_id` from the stored app client, the issuer from the endpoint
-    /// this request is served on and the stored pool's id
-    /// ([`UserPool::issuer`]), and each lifetime from the app client's validity
+    /// to, `client_id` from the stored app client, the issuer from the stored
+    /// pool's Region, issuer configuration and id ([`UserPool::issuer`]), and
+    /// each lifetime from the app client's validity
     /// settings — each of them as the pool's pre-token-generation function left it
     /// (`overrides`, which is what that function answered and
     /// [`lambda_triggers::TokenOverrides::none`] for a generation that invoked none). The
@@ -2083,7 +2227,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         username: &str,
         now: SystemTime,
         credentials: &::emulator_server::CredentialStore,
-        parts: &::http::request::Parts,
         overrides: &lambda_triggers::TokenOverrides,
     ) -> Option<AuthenticationResultType> {
         let refresh_token = mint_refresh_token(credentials, self.refresh_token_key())?;
@@ -2094,7 +2237,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             now,
             Some(refresh_token),
             None,
-            parts,
             overrides,
         )
     }
@@ -2114,7 +2256,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         now: SystemTime,
         presented_refresh_token: &str,
         credentials: &::emulator_server::CredentialStore,
-        parts: &::http::request::Parts,
         overrides: &lambda_triggers::TokenOverrides,
     ) -> Option<AuthenticationResultType> {
         let lineage = self.token_lineage(presented_refresh_token);
@@ -2126,7 +2267,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             now,
             Some(refresh_token),
             lineage,
-            parts,
             overrides,
         )
     }
@@ -2148,7 +2288,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         username: &str,
         now: SystemTime,
         presented_refresh_token: &str,
-        parts: &::http::request::Parts,
         overrides: &lambda_triggers::TokenOverrides,
     ) -> Option<AuthenticationResultType> {
         let lineage = self.token_lineage(presented_refresh_token);
@@ -2159,7 +2298,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             now,
             None,
             lineage,
-            parts,
             overrides,
         )
     }
@@ -2200,16 +2338,11 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         client_id: &str,
         scopes: &[String],
         now: SystemTime,
-        parts: &::http::request::Parts,
     ) -> Option<ClientAuthenticationResultType> {
         let (issuer, signing_keys, access_ttl) = {
             let pool = self.user_pools.get(user_pool_id)?;
             let client = pool.clients.get(client_id)?;
-            (
-                pool.issuer(&served_endpoint(parts, &pool.region)),
-                pool.signing_keys.clone(),
-                client.access_token_ttl(),
-            )
+            (pool.issuer(), pool.signing_keys.clone(), client.access_token_ttl())
         };
 
         let issued_at = unix_seconds(now);
@@ -2295,11 +2428,11 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// refresh token a refresh presented — and `None` starts a new one, which is
     /// what a first sign-in does.
     ///
-    /// `parts` is the request being served, which is what the `iss` claim names:
-    /// the user-pool endpoint this call reached ([`served_endpoint`]) with the
-    /// pool's id appended, so the issuer a token announces is the address its
-    /// holder is already talking to and the one a verifier resolves the pool's
-    /// key set from.
+    /// The `iss` claim is the minting pool's own issuer ([`UserPool::issuer`]):
+    /// the regional user-pool issuer its stored Region, issuer configuration and
+    /// id render, so a token announces the same issuer however its holder
+    /// addressed this emulator, and that issuer is the discovery root a verifier
+    /// resolves the pool's key set from.
     #[allow(clippy::too_many_arguments)]
     fn mint_tokens(
         &mut self,
@@ -2309,7 +2442,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         now: SystemTime,
         refresh_token: Option<String>,
         lineage: Option<String>,
-        parts: &::http::request::Parts,
         overrides: &lambda_triggers::TokenOverrides,
     ) -> Option<AuthenticationResultType> {
         let TokenInputs {
@@ -2328,11 +2460,23 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             let client = pool.clients.get(client_id)?;
             let user = pool.user(username)?;
             TokenInputs {
-                issuer: pool.issuer(&served_endpoint(parts, &pool.region)),
+                issuer: pool.issuer(),
                 sub: user.sub.clone(),
                 stored_username: user.username.clone(),
-                attribute_claims: tokens::attribute_claims(&user.attributes),
-                groups: pool.user_group_names(user),
+                // The attributes this app client has READ ACCESS to are the ones
+                // its identity tokens state: `ReadAttributes` authorizes the
+                // signed-in user to "read their own attribute value for any
+                // attribute in this list"
+                // (`CreateUserPoolClient.ReadAttributes` in this service's
+                // model), and an identity token is where that value is read —
+                // so a client configured with a narrower list issues tokens
+                // carrying that much of the profile and no more, exactly as its
+                // `GetUser` reports that much of it.
+                attribute_claims: tokens::attribute_claims(&user.attributes)
+                    .into_iter()
+                    .filter(|(name, _claim)| client.reads_attribute(name))
+                    .collect(),
+                groups: pool.user_group_claim_names(user),
                 role_claims: pool.user_group_role_claims(user),
                 signing_keys: pool.signing_keys.clone(),
                 access_ttl: client.access_token_ttl(),
@@ -2839,6 +2983,12 @@ pub struct AuthSession {
     /// ([`SESSION_ALREADY_USED_MESSAGE`] and
     /// [`SESSION_NOT_FOR_THIS_REQUEST_MESSAGE`]).
     pub spent: bool,
+    /// Which call of this service handed this session out ([`SessionIssuer`]).
+    ///
+    /// An operation's `Session` names the call the session it takes comes from,
+    /// so this is what tells a session of THIS request apart from a live
+    /// session of another exchange ([`SESSIONS_OF_AN_ASSOCIATION`]).
+    pub issued_by: SessionIssuer,
 }
 
 /// What resolving a `Session` token found
@@ -3150,6 +3300,14 @@ pub const DEFAULT_EMAIL_SENDING_ACCOUNT: &str = "COGNITO_DEFAULT";
 /// which is the issuer every pool's tokens carry until one is configured
 /// otherwise. One of [`crate::ops::types::ISSUER_TYPE_VALUES`].
 pub const DEFAULT_ISSUER_TYPE: &str = "ORIGINAL";
+
+/// The `IssuerConfiguration.Type` of a pool whose issuer is the UPDATED one:
+/// "recommended for all user pools, including for multi-Region replication.
+/// Updated issuers host the same JWKS content in multiple regions"
+/// (`IssuerConfigurationType.Type` in this service's model), which is hosted on a
+/// host of its own in the pool's primary Region. One of
+/// [`crate::ops::types::ISSUER_TYPE_VALUES`].
+pub const UPDATED_ISSUER_TYPE: &str = "UPDATED";
 
 /// The `KeyConfiguration.KeyType` a pool that names no key gets: "a key owned by
 /// Amazon Web Services in Key Management Service"
@@ -3477,9 +3635,9 @@ fn schema_attribute_constraints(
 /// not attributes of the pool's schema, so they are not reported by any other
 /// read of it.
 const CSV_HEADER_TRAILING_COLUMNS: [&str; 3] = [
-    "cognito:mfa_enabled",
-    "cognito:username",
-    "password_hash",
+    CSV_MFA_ENABLED_COLUMN,
+    CSV_USERNAME_COLUMN,
+    CSV_PASSWORD_HASH_COLUMN,
 ];
 
 /// How many digits a minted verification code carries: Amazon Cognito's
@@ -3633,23 +3791,55 @@ where
     })
 }
 
-/// The message an `InvalidParameterException` carries for a request that asks
-/// for delivery over `medium` where no `attribute` addresses it
-/// ([`undeliverable_medium`]).
+/// The message an `InvalidParameterException` carries for a request that asks a
+/// verification code to be SENT to an attribute the user holds no value for.
 ///
-/// The refusal reports the medium the request asked for and the attribute that
-/// medium needs — both of them values the caller submitted or the model names —
-/// so it says what to send instead and discloses nothing stored.
+/// A code "is sent to the attribute's value" and the attributes one can be sent
+/// to are the two a `DeliveryMediumType` addresses ([`DELIVERY_MEDIUM_ATTRIBUTES`]),
+/// so a user holding no value for the attribute asked for has no registered
+/// destination at all — which is what the refusal reports, naming the KIND of
+/// destination that is missing and nothing the request or the store carries.
 ///
-/// Amazon Cognito states this condition as two clauses, the message it could not
-/// send and the registration it has no record of, and closes neither with a
-/// period: a resend with nothing to send to answers "Cannot resend codes. No
-/// registered/verified email or phone_number" (the sentence
-/// `ResendConfirmationCode` already carries in this crate). This is that
-/// sentence for ONE medium and the ONE attribute addressing it, so a caller
-/// matching the family matches both.
-pub fn undeliverable_medium_message(medium: &str, attribute: &str) -> String {
-    format!("Cannot send the message by {medium}. No registered {attribute}")
+/// The fixed text is `User does not have a valid registered `, with no trailing
+/// period, closed by the destination the attribute is ([`registered_destination`]).
+pub fn no_registered_destination_message(attribute: &str) -> String {
+    format!(
+        "User does not have a valid registered {}",
+        registered_destination(attribute)
+    )
+}
+
+/// What a user REGISTERS when it holds a value for `attribute`, in the words a
+/// refusal names it by: an address for the attribute an email is mailed to and a
+/// number for the one a text message is sent to
+/// ([`DELIVERY_MEDIUM_ATTRIBUTES`]). An attribute no message is addressed to is
+/// named as the attribute itself, there being no destination it is.
+fn registered_destination(attribute: &str) -> &str {
+    match attribute {
+        "email" => "email",
+        "phone_number" => "phone number",
+        other => other,
+    }
+}
+
+/// The message an `InvalidParameterException` carries for a request whose
+/// `DesiredDeliveryMediums` asks for a medium no address the create carries or
+/// the pool holds can reach ([`undeliverable_medium`]).
+///
+/// A desired delivery medium is a REQUEST PARAMETER — "specify `EMAIL` if email
+/// will be used to send the welcome message. Specify `SMS` if the phone number
+/// will be used" (`AdminCreateUser.DesiredDeliveryMediums` in this service's
+/// model) — so the refusal is worded against the request: the attribute whose
+/// value the asked-for medium needs was not provided. Nothing was sent, so the
+/// sentence states the missing parameter rather than a delivery that failed, as
+/// the sentences of the operations that DO attempt one do
+/// (`ResendConfirmationCode` and `ForgotPassword`, each carrying its own).
+///
+/// The fixed text is `No `, ` provided but desired delivery medium was `, with
+/// no trailing period; the variable parts are the attribute that medium is
+/// addressed by and the medium the request asked for, both named by the model.
+pub fn desired_delivery_medium_unaddressed_message(medium: &str, attribute: &str) -> String {
+    format!("No {attribute} provided but desired delivery medium was {medium}")
 }
 
 /// What one submitted attribute does to a stored user
@@ -3808,6 +3998,12 @@ pub fn undetermined_attribute_type_message(attribute_name: &str) -> String {
 /// filled in and `signing_keys` as the key pairs its tokens are signed with. The
 /// caller stores it under [`UserPool::id`].
 ///
+/// `issuer_endpoint` is the address of THIS emulator the pool publishes its token
+/// issuer on ([`issuer_endpoint_authority`], which reads it off the request being
+/// served): the issuer is a URL a relying party fetches later, so it is settled
+/// once, here, and never re-derived from the endpoint a later read happened to
+/// reach.
+///
 /// The keys are passed IN rather than minted here: generating them is
 /// milliseconds of CPU per key ([`PoolSigningKeys::generate`]), so the caller
 /// runs that on the blocking pool and only after the store's own bound has
@@ -3822,6 +4018,7 @@ pub fn new_user_pool(
     region: &str,
     now: SystemTime,
     signing_keys: PoolSigningKeys,
+    issuer_endpoint: Option<String>,
 ) -> UserPool {
     let region = sanitize_region(region);
     let id = new_pool_id(&region);
@@ -3853,6 +4050,7 @@ pub fn new_user_pool(
         user_pool_add_ons: None,
         key_configuration: effective_key_configuration(None),
         issuer_configuration: effective_issuer_configuration(None),
+        issuer_endpoint,
         acr_configuration: None,
         sms_authentication_message: None,
         software_token_mfa_configuration: None,
@@ -4289,7 +4487,13 @@ pub struct ApiCategory {
 /// `UserCreation`, `UpdateProvisionedLimit` also `UserFederation`), beside the
 /// remaining request-rate categories of user pool operations, whose published
 /// per-category rates are the included rates here (Amazon Cognito Developer
-/// Guide, "Quotas in Amazon Cognito").
+/// Guide, "Quotas in Amazon Cognito"). The model enumerates NO category value,
+/// so this list is what identifies a limit: a category Amazon Cognito publishes
+/// a request-rate quota for belongs HERE, whether or not the model's prose
+/// happens to name it, and only a value this list does not hold identifies no
+/// limit. Adding a published category it is still missing is the whole of
+/// publishing it — every reader of a limit resolves a definition through
+/// [`api_category`] and renders it from this entry.
 ///
 /// Every limit is provisionable from the rate it includes up to the account's
 /// Service Quotas ceiling for it
@@ -4320,6 +4524,14 @@ pub const API_CATEGORIES: &[ApiCategory] = &[
     ApiCategory {
         name: "UserAccountRecovery",
         free_rate: 30,
+    },
+    // The category of the reads that resolve a user's own resources — the
+    // devices, groups and sign-in records a user holds — which the guide
+    // publishes beside the categories above and at the same rate as the
+    // category of user creations.
+    ApiCategory {
+        name: "UserResourceRead",
+        free_rate: 50,
     },
 ];
 
@@ -4376,8 +4588,8 @@ pub enum RateRefusal {
     /// The requested rate is above the account's Service Quotas ceiling for
     /// this limit, so provisioning it would need a quota increase first.
     AboveQuotaCeiling { requested: i32, ceiling: i32 },
-    /// The requested rate is the one a previous provisioning stored for this
-    /// limit, so there is no adjustment to make.
+    /// The requested rate is the one the limit already reports as in force, so
+    /// there is no adjustment to make.
     AlreadyProvisioned,
 }
 
@@ -4392,13 +4604,17 @@ impl RateRefusal {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
+            // The rate missing the floor states the rate that was asked for and
+            // the floor it missed: the floor is the rate the limit includes at
+            // no additional cost, which the limit reports as its
+            // `FreeLimitValue` — "the default (free) limit value, in requests
+            // per second (RPS). This is the rate included at no additional
+            // cost" (this service's model) — so the sentence names that bound
+            // by the name the limit reports it under.
             Self::BelowFreeRate {
                 requested,
                 free_rate,
-            } => format!(
-                "The requested limit value {requested} is below the default limit of \
-                 {free_rate} requests per second for this limit."
-            ),
+            } => format!("Requested value {requested} is below the free limit of {free_rate}"),
             // The quota excess states the rate that was asked for and the
             // ceiling it passed, and nothing else: the caller raises the
             // ceiling in Service Quotas rather than in this API, so there is no
@@ -4406,10 +4622,10 @@ impl RateRefusal {
             Self::AboveQuotaCeiling { requested, ceiling } => {
                 format!("Requested value {requested} exceeds Service Quota ceiling of {ceiling}")
             }
-            // A rate a previous provisioning already stored names no
-            // adjustment, so the sentence reports that the request asks for the
-            // limit in force and states no rate: both halves — what was asked
-            // for and what is provisioned — are the same value the caller sent.
+            // A rate the limit already holds names no adjustment, so the
+            // sentence reports that the request asks for the limit in force and
+            // states no rate: both halves — what was asked for and what is
+            // provisioned — are the same value the caller sent.
             Self::AlreadyProvisioned => {
                 "Requested value is the same as the current provisioned limit".to_string()
             }
@@ -4539,18 +4755,18 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// Provision `requested` requests per second for `category` and return the
     /// limit as it now stands.
     ///
-    /// Every rate in the account's range is stored but the rate this account has
-    /// already PROVISIONED: the range runs from the rate the category includes
-    /// up to the account's Service Quotas ceiling for that limit
+    /// Every rate in the account's range is stored but the rate the limit
+    /// already reports as IN FORCE: the range runs from the rate the category
+    /// includes up to the account's Service Quotas ceiling for that limit
     /// ([`Self::api_category_quota_ceiling`]), a rate outside it is refused, and
-    /// so is the rate a previous provisioning stored — "use this operation to
-    /// adjust" a limit (`UpdateProvisionedLimit` in this service's model), and a
-    /// rate equal to the one provisioned adjusts nothing. A limit NOTHING has
-    /// provisioned holds no such rate, so the first provisioning of any rate in
-    /// the range is an adjustment, the rate the limit reports until then being
-    /// the one the category includes rather than one this account provisioned.
-    /// A refused call stores nothing, so the limit a later read reports is the
-    /// one that was already in force.
+    /// so is the rate the limit already holds — "use this operation to adjust" a
+    /// limit (`UpdateProvisionedLimit` in this service's model), and a rate
+    /// equal to the one in force adjusts nothing. The rate in force is the one
+    /// every reader reports ([`Self::api_category_limit`]): the rate a previous
+    /// provisioning stored, or the rate the category includes while nothing has
+    /// provisioned it, so asking for the value a read just reported names no
+    /// adjustment either way. A refused call stores nothing, so the limit a
+    /// later read reports is the one that was already in force.
     pub fn set_api_category_limit(
         &mut self,
         category: &ApiCategory,
@@ -4566,7 +4782,7 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         if requested > ceiling {
             return Err(RateRefusal::AboveQuotaCeiling { requested, ceiling });
         }
-        if self.provisioned_api_rates.get(category.name) == Some(&requested) {
+        if requested == self.api_category_limit(category).provisioned_limit_value {
             return Err(RateRefusal::AlreadyProvisioned);
         }
         self.provisioned_api_rates

@@ -816,17 +816,12 @@ impl IcebergTableMarker {
 /// store, never from here.
 pub fn new_iceberg_metadata_location(location: &str) -> String {
     let base = location.trim_end_matches('/');
-    let digits = mint_hex_id(&MINTED_ICEBERG_METADATA_FILES, ICEBERG_METADATA_ID_WORDS);
-    // The 32 hexadecimal characters grouped 8-4-4-4-12, the way a UUID is spelled. Built
-    // by walking the characters rather than by slicing, so the spelling cannot depend on
-    // the id's width.
-    let mut id = String::with_capacity(digits.len() + 4);
-    for (position, character) in digits.chars().enumerate() {
-        if matches!(position, 8 | 12 | 16 | 20) {
-            id.push('-');
-        }
-        id.push(character);
-    }
+    // The 32 hexadecimal characters grouped the way a UUID is spelled, through the one
+    // spelling this crate has for that ([`super::iceberg_metadata::uuid_spelling`]).
+    let id = super::iceberg_metadata::uuid_spelling(&mint_hex_id(
+        &MINTED_ICEBERG_METADATA_FILES,
+        ICEBERG_METADATA_ID_WORDS,
+    ));
     format!("{base}/{ICEBERG_METADATA_DIRECTORY}/00000-{id}.metadata.json")
 }
 
@@ -933,13 +928,9 @@ pub enum PartitionCreateRefusal {
     /// The values do not line up with the table's partition keys: a partition is one
     /// value per key of the table it belongs to, passed "in the same order as the
     /// partition keys" (`PartitionInput$Values`), so a list of another length cannot
-    /// name a slice of this table.
-    ValuesDoNotMatchPartitionKeys {
-        /// How many partition keys the addressed table defines.
-        keys: usize,
-        /// How many values the input carried.
-        values: usize,
-    },
+    /// name a slice of this table. Carries neither count, because the refusal discloses
+    /// neither ([`messages::PARTITION_KEYS_DO_NOT_MATCH_VALUES`]).
+    ValuesDoNotMatchPartitionKeys,
     /// The table already holds a partition with those values.
     AlreadyExists,
     /// The store cannot hold another partition ([`MAX_PARTITIONS_PER_TABLE`],
@@ -956,9 +947,7 @@ impl PartitionCreateRefusal {
     /// raises.
     pub fn error_code(&self) -> &'static str {
         match self {
-            Self::ValuesRequired | Self::ValuesDoNotMatchPartitionKeys { .. } => {
-                "InvalidInputException"
-            }
+            Self::ValuesRequired | Self::ValuesDoNotMatchPartitionKeys => "InvalidInputException",
             Self::AlreadyExists => "AlreadyExistsException",
             Self::LimitExceeded { .. } => "ResourceNumberLimitExceededException",
         }
@@ -969,8 +958,8 @@ impl PartitionCreateRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::ValuesRequired => messages::PARTITION_VALUES_REQUIRED.to_string(),
-            Self::ValuesDoNotMatchPartitionKeys { keys, values } => {
-                messages::partition_values_do_not_match_keys(*keys, *values)
+            Self::ValuesDoNotMatchPartitionKeys => {
+                messages::PARTITION_KEYS_DO_NOT_MATCH_VALUES.to_string()
             }
             Self::AlreadyExists => messages::PARTITION_ALREADY_EXISTS.to_string(),
             Self::LimitExceeded { limit } => {
@@ -1167,7 +1156,10 @@ impl PartitionEntry {
             // ([`to_storage_descriptor`]), so a partition and its table report a
             // descriptor the same way.
             storage_descriptor: self.storage_descriptor.as_ref().map(to_storage_descriptor),
-            parameters: self.parameters.clone(),
+            // Reported the way a table's own properties are
+            // ([`to_definition_parameters`]): a partition is a definition the catalog
+            // holds, so the properties it declares none of are an empty set.
+            parameters: to_definition_parameters(self.parameters.as_ref()),
             last_analyzed_time: self.last_analyzed_time,
             catalog_id: Some(table.catalog_id.clone()),
         }
@@ -1327,12 +1319,8 @@ impl TableEntry {
         if values.is_empty() {
             return Err(PartitionCreateRefusal::ValuesRequired);
         }
-        let keys = self.partition_key_count();
-        if values.len() != keys {
-            return Err(PartitionCreateRefusal::ValuesDoNotMatchPartitionKeys {
-                keys,
-                values: values.len(),
-            });
+        if values.len() != self.partition_key_count() {
+            return Err(PartitionCreateRefusal::ValuesDoNotMatchPartitionKeys);
         }
         if self.partitions.contains_key(&values) {
             return Err(PartitionCreateRefusal::AlreadyExists);
@@ -1645,7 +1633,9 @@ impl TableEntry {
             view_original_text: self.view_original_text.clone(),
             view_expanded_text: self.view_expanded_text.clone(),
             table_type: self.table_type.clone(),
-            parameters: self.parameters.clone(),
+            // The table's own key-value properties, reported the way the catalog reports
+            // the properties of any definition it holds ([`to_definition_parameters`]).
+            parameters: to_definition_parameters(self.parameters.as_ref()),
             created_by: self.created_by.clone(),
             is_registered_with_lake_formation: false,
             target_table: self.target_table.clone(),
@@ -1683,6 +1673,27 @@ impl TableEntry {
     }
 }
 
+/// The members of a returned `Database` the CATALOG answers about the element it is
+/// serving rather than taking from the client: the catalog that owns the database
+/// (`Database$CatalogId` and `Database$CatalogIdentifier`) and the id it assigned the
+/// database (`Database$DatabaseId`). `AttributesToGet` names ATTRIBUTES of the database
+/// definition, so a projected listing narrows that definition and never this attribution —
+/// the same rule the table listing's own projection follows
+/// (`crate::ops::get_databases::Projection`, `crate::ops::get_tables::Projection`).
+///
+/// `answered` is the whole `Database` as [`DatabaseEntry::to_database`] rebuilt it, so
+/// these members are never recomputed here and a projected entry can never disagree with
+/// the unprojected read of the same database. The returned `Database` carries ONLY them —
+/// its `Name` and the projected attributes are filled in by the caller.
+pub fn database_identity(answered: &Database) -> Database {
+    Database {
+        catalog_id: answered.catalog_id.clone(),
+        catalog_identifier: answered.catalog_identifier.clone(),
+        database_id: answered.database_id.clone(),
+        ..Database::default()
+    }
+}
+
 /// Project a stored `StorageDescriptor` the way the Data Catalog reports one.
 ///
 /// `StorageDescriptor$Columns` is "a list of the `Columns` in the table" and
@@ -1690,13 +1701,50 @@ impl TableEntry {
 /// table" — both are part of the definition the catalog holds, so a descriptor that lists
 /// no column and defines no sort order has an EMPTY list of each rather than an unknown
 /// one, and the catalog reports `[]`. A client that iterates either then loops zero times
-/// instead of having to handle an absent member. Every other member is reported exactly as
-/// it was stored: a member the client never sent is one the catalog does not determine, so
-/// it stays absent.
+/// instead of having to handle an absent member. The same holds for the two key-value
+/// PROPERTY maps of a stored descriptor — `StorageDescriptor$Parameters` "the
+/// user-supplied properties in key-value form" and `SerDeInfo$Parameters` — which are
+/// reported through [`to_definition_parameters`].
+///
+/// A SerDe is projected only when the descriptor stores one: the catalog determines the
+/// properties OF a SerDe it holds, not whether the descriptor has one. Every other member
+/// is reported exactly as it was stored: a member the client never sent is one the catalog
+/// does not determine, so it stays absent — a stored `Column`'s own `Parameters` map
+/// included, since the catalog holds columns as the definition listed them.
 pub fn to_storage_descriptor(stored: &StorageDescriptor) -> StorageDescriptor {
     StorageDescriptor {
         columns: Some(stored.columns.clone().unwrap_or_default()),
         sort_columns: Some(stored.sort_columns.clone().unwrap_or_default()),
+        parameters: to_definition_parameters(stored.parameters.as_ref()),
+        serde_info: stored.serde_info.as_ref().map(to_serde_info),
         ..stored.clone()
     }
+}
+
+/// Project a stored `SerDeInfo` the way the Data Catalog reports one: its
+/// serialization/deserialization properties are part of the definition the catalog holds,
+/// so they are reported as a map ([`to_definition_parameters`]) and its name and
+/// serialization library exactly as they were stored.
+pub fn to_serde_info(stored: &SerDeInfo) -> SerDeInfo {
+    SerDeInfo {
+        parameters: to_definition_parameters(stored.parameters.as_ref()),
+        ..stored.clone()
+    }
+}
+
+/// The `Parameters` map of a stored definition, as the Data Catalog reports it: the
+/// properties that were stored, and an EMPTY map for a definition that carries none.
+///
+/// The key-value properties of a table, of a partition and of the storage a definition
+/// describes are part of the definition the catalog holds — "these key-value pairs define
+/// properties associated with the table" (`Table$Parameters`), the partition parameters
+/// (`Partition$Parameters`), "the user-supplied properties in key-value form"
+/// (`StorageDescriptor$Parameters`) — so a definition that declares no property has an
+/// empty set of them rather than an unknown one, exactly as a descriptor that lists no
+/// column has an empty column list. Reporting `{}` lets a client read or merge the map
+/// without telling "no properties" apart from "member not returned".
+pub fn to_definition_parameters(
+    stored: Option<&HashMap<String, String>>,
+) -> Option<HashMap<String, String>> {
+    Some(stored.cloned().unwrap_or_default())
 }

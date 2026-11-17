@@ -175,6 +175,132 @@ pub struct ServerCertificateRecord {
     pub tags: Option<Vec<Tag>>,
 }
 
+impl ServerCertificateRecord {
+    /// Whether the uploaded certificate SIGNED ITSELF: its issuer is its own subject (RFC
+    /// 5280 sections 4.1.2.4 and 4.1.2.6), so no authority stands above it and no trust
+    /// store can carry one for it.
+    ///
+    /// It is a fact of the certificate this account HOLDS, so it is answered here — beside
+    /// the record `UploadServerCertificate` wrote and `GetServerCertificate` reports —
+    /// rather than decided again by whichever service is handed the certificate's ARN.
+    ///
+    /// Read off the stored `CertificateBody` with the SAME decoder the upload admitted it
+    /// through, so a body that parsed there parses here. A body this decoder cannot read
+    /// says nothing about who signed it and is not reported as self-signed.
+    #[must_use]
+    pub fn is_self_signed(&self) -> bool {
+        let Some(certificate) = self.decoded() else {
+            return false;
+        };
+        certificate.tbs_certificate.issuer == certificate.tbs_certificate.subject
+    }
+
+    /// Whether the uploaded certificate covers the host `server_name` — so a service that
+    /// serves a hostname under a certificate of this account can ask whether this one would
+    /// terminate that host's handshake.
+    ///
+    /// WHICH hosts the certificate serves is the certificate's own fact, read out of the
+    /// stored `CertificateBody` ([`Self::served_names`]), and the match is the one a TLS
+    /// client applies to a certificate's names — the SHARED
+    /// [`::service_common::acm_certificate_key_material::name_covers`], so this service and
+    /// every other one that decides whether a certificate serves a hostname decides alike.
+    ///
+    /// A body this decoder cannot read states no name, and covers no host.
+    #[must_use]
+    pub fn covers(&self, server_name: &str) -> bool {
+        self.served_names().iter().any(|name| {
+            ::service_common::acm_certificate_key_material::name_covers(name, server_name)
+        })
+    }
+
+    /// Every host name the uploaded certificate serves: its subject common name first, then
+    /// the DNS names of its Subject Alternative Name extension, each name once however often
+    /// the certificate carries it.
+    ///
+    /// A subject alternative name of any other kind (an IP address, an email address) names
+    /// no host a hostname can be matched against, so it is left out.
+    #[must_use]
+    pub fn served_names(&self) -> Vec<String> {
+        let Some(certificate) = self.decoded() else {
+            return Vec::new();
+        };
+        let common_name = common_name(&certificate.tbs_certificate.subject);
+        let mut names: Vec<String> = Vec::new();
+        for name in common_name.into_iter().chain(dns_names(&certificate)) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// The stored `CertificateBody`, decoded, or `None` for one this decoder cannot read.
+    fn decoded(&self) -> Option<::x509_cert::Certificate> {
+        use ::x509_cert::der::DecodePem;
+        ::x509_cert::Certificate::from_pem(self.certificate_body.as_bytes()).ok()
+    }
+}
+
+/// The value of the first common-name attribute a distinguished name carries, as the text
+/// its `DirectoryString` (RFC 5280 appendix A.1) holds — the attribute an X.500 name carries
+/// an entity's own name in, which for a server certificate's subject is the host it was
+/// issued for.
+fn common_name(name: &::x509_cert::name::Name) -> Option<String> {
+    use ::x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+    /// The X.500 attribute type `commonName`: RFC 4519 section 2.3.
+    const COMMON_NAME: ::x509_cert::spki::ObjectIdentifier =
+        ::x509_cert::spki::ObjectIdentifier::new_unwrap("2.5.4.3");
+    let value = &name
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter())
+        .find(|pair| pair.oid == COMMON_NAME)?
+        .value;
+    value
+        .decode_as::<Utf8StringRef<'_>>()
+        .map(|text| text.as_str().to_string())
+        .or_else(|_| {
+            value
+                .decode_as::<PrintableStringRef<'_>>()
+                .map(|text| text.as_str().to_string())
+        })
+        .or_else(|_| {
+            value
+                .decode_as::<Ia5StringRef<'_>>()
+                .map(|text| text.as_str().to_string())
+        })
+        .ok()
+}
+
+/// The DNS names of a certificate's Subject Alternative Name extension, in the order the
+/// extension lists them.
+fn dns_names(certificate: &::x509_cert::Certificate) -> Vec<String> {
+    use ::x509_cert::der::oid::AssociatedOid;
+    use ::x509_cert::der::Decode;
+    use ::x509_cert::ext::pkix;
+    certificate
+        .tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|extensions| {
+            extensions
+                .iter()
+                .find(|extension| extension.extn_id == pkix::SubjectAltName::OID)
+        })
+        .and_then(|extension| pkix::SubjectAltName::from_der(extension.extn_value.as_bytes()).ok())
+        .map(|names| {
+            names
+                .0
+                .iter()
+                .filter_map(|name| match name {
+                    pkix::name::GeneralName::DnsName(dns) => Some(dns.as_str().to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A FIDO security key the account holds as an MFA device, as `GetMFADevice` reports it.
 ///
 /// `GetMFADevice` is the read that serves this kind of device and only this kind — "for
@@ -734,9 +860,26 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// Monotonic counter feeding
     /// [`next_ssh_public_key_id`](Self::next_ssh_public_key_id).
     pub ssh_public_key_id_seq: u64,
+    /// Monotonic counter feeding
+    /// [`next_service_specific_credential_id`](Self::next_service_specific_credential_id).
+    pub service_specific_credential_id_seq: u64,
     /// Monotonic counter feeding [`hold_password`](Self::hold_password), so every
     /// password the account holds a verifier for carries its own salt.
     pub password_salt_seq: u64,
+    /// The version of the global endpoint token the account is set to, as
+    /// `GetAccountSummary` reports it, or `None` while nothing has set a preference.
+    ///
+    /// `SetSecurityTokenServicePreferences` is what fills this field — it "sets the
+    /// specified version of the global endpoint token as the token version used for the
+    /// Amazon Web Services account" — and "to view the current session token version, see
+    /// the GlobalEndpointTokenVersion entry in the response of the GetAccountSummary
+    /// operation", which is the one reader of it
+    /// ([`Self::account_summary`]).
+    ///
+    /// `None` rather than the default value itself, so an account that has never set a
+    /// preference is a different record from one set to the version it already had; both
+    /// report [`super::account_summary::DEFAULT_GLOBAL_ENDPOINT_TOKEN_VERSION`].
+    pub global_endpoint_token_version: Option<i32>,
 }
 
 impl Default for ComAmazonawsIamAwsidentitymanagementv20100508State {
@@ -834,7 +977,9 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             server_certificate_id_seq: 0,
             signing_certificate_id_seq: 0,
             ssh_public_key_id_seq: 0,
+            service_specific_credential_id_seq: 0,
             password_salt_seq: 0,
+            global_endpoint_token_version: None,
         }
     }
 }
@@ -1044,6 +1189,21 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
                 .or_else(|| versions.values().next_back()),
         }
         .cloned()
+    }
+
+    /// Whether ANY role template resolves under `template_arn` — one the account recorded
+    /// itself, or one a service publishes.
+    ///
+    /// The resolution [`Self::role_template_version`] performs, stopped one step short of
+    /// the version: it answers whether the resource the request's `TemplateArn` names exists
+    /// at all. That is a different absence from a template that exists and carries no
+    /// version the request addresses, and the two are reported with the sentence measured
+    /// for each ([`role_template_arn_not_found`], [`role_template_not_found`]).
+    pub fn resolves_role_template(&self, template_arn: &str) -> bool {
+        self.role_templates
+            .get(template_arn)
+            .is_some_and(|versions| !versions.is_empty())
+            || published_role_template(template_arn).is_some()
     }
 
     /// Mint the next SAML provider's `SAMLProviderUUID`.
@@ -1748,7 +1908,8 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// [`policy_by_arn`](Self::policy_by_arn), both of which answer only for a record
     /// whose OWN ARN is the one asked for; the identity providers by the ARN their maps
     /// are keyed on; the instance profiles and server certificates — keyed by name — by
-    /// the ARN each record carries. A group is held but carries no tags, because IAM's
+    /// the ARN each record carries; the virtual MFA devices by their serial number, which
+    /// for such a device is its ARN. A group is held but carries no tags, because IAM's
     /// tagging operations cover no group resource.
     ///
     /// A READ: it only consults the store.
@@ -1799,6 +1960,14 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             .find(|record| record.metadata.arn == arn)
         {
             return Some(held_tags(certificate.tags.as_ref()));
+        }
+        // A virtual MFA device is held under its serial number, which for such a device IS
+        // its ARN ("for virtual MFA devices, the serial number is the same as the ARN",
+        // `TagMFADevice$SerialNumber`), so the ARN asked about is the key the record sits
+        // under — and its tags are a resource this store persists tags for, written by
+        // `CreateVirtualMFADevice` and `TagMFADevice` and reported by `ListMFADeviceTags`.
+        if let Some(device) = self.virtual_mfa_devices.get(arn) {
+            return Some(held_tags(device.tags.as_ref()));
         }
         None
     }

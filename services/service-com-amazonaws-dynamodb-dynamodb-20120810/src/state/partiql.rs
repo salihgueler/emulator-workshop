@@ -116,10 +116,13 @@ impl Position {
 /// its own phrase above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParseDefect {
-    /// The text states none of the verbs that read or write items, so it manipulates no
-    /// data whatever else it spells — the defect text that opens with no such verb
-    /// carries, unless its leading keywords name one of the language's other operations,
-    /// which is reported as that operation instead
+    /// The text read as ONE COMPLETE expression — a query of the language — and states none
+    /// of the verbs that read or write items, so it manipulates no data whatever else it
+    /// spells: a bare name, a literal, a predicate. Text that opens with no such verb and is
+    /// no complete expression either keeps this defect as well, while text with a token left
+    /// over past the expression stopped at that token
+    /// ([`Self::TrailingToken`]), and text whose leading keywords name one of the language's
+    /// other operations is reported as that operation instead
     /// ([`unsupported_statement_operation`]).
     NotDataManipulation,
     /// A NAME was required there — a table, an index, an attribute or an alias — and
@@ -132,8 +135,9 @@ enum ParseDefect {
     FromAfterSelectList,
     /// Text carries on past the `;` that ended the one query a statement states.
     AfterSemicolon,
-    /// A statement that opens with a data-manipulation verb is complete and the text
-    /// carries on past it.
+    /// One complete statement of the dialect — a data-manipulation statement, or the one
+    /// expression a query is — and the text carries on past it with a token nothing in the
+    /// dialect can follow an expression with.
     TrailingToken,
     /// The token at that position is not one the grammar admits there.
     UnexpectedTerm,
@@ -234,19 +238,13 @@ fn unrecognized_function(name: &str, at: Position) -> RequestError {
 /// function that takes one — the functions that read an attribute of the item
 /// (`attribute_exists`, `size`, …) read a PATH, not a value.
 fn requires_document_path(operator_or_function: &str) -> RequestError {
-    RequestError::Validation(format!(
-        "Operator or function requires a document path; operator or function: \
-         {operator_or_function}"
-    ))
+    RequestError::Validation(document_path_required_clause(operator_or_function))
 }
 
 /// How a call carrying the wrong number of operands is refused, naming what was
 /// called and how many operands the call carried.
 fn incorrect_operand_count(operator_or_function: &str, operands: usize) -> RequestError {
-    RequestError::Validation(format!(
-        "Incorrect number of operands for operator or function; operator or function: \
-         {operator_or_function}, number of operands: {operands}"
-    ))
+    RequestError::Validation(operand_count_clause(operator_or_function, operands))
 }
 
 /// How an `INSERT` whose `INTO` clause carries an index qualifier is refused: the
@@ -1441,9 +1439,107 @@ impl StatementParser<'_> {
             return Err(unsupported_statement_operation(operation));
         }
         // Text that opens with none of the four verbs this surface serves, and names no
-        // operation of the language either, manipulates no data whatever else it spells,
-        // and is refused as exactly that ([`ParseDefect::NotDataManipulation`]).
-        Err(statement_parse_error(ParseDefect::NotDataManipulation))
+        // operation of the language either, is read as the language's OTHER statement form:
+        // one query, which is one expression. What the refusal states is the position the
+        // parse stopped at ([`Self::query_defect`]) — the token that cannot follow the
+        // complete expression the text opens with, or, where the whole text reads as one
+        // expression, that it manipulates no data whatever it spells.
+        let defect = self.query_defect();
+        Err(statement_parse_error(defect))
+    }
+
+    /// The defect text that states none of the data-manipulation verbs carries, read off
+    /// WHERE the parse of it stopped.
+    ///
+    /// The language's other statement form is a QUERY — one expression — so text that opens
+    /// with no verb this surface serves is read as one, with the expression grammar this
+    /// dialect already has: the predicate form ([`Self::disjunction`] — a comparison, a
+    /// membership, a boolean call) and, for text that states no operator at all, the bare
+    /// operand form ([`Self::operand`] — a path, a literal, a collection), each of which is
+    /// a complete expression. Then:
+    ///
+    /// * text that READ as one expression with a token left over stopped at that token,
+    ///   which nothing in the dialect can follow an expression with
+    ///   ([`ParseDefect::TrailingToken`]) — a misspelled verb (`INSRT INTO …`) is this: the
+    ///   misspelling is a name, a complete expression, and the clause word after it belongs
+    ///   to no expression;
+    /// * text that IS one expression, with nothing after it, parsed as a query and
+    ///   manipulates no data whatever it spells
+    ///   ([`ParseDefect::NotDataManipulation`]) — a bare name, a literal, a predicate;
+    /// * text that reads as no expression at all states no manipulation of data either,
+    ///   which is the defect it keeps.
+    ///
+    /// An expression CARRIES ON across the language's binary VALUE operators
+    /// ([`Self::at_value_operator`]), so the text has not completed one at such an
+    /// operator however much of it read before: what decides is the operand after it. Text
+    /// whose continued expression reads through to its end is one expression and
+    /// manipulates no data; text whose operand after the operator does not read is one
+    /// INCOMPLETE expression, so it read as no expression at all and keeps that same
+    /// defect — which is why a misspelled `SELECT` (`SELCT * FROM …`, a name, the
+    /// multiplication operator, and a keyword where its right operand belongs) states no
+    /// data manipulation while a misspelled `INSERT` stops at a clause word no operator
+    /// introduced.
+    ///
+    /// The walk is a LOOK: the statement is refused whatever it finds, so where the cursor
+    /// is left does not matter, and no further parse reads from it.
+    fn query_defect(&mut self) -> ParseDefect {
+        if !self.read_query_expression() {
+            return ParseDefect::NotDataManipulation;
+        }
+        // The `;` that ends a query is part of no expression and is not text carrying on
+        // past one either, so a query terminated by one is still one complete expression.
+        if self.at_end() || self.peek() == Some(&Token::Semicolon) {
+            ParseDefect::NotDataManipulation
+        } else {
+            ParseDefect::TrailingToken
+        }
+    }
+
+    /// Read ONE expression of the query form, across every binary value operator it
+    /// carries on with, and report whether the text read as one at all.
+    fn read_query_expression(&mut self) -> bool {
+        if !self.read_query_term() {
+            return false;
+        }
+        while self.at_value_operator() {
+            // The operator belongs to the expression, so what follows it is read as the
+            // operand it introduces: an operand that does not read leaves the expression
+            // unfinished, which is text that read as no expression.
+            self.at += 1;
+            if !self.read_query_term() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// One term of the query form: the predicate form ([`Self::disjunction`]) where the
+    /// text states an operator of one, and the bare operand form ([`Self::operand`])
+    /// otherwise — each of which is a complete expression on its own.
+    fn read_query_term(&mut self) -> bool {
+        let opened_at = self.at;
+        if self.disjunction().is_ok() {
+            return true;
+        }
+        self.at = opened_at;
+        if self.operand().is_ok() {
+            return true;
+        }
+        self.at = opened_at;
+        false
+    }
+
+    /// Whether the parser stands on a binary operator that joins one VALUE to another —
+    /// the arithmetic operators of the language this dialect is a part of.
+    ///
+    /// These are the operators an expression carries on with, as against the relational
+    /// and logical ones the predicate form ([`Self::disjunction`]) already reads: a token
+    /// of this set says the expression continues whatever stands after it.
+    fn at_value_operator(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(Token::Star) | Some(Token::Plus) | Some(Token::Minus)
+        )
     }
 
     /// The operation the text's leading keywords name, when they name one of the
@@ -2517,6 +2613,90 @@ pub fn parsed_condition(predicate: &Predicate) -> Result<ParsedCondition, Reques
         &text,
         Substitutions::new(Some(&rendered.names), Some(&rendered.values)),
     )
+}
+
+/// The CONDITION a `DELETE`'s `WHERE` clause states: everything in that clause EXCEPT
+/// the equalities that address the item, or `None` when it states nothing else.
+///
+/// A single-item delete is addressed BY ITS PRIMARY KEY: the equalities on the key
+/// attributes say which item the statement is about, not what must hold of that item, so
+/// they are not part of the condition the delete is held to. What is left is that
+/// condition, and it is held to THE ADDRESSED ITEM — so it decides the statement only
+/// when the key holds one ([`delete_condition_satisfied`]).
+///
+/// Only the equalities the TOP-LEVEL conjunction states are addressing, exactly as
+/// [`pinned_equalities`] reads them — a term inside an `OR` requires nothing, so it stays
+/// part of the condition.
+pub fn parsed_delete_condition(
+    table: &Table,
+    predicate: &Predicate,
+) -> Result<Option<ParsedCondition>, RequestError> {
+    let addressing: Vec<&str> = table
+        .key_schema
+        .iter()
+        .map(|element| element.attribute_name.as_str())
+        .collect();
+    without_addressing(predicate, &addressing)
+        .as_ref()
+        .map(parsed_condition)
+        .transpose()
+}
+
+/// `predicate` with the top-level equalities on the attributes in `addressing` dropped,
+/// or `None` when that leaves nothing: those terms ADDRESS the item rather than state a
+/// condition on it ([`parsed_delete_condition`]).
+///
+/// The walk descends only into the conjunctions the PARSE produced, and the parser has
+/// already held the statement's nesting to [`MAX_STATEMENT_DEPTH`], so how deep this
+/// recurses is bounded by that ceiling rather than by whatever a caller sent.
+fn without_addressing(predicate: &Predicate, addressing: &[&str]) -> Option<Predicate> {
+    match predicate {
+        Predicate::All(branches) => {
+            let mut kept: Vec<Predicate> = branches
+                .iter()
+                .filter_map(|branch| without_addressing(branch, addressing))
+                .collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Predicate::All(kept)),
+            }
+        }
+        Predicate::Compare(left, CompareOp::Equal, right) => {
+            match equality(left, right) {
+                Some((attribute, _)) if addressing.contains(&attribute.as_str()) => None,
+                _ => Some(predicate.clone()),
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Whether a single-item `DELETE` addressed by primary key proceeds: the condition its
+/// `WHERE` clause states BESIDES that key ([`parsed_delete_condition`]), held to the item
+/// the key holds.
+///
+/// A key that holds NO item decides the statement by itself, whatever the clause states
+/// besides it: the statement addresses exactly one item by its complete primary key and
+/// the further terms are a condition ON THAT ITEM, so with no item to hold them to there
+/// is nothing to remove and nothing that failed, and the delete completes having removed
+/// nothing. That is what makes a delete addressed by key idempotent ("Unless you specify
+/// conditions, the DeleteItem is an idempotent operation; running it multiple times on the
+/// same item or attribute does not result in an error response" — the `DeleteItem` doc),
+/// and it is why a guarded retry of an already-removed item is served rather than refused.
+/// Only an item that IS stored and does not satisfy the condition is the conditional
+/// refusal.
+pub fn delete_condition_satisfied(
+    condition: Option<&ParsedCondition>,
+    before: Option<&Item>,
+) -> Result<bool, RequestError> {
+    let Some(before) = before else {
+        return Ok(true);
+    };
+    Ok(condition
+        .map(|condition| condition.evaluate(Some(before)))
+        .transpose()?
+        .unwrap_or(true))
 }
 
 /// The statement's `SET`/`REMOVE` clauses as the parsed `UpdateExpression` the item

@@ -248,6 +248,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .user_context_data
                     .as_ref()
                     .and_then(|context| context.ip_address.clone()),
+                // A code resend is no authentication request, so the pool's
+                // always-block address ranges decide nothing about it and its
+                // threat protection found nothing against it.
+                risk_decision: crate::state::auth_events::RiskDecision::NoRisk,
                 // This one call is the whole attempt: it answers no challenge and
                 // leaves none outstanding.
                 answered_session: None,
@@ -274,6 +278,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> ResendConfirmatio
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
+        // A source address reaches this pool's threat protection only from an app
+        // client configured to propagate it: "if you don't include
+        // [EnablePropagateAdditionalUserContextData], you can't send the source IP
+        // address to Amazon Cognito threat protection features" (this service's
+        // model), so a request that sends one to any other app client of the pool
+        // sends a value that app client may not use
+        // ([`crate::state::propagated_address_forbidden`]), and no code is issued.
+        if state.lock().propagated_address_forbidden(
+            &input.client_id,
+            input
+                .user_context_data
+                .as_ref()
+                .and_then(|context| context.ip_address.as_deref()),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::PROPAGATED_ADDRESS_FORBIDDEN_MESSAGE.to_string(),
+            ));
+        }
         // The code is issued under this service's lock, and that lock is RELEASED before
         // the pool's custom email sender is invoked: nothing else of this service can be
         // served while a function is being waited for.
@@ -336,12 +358,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> ResendConfirmatio
         // what resolves the pool the user signed up in.
         let pool = guard
             .pool_of_client(&input.client_id)
-            .ok_or_else(|| client_not_found(&input.client_id))?;
+            .ok_or_else(client_not_found)?;
         let user_pool_id = pool.id.clone();
         let client = pool
             .clients
             .get(&input.client_id)
-            .ok_or_else(|| client_not_found(&input.client_id))?;
+            .ok_or_else(client_not_found)?;
         if let Some(defect) =
             client.secret_hash_defect(&input.username, input.secret_hash.as_deref())
         {
@@ -355,11 +377,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> ResendConfirmatio
             // naming a user nobody registered is answered the way a request naming
             // one that exists is: with a reported delivery, to a SIMULATED
             // destination, since nothing was sent and no code is stored for a user
-            // that does not exist. `LEGACY` answers `UserNotFoundException`.
+            // that does not exist — one derived from the username the request
+            // submitted, so the answer carries no literal of its own.
+            // `LEGACY` answers `UserNotFoundException`.
             if hides_user_existence {
                 return Ok(Resent {
                     answer: ResendConfirmationCodeOutput {
-                        code_delivery_details: crate::state::simulated_code_delivery_details(),
+                        code_delivery_details: crate::state::simulated_code_delivery_details(
+                            &input.username,
+                        ),
                     },
                     issued: None,
                 });
@@ -441,9 +467,15 @@ fn trigger_failed(
 }
 
 /// This operation's `ResourceNotFoundException` for a `ClientId` no stored pool holds.
-fn client_not_found(client_id: &str) -> ResendConfirmationCodeError {
+///
+/// The user this operation acts on is resolved from the `Username` and the `ClientId` of
+/// the request TOGETHER — it models no `UserPoolId` — so an app client no stored pool
+/// holds leaves that PAIR unresolved, and the refusal is the one sentence for a pair that
+/// resolves to nothing ([`crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE`]), which quotes
+/// neither half and says which half failed no more than [`user_not_found`] does.
+fn client_not_found() -> ResendConfirmationCodeError {
     ResendConfirmationCodeErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
-        message: Some(crate::state::app_client_not_found_message(client_id)),
+        message: Some(crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE.to_string()),
     })
     .into()
 }

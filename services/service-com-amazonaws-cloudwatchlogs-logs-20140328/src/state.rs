@@ -181,6 +181,10 @@ pub mod metric_filters;
 /// filters.
 pub mod subscription_delivery;
 
+/// The OPEN Live Tail sessions, and the publication of an ingested log event to the ones
+/// tailing its log group.
+pub mod live_tail;
+
 /// Whether CloudWatch Logs can assume the role a subscription delivery is configured under,
 /// which is what a put that configures one validates.
 pub mod delivery_role;
@@ -211,6 +215,18 @@ pub mod query_worker;
 /// Whether the KMS key a request names may be used to encrypt the resource it names, which
 /// is what the key's own key policy decides.
 pub mod kms_key_grant;
+
+/// Whether the key a STORED event was ingested under can still serve it, which is what
+/// decides whether a read is answered with that event or without it.
+pub mod event_key_access;
+
+/// Whether the key the ACCOUNT's query results are encrypted under can still serve them,
+/// which is what decides whether an Insights query runs at all.
+pub mod query_results_key_access;
+
+/// Why the ENTITY a `PutLogEvents` request carried was rejected, when it was — the one
+/// thing of such a request that is answered without costing the batch anything.
+pub mod entity_rejection;
 
 /// Whether the KMS key a request names is a key at all: the form of the identifier, and
 /// whether KMS holds a key under it that log data can be encrypted with.
@@ -257,9 +273,22 @@ pub use integration_records::*;
 mod policy_documents;
 pub use policy_documents::*;
 
+/// The refusal a data protection policy document that is not JSON at all is answered with,
+/// which reports the service's own JSON parser rather than any rule about the policy.
+mod policy_json;
+pub use policy_json::*;
+
 /// Masking the sensitive data a log group's data protection policy names, as an event is
 /// ingested.
 pub mod data_protection;
+
+/// Recording each detection of sensitive data as a finding in the log group a data protection
+/// policy's Audit action names as its findings destination.
+pub mod audit_findings;
+
+/// Whether the caller may read what a data protection policy masked, which is the decision an
+/// event read asked to `unmask` takes.
+pub mod unmask_authorization;
 
 /// The vended-log delivery resources — a delivery, its source and its destination — as they
 /// are stored.
@@ -270,6 +299,12 @@ pub use deliveries::*;
 /// configuration to.
 mod delivery_configuration;
 pub use delivery_configuration::*;
+
+/// The DELIVERY LEG of a vended-log pipeline: which deliveries carry one sending resource's
+/// records into a log group, and how each writes one record. Read by the SENDING service,
+/// whose records travel the pipeline this service holds.
+mod vended_log_dispatch;
+pub use vended_log_dispatch::*;
 
 /// What makes a document the cross-account policy a delivery destination carries.
 mod delivery_destination_policy;
@@ -282,6 +317,10 @@ pub mod parameter_pairs;
 /// Whether the CALLER's own identity-based IAM policies allow the action an operation whose
 /// model declares `AccessDeniedException` asks to perform.
 pub mod identity_authorization;
+
+/// Serving another service's LOG DRIVER the log stream it delivers a workload's output to,
+/// on the role that driver acts as.
+pub mod log_stream_creation;
 
 /// Per-service state for com-amazonaws-cloudwatchlogs-logs-20140328. A handler reaches it through [`service_state`].
 #[derive(Debug, Default)]
@@ -459,6 +498,15 @@ pub struct ComAmazonawsCloudwatchlogsLogs20140328State {
     /// mints, so every association gets an identifier no earlier one used — including after
     /// the association holding an identifier has been disassociated.
     pub next_s3_table_integration_source_seq: u64,
+    /// Every OPEN Live Tail session, keyed by the `sessionId` minted for it.
+    ///
+    /// A session is a SUBSCRIBER rather than a resource: `StartLiveTail` "returns a stream
+    /// of log events that have been recently ingested in the log groups", so an ingestion
+    /// publishes what it stores to the sessions tailing that log group
+    /// ([`live_tail::publish`]) and each session holds what its own selection admits until
+    /// its next update takes it. An entry lives exactly as long as the request serving the
+    /// session ([`live_tail::SessionHandle`]), and no operation of this service reports one.
+    pub live_tail_sessions: BTreeMap<String, live_tail::SessionRecord>,
 }
 
 impl ComAmazonawsCloudwatchlogsLogs20140328State {
@@ -1894,7 +1942,7 @@ pub const PARTITION_GLOBAL_REGIONS: [(&str, &str); 3] = [
 /// The partition segment of an ARN (`arn:<partition>:...`), or `None` for a value that is not
 /// an ARN at all. One split of an ARN's fields serves the whole crate ([`arn_parts`]).
 fn arn_partition(arn: &str) -> Option<&str> {
-    arn_parts(arn).map(|(partition, _service, _account, _resource)| partition)
+    arn_parts(arn).map(|(partition, _service, _region, _account, _resource)| partition)
 }
 
 /// The Region a delivery source for `resource_arn` can be created in, or `None` when the
@@ -2185,6 +2233,39 @@ pub fn log_group_matches_data_source_filters(
 /// be literal text.
 fn is_log_group_name_pattern_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '/' | '#')
+}
+
+/// The longest `logGroupNamePattern` the SUBSTRING search takes, from the member's own
+/// `LogGroupNamePattern` `@length(min: 0, max: 512)`
+/// (`smithy_query(query="shape",shape="LogGroupNamePattern")`).
+pub const LOG_GROUP_NAME_SUBSTRING_PATTERN_MAX_LEN: usize = 512;
+
+/// Judge a `logGroupNamePattern` of the SUBSTRING search — the member `DescribeLogGroups`
+/// carries, "if you specify a string for this parameter, the operation returns only log groups
+/// that have names that match the string based on a case-sensitive substring search" —
+/// answering the message to refuse it with.
+///
+/// That value is LITERAL TEXT matched against the names the account holds rather than an
+/// expression, so the character class its shape declares is no bound on what the service
+/// takes: a value carrying a character a log group name can never hold matches no log group,
+/// which the service reports as an empty page rather than refusing. The member's own
+/// `@length(min: 0)` says the same thing from the other end — a zero-length value is legal,
+/// and a search for the empty string matches every name.
+///
+/// What the service cannot take is a value LONGER than the member admits, which is enforced
+/// here because the member carries `skip_validation` and the boundary walk no longer sees it
+/// ([`crate::ops::types::DescribeLogGroupsInput`]).
+pub fn check_log_group_name_substring_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.chars().count() > LOG_GROUP_NAME_SUBSTRING_PATTERN_MAX_LEN {
+        return Err(validation_message(
+            "logGroupNamePattern",
+            &format!(
+                "Member must have length less than or equal to \
+                 {LOG_GROUP_NAME_SUBSTRING_PATTERN_MAX_LEN}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The `LogGroupNameRegexPattern` expression as the SERVICE states it in a refusal, which
@@ -2590,6 +2671,16 @@ pub struct StoredEvent {
     pub masked_message: Option<String>,
     pub ingestion_time: i64,
     pub ingestion_seq: u64,
+    /// The customer managed key this event's log group was associated with when the event
+    /// ARRIVED, under which its stored data is encrypted
+    /// ([`event_key_access`]); `None` for an event ingested while the group had none, whose
+    /// data is held under the service's own key and is readable whatever any customer key is
+    /// in.
+    ///
+    /// Per EVENT rather than per group, because `AssociateKmsKey` re-keys nothing already
+    /// stored — "it does not affect any of the data that was already encrypted" — so a group
+    /// that has been associated with one key and then another holds events bound to each.
+    pub ingest_kms_key_id: Option<String>,
 }
 
 impl StoredEvent {
@@ -2699,7 +2790,17 @@ pub fn regional_service_principal(region: &str) -> String {
 /// that is not an ARN. The resource segment is whatever follows the account, colons and
 /// slashes included, because a resource id carries its own separators.
 pub fn arn_service_and_resource(arn: &str) -> Option<(&str, &str)> {
-    arn_parts(arn).map(|(_partition, service, _account, resource)| (service, resource))
+    arn_parts(arn).map(|(_partition, service, _region, _account, resource)| (service, resource))
+}
+
+/// The Region segment of an ARN
+/// (`arn:<partition>:<service>:<region>:<account>:<resource>`), or `None` for a value that
+/// is not an ARN or that names no Region at all — the segment is empty in the ARN of a
+/// global service's resource, which is reached from every Region.
+pub fn arn_region(arn: &str) -> Option<&str> {
+    arn_parts(arn)
+        .map(|(_partition, _service, region, _account, _resource)| region)
+        .filter(|region| !region.is_empty())
 }
 
 /// The account segment of an ARN
@@ -2708,24 +2809,25 @@ pub fn arn_service_and_resource(arn: &str) -> Option<(&str, &str)> {
 /// identifier it was handed belongs to.
 pub fn arn_account_id(arn: &str) -> Option<&str> {
     arn_parts(arn)
-        .map(|(_partition, _service, account, _resource)| account)
+        .map(|(_partition, _service, _region, account, _resource)| account)
         .filter(|account| !account.is_empty())
 }
 
-/// The `(partition, service, account, resource)` segments of an ARN
+/// The `(partition, service, region, account, resource)` segments of an ARN
 /// (`arn:<partition>:<service>:<region>:<account>:<resource>`), or `None` for anything
 /// that is not an ARN.
-fn arn_parts(arn: &str) -> Option<(&str, &str, &str, &str)> {
+fn arn_parts(arn: &str) -> Option<(&str, &str, &str, &str, &str)> {
     let rest = arn.strip_prefix("arn:")?;
     // partition, service, region, account, then the whole resource segment.
     let mut segments = rest.splitn(5, ':');
     let partition = segments.next()?;
     let service = segments.next()?;
-    let _region = segments.next()?;
+    let region = segments.next()?;
     let account = segments.next()?;
     Some((
         partition,
         service,
+        region,
         account,
         segments.next().unwrap_or_default(),
     ))
@@ -2752,7 +2854,7 @@ pub const ROLE_ASSUMED_DESTINATION_VENDORS: [&str; 2] = ["kinesis", "firehose"];
 /// operation delivers to nothing in needs no role either: there is no delivery to
 /// authorise, and such a `destinationArn` is refused for the resource it names instead.
 pub fn subscription_role_required_vendor(arn: &str) -> Option<&str> {
-    let (_partition, vendor, _account, _resource) = arn_parts(arn)?;
+    let (_partition, vendor, _region, _account, _resource) = arn_parts(arn)?;
     ROLE_ASSUMED_DESTINATION_VENDORS
         .contains(&vendor)
         .then_some(vendor)
@@ -2952,6 +3054,35 @@ pub fn is_subscription_destination_arn(arn: &str) -> bool {
             .iter()
             .any(|(name, prefix)| service == *name && resource.starts_with(prefix))
     })
+}
+
+/// AWS's refusal sentence for a subscription delivery configured against a destination
+/// outside the Region the request was made in. FIXED text for the error class: it names
+/// neither the member it refuses, nor either Region, nor anything else from the request.
+pub const CROSS_REGION_DESTINATION_MESSAGE: &str =
+    "Logical destination should be in the same region as caller region";
+
+/// The refusal for a subscription delivery configured against a destination in ANOTHER
+/// Region ([`CROSS_REGION_DESTINATION_MESSAGE`]): a subscription filter delivers to a
+/// destination that lives in the Region holding the log groups it subscribes, so a
+/// destination ARN whose Region segment names a different one configures a delivery that
+/// could never be made. `None` when the destination is in the request's Region, or when its
+/// ARN names no Region at all ([`arn_region`]).
+///
+/// Reaching another Region is what a LOGICAL destination is for: that destination is itself
+/// created in the log group's Region, and the resource it forwards to
+/// (`PutDestination$targetArn`) is reached by the destination rather than by the filter, so a
+/// target elsewhere is outside this rule.
+///
+/// Shared by every member that configures such a delivery
+/// (`PutSubscriptionFilter$destinationArn` and the `DestinationArn` of an account-level
+/// subscription filter policy), so the rule and its wording cannot drift between them.
+pub fn cross_region_destination_message(
+    region: &str,
+    destination_arn: &str,
+) -> Option<&'static str> {
+    let destination_region = arn_region(destination_arn)?;
+    (destination_region != region).then_some(CROSS_REGION_DESTINATION_MESSAGE)
 }
 
 /// AWS's request-derived refusal message for a member the service parses as an ARN and
@@ -3274,24 +3405,36 @@ pub const ENVELOPE_INVALID_PARAMETER: SdkEnvelopeFacts = (400, "InvalidParameter
 /// declares `ResourceNotFoundException` for this service (client error, HTTP 400).
 pub const ENVELOPE_RESOURCE_NOT_FOUND: SdkEnvelopeFacts = (400, "ResourceNotFoundException");
 
+/// The status and code of a refusal for a query the service will not run as asked, as the
+/// model declares `MalformedQueryException` for the query operations (client error, HTTP 400).
+pub const ENVELOPE_MALFORMED_QUERY: SdkEnvelopeFacts = (400, "MalformedQueryException");
+
+/// What a refusal worded here writes where THIS RESPONSE's request id goes.
+///
+/// A refusal is worded where it is decided, and the id a response names its request by is
+/// reported where the response is finished ([`crate::service::stated_request_id`]). A
+/// response names ONE request, so the message cannot mint a second id of its own: it writes
+/// this marker inside its envelope clause, and that layer writes the id the response reports
+/// in its place — so the clause and the response's own header can never name two requests for
+/// one call, and nothing a request carries decides the value.
+pub const REQUEST_ID_PLACEHOLDER: &str = "{request-id}";
+
 /// `body` followed by the envelope the AWS SDK appends to a CloudWatch Logs refusal:
 /// ` (Service: AWSLogs; Status Code: <status>; Error Code: <code>; Request ID: <id>; Proxy: null)`.
 ///
 /// `facts` is the status-and-code pair of the refusal being worded (one of the
-/// `ENVELOPE_*` constants). The request id is the ONLY per-run field: a request id is
-/// minted by the service per call — nothing in the request carries one — so it comes from
-/// the emulator's one request-id mint
-/// ([`service_common::query_error_envelope::new_request_id`]), a fresh v4 UUID
-/// indistinguishable from the one the framework's own renderers report. Nothing of the
-/// request is interpolated.
+/// `ENVELOPE_*` constants). The request id is the ONLY per-run field, and it is the id THIS
+/// RESPONSE names its request by rather than one of this sentence's own: the clause is
+/// written with [`REQUEST_ID_PLACEHOLDER`] in its place and the layer that finishes the
+/// response substitutes the id it reports ([`crate::service::stated_request_id`]). Nothing of
+/// the request is interpolated.
 ///
 /// One function, so every refusal worded this way carries the envelope in the same shape.
 pub fn with_sdk_error_envelope(body: &str, facts: SdkEnvelopeFacts) -> String {
     let (status_code, error_code) = facts;
     format!(
         "{body} (Service: {SDK_ENVELOPE_SERVICE}; Status Code: {status_code}; \
-         Error Code: {error_code}; Request ID: {}; Proxy: null)",
-        ::service_common::query_error_envelope::new_request_id()
+         Error Code: {error_code}; Request ID: {REQUEST_ID_PLACEHOLDER}; Proxy: null)"
     )
 }
 
@@ -3461,14 +3604,46 @@ pub fn query_results_invalid_token_message() -> String {
     with_sdk_error_envelope("Invalid token for query", ENVELOPE_INVALID_PARAMETER)
 }
 
-/// The refusal CloudWatch Logs answers when the missing resource is a QUERY DEFINITION: the
-/// service states the fixed sentence for the class — it carries nothing of the request, not
-/// even the id — inside the SDK envelope of the `ResourceNotFoundException` it is refused
-/// under ([`with_sdk_error_envelope`]), so the status and the code stated in the text are the
-/// ones the response itself answers with and the only per-run field is the request id.
+/// The VERDICT CloudWatch Logs states on a `queryDefinitionId` that resolves to no definition
+/// of this account.
+///
+/// Fixed text for the whole class — it carries nothing of the request, not even the id — and
+/// it is the whole sentence wherever the refused call addresses an existing definition and
+/// nothing else, so there is no second reading of the member for the service to advise about.
+const QUERY_DEFINITION_INVALID_ID_MESSAGE: &str = "Query definition id is invalid.";
+
+/// What CloudWatch Logs adds to that verdict on the call whose `queryDefinitionId` is the
+/// OPTIONAL update selector, where leaving the member out means something else entirely:
+/// what a caller does about it on each of the two requests that call serves, which is an
+/// UPDATE of a definition (the id has to name one) or a CREATE (the id is left out, because
+/// the service mints it). A caller cannot tell those two apart from the verdict alone, which
+/// is why the service states both halves there.
+const QUERY_DEFINITION_UPDATE_SELECTOR_GUIDANCE: &str = " If you are updating query definition, \
+     please provide correct query definition id; If you are creating new query definition, do \
+     not use --query-definition-id as a parameter";
+
+/// The refusal a call that addresses a query definition BY ID ALONE answers when the account
+/// holds no definition at that id: the verdict for the class
+/// ([`QUERY_DEFINITION_INVALID_ID_MESSAGE`]) inside the SDK envelope of the
+/// `ResourceNotFoundException` it is refused under ([`with_sdk_error_envelope`]), so the status
+/// and the code stated in the text are the ones the response itself answers with and the only
+/// per-run field is the request id.
 pub fn query_definition_not_found_message() -> String {
     with_sdk_error_envelope(
-        "Query definition id is invalid.",
+        QUERY_DEFINITION_INVALID_ID_MESSAGE,
+        ENVELOPE_RESOURCE_NOT_FOUND,
+    )
+}
+
+/// The refusal the call whose `queryDefinitionId` SELECTS AN UPDATE answers for an id the
+/// account holds no definition at: the same verdict, followed by the guidance that call adds
+/// ([`QUERY_DEFINITION_UPDATE_SELECTOR_GUIDANCE`]), in the same envelope. One sentence per
+/// reading of the member, so neither call states the other's.
+pub fn query_definition_update_not_found_message() -> String {
+    with_sdk_error_envelope(
+        &format!(
+            "{QUERY_DEFINITION_INVALID_ID_MESSAGE}{QUERY_DEFINITION_UPDATE_SELECTOR_GUIDANCE}"
+        ),
         ENVELOPE_RESOURCE_NOT_FOUND,
     )
 }
@@ -3606,6 +3781,25 @@ pub fn transformer_not_found_message(log_group_name: &str) -> String {
 /// account identity; the sentence is otherwise fixed.
 pub fn log_group_not_found_for_owner_message(log_group_name: &str, owner_account_id: &str) -> String {
     format!("Log group '{log_group_name}' for owner '{owner_account_id}' cannot be found")
+}
+
+/// The refusal the data protection policy DELETE answers when the log group it resolves holds
+/// no such policy.
+///
+/// A data protection policy is keyed by the account that owns it and the log group it is
+/// attached to, and the delete reports the key it found nothing under: the sentence is fixed
+/// around that one variable part, built from the caller's account identity and the group the
+/// request named. That key is the whole diagnostic the refusal carries — a caller deleting
+/// policies across groups learns which group held none instead of guessing which of its
+/// requests failed.
+pub fn data_protection_policy_not_found_message(
+    owner_account_id: &str,
+    log_group_name: &str,
+) -> String {
+    format!(
+        "In DeleteDataProtectionPolicyInternalImpl request, there is no related \
+         DataProtectionPolicy with policyKey {owner_account_id}:{log_group_name}."
+    )
 }
 
 /// The refusal CloudWatch Logs builds from the request when the identifier a

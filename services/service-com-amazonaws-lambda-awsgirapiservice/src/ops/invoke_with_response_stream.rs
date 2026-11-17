@@ -554,7 +554,10 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         // that "is returned when the stream has ended and all the payload chunks have been
         // returned" — carrying the error of a handler that raised, and the log tail when
         // the caller asked for one.
-        let invoked = crate::state::run_invocation(invocation)
+        // This operation starts no durable execution — it is not the operation that answers
+        // a `DurableExecutionArn` — so the run it makes is no execution's run and reports no
+        // step onto one.
+        let invoked = crate::state::run_invocation(invocation, None)
             .await
             .map_err(unrunnable)?;
         streamed_response(
@@ -735,17 +738,6 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeWithResponseStreamError {
         crate::state::Unrunnable::NoHandler => invalid_parameter(
             "The function configuration names no Handler to run.".to_string(),
         ),
-        crate::state::Unrunnable::PackageNotHeld => {
-            InvokeWithResponseStreamErrorModeled::InvalidZipFileException(InvalidZipFileException {
-                r#type: None,
-                message: Some(
-                    "The deployment package of this function is not held by this emulator, so \
-                     there is nothing to run."
-                        .to_string(),
-                ),
-            })
-            .into()
-        }
         crate::state::Unrunnable::PackageUnreadable(why) => {
             InvokeWithResponseStreamErrorModeled::InvalidZipFileException(InvalidZipFileException {
                 r#type: None,

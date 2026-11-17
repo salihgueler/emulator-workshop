@@ -26,6 +26,8 @@ use crate::ops::types::{
     PermissionsBoundaryDecisionDetail, ResourceSpecificResult, Statement,
 };
 
+use super::statement_positions::StatementSpan;
+
 use super::authorization::{DECISION_ALLOWED, DECISION_EXPLICIT_DENY, DECISION_IMPLICIT_DENY};
 
 /// The resource a simulation is about when the request names none: "if this parameter
@@ -76,11 +78,46 @@ const EVALUATIONS_PER_YIELD: usize = 64;
 /// answered.
 const MAX_SIMULATED_CONTEXT_KEYS: usize = 100;
 
+/// How long a context key NAME a report of one may carry, which is the bound the member
+/// naming a context key states: `ContextKeyNameType` is length 5..256
+/// (`smithy_query(query="shape",shape="ContextKeyNameType")`), so a longer name is no
+/// context key name and no request could have supplied a value for it.
+///
+/// It is what bounds the SIZE of a report beside the COUNT
+/// [`MAX_SIMULATED_CONTEXT_KEYS`] bounds: the names come out of the documents the request
+/// supplies, each of which may be 131,072 characters, and the keys one pair needed a value
+/// for are kept for the whole page ([`decide`]) — so without a bound on the name the page's
+/// retention would be its pairs times what those documents carry rather than times a
+/// constant of this module.
+const MAX_CONTEXT_KEY_NAME_CHARACTERS: usize = 256;
+
 /// How many condition values one request may supply in `ContextEntries` — counted over
 /// every value of every entry, since each is one value the decision may test against.
 /// Bounded for the same reason the other axes are: the keys the documents test are
 /// looked up among them.
 const MAX_SIMULATED_CONTEXT_VALUES: usize = 1_000;
+
+/// How many statements one PAGE may report as having determined its results
+/// (`EvaluationResult$MatchedStatements`), counted over every result it carries together
+/// with the per-resource results inside them.
+///
+/// The report is the part of the response whose size the request chooses TWICE over: the
+/// statements come out of the documents it supplies, and a report is carried for every pair
+/// it asks to have decided — so what bounds it has to be the PRODUCT rather than either
+/// factor, which are bounded on their own ([`MAX_SIMULATED_DOCUMENTS`],
+/// [`MAX_EVALUATIONS_PER_PAGE`]) while a document small enough for the evaluation to read
+/// (`service_common::iam_authorization::MAX_POLICY_BYTES`, 64 KiB) can still state hundreds
+/// of statements. Past the bound the request is REFUSED rather than answered with a
+/// truncated report, exactly as the context keys one page may report are
+/// ([`MAX_SIMULATED_CONTEXT_KEYS`]): a short list would read as "these are the only
+/// statements that determined the result".
+///
+/// It binds on the product alone, so it refuses no simulation whose documents are within the
+/// sizes AWS itself bounds a policy document by: a page deciding ONE pair reports every
+/// statement those documents state, and a page deciding the most pairs it may (1,000) is
+/// still answered where each of its results names the statements a managed policy document's
+/// own quota can hold (6,144 characters, so some tens of them) — twice over.
+const MAX_REPORTED_STATEMENTS_PER_PAGE: usize = 100_000;
 
 /// How a `MatchedStatements` entry names an identity-based policy the simulation decided
 /// from (`Statement$SourcePolicyType`, "the type of the policy").
@@ -205,19 +242,33 @@ pub fn request_defect(request: &SimulationInput<'_>) -> Option<String> {
             return Some(super::policy_input_list_item_invalid(position));
         }
     }
-    // Every other document the request supplies is refused with the fixed sentence the
-    // shared validator words, which carries neither the member that supplied the document
-    // nor anything read out of it.
+    // Every other IDENTITY-side document the request supplies is refused with the fixed
+    // sentence the shared validator words, which carries neither the member that supplied
+    // the document nor anything read out of it.
     let documents = request
         .boundary
         .iter()
         .chain(request.organization_levels.iter().flatten())
-        .map(String::as_str)
-        .chain(request.resource_policy);
+        .map(String::as_str);
     for document in documents {
         if let Some(defect) = super::policy_document_defect(document) {
             return Some(defect.message().to_string());
         }
+    }
+    // "A resource-based policy to include in the simulation provided as a string"
+    // (`ResourcePolicy`): what that member takes is a policy of one CLASS — one that can
+    // be attached to a resource — so the document is read by the tree's one reading of that
+    // class (`service_common::iam_policy::resource_policy_defect`, which every service
+    // handed such a document reads it by, so two of them cannot disagree about whether a
+    // document is one), and a document breaking any clause of it is refused as exactly
+    // that, in the one sentence IAM words that refusal in
+    // (`super::INVALID_RESOURCE_POLICY`), rather than through the identity-policy
+    // validator's parse-failure sentence: the sentence is the only thing that tells the two
+    // classes apart behind the one error code both are refused with.
+    if request.resource_policy.is_some_and(|document| {
+        ::service_common::iam_policy::resource_policy_defect(document).is_some()
+    }) {
+        return Some(super::INVALID_RESOURCE_POLICY.to_string());
     }
     // "An IAM entity can only have one permissions boundary in effect at a time. You can
     // input only one permissions boundary when you pass a policy to this operation."
@@ -458,6 +509,14 @@ pub struct Simulated<'a> {
     /// How the response names each of those documents, one per entry of
     /// [`Self::documents`].
     pub sources: &'a [String],
+    /// Where each statement of each of those documents sits in the text it was read from,
+    /// one entry per entry of [`Self::documents`]
+    /// ([`super::statement_positions::statement_spans_of`]): what locates a statement the
+    /// report names as having determined the decision.
+    pub document_spans: &'a [Vec<StatementSpan>],
+    /// Where each statement of the resource-based policy sits in the text it was read
+    /// from; empty when the request supplied no resource-based policy.
+    pub resource_policy_spans: &'a [StatementSpan],
     /// The simulated permissions boundary's documents; empty when no boundary takes part
     /// in the simulation at all.
     pub boundary: &'a [PreparedDocument],
@@ -504,27 +563,18 @@ pub async fn evaluate_page(
 ) -> Result<Vec<EvaluationResult>, String> {
     let mut results: Vec<EvaluationResult> = Vec::new();
     let mut decided_pairs = 0usize;
+    // How many statements the page has reported so far, over every result it has built and
+    // the per-resource results inside them: what the bound on the report is taken against
+    // ([`MAX_REPORTED_STATEMENTS_PER_PAGE`]), counted as each report is folded rather than
+    // over the finished page, so the request is refused at the entry that reaches the bound
+    // and nothing is retained for a page that cannot be answered.
+    let mut reported_statements = 0usize;
     for action in actions {
         let mut per_resource: Vec<ResourceSpecificResult> = Vec::new();
         // The hierarchy allowed the ACTION only where it allowed it on every resource
         // the request asked about, the way the permissions boundary's detail beside it is
         // aggregated ([`boundary_detail`]).
         let mut allowed_by_organizations: Option<bool> = None;
-        for resource in resources {
-            let decided = decide(simulated, action, resource);
-            if let Some(allowed) = decided.allowed_by_organizations {
-                allowed_by_organizations =
-                    Some(allowed && allowed_by_organizations.unwrap_or(true));
-            }
-            per_resource.push(decided.result);
-            decided_pairs += 1;
-            // The evaluation is synchronous work inside an async handler, so it hands the
-            // executor back periodically: one simulation never holds a worker for its
-            // whole run, whatever this page was asked to decide.
-            if decided_pairs.is_multiple_of(EVALUATIONS_PER_YIELD) {
-                ::tokio::task::yield_now().await;
-            }
-        }
         // "A list of context keys that are required by the included input policies but
         // that were not provided by one of the input parameters": the keys the DECISION
         // needed a value for and the request carried none, which each resource's own
@@ -536,54 +586,121 @@ pub async fn evaluate_page(
         // when the resource in a simulation is '*' … if you include a list of resources,
         // then any missing context values are instead included under the
         // ResourceSpecificResults section."
-        let missing = folded_keys(
-            per_resource
-                .iter()
-                .flat_map(|result| result.missing_context_values.iter().flatten().cloned()),
-        );
+        //
+        // Folded as each pair is decided rather than over the finished page, so the bound
+        // below is reached — and the request refused — at the pair that reaches it,
+        // before the keys of the pairs after it are retained.
+        let mut missing: ::std::collections::BTreeMap<String, String> =
+            ::std::collections::BTreeMap::new();
+        for resource in resources {
+            let decided = decide(
+                simulated,
+                action,
+                resource,
+                MAX_REPORTED_STATEMENTS_PER_PAGE.saturating_sub(reported_statements),
+            );
+            if let Some(allowed) = decided.allowed_by_organizations {
+                allowed_by_organizations =
+                    Some(allowed && allowed_by_organizations.unwrap_or(true));
+            }
+            fold_keys_into(
+                &mut missing,
+                decided
+                    .result
+                    .missing_context_values
+                    .iter()
+                    .flatten()
+                    .cloned(),
+            );
+            // The list is reported on every result the page carries, so its length is a
+            // factor of the response's size: past the bound the request is refused rather
+            // than answered with a report nothing bounds. Truncating the list instead
+            // would be worse — a short list would read as "these are the only keys
+            // missing".
+            if missing.len() > MAX_SIMULATED_CONTEXT_KEYS {
+                return Err(format!(
+                    "Invalid value for PolicyInputList: the policies in force test more \
+                     than {MAX_SIMULATED_CONTEXT_KEYS} context keys the request supplied \
+                     no value for, and at most that many may be reported in one simulation"
+                ));
+            }
+            // The statements the pair reports count against what the whole page may report
+            // ([`MAX_REPORTED_STATEMENTS_PER_PAGE`]): the pair stopped folding one entry
+            // past what was left of that bound ([`decide`]), which is the length refused
+            // here.
+            reported_statements = reported_statements
+                .saturating_add(decided.result.matched_statements.as_ref().map_or(0, Vec::len));
+            if reported_statements > MAX_REPORTED_STATEMENTS_PER_PAGE {
+                return Err(too_many_reported_statements());
+            }
+            per_resource.push(decided.result);
+            decided_pairs += 1;
+            // The evaluation is synchronous work inside an async handler, so it hands the
+            // executor back periodically: one simulation never holds a worker for its
+            // whole run, whatever this page was asked to decide.
+            if decided_pairs.is_multiple_of(EVALUATIONS_PER_YIELD) {
+                ::tokio::task::yield_now().await;
+            }
+        }
+        let missing: Vec<String> = missing.into_values().collect();
         if !reports_each_resource {
             for result in &mut per_resource {
                 result.missing_context_values = None;
             }
         }
-        // The list is reported on every result the page carries, so its length is a
-        // factor of the response's size: past the bound the request is refused rather
-        // than answered with a report nothing bounds. Truncating the list instead would
-        // be worse — a short list would read as "these are the only keys missing".
-        if missing.len() > MAX_SIMULATED_CONTEXT_KEYS {
-            return Err(format!(
-                "Invalid value for PolicyInputList: the policies in force test more than \
-                 {MAX_SIMULATED_CONTEXT_KEYS} context keys the request supplied no value \
-                 for, and at most that many may be reported in one simulation"
-            ));
-        }
         let first = per_resource.first().cloned().unwrap_or_default();
         // "In the top-level result, this field contains the union of matched statements
         // across all requested resources" — so the statements the action's own result
-        // reports are every resource's, each named once.
-        let mut matched: Vec<Statement> = Vec::new();
-        for result in &per_resource {
+        // reports are every resource's, each named once. The union counts against what the
+        // page may report the way each pair's own report does.
+        let mut matched = Reported::within(
+            MAX_REPORTED_STATEMENTS_PER_PAGE.saturating_sub(reported_statements),
+        );
+        let mut folded = 0usize;
+        'union: for result in &per_resource {
             for entry in result.matched_statements.iter().flatten() {
-                report_once(&mut matched, entry.clone());
+                if !matched.report(entry.clone()) {
+                    break 'union;
+                }
+                folded += 1;
+                // The union is synchronous work inside an async handler, as the decisions
+                // above it are: it hands the executor back periodically, so aggregating one
+                // action's resources never holds a worker for its whole run either.
+                if folded.is_multiple_of(EVALUATIONS_PER_YIELD) {
+                    ::tokio::task::yield_now().await;
+                }
             }
+        }
+        reported_statements = reported_statements.saturating_add(matched.len());
+        if reported_statements > MAX_REPORTED_STATEMENTS_PER_PAGE {
+            return Err(too_many_reported_statements());
         }
         results.push(EvaluationResult {
             eval_action_name: action.clone(),
             eval_resource_name: Some(first.eval_resource_name.clone()),
             eval_decision: most_restrictive(&per_resource),
-            missing_context_values: (!missing.is_empty()).then_some(missing),
+            // "In the top-level result, this field contains the deduplicated set of
+            // missing context values across all requested resources": the member is what
+            // the result reports about the keys the decision needed, so it is REPORTED
+            // whatever that set is — empty when the decision needed a value for none.
+            // Absent would be a third answer the member does not have: a caller could not
+            // tell "no key was missing" from "the keys were not reported".
+            missing_context_values: Some(missing),
             permissions_boundary_decision_detail: boundary_detail(&per_resource),
             resource_specific_results: reports_each_resource.then_some(per_resource),
-            matched_statements: Some(matched),
+            matched_statements: Some(matched.into_entries()),
             // "Specifies whether the simulated operation is allowed by the Organizations
             // service control policies that impact the simulated user's account"
-            // (`OrganizationsDecisionDetail$AllowedByOrganizations`): reported for a
-            // simulation that named a hierarchy, and absent for one that named none,
-            // where no SCP took part in the decision.
-            organizations_decision_detail: allowed_by_organizations
-                .map(|allowed_by_organizations| OrganizationsDecisionDetail {
-                    allowed_by_organizations,
-                }),
+            // (`OrganizationsDecisionDetail$AllowedByOrganizations`): the detail reports
+            // what the SCPs in force on that account say about the simulated operation, so
+            // it is REPORTED on every result. A simulation that named a hierarchy is
+            // reported on what its levels decided; one that named none is allowed by
+            // Organizations, because no service control policy caps an account outside an
+            // organization and the emulator holds no hierarchy of its own — the detail
+            // then says the decision was not an Organizations one, which absent could not.
+            organizations_decision_detail: Some(OrganizationsDecisionDetail {
+                allowed_by_organizations: allowed_by_organizations.unwrap_or(true),
+            }),
             // `EvalDecisionDetails` is for a decision reported per policy TYPE, which
             // nothing here reports: the decision's sources are already named by the
             // details beside it and by the statements it reports.
@@ -611,7 +728,43 @@ pub async fn evaluate_page(
 /// `Null: {key: true}` do — rather than leaving the statement undecided, and
 /// `MissingContextValues` is what the evaluation says it needed a value for and did not
 /// get.
-fn decide(simulated: &Simulated<'_>, action: &str, resource: &str) -> Decided {
+///
+/// `may_report` is how many statements are left of what the whole page may report
+/// ([`MAX_REPORTED_STATEMENTS_PER_PAGE`]): this pair's own report stops one entry past it,
+/// which is the length [`evaluate_page`] refuses on.
+///
+/// A pair the action cannot be performed as at all — an action published with no resource
+/// type, asked about one concrete resource — is decided before any document is read: see
+/// [`super::action_resource_types`].
+fn decide(
+    simulated: &Simulated<'_>,
+    action: &str,
+    resource: &str,
+    may_report: usize,
+) -> Decided {
+    // An action published with no resource type is performed on no resource, so a pair
+    // naming one concrete resource is a request that action could not have been made as:
+    // no statement of any document in force is about it — not in the identity policies,
+    // not in a permissions boundary and not in an SCP — which is the implicit deny, with
+    // nothing reported as having determined it and no condition reached for a value to be
+    // missing ([`super::action_resource_types`]).
+    if !super::action_resource_types::applies_to_resource(action, resource) {
+        return Decided {
+            result: ResourceSpecificResult {
+                eval_resource_name: resource.to_string(),
+                eval_resource_decision: DECISION_IMPLICIT_DENY.to_string(),
+                missing_context_values: None,
+                matched_statements: Some(Vec::new()),
+                eval_decision_details: None,
+                permissions_boundary_decision_detail: (!simulated.boundary.is_empty()).then_some(
+                    PermissionsBoundaryDecisionDetail {
+                        allowed_by_permissions_boundary: false,
+                    },
+                ),
+            },
+            allowed_by_organizations: (!simulated.organization_levels.is_empty()).then_some(false),
+        };
+    }
     let granting = iam::Request::new(action, resource, simulated.granting_principals)
         .with_context(simulated.context)
         .with_complete_context();
@@ -680,24 +833,39 @@ fn decide(simulated: &Simulated<'_>, action: &str, resource: &str) -> Decided {
     } else {
         None
     };
-    let mut matched: Vec<Statement> = Vec::new();
+    // The report stops folding one entry PAST what is left of the bound the page is
+    // answered under ([`MAX_REPORTED_STATEMENTS_PER_PAGE`]), which is the length
+    // [`evaluate_page`] refuses on: the statements come out of the documents the request
+    // supplies, so without this the pair's retention would be what those documents carry
+    // rather than a constant of this module.
+    let mut matched = Reported::within(may_report);
     if let Some(contributing) = contributing {
         if identity.decision == contributing {
             for entry in &identity.matched {
-                report_once(
-                    &mut matched,
-                    statement_entry(
-                        simulated.sources.get(entry.document).cloned(),
-                        IDENTITY_POLICY_SOURCE,
-                    ),
-                );
+                let within = matched.report(statement_entry(
+                    simulated.sources.get(entry.document).cloned(),
+                    IDENTITY_POLICY_SOURCE,
+                    simulated
+                        .document_spans
+                        .get(entry.document)
+                        .and_then(|spans| spans.get(entry.statement)),
+                ));
+                if !within {
+                    break;
+                }
             }
         }
-        if from_resource.decision == contributing && !from_resource.matched.is_empty() {
-            report_once(
-                &mut matched,
-                statement_entry(Some(RESOURCE_POLICY_ID.to_string()), RESOURCE_POLICY_SOURCE),
-            );
+        if from_resource.decision == contributing && !matched.is_past_budget() {
+            for entry in &from_resource.matched {
+                let within = matched.report(statement_entry(
+                    Some(RESOURCE_POLICY_ID.to_string()),
+                    RESOURCE_POLICY_SOURCE,
+                    simulated.resource_policy_spans.get(entry.statement),
+                ));
+                if !within {
+                    break;
+                }
+            }
         }
     }
 
@@ -711,8 +879,10 @@ fn decide(simulated: &Simulated<'_>, action: &str, resource: &str) -> Decided {
             // bounded by the evaluation
             // (`service_common::iam_authorization::MAX_REQUIRED_CONTEXT_KEYS`), and the
             // list kept per pair stops one key past the bound this report is answered
-            // under, so the page's retention is its pairs times that bound rather than
-            // times what the documents carry; [`evaluate_page`] refuses past it.
+            // under and holds no name longer than one
+            // ([`MAX_CONTEXT_KEY_NAME_CHARACTERS`]) — so the page's retention is its pairs
+            // times two constants of this module rather than times what the documents
+            // carry; [`evaluate_page`] refuses past the first of them.
             missing_context_values: {
                 let missing = folded_keys(
                     identity
@@ -726,7 +896,7 @@ fn decide(simulated: &Simulated<'_>, action: &str, resource: &str) -> Decided {
                 );
                 (!missing.is_empty()).then_some(missing)
             },
-            matched_statements: Some(matched),
+            matched_statements: Some(matched.into_entries()),
             eval_decision_details: None,
             permissions_boundary_decision_detail: (!no_boundary).then_some(
                 PermissionsBoundaryDecisionDetail {
@@ -800,12 +970,32 @@ fn cross_account_decision(identity: iam::Decision, resource: iam::Decision) -> &
 fn folded_keys<I: IntoIterator<Item = String>>(keys: I) -> Vec<String> {
     let mut folded: ::std::collections::BTreeMap<String, String> =
         ::std::collections::BTreeMap::new();
-    for key in keys {
-        folded
-            .entry(key.to_ascii_lowercase())
-            .or_insert_with(|| key.clone());
-    }
+    fold_keys_into(&mut folded, keys);
     folded.into_values().collect()
+}
+
+/// Fold `keys` INTO `folded`, which is the same fold [`folded_keys`] answers, kept open so
+/// a caller folding one report out of many pieces reads the set so far between them.
+///
+/// A name longer than the longest context key name a report of one may carry
+/// ([`MAX_CONTEXT_KEY_NAME_CHARACTERS`]) is left out: it names no context key, so the
+/// simulation could have needed no value for it, and the fold's size stays a constant of
+/// this module. Folding stops one entry past the bound a report is answered under
+/// ([`MAX_SIMULATED_CONTEXT_KEYS`]), which is the length its caller refuses on: nothing is
+/// retained for a report that cannot be answered.
+fn fold_keys_into<I: IntoIterator<Item = String>>(
+    folded: &mut ::std::collections::BTreeMap<String, String>,
+    keys: I,
+) {
+    for key in keys {
+        if key.len() > MAX_CONTEXT_KEY_NAME_CHARACTERS {
+            continue;
+        }
+        folded.entry(key.to_ascii_lowercase()).or_insert(key);
+        if folded.len() > MAX_SIMULATED_CONTEXT_KEYS {
+            break;
+        }
+    }
 }
 
 /// The decision the ACTION's own result reports, from the decisions its resources were
@@ -869,33 +1059,122 @@ fn boundary_detail(
         )
 }
 
-/// One `MatchedStatements` entry: which policy a contributing statement is in, and of
-/// which kind.
+/// One `MatchedStatements` entry: which policy a contributing statement is in, of which
+/// kind, and WHERE in that policy's text the statement is.
 ///
 /// `StartPosition`/`EndPosition` are "the row and column of the beginning/end of the
-/// Statement in an IAM policy", which nothing here measures — reporting a position that
-/// was not measured would be worse than reporting none, so they stay absent, and the
-/// source identification they are reported beside does not depend on them.
-fn statement_entry(source_policy_id: Option<String>, source_policy_type: &str) -> Statement {
+/// Statement in an IAM policy", which is the span the statement occupies in the document
+/// it was read from ([`super::statement_positions`]) — so the entry points a caller at the
+/// statement that determined the decision and not merely at the policy carrying it. A
+/// statement whose span was not measured carries none: reporting a position nothing
+/// measured would be worse than reporting none, and the source identification beside it
+/// does not depend on it.
+fn statement_entry(
+    source_policy_id: Option<String>,
+    source_policy_type: &str,
+    span: Option<&StatementSpan>,
+) -> Statement {
     Statement {
         source_policy_id,
         source_policy_type: Some(source_policy_type.to_string()),
-        start_position: None,
-        end_position: None,
+        start_position: span.map(|span| span.start.clone()),
+        end_position: span.map(|span| span.end.clone()),
     }
 }
 
-/// Append `entry` to `into` unless the same policy is already named there.
+/// The `MatchedStatements` report of one result, as it is built.
 ///
-/// Without the statement positions, two contributing statements of ONE policy are the
-/// same entry — the policy they are in and its kind — and the member is a list of what
-/// determined the result, so naming that policy twice would report a distinction the
-/// response does not carry.
-fn report_once(into: &mut Vec<Statement>, entry: Statement) {
-    if !into.iter().any(|held| {
-        held.source_policy_id == entry.source_policy_id
-            && held.source_policy_type == entry.source_policy_type
-    }) {
-        into.push(entry);
+/// `MatchedStatements` is "a list of the STATEMENTS in the input policies that determine
+/// the result", so each contributing statement is its own entry, told apart from another of
+/// the same policy by the span it occupies in that policy. What is folded is the SAME
+/// statement reported twice: the action's own result is the union of its resources'
+/// ([`evaluate_page`]), and a statement that decided two of them determined one result.
+/// Two statements whose span was not measured at all are one entry, the way they were
+/// before any position was: the response then carries no distinction between them.
+///
+/// The statements already reported are held as a SET beside the entries, so folding one
+/// report of many pieces costs a lookup per entry rather than a scan of everything reported
+/// so far — the entries come from the documents the request supplies, so a scan would make
+/// the fold quadratic in what those documents carry.
+#[derive(Debug)]
+struct Reported {
+    /// The entries, in report order.
+    entries: Vec<Statement>,
+    /// The identity of each of them, for the fold above.
+    held: ::std::collections::BTreeSet<ReportedStatement>,
+    /// The most entries this report may hold for the page carrying it to be answered at
+    /// all: what is left of [`MAX_REPORTED_STATEMENTS_PER_PAGE`] when the report is started.
+    budget: usize,
+}
+
+impl Reported {
+    /// A report that may hold `budget` entries.
+    fn within(budget: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            held: ::std::collections::BTreeSet::new(),
+            budget,
+        }
     }
+
+    /// Report `entry` unless the same statement is already reported, answering whether the
+    /// report may still take another: it may not once it is one entry PAST its budget, which
+    /// is the length its caller refuses on — so nothing is retained for a page that cannot
+    /// be answered.
+    fn report(&mut self, entry: Statement) -> bool {
+        if self.held.insert(reported_statement(&entry)) {
+            self.entries.push(entry);
+        }
+        !self.is_past_budget()
+    }
+
+    /// Whether the report is already past that budget.
+    fn is_past_budget(&self) -> bool {
+        self.entries.len() > self.budget
+    }
+
+    /// How many statements the report names.
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The entries themselves, as the member carries them.
+    fn into_entries(self) -> Vec<Statement> {
+        self.entries
+    }
+}
+
+/// What makes one `MatchedStatements` entry the same statement as another: the policy it is
+/// in, of which kind, and where in that policy it is — each position as the pair of numbers
+/// it is, since the modelled structure carries neither equality nor an order of its own.
+type ReportedStatement = (
+    Option<String>,
+    Option<String>,
+    Option<(i32, i32)>,
+    Option<(i32, i32)>,
+);
+
+/// The identity of one entry, for [`Reported`] to fold a report by.
+fn reported_statement(entry: &Statement) -> ReportedStatement {
+    (
+        entry.source_policy_id.clone(),
+        entry.source_policy_type.clone(),
+        entry.start_position.as_ref().map(position_of),
+        entry.end_position.as_ref().map(position_of),
+    )
+}
+
+/// One `Position` as the pair of numbers it is.
+fn position_of(position: &crate::ops::types::Position) -> (i32, i32) {
+    (position.line, position.column)
+}
+
+/// How a request whose results are determined by more statements than one page may report
+/// is refused ([`MAX_REPORTED_STATEMENTS_PER_PAGE`]).
+fn too_many_reported_statements() -> String {
+    format!(
+        "Invalid value for PolicyInputList: the policies in force determine the results of \
+         this page with more than {MAX_REPORTED_STATEMENTS_PER_PAGE} statements, and at most \
+         that many may be reported in one simulation"
+    )
 }

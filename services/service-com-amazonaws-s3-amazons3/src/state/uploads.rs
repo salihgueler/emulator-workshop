@@ -260,6 +260,57 @@ pub fn multipart_object_etag(parts: &[&[u8]]) -> String {
     format!("\"{}-{}\"", hex::encode(digest.finalize()), parts.len())
 }
 
+/// The entity tag an object stored under `encryption` carries, given `plaintext` — the
+/// entity tag of its bytes as [`object_etag`] or [`multipart_object_etag`] computed it.
+///
+/// Whether an object's entity tag IS the digest of its bytes depends on how the object is
+/// encrypted: "objects created by the PUT Object, POST Object, or Copy operation, or through
+/// the Amazon Web Services Management Console, and are encrypted by SSE-S3 or plaintext, have
+/// ETags that are an MD5 digest of their object data. Objects created … that are encrypted by
+/// SSE-C or SSE-KMS, have ETags that are not an MD5 digest of their object data" (Amazon S3
+/// API Reference, *Common Response Headers*, `ETag`). So an object stored unencrypted or
+/// under SSE-S3 keeps the digest of its bytes, and one stored under a KMS key
+/// ([`ObjectEncryption::uses_kms`]) or under a key the CALLER supplied
+/// ([`SSE_CUSTOMER_ALGORITHM`]) carries a tag that is not that digest — which is what tells a
+/// client that the bytes it would checksum are not the bytes Amazon S3 holds.
+///
+/// Such an object is sealed with a data key, and the tag is of the SEALED representation
+/// rather than of the plaintext. This emulator holds the bytes in this process's memory and
+/// performs no cryptography, so what the tag is derived from is the plaintext's own digest
+/// together with the key the object is sealed under ([`ObjectEncryption::sealing_key`]),
+/// rendered in the same 32 hexadecimal digits — and, for an object a multipart upload
+/// assembled, keeping the `-<parts>` suffix that makes a multipart tag recognisable as one.
+/// That makes the tag a value no client can mistake for the digest of the object's data,
+/// stable for the object (every read reports the one the write recorded), different for the
+/// same bytes sealed under a different key, and still changed by any change to the bytes.
+///
+/// A tag is settled by the WRITE that stores the object and never recomputed afterwards:
+/// `UpdateObjectEncryption` "preserves all object metadata properties, including the storage
+/// class, creation date, last modified date, ETag, and checksum properties" (that operation's
+/// own documentation), so re-recording an object's encryption leaves its tag exactly as it is.
+pub fn stored_object_etag(plaintext: &str, encryption: &ObjectEncryption) -> String {
+    let Some(key) = encryption.sealing_key() else {
+        return plaintext.to_string();
+    };
+    let value = etag_value(plaintext);
+    // A multipart tag is `<digest>-<parts>`: the part count is not part of the digest, so it
+    // is carried through rather than hashed.
+    let (digest, parts) = match value.split_once('-') {
+        Some((digest, parts)) => (digest, Some(parts)),
+        None => (value, None),
+    };
+    let mut sealed = Md5::new();
+    sealed.update(digest.as_bytes());
+    // A separator, so a digest and a key reference cannot be read as another pair of them.
+    sealed.update([0u8]);
+    sealed.update(key.as_bytes());
+    let sealed = hex::encode(sealed.finalize());
+    match parts {
+        Some(parts) => format!("\"{sealed}-{parts}\""),
+        None => format!("\"{sealed}\""),
+    }
+}
+
 /// The entity tag's own VALUE: the digest [`object_etag`] rendered, without the double
 /// quotes around it.
 ///
@@ -451,19 +502,32 @@ pub fn unmet_read_precondition(
 /// has (RFC 9110 §5.6.7), so an object stored within the same second as the date it is
 /// judged against counts as not modified since it.
 ///
+/// A date LATER THAN `now` states no condition at all and is IGNORED: "a date which is later
+/// than the server's current time is invalid" (RFC 2616 §14.25, *If-Modified-Since*), and an
+/// invalid date is one "a recipient MUST ignore" (RFC 7232 §3.3 — the RFC
+/// `GetObjectRequest$IfModifiedSince` itself cites), so such a read is SERVED. The condition
+/// revalidates a copy the caller ALREADY HOLDS, and no caller can hold one read at an instant
+/// that has not happened, so answering 304 would withhold the bytes for a condition the
+/// request cannot have meant. Recorded behavior. The copy-source conditions
+/// ([`unmet_copy_source_precondition`]) are not judged this way: those members gate whether a
+/// copy RUNS rather than revalidating a representation the caller holds.
+///
 /// ONE place for the rule, so a GET and a HEAD of the same object cannot disagree about
 /// whether the caller's copy is current.
 pub fn read_is_not_modified(
     etag: &str,
     last_modified: SystemTime,
+    now: SystemTime,
     if_none_match: Option<&str>,
     if_modified_since: Option<SystemTime>,
 ) -> bool {
     if let Some(expected) = if_none_match {
         return entity_tag_matches(expected, etag);
     }
-    if_modified_since
-        .is_some_and(|since| whole_seconds(last_modified) <= whole_seconds(since))
+    if_modified_since.is_some_and(|since| {
+        whole_seconds(since) <= whole_seconds(now)
+            && whole_seconds(last_modified) <= whole_seconds(since)
+    })
 }
 
 /// `instant` truncated to whole seconds since the epoch, the resolution an HTTP date carries
@@ -1059,137 +1123,17 @@ impl ObjectPartRecord {
     }
 }
 
-/// One span of an object's bytes: the first and last byte INCLUSIVE, the way HTTP's
-/// `Content-Range` and `Range` both state a span.
+/// One span of an object's bytes, what a `Range` header asks of an object of a given size,
+/// and the reading that decides between them: HTTP's own rule, read once for the whole tree
+/// ([`::service_common::byte_range`]) so this service and every other that serves a ranged
+/// read answer the same span, the same refusal and the same ignored header.
 ///
-/// Non-empty by construction ([`ByteSpan::new`]), because an empty span is not a span HTTP
-/// can state: `Content-Range` names a first and a last byte, so a response can only report
-/// one that holds at least one byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByteSpan {
-    /// The first byte of the span, counted from zero.
-    pub(super) first: usize,
-    /// The LAST byte of the span, inclusive.
-    pub(super) last: usize,
-}
-
-impl ByteSpan {
-    /// The span from `first` to `last` inclusive, or `None` when that is no span at all
-    /// (`last` before `first`).
-    pub fn new(first: usize, last: usize) -> Option<Self> {
-        (first <= last).then_some(Self { first, last })
-    }
-
-    /// The first byte of the span.
-    pub fn first(self) -> usize {
-        self.first
-    }
-
-    /// The last byte of the span, inclusive.
-    pub fn last(self) -> usize {
-        self.last
-    }
-
-    /// How many bytes the span holds — what `Content-Length` reports for a response carrying
-    /// it, since "Content-Length is the length of the body actually being returned".
-    pub fn len(self) -> usize {
-        self.last - self.first + 1
-    }
-
-    /// Never empty: see [`ByteSpan`].
-    pub fn is_empty(self) -> bool {
-        false
-    }
-
-    /// Those bytes of `body`, clamped to what it holds so a span can never read past it.
-    pub fn slice(self, body: &[u8]) -> Vec<u8> {
-        let first = self.first.min(body.len());
-        let end = (self.last + 1).min(body.len());
-        body[first..end].to_vec()
-    }
-
-    /// The `Content-Range` header value for this span of a representation of `total` bytes:
-    /// `bytes <first>-<last>/<total>`, the one form RFC 9110 (HTTP Semantics, "Content-Range")
-    /// defines for a `bytes` range.
-    pub fn content_range(self, total: usize) -> String {
-        format!("bytes {}-{}/{}", self.first, self.last, total)
-    }
-}
-
-/// What a `Range` header asks of a representation of a given size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeRequest {
-    /// The header asks for exactly this span.
-    Span(ByteSpan),
-    /// The header is well formed but asks for bytes the representation does not have, which
-    /// is the one range condition HTTP answers with a refusal ([`INVALID_RANGE_CODE`]).
-    Unsatisfiable,
-    /// The header asks for nothing this emulator can answer as a single range — a form the
-    /// `bytes` unit does not define, or several ranges at once, which "Amazon S3 doesn't
-    /// support retrieving multiple ranges of data per `GET` request"
-    /// (`GetObjectRequest$Range`). RFC 9110 lets a server "ignore a Range header field",
-    /// which is what S3 does: the whole representation is served.
-    Ignored,
-}
-
-/// What the `Range` header `header` asks of a representation of `total` bytes.
-///
-/// The `bytes` unit's three forms, from RFC 9110's "Range" grammar: `bytes=<first>-<last>`,
-/// `bytes=<first>-` (to the end) and `bytes=-<suffix>` (the last `<suffix>` bytes). A
-/// `<last>` past the end is clamped to it, because the span is "the remaining bytes of the
-/// representation" in that case, and a suffix longer than the representation selects the
-/// whole of it.
-///
-/// One place for the rule, so every reader that serves a ranged request ([`Object`]'s own
-/// readers) answers the same span, the same refusal and the same ignored header.
-pub fn requested_range(header: &str, total: usize) -> RangeRequest {
-    let Some(set) = header.trim().strip_prefix("bytes=") else {
-        // Another unit entirely: "An origin server MUST ignore a Range header field that
-        // contains a range unit it does not understand" (RFC 9110).
-        return RangeRequest::Ignored;
-    };
-    let mut spans = set.split(',');
-    let (Some(single), None) = (spans.next(), spans.next()) else {
-        return RangeRequest::Ignored;
-    };
-    let Some((first, last)) = single.trim().split_once('-') else {
-        return RangeRequest::Ignored;
-    };
-    let (first, last) = (first.trim(), last.trim());
-    match (first.parse::<usize>(), last.parse::<usize>()) {
-        // `bytes=-<suffix>`: the last `suffix` bytes. A zero-length suffix selects nothing,
-        // which is unsatisfiable, and so is any suffix of an empty representation.
-        (Err(_), Ok(suffix)) if first.is_empty() => {
-            if suffix == 0 || total == 0 {
-                return RangeRequest::Unsatisfiable;
-            }
-            let first = total.saturating_sub(suffix);
-            ByteSpan::new(first, total - 1).map_or(RangeRequest::Unsatisfiable, RangeRequest::Span)
-        }
-        // `bytes=<first>-` : from `first` to the end of the representation.
-        (Ok(first), Err(_)) if last.is_empty() => {
-            if first >= total {
-                return RangeRequest::Unsatisfiable;
-            }
-            ByteSpan::new(first, total - 1).map_or(RangeRequest::Unsatisfiable, RangeRequest::Span)
-        }
-        // `bytes=<first>-<last>` : the span, with `last` clamped to the final byte. A
-        // `<last>` BEFORE `<first>` makes the spec "syntactically invalid" (RFC 9110's
-        // `byte-range-spec` grammar), which is a header to ignore rather than a range to
-        // refuse: the refusal is for a valid range the representation cannot satisfy.
-        (Ok(first), Ok(last)) => {
-            if last < first {
-                return RangeRequest::Ignored;
-            }
-            if first >= total {
-                return RangeRequest::Unsatisfiable;
-            }
-            ByteSpan::new(first, last.min(total - 1))
-                .map_or(RangeRequest::Unsatisfiable, RangeRequest::Span)
-        }
-        _ => RangeRequest::Ignored,
-    }
-}
+/// What is S3's OWN about a ranged read stays here: the refusal it answers an unsatisfiable
+/// range with ([`INVALID_RANGE_CODE`] and the two constants under it) and the unit it
+/// advertises ([`ACCEPT_RANGES_BYTES`]). "Amazon S3 doesn't support retrieving multiple ranges
+/// of data per `GET` request" (`GetObjectRequest$Range`), which is one of the headers that
+/// shared reading ignores, so the whole object is served for it.
+pub use ::service_common::byte_range::{requested_range, ByteSpan, RangeRequest};
 
 /// The code S3 answers a read whose `Range` asks for bytes the object does not have:
 /// `InvalidRange`, HTTP 416 — not a shape in this model, so it travels through the

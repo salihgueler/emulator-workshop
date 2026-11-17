@@ -16,9 +16,24 @@ use ::serde_json::{Map, Value};
 /// The comparison operators `numeric` admits.
 const NUMERIC_OPERATORS: [&str; 5] = ["=", "<", "<=", ">", ">="];
 
+/// The match type that compares without regard to case, and the one
+/// `prefix` and `suffix` accept nested under themselves to fold their own
+/// comparison.
+const IGNORE_CASE: &str = "equals-ignore-case";
+
+/// The match types that compare one END of a leaf against a string.
+const AFFIX_OPERATORS: [&str; 2] = ["prefix", "suffix"];
+
+/// How a refusal names the affix match types NEGATED by `anything-but`.
+///
+/// Both forms are read there by one reader, so the reason it states names the
+/// PAIR it accepts rather than the form that was written
+/// ([`validate_negated_operator`]).
+const NEGATED_AFFIX: &str = "prefix/suffix";
+
 /// The operators that take a single string and may also appear nested
 /// inside `anything-but`.
-const STRING_OPERATORS: [&str; 4] = ["prefix", "suffix", "equals-ignore-case", "wildcard"];
+const STRING_OPERATORS: [&str; 4] = ["prefix", "suffix", IGNORE_CASE, "wildcard"];
 
 /// How deeply a pattern may nest objects.
 ///
@@ -53,6 +68,31 @@ const EMPTY_OBJECT: &str = "Empty objects are not allowed";
 /// boolean and nothing else; this is the reason EventBridge gives for any
 /// other argument.
 const EXISTS_NOT_BOOLEAN: &str = "exists match pattern must be either true or false.";
+
+/// What the argument of a match type that compares TEXT must be, as the
+/// reason for any other argument states it ([`argument_type_fault`]).
+const A_STRING: &str = "a string";
+
+/// The reason a match type handed an argument of a type it does not take is
+/// refused for: that match type's name, then what its pattern must be.
+///
+/// EventBridge words this refusal for the MATCH TYPE and nothing else — the
+/// reason names no member and no field path, and enumerates no alternative
+/// form, because the location clause the message carries
+/// ([`Refusal::message`]) already points into the submitted pattern at the
+/// argument that is wrong. `exists` is refused in the same shape
+/// ([`EXISTS_NOT_BOOLEAN`]).
+///
+/// The sentences the service itself states are the ones for a match type that
+/// compares TEXT ([`A_STRING`]), for the affix pair `anything-but` negates
+/// ([`NEGATED_AFFIX`]) and for `exists`. The rest — what `cidr`,
+/// `anything-but` and `numeric` require — are this module's own reading of the
+/// same shape, worded for each match type's argument, and the two
+/// `anything-but` ones name the forms it takes because no single type names
+/// them.
+fn argument_type_fault(operator: &str, must_be: &str) -> String {
+    format!("{operator} match pattern must be {must_be}")
+}
 
 /// A `numeric` range whose bounds admit no number at all: the reason
 /// EventBridge gives for it, in the service's own wording.
@@ -108,22 +148,24 @@ pub enum Validator {
 /// [`length_violation`], where a rule is written.
 pub const MAX_RULE_PATTERN_CHARS: usize = 2048;
 
-/// Why `pattern` is too long for a rule to carry, or `None` when it is within
-/// the quota.
+/// Why the event pattern of the rule `rule_name` is too long for that rule to
+/// carry, or `None` when it is within the quota.
 ///
-/// What comes back is the WHOLE message of the `InvalidEventPatternException` a
-/// caller answers with, like every other refusal of this module ([`parse`]): the
-/// opening ([`INVALID_PATTERN`]) and then the reason. The reason states the
-/// CONDITION and nothing of the submitted text — a pattern past the bound is as
-/// long as the request, and there is no position in it to report the way a
-/// reader's refusal has one ([`Refusal::message`]).
-pub fn length_violation(pattern: &str) -> Option<String> {
-    (pattern.chars().count() > MAX_RULE_PATTERN_CHARS)
-        .then(|| format!("{INVALID_PATTERN} {PATTERN_TOO_LONG}"))
+/// The refusal names the PARAMETER whose quota was exceeded, the rule it was
+/// given for and the quota itself — the three facts a caller cannot read
+/// anywhere else — and nothing of the submitted text: a pattern past the bound
+/// is as long as the request, and there is no position in it to report the way
+/// a reader's refusal has one ([`Refusal::message`]). It carries no
+/// [`INVALID_PATTERN`] opening either: a size refusal is not the language
+/// refusing the pattern, so it does not reuse the sentence that says it is.
+pub fn length_violation(rule_name: &str, pattern: &str) -> Option<String> {
+    (pattern.chars().count() > MAX_RULE_PATTERN_CHARS).then(|| {
+        format!(
+            "Parameter EventPattern for rule {rule_name} exceeds limit of \
+             {MAX_RULE_PATTERN_CHARS}."
+        )
+    })
 }
-
-/// The reason a pattern past [`MAX_RULE_PATTERN_CHARS`] is refused for.
-const PATTERN_TOO_LONG: &str = "Event pattern is too long.";
 
 /// Parse `pattern` as the pattern COMPILER reads it — the validator every
 /// operation that stores a pattern, and routing itself, goes through.
@@ -131,9 +173,10 @@ const PATTERN_TOO_LONG: &str = "Event pattern is too long.";
 /// What comes back is the WHOLE message of the `InvalidEventPatternException`
 /// a caller answers with: the opening ([`INVALID_PATTERN`]), the reason, and
 /// the source location the reader had reached in the submitted text
-/// ([`Refusal::message`]). A reason the service words for the offending
-/// CONSTRUCT carries that wording and no field path; one this module words
-/// for itself names the field path, so a caller can find what to change.
+/// ([`Refusal::message`]). The reason is worded for the CONSTRUCT at fault —
+/// the match type, or the member as the pattern spells it — and carries no
+/// field path of this module's own making, since the location clause is what
+/// points a caller at the text to change.
 pub fn parse(pattern: &str) -> Result<Map<String, Value>, String> {
     parse_as(pattern, Validator::Compiler)
 }
@@ -317,13 +360,15 @@ enum Read {
     Whole,
 }
 
-/// Where one step of the validation is: the dotted field path the reasons
-/// this module words itself name, and the steps that find the same node in
-/// the submitted text.
+/// Where one step of the validation is: the steps that find this node in the
+/// submitted text.
+///
+/// A node is only ever a POSITION, never a name a reason states: the reasons
+/// this module words name the construct at fault — a match type, or a member
+/// as the pattern spells it — and the location clause the message carries
+/// ([`Refusal::message`]) is what points at the text.
 #[derive(Debug, Clone)]
 struct At {
-    /// The dotted path of event fields this node sits under.
-    field: String,
     /// The steps from the pattern's root to this node.
     steps: Vec<Step>,
 }
@@ -331,32 +376,13 @@ struct At {
 impl At {
     /// The pattern as a whole.
     fn root() -> Self {
-        Self {
-            field: String::new(),
-            steps: Vec::new(),
-        }
+        Self { steps: Vec::new() }
     }
 
-    /// The value of `key`, which names a FIELD of the event: the dotted
-    /// field path grows with it.
-    fn field(&self, key: &str) -> Self {
-        let field = if self.field.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}.{key}", self.field)
-        };
-        Self {
-            field,
-            steps: self.then(Step::Key(key.to_string())),
-        }
-    }
-
-    /// The value of `key` of this node where `key` is NOT a field of the
-    /// event — an operator and its argument — so the field path stays the
-    /// one the operator was found under.
+    /// The value of the member named `key`, whether that member names a field
+    /// of the event or a match type and its argument.
     fn key(&self, key: &str) -> Self {
         Self {
-            field: self.field.clone(),
             steps: self.then(Step::Key(key.to_string())),
         }
     }
@@ -364,7 +390,6 @@ impl At {
     /// The value of the member this node writes at `nth`.
     fn nth_key(&self, nth: usize) -> Self {
         Self {
-            field: self.field.clone(),
             steps: self.then(Step::KeyAt(nth)),
         }
     }
@@ -372,7 +397,6 @@ impl At {
     /// The member of this list at `index`.
     fn index(&self, index: usize) -> Self {
         Self {
-            field: self.field.clone(),
             steps: self.then(Step::Index(index)),
         }
     }
@@ -490,7 +514,7 @@ pub fn matches_parsed(
     event: &Value,
     budget: &mut Budget,
 ) -> bool {
-    match_object(pattern, event, budget)
+    match_object(pattern, event, &[], budget)
 }
 
 /// A work allowance for pattern matching, counted in bytes of text the
@@ -632,13 +656,12 @@ fn validate_object(
         ));
     }
     for (key, spec) in pattern {
-        let at = at.field(key);
-        let field = at.field.clone();
+        let at = at.key(key);
         if key == "$or" {
             let Some(branches) = spec.as_array() else {
                 return Err(at.refuse(
                     Read::Opening,
-                    format!("\"{field}\" must be an array of patterns"),
+                    format!("\"{key}\" must be an array of patterns"),
                 ));
             };
             if branches.is_empty() {
@@ -659,7 +682,9 @@ fn validate_object(
                     Validator::Compiler => branches
                         .iter()
                         .enumerate()
-                        .try_for_each(|(index, term)| validate_term(term, &at.index(index)))?,
+                        .try_for_each(|(index, term)| {
+                            validate_term(term, key, &at.index(index))
+                        })?,
                 }
                 continue;
             }
@@ -668,7 +693,7 @@ fn validate_object(
                 let Some(object) = branch.as_object() else {
                     return Err(at.refuse(
                         Read::Opening,
-                        format!("every branch of {field} must be a pattern object"),
+                        format!("every branch of \"{key}\" must be a pattern object"),
                     ));
                 };
                 if object.is_empty() {
@@ -684,7 +709,7 @@ fn validate_object(
                     return Err(at.refuse(Read::Whole, EMPTY_ARRAY));
                 }
                 for (index, term) in terms.iter().enumerate() {
-                    validate_term(term, &at.index(index))?;
+                    validate_term(term, key, &at.index(index))?;
                 }
             }
             Value::Object(child) => {
@@ -695,9 +720,7 @@ fn validate_object(
             }
             _ => {
                 // The reader names the MEMBER whose value is neither, as it
-                // is spelled in the pattern — not the dotted field path it
-                // sits under, which is this module's own way of naming a
-                // field and belongs only to the reasons it words itself.
+                // is spelled in the pattern.
                 return Err(at.refuse(
                     Read::Opening,
                     format!("\"{key}\" must be an object or an array"),
@@ -708,13 +731,14 @@ fn validate_object(
     Ok(())
 }
 
-/// One match term: a literal value, or a single-key operator object. `at`
-/// locates the term itself in the submitted text.
+/// One match term: a literal value, or a single-key operator object. `member`
+/// is the member whose term list this term belongs to, as the pattern spells
+/// it, and `at` locates the term itself in the submitted text.
 ///
 /// A term object is a MATCH EXPRESSION, which names one match type: an
 /// object carrying several keys names several ([`ONE_KEY_ONLY`]) and one
 /// carrying none names no match type at all ([`EMPTY_OBJECT`]).
-fn validate_term(term: &Value, at: &At) -> Result<(), Refusal> {
+fn validate_term(term: &Value, member: &str, at: &At) -> Result<(), Refusal> {
     match term {
         Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => Ok(()),
         Value::Object(map) if map.len() == 1 => {
@@ -731,27 +755,24 @@ fn validate_term(term: &Value, at: &At) -> Result<(), Refusal> {
         Value::Object(_) => Err(at.nth_key(1).refuse(Read::Entered, ONE_KEY_ONLY)),
         _ => Err(at.refuse(
             Read::Opening,
-            format!(
-                "\"{}\" admits literal values and single-operator objects only",
-                at.field
-            ),
+            format!("\"{member}\" admits literal values and single-operator objects only"),
         )),
     }
 }
 
 /// The argument an operator takes. `at` locates that ARGUMENT in the
-/// submitted text and carries the field path the reasons this module words
-/// itself name.
+/// submitted text.
+///
+/// A match type handed an argument whose TYPE it does not take is refused
+/// with that match type's own sentence — its name, then what its pattern
+/// must be ([`argument_type_fault`]) — and no field path: the location
+/// clause the message carries ([`Refusal::message`]) is what points at the
+/// argument, and the sentence `exists` is refused with
+/// ([`EXISTS_NOT_BOOLEAN`]) is worded the same way.
 fn validate_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Refusal> {
-    let field = at.field.clone();
     // A type the operator does not take is decided from the argument's
     // opening token alone, which is as much of it as the reader had read.
-    let bad = |what: &str| {
-        Err(at.refuse(
-            Read::Opening,
-            format!("{field}: {operator} takes {what}"),
-        ))
-    };
+    let bad = |what: &str| Err(at.refuse(Read::Opening, argument_type_fault(operator, what)));
     match operator {
         "exists" => {
             if argument.is_boolean() {
@@ -760,26 +781,22 @@ fn validate_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Re
                 Err(at.refuse(Read::Opening, EXISTS_NOT_BOOLEAN))
             }
         }
+        // These compare a string against a string, so a string is what the
+        // match pattern must be — either written out or nested under the
+        // case-folding match type, whose own argument is a string too.
         "prefix" | "suffix" => match argument {
             Value::String(_) => Ok(()),
-            Value::Object(map) if map.len() == 1 => {
-                let (nested, nested_argument) = map
-                    .iter()
-                    .next()
-                    .expect("a single-entry map has a first entry");
-                if nested == "equals-ignore-case" && nested_argument.is_string() {
-                    Ok(())
-                } else {
-                    bad("a string, or {\"equals-ignore-case\": \"<string>\"}")
-                }
-            }
-            _ => bad("a string, or {\"equals-ignore-case\": \"<string>\"}"),
+            Value::Object(map) if map.len() == 1 => match map.get(IGNORE_CASE) {
+                Some(nested) => validate_operator(IGNORE_CASE, nested, &at.key(IGNORE_CASE)),
+                None => bad(A_STRING),
+            },
+            _ => bad(A_STRING),
         },
         "equals-ignore-case" => {
             if argument.is_string() {
                 Ok(())
             } else {
-                bad("a string")
+                bad(A_STRING)
             }
         }
         // A wildcard value is a string whose `*` stands for any run of
@@ -789,7 +806,7 @@ fn validate_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Re
             // read before the refusal.
             Some(text) => wildcard_violation(text)
                 .map_or(Ok(()), |reason| Err(at.refuse(Read::Whole, reason))),
-            None => bad("a string"),
+            None => bad(A_STRING),
         },
         "cidr" => match argument.as_str().map(parse_cidr) {
             Some(Ok(_)) => Ok(()),
@@ -838,10 +855,10 @@ fn validate_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Re
                 match nested_argument {
                     Value::Array(arguments) if !arguments.is_empty() => {
                         arguments.iter().enumerate().try_for_each(|(index, one)| {
-                            validate_operator(nested, one, &nested_at.index(index))
+                            validate_negated_operator(nested, one, &nested_at.index(index))
                         })
                     }
-                    one => validate_operator(nested, one, &nested_at),
+                    one => validate_negated_operator(nested, one, &nested_at),
                 }
             }
             _ => bad("a value, a list of values, or one nested string operator"),
@@ -919,6 +936,29 @@ fn validate_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Re
             format!("Unrecognized match type {operator}"),
         )),
     }
+}
+
+/// The argument of a string match type NEGATED by `anything-but`.
+///
+/// The two affix match types are read there by ONE reader, which words the
+/// type its argument must have for the pair of forms it accepts rather than
+/// for the one that was written ([`NEGATED_AFFIX`]); every other negated
+/// match type is read as it is anywhere else and states its own sentence.
+///
+/// Only an argument whose own TYPE is wrong is worded for the pair: a nested
+/// match expression is read as it is anywhere else, so what the affix forms
+/// admit nested under them is admitted here too and the reader and the
+/// matcher go on agreeing — and a nested expression naming something else is
+/// refused by the match type that was written, which is the reader that
+/// entered it.
+fn validate_negated_operator(operator: &str, argument: &Value, at: &At) -> Result<(), Refusal> {
+    if AFFIX_OPERATORS.contains(&operator) && !argument.is_string() && !argument.is_object() {
+        return Err(at.refuse(
+            Read::Opening,
+            argument_type_fault(NEGATED_AFFIX, A_STRING),
+        ));
+    }
+    validate_operator(operator, argument, at)
 }
 
 /// A pattern value as the refusal spells it back: a string as its own text,
@@ -1002,39 +1042,64 @@ fn degenerate_range(terms: &[Value]) -> Option<&'static str> {
 
 /// Every field of a pattern object must match, which is what makes a
 /// pattern a conjunction over fields.
-fn match_object(pattern: &Map<String, Value>, event: &Value, budget: &mut Budget) -> bool {
+///
+/// `prefix` is the field PATH this pattern object's own fields sit under, in
+/// segments. A pattern selects on the path a value sits at, so a nested
+/// pattern object does not descend into a sub-document of the event: it
+/// lengthens that path, and the leaf terms underneath it are resolved
+/// against the event from its root ([`select`]). That is what makes a
+/// pattern match a value only at the WHOLE path it names, and never a
+/// member of the same name at some other depth.
+fn match_object(
+    pattern: &Map<String, Value>,
+    event: &Value,
+    prefix: &[&str],
+    budget: &mut Budget,
+) -> bool {
     for (key, spec) in pattern {
         if !budget.charge(1) {
             return false;
         }
         let held = if key == "$or" && relates_objects(spec) {
-            match_any_branch(spec, event, budget)
+            match_any_branch(spec, event, prefix, budget)
         } else {
-            let field = event.get(key);
+            // A member name IS the path it spells, so one written with
+            // separators contributes a segment per separator
+            // ([`PATH_SEPARATOR`]).
+            let mut steps: Vec<&str> = prefix.to_vec();
+            steps.extend(key.split(PATH_SEPARATOR));
             match spec {
                 // One of the listed terms must match, which is what makes a
-                // term list a disjunction.
+                // term list a disjunction — against any value that path
+                // selects, since one path can be spelled several ways and
+                // can run through an array.
                 Value::Array(terms) => {
+                    let mut found: Vec<&Value> = ::std::vec::Vec::new();
+                    if !select(event, &steps, budget, &mut found) {
+                        return false;
+                    }
                     let mut held = false;
                     for term in terms {
-                        if match_term(term, field, budget) {
+                        // "exists only works on leaf nodes": a path the
+                        // event carries NO value at — because the leaf is
+                        // missing, or because an intermediate parent is —
+                        // is evaluated against absence rather than failed
+                        // outright, so an `exists: false` term holds for it.
+                        let matched = if found.is_empty() {
+                            match_term(term, None, budget)
+                        } else {
+                            found
+                                .iter()
+                                .any(|value| match_term(term, Some(value), budget))
+                        };
+                        if matched {
                             held = true;
                             break;
                         }
                     }
                     held
                 }
-                Value::Object(child) => {
-                    // "exists only works on leaf nodes": a sub-pattern whose
-                    // PARENT the event does not carry is evaluated against
-                    // absence rather than failed outright, so an
-                    // `exists: false` term holds when an intermediate parent
-                    // is missing — the leaf is absent either way.
-                    match field {
-                        Some(value) => match_object(child, value, budget),
-                        None => match_object(child, &Value::Null, budget),
-                    }
-                }
+                Value::Object(child) => match_object(child, event, &steps, budget),
                 _ => false,
             }
         };
@@ -1043,6 +1108,86 @@ fn match_object(pattern: &Map<String, Value>, event: &Value, budget: &mut Budget
         }
     }
     true
+}
+
+/// What separates one segment of a field path from the next.
+///
+/// An event is matched by the PATHS its values sit at, and a path is written
+/// with its segments separated by this character — which is why a member name
+/// carrying one is indistinguishable from the path it spells: `{"a.b": "v"}`
+/// and `{"a": {"b": "v"}}` carry `"v"` at the same path, so a pattern over
+/// either matches both.
+const PATH_SEPARATOR: char = '.';
+
+/// Every value of `event` that sits at the field path `steps`, appended to
+/// `found`.
+///
+/// One path can select several values, because an event can spell it several
+/// ways at once and because a path may run THROUGH an array: a member of an
+/// array sits at the path its container sits at, so an object nested in an
+/// array is entered without consuming a segment and `{"a": [{"b": "v"}]}`
+/// carries `"v"` at the same path `{"a": {"b": "v"}}` does. A segment is
+/// consumed by any member name that spells a whole run of the remaining
+/// segments ([`segments_spanned`]).
+///
+/// The walk descends an EVENT's value, which nests as deep as
+/// [`super::MAX_DETAIL_DEPTH`] admits, so it descends on an explicit stack for
+/// the reason [`argument_cost`] gives. It is charged against `budget` by what
+/// it walks, and answers `false` once that allowance is gone — the selection
+/// is then incomplete, so the caller stops rather than drawing a verdict from
+/// it ([`Budget::spent`]).
+fn select<'a>(
+    event: &'a Value,
+    steps: &[&str],
+    budget: &mut Budget,
+    found: &mut Vec<&'a Value>,
+) -> bool {
+    let mut pending: Vec<(&'a Value, usize)> = ::std::vec![(event, 0)];
+    while let Some((value, reached)) = pending.pop() {
+        if !budget.charge(leaf_cost(value)) {
+            return false;
+        }
+        if reached == steps.len() {
+            found.push(value);
+            continue;
+        }
+        match value {
+            Value::Array(members) => {
+                pending.extend(members.iter().map(|member| (member, reached)));
+            }
+            Value::Object(map) => {
+                for (name, child) in map {
+                    if let Some(spanned) = segments_spanned(name, &steps[reached..]) {
+                        pending.push((child, reached + spanned));
+                    }
+                }
+            }
+            // A scalar sits at the end of its own path: there is nothing
+            // further down it to select.
+            _ => {}
+        }
+    }
+    true
+}
+
+/// How many leading segments of `steps` the member name `name` spells, or
+/// `None` when it spells no whole run of them.
+///
+/// `"a"` spells one segment of `["a", "b"]` and `"a.b"` spells both, so a
+/// name carrying separators selects the same value the nesting it spells
+/// would ([`PATH_SEPARATOR`]). A name that is only part of a segment
+/// (`"a"` against `["ab"]`), or that spells MORE segments than remain,
+/// spells none of them.
+fn segments_spanned(name: &str, steps: &[&str]) -> Option<usize> {
+    let mut rest = name;
+    for (spanned, step) in steps.iter().enumerate() {
+        rest = rest.strip_prefix(*step)?;
+        if rest.is_empty() {
+            return Some(spanned + 1);
+        }
+        rest = rest.strip_prefix(PATH_SEPARATOR)?;
+    }
+    None
 }
 
 /// Whether `spec` is the or-RELATIONSHIP `$or` names: a list of at least
@@ -1059,7 +1204,15 @@ fn relates_objects(spec: &Value) -> bool {
 }
 
 /// `$or`: at least one branch, itself a pattern object, must match.
-fn match_any_branch(spec: &Value, event: &Value, budget: &mut Budget) -> bool {
+///
+/// Each branch's fields sit at the same path the `$or` itself does, so the
+/// branches are matched under the relationship's own `prefix`.
+fn match_any_branch(
+    spec: &Value,
+    event: &Value,
+    prefix: &[&str],
+    budget: &mut Budget,
+) -> bool {
     let Some(branches) = spec.as_array() else {
         return false;
     };
@@ -1067,7 +1220,7 @@ fn match_any_branch(spec: &Value, event: &Value, budget: &mut Budget) -> bool {
         let Some(object) = branch.as_object() else {
             continue;
         };
-        if match_object(object, event, budget) {
+        if match_object(object, event, prefix, budget) {
             return true;
         }
     }
@@ -1082,7 +1235,7 @@ fn match_term(term: &Value, field: Option<&Value>, budget: &mut Budget) -> bool 
         let Some(value) = field else {
             return false;
         };
-        return any_leaf(value, |leaf| {
+        return any_leaf(budget, value, |budget, leaf| {
             budget.charge(comparison_cost(term, leaf)) && same_value(leaf, term)
         });
     };
@@ -1105,7 +1258,7 @@ fn match_term(term: &Value, field: Option<&Value>, budget: &mut Budget) -> bool 
     let Some(value) = field else {
         return false;
     };
-    any_leaf(value, |leaf| {
+    any_leaf(budget, value, |budget, leaf| {
         // Charged BEFORE the comparison, by the number of bytes the
         // comparison may walk — the argument at every level, and the leaf
         // once per argument tried against it ([`comparison_cost`]) — so the
@@ -1155,14 +1308,49 @@ fn same_value(leaf: &Value, term: &Value) -> bool {
     }
 }
 
-/// Apply `predicate` to `value`, or to any member of it when the event
-/// carries a list: EventBridge matches a pattern term against the MEMBERS
-/// of an array-valued field.
-fn any_leaf<F: FnMut(&Value) -> bool>(value: &Value, mut predicate: F) -> bool {
-    match value {
-        Value::Array(members) => members.iter().any(&mut predicate),
-        leaf => predicate(leaf),
+/// Apply `predicate` to every VALUE the event field `value` carries, and
+/// answer whether one of them held.
+///
+/// A term is compared against the values a field carries rather than against
+/// the lists holding them: a field holding one value offers that value, and a
+/// field holding a list offers the values ITS OWN members carry — so a list
+/// nested inside a list contributes the values at the bottom of it and a list
+/// carrying no value at all offers nothing, which is why an empty list matches
+/// no term. This is what EventBridge's any-element matching over an
+/// array-valued field means, and it is the same reading the `exists` operator
+/// takes of such a field ([`leaf_exists`]).
+///
+/// The values are walked in the order the event writes them, on an EXPLICIT
+/// stack for the reason [`argument_cost`] gives: how deeply an event's field
+/// nests decides how much heap this walk takes and never whether the process
+/// survives it. The DESCENT itself is charged against `budget`, beside what
+/// `predicate` charges for each comparison, so a field nesting many lists that
+/// carry no value cannot demand unbounded walking either.
+fn any_leaf<F: FnMut(&mut Budget, &Value) -> bool>(
+    budget: &mut Budget,
+    value: &Value,
+    mut predicate: F,
+) -> bool {
+    let mut pending: Vec<&Value> = ::std::vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(members) => {
+                if !budget.charge(members.len().max(1)) {
+                    return false;
+                }
+                // Reversed, so the members are popped in the order they were
+                // written: which value matched is not observable, but which
+                // the budget was spent on is.
+                pending.extend(members.iter().rev());
+            }
+            leaf => {
+                if predicate(budget, leaf) {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 /// One operator against one leaf value.

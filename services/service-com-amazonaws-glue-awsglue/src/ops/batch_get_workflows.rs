@@ -207,17 +207,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // held batch's firing begins is "the last execution of the workflow" this read
             // reports.
             store.settle_due_event_batches(&region, name, settled_at);
-            if let Some(entry) = store.workflow_mut(name) {
-                entry.settle_due_runs(settled_at);
-            }
-            // The runs those executions' actions began were owed the same clock, and this
-            // read reports the state each has reached.
-            store.settle_due_action_job_runs(&region, name, settled_at);
+            // This workflow's runs, and the job runs their actions began, are given the
+            // state the clock already owed each of them, so this read reports the state each
+            // had reached.
+            store.settle_due_workflow_runs(&region, name, settled_at);
             // ONE lookup decides both lists, so every requested name is accounted for in
             // exactly one of them: the projection when this account holds a workflow under
             // the name, and otherwise "a list of names of workflows not found" — a miss is
             // reported back to the caller rather than failing the whole batch, since this
             // operation models no not-found error.
+            //
+            // A workflow is addressed by NAME alone — "it should be unique within your
+            // account" (`CreateWorkflowRequest$Name`), and no operation the model declares
+            // over one carries a `CatalogId` or a Region member — so this batch resolves a
+            // name exactly as `GetWorkflow` does, through the one per-account namespace
+            // ([`crate::state::ComAmazonawsGlueAwsglueState::workflows`]). The Region the
+            // read is served in decides what a workflow's graph and its runs report of the
+            // TRIGGERS and JOBS attached there, which is why the calls around this one carry
+            // it.
             match store.workflow(name) {
                 Some(entry) => workflows.push(store.to_workflow(&region, entry, include_graph)),
                 None => missing_workflows.push(name.clone()),
@@ -234,11 +241,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             "read Glue workflows in a batch"
         );
 
-        // Both output members target a list bounded `length 1..25`, so neither carries an
-        // empty list: a batch in which nothing missed reports no `MissingWorkflows` member
-        // at all, and one in which nothing was found reports no `Workflows` member.
+        // The LIST a batch read answers out of is reported whatever it holds, the empty list
+        // included: a caller iterates `Workflows` to read the batch's answer, so a batch that
+        // resolved nothing has to leave it an empty iteration rather than an absent member —
+        // which is what the reader beside this one does with its own found list
+        // (`BatchGetJobs`, `BatchGetCustomEntityTypes`). `MissingWorkflows` targets
+        // `WorkflowNames`, bounded `length 1..25`, so an empty list is not a value of that
+        // shape: a batch that missed nothing reports no such member.
         Ok(BatchGetWorkflowsOutput {
-            workflows: (!workflows.is_empty()).then_some(workflows),
+            workflows: Some(workflows),
             missing_workflows: (!missing_workflows.is_empty()).then_some(missing_workflows),
         })
     }

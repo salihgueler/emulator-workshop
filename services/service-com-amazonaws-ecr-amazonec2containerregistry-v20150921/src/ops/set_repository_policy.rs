@@ -10,7 +10,10 @@
 //! `GetRepositoryPolicy` reads it back and `DeleteRepositoryPolicy` removes it. Unlike a
 //! REGISTRY policy, a repository policy may grant to every principal (that is how a
 //! repository is shared publicly), so this operation adds no principal rule of its own;
-//! what it does add is the lock-out rule the `force` flag exists for.
+//! what it does add are the two rules a REPOSITORY policy carries — this document is
+//! attached to one repository, which is the resource its statements apply to, so a
+//! statement naming a resource of its own is refused, and the lock-out rule the `force`
+//! flag exists for.
 //!
 //! ## Shape of an operation
 //!
@@ -250,19 +253,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // exactly one registry — its own account's.
         crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
 
+        let region = crate::state::request_region(ctx.parts());
+
         // The repository the policy is for is resolved FIRST: a policy for a repository
         // that does not exist is reported as the missing repository, whatever else is
         // wrong with the document. The store is released again before the document's
         // principals are resolved, which is a call out to IAM.
         state
             .lock()
-            .repository(&input.repository_name)
+            .repository(&region, &input.repository_name)
             .map_err(fault_error)?;
 
         crate::state::validate_resource_policy(
             crate::state::REPOSITORY_POLICY_CONSTRAINT,
             &input.policy_text,
             |statement| {
+                // A repository policy applies to the repository it is attached to, so a
+                // statement naming resources of its own is not one ECR will hold — the one
+                // scope rule's repository half (`crate::state::RESOURCE_ELEMENTS`).
+                if crate::state::statement_carries_a_resource_element(statement) {
+                    return Err(crate::state::invalid_document(
+                        crate::state::POLICY_TEXT_PARAMETER,
+                        crate::state::REPOSITORY_POLICY_CONSTRAINT,
+                    ));
+                }
                 // "If the policy you are attempting to set on a repository policy would
                 // prevent you from setting another policy in the future, you must force
                 // the SetRepositoryPolicy operation. This is intended to prevent
@@ -283,7 +297,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the repository already carries stays as it was.
         if let Some(fault) = crate::state::unresolved_policy_principal(
             ctx,
-            &crate::state::request_region(ctx.parts()),
+            &region,
             &input.policy_text,
         )
         .await
@@ -293,7 +307,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let mut store = state.lock();
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(&region, &input.repository_name)
             .map_err(fault_error)?;
         // The policy replaces whatever the repository carried: one repository holds one
         // policy, and it is stored in the canonical IAM-policy rendering ECR echoes an

@@ -262,19 +262,23 @@ pub mod lake_formation;
 mod blueprints;
 mod catalog;
 mod classifiers;
+mod clock_pump;
 mod column_statistics;
 mod column_statistics_source;
 mod column_statistics_values;
 mod crawl;
 mod crawl_source;
+mod crawler_events;
 mod crawler_roles_and_connections;
 mod crawlers;
 mod data_assets;
 mod data_catalog_export;
 mod data_quality_results;
 mod data_quality_rules;
+mod glue_etl;
 mod hive_registration;
 mod hive_types;
+mod iceberg_metadata;
 mod identity_center;
 mod integrations;
 mod job_run_events;
@@ -282,6 +286,7 @@ mod job_script;
 mod jobs;
 mod lookups;
 mod ml_transforms;
+mod pagination;
 mod partition_predicate;
 mod schema_compatibility;
 mod schema_registry;
@@ -295,19 +300,23 @@ mod workflows;
 pub use blueprints::*;
 pub use catalog::*;
 pub use classifiers::*;
+pub use clock_pump::*;
 pub use column_statistics::*;
 pub use column_statistics_source::*;
 pub use column_statistics_values::*;
 pub use crawl::*;
 pub use crawl_source::*;
+pub use crawler_events::*;
 pub use crawler_roles_and_connections::*;
 pub use crawlers::*;
 pub use data_assets::*;
 pub use data_catalog_export::*;
 pub use data_quality_results::*;
 pub use data_quality_rules::*;
+pub use glue_etl::*;
 pub use hive_registration::*;
 pub use hive_types::*;
+pub use iceberg_metadata::*;
 pub use identity_center::*;
 pub use integrations::*;
 pub use job_run_events::*;
@@ -315,6 +324,7 @@ pub use job_script::*;
 pub use jobs::*;
 pub use lookups::*;
 pub use ml_transforms::*;
+pub use pagination::*;
 pub use partition_predicate::*;
 pub use schema_compatibility::*;
 pub use schema_registry::*;
@@ -325,9 +335,7 @@ pub use triggers::*;
 pub use workflow_runs::*;
 pub use workflows::*;
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -360,6 +368,9 @@ use crate::ops::types::{
     CustomEntityType,
     DataCatalogEncryptionSettings, DataLakeAccessPropertiesOutput, DataLakePrincipal,
     DataQualityRuleRecommendationRunAdditionalRunOptions, DataQualityEvaluationRunAdditionalRunOptions,
+    DataQualityRulesetEvaluationRunDescription, DataQualityRulesetEvaluationRunFilter,
+    DataQualityResultDescription, DataQualityResultFilterCriteria,
+    DataQualityRuleRecommendationRunDescription, DataQualityRuleRecommendationRunFilter,
     DataQualityRulesetFilterCriteria,
     DataQualityRulesetListDetails, DataQualityTargetTable,
     DataQualityRuleResult,
@@ -395,6 +406,7 @@ use crate::ops::types::{
     UpdateClassifierInput, UpdateCrawlerInput, UpdateDataQualityRulesetInput, UpdateGlossaryInput,
     UpdateMLTransformInput,
     UpdateWorkflowInput,
+    UsageProfileDefinition,
     Workflow, WorkflowGraph,
     WorkflowRun,
     WorkflowRunStatistics, XMLClassifier,
@@ -794,10 +806,6 @@ pub const NODE_TYPE_JOB: &str = "JOB";
 
 /// The `NodeType` of a node that stands for a crawler. See [`NODE_TYPE_TRIGGER`].
 pub const NODE_TYPE_CRAWLER: &str = "CRAWLER";
-
-/// The widest `NameString` the model accepts, which `Node$Name` and `Node$UniqueId` are
-/// both of: "length 1..255" (`smithy_query shape=Node`).
-const MAX_NAME_STRING_CHARS: usize = 255;
 
 /// The `Version` a crawler carries straight after `CreateCrawler`: the first version of
 /// a crawler is 1, and an update moves it on. The model's `@default` of 0 on
@@ -1327,15 +1335,40 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// ([`MAX_PENDING_EVENTS`], oldest dropped first) because every run that comes to rest
     /// appends to it, and each entry names the Region whose bus it belongs on.
     pub pending_job_run_events: VecDeque<JobRunStateChange>,
-    /// Whether a job-run CLOCK PUMP is running against this store
-    /// ([`drive_job_run_clock`]), so at most one does.
-    pub job_run_clock_pump_running: bool,
+    /// The crawler state changes this store has observed and not published yet, oldest first
+    /// ([`crawler_events`]).
+    ///
+    /// A crawl that has COME TO REST is an event this service publishes onto the account's
+    /// default EventBridge bus, and the queue is what carries it from the critical section that
+    /// observed it to the publication, which is made with no guard held. It is bounded
+    /// ([`MAX_PENDING_CRAWLER_EVENTS`], oldest dropped first) because every crawl that finishes
+    /// appends to it, and each entry names the Region whose bus it belongs on.
+    pub pending_crawler_events: VecDeque<CrawlerStateChange>,
+    /// The secret this store's paginated listings authenticate their continuation tokens
+    /// under ([`pagination`]).
+    ///
+    /// Drawn from the system's randomness when the store is created and never reported:
+    /// it is what lets a listing tell a `NextToken` it ISSUED from one a caller
+    /// assembled. `PageTokenKey`'s own `Debug` renders nothing of it, so this struct's
+    /// `Debug` carries no key material.
+    pub page_token_key: PageTokenKey,
+    /// Whether this store's CLOCK PUMP is running ([`drive_clock`]), so at most one does.
+    pub clock_pump_running: bool,
     /// Which claim on that pump is the live one: a pump releases its own claim and never a
     /// later pump's.
-    pub job_run_clock_pump_generation: u64,
+    pub clock_pump_generation: u64,
     /// The running pump's task handle, kept so the pump it replaces is aborted rather than
     /// merely forgotten.
-    pub job_run_clock_pump: Option<::tokio::task::JoinHandle<()>>,
+    pub clock_pump: Option<::tokio::task::JoinHandle<()>>,
+    /// The tasks the HANDED-OFF job script executions are running on
+    /// ([`hand_off_job_script`]), kept so an execution this service began is reachable — and
+    /// so abortable — rather than detached.
+    ///
+    /// Bounded by construction: a hand-off takes one of
+    /// [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`]'s permits BEFORE it spawns, so at most that many
+    /// executions are ever in flight, and the handles of the ones that have ended are dropped
+    /// whenever another is recorded ([`Self::record_handed_off_job_script`]).
+    pub handed_off_job_scripts: Vec<::tokio::task::JoinHandle<()>>,
 }
 
 impl ComAmazonawsGlueAwsglueState {
@@ -1877,6 +1910,33 @@ impl ComAmazonawsGlueAwsglueState {
             .and_then(|catalog| catalog.definition.as_ref())
     }
 
+    /// The catalog RESOURCES this store holds inside the Data Catalog of `account_id`, each
+    /// with the id it is KEYED by, in that key's order — the deterministic order
+    /// `GetCatalogs` pages over.
+    ///
+    /// A `CreateCatalog` registers its catalog in the Data Catalog of the account it was
+    /// served for and the record is keyed by that account and the catalog's folded name
+    /// ([`child_catalog_id`]), so the catalogs of one account are the records whose key
+    /// carries that account, read back in key order. The account's own Data Catalog is not
+    /// among them: it is a container nothing created ([`Catalog::definition`]), which a
+    /// listing reports only where it is asked for.
+    pub fn catalog_definitions_in(&self, account_id: &str) -> Vec<(&str, &CatalogDefinition)> {
+        let prefix = child_catalog_id(account_id, "");
+        let mut ordered: Vec<(&str, &CatalogDefinition)> = self
+            .catalogs
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .filter_map(|(key, catalog)| {
+                catalog
+                    .definition
+                    .as_ref()
+                    .map(|definition| (key.as_str(), definition))
+            })
+            .collect();
+        ordered.sort_by_key(|(key, _)| *key);
+        ordered
+    }
+
     /// Remove the catalog RESOURCE `reference` names, handing back the entry that held
     /// it, or `None` when this store holds no catalog of that name in that account — the
     /// delete counterpart of [`Self::catalog_definition`], keyed the same way, so a
@@ -2274,7 +2334,7 @@ impl ComAmazonawsGlueAwsglueState {
         workflow_name: &str,
         run: Option<&WorkflowRunEntry>,
     ) -> WorkflowGraph {
-        let mut graph = WorkflowGraphBuilder::default();
+        let mut graph = WorkflowGraphBuilder::for_workflow(workflow_name);
         let attached = self
             .triggers
             .get(region)
@@ -2430,6 +2490,84 @@ impl ComAmazonawsGlueAwsglueState {
         let graph =
             include_graph.then(|| self.workflow_graph(region, &run.workflow_name, Some(run)));
         run.to_workflow_run(graph, self.workflow_run_statistics(region, run))
+    }
+
+    /// Give the workflow `workflow_name`'s runs, and the job runs their actions began, the
+    /// state the CLOCK already owed each of them at `now`.
+    ///
+    /// The ONE materialisation every read of a workflow or of one of its runs performs, so
+    /// no two reads can disagree about what the clock has made of a run. It is the one write
+    /// a reporting operation makes: each state was due at the record's own settle instant
+    /// whether or not anybody called.
+    ///
+    /// A workflow run is a COMPOSITE of the work it initiated — "total number of Actions in
+    /// the workflow run", each of them a run of a job — so it comes to rest only once those
+    /// runs have: while any of them is still owed a state, the run's own due instant is held
+    /// at the latest instant one of its actions is owed one, and the run is reported as still
+    /// running. The actions are settled FIRST, so what they have come to is what decides it.
+    pub fn settle_due_workflow_runs(
+        &mut self,
+        region: &str,
+        workflow_name: &str,
+        now: SystemTime,
+    ) {
+        self.settle_due_action_job_runs(region, workflow_name, now);
+        let awaited = self.workflow_runs_awaiting_their_actions(region, workflow_name, now);
+        let Some(workflow) = self.workflow_mut(workflow_name) else {
+            return;
+        };
+        for run in &mut workflow.runs {
+            if let (Some(action_due), Some(due)) = (awaited.get(&run.id), run.settles_at) {
+                run.settles_at = Some(due.max(*action_due));
+            }
+            run.settle_if_due(now);
+        }
+    }
+
+    /// For each run of the workflow `workflow_name` whose actions have NOT all come to rest,
+    /// the latest instant one of those actions is owed its next state.
+    ///
+    /// A run whose actions have all come to rest, and one whose actions began no job run at
+    /// all, is absent from the answer: there is nothing left for it to wait for. An action
+    /// whose job run the store no longer holds is nothing to wait for either.
+    ///
+    /// An action whose job run owes its next state to its own EXECUTION rather than to the
+    /// clock — a run whose script is running, which carries no due instant while it does — is
+    /// waited for one span on and looked at again, so a composite is never reported at rest
+    /// while a run it is made of is still going.
+    ///
+    /// The walk is over the runs this workflow holds, bounded by [`MAX_RUNS_PER_WORKFLOW`],
+    /// each naming the actions of one trigger.
+    fn workflow_runs_awaiting_their_actions(
+        &self,
+        region: &str,
+        workflow_name: &str,
+        now: SystemTime,
+    ) -> BTreeMap<String, SystemTime> {
+        let Some(workflow) = self.workflow(workflow_name) else {
+            return BTreeMap::new();
+        };
+        let mut awaited = BTreeMap::new();
+        for run in &workflow.runs {
+            let latest = run
+                .action_job_runs
+                .iter()
+                .filter_map(|begun| {
+                    self.job(region, &begun.job_name)
+                        .and_then(|job| job.run(&begun.run_id))
+                })
+                .filter(|job_run| !job_run.is_terminal())
+                .map(|job_run| {
+                    job_run.settles_at.unwrap_or_else(|| {
+                        now.checked_add(JOB_RUN_SETTLES_AFTER).unwrap_or(now)
+                    })
+                })
+                .max();
+            if let Some(latest) = latest {
+                awaited.insert(run.id.clone(), latest);
+            }
+        }
+        awaited
     }
 
     /// Give the job runs the workflow `workflow_name`'s runs began the state the CLOCK
@@ -2953,6 +3091,29 @@ impl ComAmazonawsGlueAwsglueState {
             .and_then(|registry| registry.schemas.get(schema_name))
     }
 
+    /// The stored schema set `schema_name` of registry `registry_name`, or the SENTENCE a
+    /// read that resolved its `SchemaId` to that pair is refused with.
+    ///
+    /// The container is resolved before what it holds, so the two misses are told apart: a
+    /// registry this endpoint holds none of is reported as the REGISTRY being absent
+    /// ([`messages::registry_not_found_for_schema`], which names it), and only a registry
+    /// that exists but holds no such schema set is the schema miss
+    /// ([`messages::SCHEMA_NOT_FOUND`]). A client is therefore never told to create a
+    /// schema inside a registry that does not exist.
+    pub fn schema_or_miss(
+        &self,
+        registry_name: &str,
+        schema_name: &str,
+    ) -> Result<&SchemaEntry, String> {
+        let Some(registry) = self.registries.get(registry_name) else {
+            return Err(messages::registry_not_found_for_schema(registry_name));
+        };
+        registry
+            .schemas
+            .get(schema_name)
+            .ok_or_else(|| messages::SCHEMA_NOT_FOUND.to_string())
+    }
+
     /// The stored schema set `schema_name` of registry `registry_name`, mutably.
     pub fn schema_mut(
         &mut self,
@@ -3160,11 +3321,7 @@ impl ComAmazonawsGlueAwsglueState {
     pub fn ml_transform_schema(&self, tables: &[GlueTable]) -> Vec<SchemaColumn> {
         let mut schema: Vec<SchemaColumn> = Vec::new();
         for table in tables {
-            let catalog_id = resolve_catalog_id(table.catalog_id.as_ref());
-            let Some(stored) = self
-                .database(&catalog_id, &table.database_name)
-                .and_then(|database| database.tables.get(&fold_name(&table.table_name)))
-            else {
+            let Some(stored) = self.ml_transform_input_table(table) else {
                 continue;
             };
             for column in stored
@@ -3190,6 +3347,39 @@ impl ComAmazonawsGlueAwsglueState {
             }
         }
         schema
+    }
+
+    /// The catalog table one `GlueTable` of a machine learning transform's
+    /// `InputRecordTables` addresses, or `None` when this store holds no such table.
+    ///
+    /// The one resolution the transform surface reads an input record table by — the
+    /// catalog the member names or this account's own ([`resolve_catalog_id`]), then the
+    /// database and the table folded the way the catalog stores them — so the schema a
+    /// create resolves and the width it is measured at can never disagree about which
+    /// table a request addressed.
+    fn ml_transform_input_table(&self, table: &GlueTable) -> Option<&TableEntry> {
+        self.database(
+            &resolve_catalog_id(table.catalog_id.as_ref()),
+            &table.database_name,
+        )
+        .and_then(|database| database.tables.get(&fold_name(&table.table_name)))
+    }
+
+    /// Whether the schema a find-matches transform over `tables` would run against is
+    /// narrower than the algorithm can be defined over, i.e. holds fewer than
+    /// [`MIN_FIND_MATCHES_SCHEMA_COLUMNS`] columns.
+    ///
+    /// The width is measured on the schema [`Self::ml_transform_schema`] resolves out of
+    /// the CATALOG, since a create carries none — so it is a question this store can only
+    /// answer where the catalog holds at least one of the tables the request addressed:
+    /// an input record table is an ADDRESS and not an existence claim, so a request naming
+    /// only tables this catalog does not hold describes a schema the store knows nothing
+    /// about, and nothing is measured.
+    pub fn ml_transform_schema_is_too_narrow(&self, tables: &[GlueTable]) -> bool {
+        tables
+            .iter()
+            .any(|table| self.ml_transform_input_table(table).is_some())
+            && self.ml_transform_schema(tables).len() < MIN_FIND_MATCHES_SCHEMA_COLUMNS
     }
 
     /// Whether the store can hold another form type, i.e. is below [`MAX_FORM_TYPES`].

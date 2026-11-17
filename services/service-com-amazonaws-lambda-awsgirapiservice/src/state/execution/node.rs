@@ -71,9 +71,10 @@ use rquickjs::function::Func;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime, Value};
 
-use super::aws_api::{Answer, AwsAccess, Refusal, MAX_CALLS_PER_RUN};
+use super::aws_api::{Answer, AwsAccess, CallerIdentity, Refusal, MAX_CALLS_PER_RUN};
 use super::outcome::{captured, Capture};
 use super::package::PackageModule;
+use super::run_memory::Held;
 
 // What one run may spend and what it came to are the same for every engine, so they are
 // the shared ones ([`super::outcome`]) rather than this engine's own.
@@ -137,6 +138,22 @@ const ENGINE_OUT_OF_MEMORY: &str = "out of memory";
 
 /// The error type the engine itself raises under, as against one of the language's own.
 const ENGINE_INTERNAL_ERROR: &str = "InternalError";
+
+/// The unit the RUNTIME's own entry source is compiled as, which is the name every stack
+/// frame taken inside it carries.
+///
+/// A managed node runtime's entry point is a module of its own runtime directory, and that
+/// is the module which requires the handler's: it is already the outermost entry of every
+/// require stack the runtime reports ([`runtime`]'s `RUNTIME_ENTRY`), and an ES module's
+/// frames name it by its file URL, the same form a package module of that kind is named by
+/// ([`super::node::RuntimeLoader`]).
+const RUNTIME_ENTRY_UNIT: &str = "file:///var/runtime/index.mjs";
+
+/// The unit the source completing the runtime's INTERNAL surface is compiled as
+/// ([`intl`]): the language facilities a managed runtime answers from its own internals
+/// rather than from any file of the deployment package, which node names under its internal
+/// module namespace.
+const RUNTIME_INTL_UNIT: &str = "node:internal/intl";
 
 /// One invocation to run: the package, the handler, and everything the runtime reports to
 /// it.
@@ -208,11 +225,15 @@ pub fn run_against(request: &Run<'_>, clock: &Clock) -> Finished {
         Some(stop) => Completion::Stopped(stop),
         None => completion,
     };
-    let log = captured(&capture).text.clone();
+    let written = captured(&capture);
+    let (log, log_records) = (written.text.clone(), written.records());
+    drop(written);
     Finished {
         completion,
         log,
+        log_records,
         elapsed,
+        max_memory_bytes: Some(bounds.max_memory_bytes()),
     }
 }
 
@@ -258,12 +279,16 @@ fn evaluate(request: &Run<'_>, capture: &Arc<Mutex<Capture>>, bounds: &Arc<Bound
     );
     let prepared = context.with(|ctx| -> Result<(), String> {
         install_host(&ctx, capture, &sources, bounds, request.aws)?;
-        evaluate_script(&ctx, runtime::RUNTIME_SOURCE)?;
+        evaluate_runtime_unit(&ctx, RUNTIME_ENTRY_UNIT, runtime::RUNTIME_SOURCE)?;
         // `Intl` and the local-zone reading of `Date`, which stand on the zone database the
         // host looks a zone's offset up in ([`intl`]).
-        evaluate_script(&ctx, intl::INTL_SOURCE)?;
+        evaluate_runtime_unit(&ctx, RUNTIME_INTL_UNIT, intl::INTL_SOURCE)?;
         // The runtime is installed; from here it loads the handler's module, which is the
-        // rest of the INIT phase. The runtime itself says when that phase is over, by the
+        // rest of the INIT phase. The engine is standing and nothing of the RUN's own code
+        // has been read yet, so this is where the memory the run itself takes is measured
+        // from. The host takes this baseline, never the guest.
+        bounds.measure_memory_from_here();
+        // The runtime itself says when that phase is over, by the
         // one host call that begins the invoke phase ([`install_host`]'s
         // `__hostBeginInvocation`) — so the bounds measure the handler and not the
         // environment it runs in.
@@ -273,6 +298,10 @@ fn evaluate(request: &Run<'_>, capture: &Arc<Mutex<Capture>>, bounds: &Arc<Bound
         return Completion::Internal(error);
     }
     let completion = drive(&engine, &context, bounds);
+    // One last reading of what the run holds, taken before anything of the engine is torn
+    // down: it is the handler's own work that is being measured, and the stretch of it after
+    // the last reading the driver took is this run's too.
+    bounds.sample_memory();
     // The run is over, and nothing the engine does to tear itself down is the guest's
     // work: the interrupt handler that stopped it is taken off first, so no stop lands
     // inside the engine's own teardown.
@@ -324,7 +353,7 @@ fn drive(engine: &Runtime, context: &Context, bounds: &Arc<Bounds>) -> Completio
         }
         // Read from the engine OUTSIDE the context below: the engine's own accounting is
         // not reachable while a context of it is entered.
-        if memory_exhausted(engine) {
+        if memory_exhausted(engine, bounds) {
             // The host's own reading of the memory bound, which does not depend on what
             // the guest did with the engine's refusal of an allocation.
             return Completion::Stopped(bounds.breach(Stop::Memory));
@@ -410,7 +439,12 @@ fn milliseconds(delay: f64) -> Duration {
 /// The host's own half of the memory bound: it is read between the stretches of guest work
 /// the host drives, so a run that holds the ceiling across them is stopped by the host
 /// whatever the guest did with the engine's own refusal.
-fn memory_exhausted(engine: &Runtime) -> bool {
+///
+/// What the run HOLDS is sampled here as well ([`Bounds::sample_memory`]), because this is
+/// where the host stands between two stretches of the run's own work: the figure the run is
+/// reported to have used is that sampling's greatest reading.
+fn memory_exhausted(engine: &Runtime, bounds: &Arc<Bounds>) -> bool {
+    bounds.sample_memory();
     let usage = engine.memory_usage();
     let limit = usage.malloc_limit;
     if limit <= 0 {
@@ -617,19 +651,27 @@ fn install_host(
     // how long one may take — are held here, where no guest code can reach them.
     let access = aws.cloned();
     let call_bounds = Arc::clone(bounds);
-    let made = AtomicU64::new(0);
+    // How many calls this run has made, shared by the two seams a call can be made on: the
+    // bound is on the RUN's calls into this emulator, so a request sent by hand spends the
+    // same count an SDK call does.
+    let made = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&made);
     globals
         .set(
             "__hostAwsCall",
             Func::from(
-                move |service: String, operation: String, region: String, body: String| {
+                move |service: String,
+                      operation: String,
+                      region: String,
+                      body: String,
+                      credentials: String| {
                     // A run whose budget is already spent makes no further call: the
                     // latched stop is its answer, so work it starts afterwards is work
                     // nothing will report.
                     if call_bounds.stopped().is_some() {
                         return refusal_answer("not_made", "the run's budget is spent");
                     }
-                    if made.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS_PER_RUN as u64 {
+                    if counted.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS_PER_RUN as u64 {
                         return refusal_answer(
                             "not_made",
                             &format!(
@@ -648,11 +690,72 @@ fn install_host(
                     if remaining.is_zero() {
                         return refusal_answer("timed_out", "");
                     }
+                    // Signed as the credentials the SDK client this call was made through was
+                    // built with, where it was built with any, and otherwise as the identity
+                    // the invocation was given.
+                    let signing = match CallerIdentity::supplied(&credentials) {
+                        Ok(supplied) => supplied,
+                        Err(detail) => return refusal_answer("not_made", &detail),
+                    };
+                    let access = match signing {
+                        Some(identity) => access.clone().signing_as(Some(identity)),
+                        None => access.clone(),
+                    };
                     call_answer(&access.call(&service, &operation, &region, &body, remaining))
                 },
             ),
         )
         .map_err(|error| format!("the AWS SDK seam could not be installed: {error}"))?;
+    // The ONE request a handler SENDS ITSELF, which is what the `http` and `https` core
+    // modules are served by: a handler answering a callback URL or reaching a resource's own
+    // endpoint builds the request with them. The addresses a URL may name, the signature and
+    // the destination are all [`super::guest_http`]'s; the two bounds that are this run's —
+    // the call count it shares with the SDK seam above and how long one request may take —
+    // are held here, where no guest code can reach them.
+    let sending = aws.cloned();
+    let send_bounds = Arc::clone(bounds);
+    let sent = Arc::clone(&made);
+    globals
+        .set(
+            "__hostHttpSend",
+            Func::from(
+                move |method: String, url: String, headers: String, body: String| {
+                    // Every answer this seam gives is the ONE document a runtime's HTTP
+                    // client reads ([`super::guest_http::answer_document`]), including the
+                    // reason a request was not made at all.
+                    let not_made =
+                        |detail: String| super::guest_http::answer_document(&Err(Refusal::NotMade(detail)));
+                    if send_bounds.stopped().is_some() {
+                        return not_made("the run's budget is spent".to_string());
+                    }
+                    if sent.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS_PER_RUN as u64 {
+                        return not_made(format!(
+                            "one invocation may make at most {MAX_CALLS_PER_RUN} calls into this \
+                             emulator"
+                        ));
+                    }
+                    let Some(access) = sending.as_ref() else {
+                        return not_made(
+                            "this invocation was given no seam to send a request on, so none was \
+                             sent"
+                                .to_string(),
+                        );
+                    };
+                    let remaining = send_bounds.remaining();
+                    if remaining.is_zero() {
+                        return super::guest_http::answer_document(&Err(Refusal::TimedOut));
+                    }
+                    super::guest_http::answer_document(&access.send(
+                        &method,
+                        &url,
+                        &headers,
+                        &body,
+                        remaining,
+                    ))
+                },
+            ),
+        )
+        .map_err(|error| format!("the HTTP seam could not be installed: {error}"))?;
     Ok(())
 }
 
@@ -701,6 +804,7 @@ fn call_answer(answered: &Result<Answer, Refusal>) -> String {
         "requestId": answer.request_id,
         "streams": answer.streams,
         "blobs": answer.blobs,
+        "payloadBlobs": answer.payload_blobs,
     })
     .to_string()
 }
@@ -744,11 +848,37 @@ fn compile_script<'js>(
     evaluated.get::<_, Value<'js>>("default")
 }
 
-/// Evaluate one script of THIS emulator's own in `ctx`.
-fn evaluate_script(ctx: &Ctx<'_>, source: &str) -> Result<(), String> {
-    ctx.eval::<Value<'_>, _>(source)
+/// Evaluate one source of the RUNTIME ITSELF in `ctx`, as a unit named `name`.
+///
+/// It is compiled the way a module of the package is ([`compile_script`]) rather than
+/// evaluated as a bare script, because the name a unit is compiled under is the name every
+/// stack frame taken inside it carries: a run's error document reports that stack, so a
+/// frame of the runtime has to name the runtime's own module — the file a managed runtime's
+/// entry point is ([`RUNTIME_ENTRY_UNIT`]) and the internal surface it completes
+/// ([`RUNTIME_INTL_UNIT`]) — and never the name the host's own evaluator would give an
+/// anonymous script.
+fn evaluate_runtime_unit(ctx: &Ctx<'_>, name: &str, source: &str) -> Result<(), String> {
+    let declared = Module::declare(ctx.clone(), name, source)
         .catch(ctx)
-        .map(|_| ())
+        .map_err(|caught| format!("the Lambda runtime source does not compile: {caught}"))?;
+    let (_, evaluation) = declared
+        .eval()
+        .catch(ctx)
+        .map_err(|caught| format!("the Lambda runtime source does not run: {caught}"))?;
+    // A module's evaluation answers a PROMISE, so an exception its body threw is that
+    // promise's rejection rather than this call's error. It is read here, while the host is
+    // still the one holding the answer, so a runtime source that does not run is reported as
+    // this host's own fault — rather than reaching the caller later as a failure of the
+    // function being invoked.
+    let finished: ::rquickjs::Result<()> = evaluation.finish();
+    if matches!(finished, Err(::rquickjs::Error::WouldBlock)) {
+        // Neither source awaits at its top level, and both are evaluated before a job of the
+        // run is driven, so a pending evaluation says only that this engine settles it on its
+        // own job queue.
+        return Ok(());
+    }
+    finished
+        .catch(ctx)
         .map_err(|caught| format!("the Lambda runtime source does not run: {caught}"))
 }
 
@@ -1045,6 +1175,10 @@ pub struct Bounds {
     stopped: Mutex<Option<Stop>>,
     /// Whether a bound was breached at all, read without taking the lock.
     breached: AtomicBool,
+    /// What this run holds of the host, measured from the instant the HOST marked as the
+    /// run's own ([`Self::measure_memory_from_here`]), which is what the run is reported to
+    /// have used ([`Self::max_memory_bytes`]).
+    held: Held,
 }
 
 impl Bounds {
@@ -1067,7 +1201,31 @@ impl Bounds {
             response_bytes: budget.response_bytes,
             stopped: Mutex::new(None),
             breached: AtomicBool::new(false),
+            held: Held::new(),
         }
+    }
+
+    /// Measure this run's memory from HERE: what its thread has faulted in now is the
+    /// baseline every later reading of the run is taken against ([`Held`]).
+    ///
+    /// Called by the HOST only ([`evaluate`]), once the engine is standing and before a line
+    /// of the run's own code has been read, so what it measures is the memory the run itself
+    /// takes and not the environment this emulator built for it.
+    fn measure_memory_from_here(&self) {
+        self.held.measure_from_here();
+    }
+
+    /// Sample what this run holds, keeping the reading if it is the greatest taken so far.
+    ///
+    /// Taken on the run's own thread, which is where the engine drives the run and where the
+    /// host stands between its stretches of work.
+    fn sample_memory(&self) {
+        self.held.sample();
+    }
+
+    /// The MOST memory this run was measured holding, in bytes ([`Held::max_bytes`]).
+    fn max_memory_bytes(&self) -> u64 {
+        self.held.max_bytes()
     }
 
     /// Begin the INVOKE phase: the handler's deadline runs from HERE, so what the bounds
@@ -1116,6 +1274,9 @@ impl Bounds {
         if self.clock.now() >= self.deadline() {
             return Some(self.breach(Stop::Deadline));
         }
+        // What the run HOLDS, sampled at the engine's own check: the figure the run is
+        // reported to have used is the greatest of these readings.
+        self.sample_memory();
         None
     }
 
@@ -2106,6 +2267,18 @@ mod tests {
                 "require('url').fileURLToPath('file:///var/task/index.mjs')",
                 r#""/var/task/index.mjs""#,
             ),
+            // The two spellings of the ONE HTTP client: what a request that states no
+            // protocol of its own is sent under is the only thing they differ in.
+            (
+                "http",
+                "require('node:http').request({ hostname: 'example.test', path: '/x' }).protocol",
+                r#""http:""#,
+            ),
+            (
+                "https",
+                "require('https').request({ hostname: 'example.test', path: '/x' }).protocol",
+                r#""https:""#,
+            ),
         ];
         for (case, expression, expected) in cases {
             let source =
@@ -2121,6 +2294,40 @@ mod tests {
                 "case {case}: expected {wanted}, got {actual}"
             );
         }
+    }
+
+    /// A request a handler sends where there is no seam to send one on is reported to that
+    /// handler as a request that was NOT MADE — the failure a node program reads off its own
+    /// request — rather than as an answer nothing ever sent.
+    #[test]
+    fn the_http_client_reports_a_request_no_seam_carried() {
+        let finished = ran(
+            "exports.handler = async () => new Promise((resolve) => {\n\
+             const sent = require('https').request(\n\
+                 { hostname: 's3.us-east-1.amazonaws.com', path: '/b/k', method: 'PUT' },\n\
+                 (answer) => resolve({ status: answer.statusCode })\n\
+             );\n\
+             sent.on('error', (error) => resolve({ failed: error.message, code: error.code }));\n\
+             sent.write('the bytes');\n\
+             sent.end();\n\
+             });",
+            "index.handler",
+            None,
+        );
+        let actual = returned(&finished, "a request with no seam to carry it");
+        assert_eq!(
+            actual.get("status"),
+            None,
+            "a request nothing carried answers no status, got {actual}"
+        );
+        let failed = actual
+            .get("failed")
+            .and_then(::serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            failed.contains("no seam"),
+            "expected the reason the request was not made, got {actual}"
+        );
     }
 
     /// `timers/promises` really waits and then settles, which is what a handler awaiting it

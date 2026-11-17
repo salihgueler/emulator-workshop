@@ -13,9 +13,9 @@
 //! Every member is dispatched the same way, through the two steps this module splits the
 //! work into:
 //!
-//! 1. a builder ([`post_confirmation`], [`pre_authentication`], [`pre_token_generation`])
-//!    resolves the member and builds the event, from the pool and the user read under the
-//!    state lock;
+//! 1. a builder ([`post_confirmation`], [`pre_authentication`], [`pre_token_generation`],
+//!    [`pre_sign_up::pre_sign_up`]) resolves the member and builds the event, from the pool
+//!    and the user read under the state lock;
 //! 2. [`invoke`] performs the invocation, after the operation has RELEASED that lock, so
 //!    no other request of this service waits on a function.
 //!
@@ -44,6 +44,10 @@ pub mod custom_email;
 
 /// The encrypted message a custom sender's code travels in.
 pub mod esdk;
+
+/// The pre-sign-up trigger, which every operation that registers an account has the pool's
+/// configured function evaluate that account before it is stored.
+pub mod pre_sign_up;
 
 /// What a pre-token-generation function's answer changes about the tokens that generation
 /// mints: the claims, the scopes and the group configuration it asked them to carry.
@@ -342,13 +346,14 @@ pub fn pre_token_generation(
     let mut members = Map::new();
     // "groupConfiguration — The input object containing the current group configuration":
     // the groups the pool holds this user in, the roles those groups grant and the one role
-    // they prefer — the very claims the tokens this generation mints would otherwise carry
-    // (`crate::state::UserPool::user_group_names` and `user_group_role_claims`).
+    // they prefer — the very claims the tokens this generation mints would otherwise carry,
+    // in the order those claims carry them
+    // (`crate::state::UserPool::user_group_claim_names` and `user_group_role_claims`).
     let role_claims = pool.user_group_role_claims(user);
     let mut group_configuration = Map::new();
     group_configuration.insert(
         "groupsToOverride".to_string(),
-        text_list(pool.user_group_names(user)),
+        text_list(pool.user_group_claim_names(user)),
     );
     group_configuration.insert(
         "iamRolesToOverride".to_string(),

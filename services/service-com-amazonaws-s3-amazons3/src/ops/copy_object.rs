@@ -697,6 +697,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             destination.policy.as_deref(),
+            &crate::service::request_authorization::AddressedBucketTags::of(destination),
             PUT_OBJECT_ACTION,
             &crate::state::object_arn(&input.bucket, &input.key),
             &write_context.conditions(),
@@ -746,6 +747,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             source_bucket.policy.as_deref(),
+            &crate::service::request_authorization::AddressedBucketTags::of(source_bucket),
             crate::service::request_authorization::get_object_action(source.version_id.as_deref()),
             &crate::state::object_arn(&source.bucket, &source.key),
             &crate::service::authorization::read_conditions(),
@@ -909,6 +911,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             crate::state::sse_kms::WriteKey::Unasked => {}
         }
 
+        // Whether KMS runs that `kms:Decrypt` at all is the source key's own KEY STATE: while
+        // the key is in a state that runs no cryptographic operation, the copy has no
+        // plaintext to read and S3 relays KMS's own failure (HTTP 400 under the exception that
+        // state raises, with KMS's sentence) instead of copying anything
+        // ([`crate::state::sse_kms::decrypt_key_state_relay`] carries the rule). Asked before
+        // the question of permission, which is where KMS fails such a call.
+        if let Some(relay) = crate::state::sse_kms::decrypt_key_state_relay(
+            &*self.engine,
+            &crate::state::request_region(ctx.parts()),
+            crate::state::sse_kms::EncryptedObject {
+                bucket: &source.bucket,
+                key: &source.key,
+                encryption: &source_object.encryption,
+            },
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                relay.code,
+                relay.status,
+                relay.message,
+            ));
+        }
+
         if let Some(denial) = crate::state::sse_kms::decrypt_refusal(
             &*self.engine,
             ctx,
@@ -1033,9 +1057,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
 
         // The destination object. Its bytes are the source's, so its entity tag is the
         // digest of those bytes, computed the one way every object's is
-        // ([`crate::state::object_etag`]); its last-modified time is NOW, because the copy
-        // is a write of its own.
-        let etag = crate::state::object_etag(&source_object.body);
+        // ([`crate::state::object_etag`]) — except where the DESTINATION's own encryption
+        // seals them, which is a tag that is not that digest
+        // ([`crate::state::stored_object_etag`]): the copy is a write of its own, stored under
+        // the encryption this request settled on rather than the source's. Its last-modified
+        // time is NOW, for the same reason.
+        let etag = crate::state::stored_object_etag(
+            &crate::state::object_etag(&source_object.body),
+            &encryption,
+        );
         let last_modified = now;
         let mut object = crate::state::Object {
             etag: etag.clone(),
@@ -1275,15 +1305,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             }),
             // "Version ID of the source object that was copied"
             // (`CopyObjectOutput$CopySourceVersionId`) — read off the stored version the
-            // copy was taken from, so it is reported exactly when that version has an id
-            // of its own.
-            copy_source_version_id: source_object.version_id.clone(),
+            // copy was taken from, reported "if you have enabled versioning on the source
+            // bucket": the id that bucket minted for the version, and `null` for the version
+            // it stored while its status was not `Enabled`
+            // ([`crate::state::Bucket::reported_version_id`]).
+            copy_source_version_id: store
+                .bucket(&source.bucket)
+                .and_then(|bucket| bucket.reported_version_id(source_object.version_id.as_deref())),
             // "Version ID of the newly created copy": "If you enable versioning on the
             // destination bucket, Amazon S3 generates a unique version ID for the copied
             // object … If you do not enable versioning or suspend it on the destination
             // bucket, the version ID that Amazon S3 generates … is always null"
-            // (`CopyObjectRequest$CopySource`). Read back off the STORED object, so the
-            // caller is told the id the copy is addressable by and nothing else.
+            // (`CopyObjectRequest$CopySource`) — so this member is the GENERATED id, which
+            // only a versioning-enabled destination mints. Read back off the STORED object,
+            // so the caller is told the id the copy was generated with and nothing else; a
+            // later READ of the `null` version a destination that is not versioning-enabled
+            // stored names it by the id it is addressed under
+            // ([`crate::state::Bucket::reported_version_id`]).
             version_id: store
                 .bucket(&input.bucket)
                 .and_then(|bucket| bucket.object(&input.key))

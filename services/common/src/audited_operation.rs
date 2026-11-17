@@ -23,6 +23,9 @@
 //!   stored — and a call STOPPED AT AUTHORIZATION records neither, because the parameters
 //!   report what a call that was authorized and dispatched carried
 //!   ([`crate::management_events::recorded_request_parameters`]);
+//! * `additionalEventData` is what the serving service reported about the call beside its
+//!   parameters, from inside the typed call ([`report_additional_event_data`]) — nothing
+//!   for a service that reports none, which is most of them;
 //! * `errorCode` / `errorMessage` come from the error channel the caller was answered
 //!   through ([`crate::management_events::recorded_failure`]), so a failed call records
 //!   the fault SHAPE's name;
@@ -46,9 +49,11 @@
 //! A management event has two readers, so the wrapper has two sinks for one record: the
 //! log CloudTrail's `LookupEvents` reads, and — while a trail of the Region is logging
 //! calls of this kind — the account's default EventBridge bus, which CloudTrail publishes
-//! each logged call onto as `AWS API Call via CloudTrail`
+//! each logged call that CHANGED the account onto as `AWS API Call via CloudTrail`
 //! ([`crate::api_call_events`]). The record is written once and the event published from
 //! that same record, so a rule matching the fan-out sees exactly what a lookup reports.
+//! A call of [`CallKind::Reporting`] is recorded and logged and published nowhere, so the
+//! reads a client makes while watching a resource drive no rule.
 //!
 //! # The calls of a service's DATA plane
 //!
@@ -122,6 +127,41 @@ thread_local! {
     /// recorded for the call — an operation the scaffold refused, or a request the framework
     /// answered before any handler ran.
     static PENDING_RECORD: RefCell<Option<ServedApiCall>> = const { RefCell::new(None) };
+
+    /// What the service serving this call reports about it beside its parameters — the
+    /// record's `additionalEventData` ([`report_additional_event_data`]).
+    ///
+    /// A slot of its own rather than a field written on the record, because the two are
+    /// known at different moments: this is reported from INSIDE the typed call, where the
+    /// request the service reads it off still exists, and the record is built when that
+    /// call returns. The same one-poll invariant [`PENDING_RECORD`] rests on holds for it,
+    /// and the same fail-safe: it is TAKEN with the record it belongs to, and the run about
+    /// to serve a call clears it first, so what one call reported can never be written onto
+    /// another's record.
+    static PENDING_ADDITIONAL_DATA: RefCell<Option<serde_json::Value>> =
+        const { RefCell::new(None) };
+}
+
+/// What the serving service reported about the call this thread is serving, taken out of
+/// the slot so it is read once.
+fn taken_additional_data() -> Option<serde_json::Value> {
+    PENDING_ADDITIONAL_DATA.with(|slot| slot.borrow_mut().take())
+}
+
+/// Report the facts the SERVING service carries in the record of the call this thread is
+/// serving, beside the parameters that call was dispatched with — the event's
+/// `additionalEventData`.
+///
+/// What it is for: a service whose records name the resource a call addressed by an
+/// identifier the request itself did not carry — because the identifier the request DID
+/// carry is a value its records withhold. Reported from inside the typed call, where that
+/// request can still be read, and written onto the record the audited wrapper builds when
+/// the call returns.
+///
+/// Called with nothing awaited between it and the handler's own return, for the reason
+/// `PENDING_ADDITIONAL_DATA` states.
+pub fn report_additional_event_data(data: serde_json::Value) {
+    PENDING_ADDITIONAL_DATA.with(|slot| *slot.borrow_mut() = Some(data));
 }
 
 /// The record this thread is holding, taken out of the slot so it is read once.
@@ -139,6 +179,7 @@ fn taken_record() -> Option<ServedApiCall> {
 /// record is the honest one.
 fn forget_any_unanswered() {
     drop(taken_record());
+    drop(taken_additional_data());
 }
 
 /// Hold `call` until the response that answers it exists.
@@ -148,6 +189,25 @@ fn forget_any_unanswered() {
 fn hold_record(call: ServedApiCall) {
     forget_any_unanswered();
     PENDING_RECORD.with(|slot| *slot.borrow_mut() = Some(call));
+}
+
+/// Hold the record of a call a HANDLER built itself, until the response that answers it
+/// exists.
+///
+/// The same slot [`AuditedOperation`] holds its own records in, for the service whose
+/// handlers build the record rather than letting the wrapper render it from the typed call —
+/// a record naming the resource the call addressed, say. Everything after the hold is the
+/// same for both: [`RecordedCall`] takes the record once the response exists, writes it with
+/// the id the CALLER was answered under, and delivers what the account's CloudTrail delivers
+/// for it. So a service that builds its own records still has them recorded, published onto
+/// the default event bus and written into each logging trail's bucket, exactly as a service
+/// served through an [`AuditedTable`] does.
+///
+/// Called as the LAST thing such a handler does, for the reason `PENDING_RECORD` states: the
+/// record is handed to the layer that awaited the handler's own run, so nothing may be
+/// awaited in between.
+pub fn hold_management_event(call: ServedApiCall) {
+    hold_record(call);
 }
 
 /// The wire error code of the scaffold's "not implemented" signal, which every generated
@@ -273,6 +333,19 @@ pub trait AuditedService: Send + Sync + 'static {
     fn omitted_members(&self) -> &'static [&'static str] {
         &[]
     }
+
+    /// The response as it is sent, and the ONE id it names its request by — the record's
+    /// `requestID`.
+    ///
+    /// The default is the shared rule ([`crate::query_error_envelope::named_request`]),
+    /// which reads and reports the id in the form almost every AWS service spells its ids
+    /// in. A service whose ids have a FORM of its own answers this with that form's reader
+    /// ([`crate::query_error_envelope::named_request_as`]), because the id a record carries
+    /// must be the one the CALLER was answered under: a reader that does not recognise this
+    /// service's spelling would report a record naming a request nobody ever saw.
+    fn names_the_request(&self, resp: RtResponse) -> (RtResponse, String) {
+        named_request(resp)
+    }
 }
 
 /// Whether a call only REPORTED state, as CloudTrail stamps an event's `readOnly` — the
@@ -316,7 +389,9 @@ enum RecordedAs {
 
 /// One modelled operation served audited.
 ///
-/// Built by [`AuditedTable::serve`]; there is no reason to name this type elsewhere.
+/// Built by [`AuditedTable::serve`], or — for a service whose DATA-plane operations alone
+/// are audited, each already served behind wrappers of that service's own — by
+/// [`AuditedOperation::data_event`].
 pub struct AuditedOperation<O, S> {
     /// The operation that serves the call.
     operation: O,
@@ -330,6 +405,34 @@ pub struct AuditedOperation<O, S> {
     /// The protocol envelope the framework renders a pre-dispatch failure of this
     /// operation in — the same value the generated shim passes.
     pre_dispatch: PreDispatchProtocol<'static>,
+}
+
+impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
+    /// `operation` served as a DATA event of the resource it acts on, as a call of `kind`,
+    /// recording into `service` and rendering a pre-dispatch failure in `pre_dispatch` —
+    /// the service's own protocol envelope, the same value its generated per-operation shim
+    /// passes.
+    ///
+    /// What [`AuditedTable::serves_data_event`] files, handed over as a VALUE instead: a
+    /// service whose data-plane operations are already served behind wrappers of its own
+    /// composes them around this one and files the result itself, so one operation is served
+    /// once rather than twice. The record this builds is still DELIVERED by the layer that
+    /// takes it ([`crate::data_events::DeliveringDataEvents`]), which such a service wraps
+    /// outermost for the reason that module gives.
+    pub fn data_event(
+        operation: O,
+        service: Arc<S>,
+        kind: CallKind,
+        pre_dispatch: PreDispatchProtocol<'static>,
+    ) -> Self {
+        Self {
+            operation,
+            service,
+            kind,
+            recorded_as: RecordedAs::Data,
+            pre_dispatch,
+        }
+    }
 }
 
 impl<O: Operation, S: AuditedService> Operation for AuditedOperation<O, S> {
@@ -351,7 +454,13 @@ impl<O: Operation, S: AuditedService> Operation for AuditedOperation<O, S> {
         // the document is what the request carried, which is what a record reports.
         let request_parameters = recorded_shape(&input, O::INPUT_SCHEMA, self.withheld());
         let outcome = self.operation.handle(input, ctx).await;
-        if let Some(call) = self.served_call(&request_parameters, ctx, &outcome) {
+        // What the handler reported about the call beside its parameters, taken here — in
+        // the same breath as the handler's return — so it is written onto the record of the
+        // call that reported it and onto no other.
+        let additional_event_data = taken_additional_data();
+        if let Some(call) =
+            self.served_call(&request_parameters, additional_event_data, ctx, &outcome)
+        {
             // Held, not written: the record names the request by the id the caller is
             // answered under, and the response that states it does not exist yet. This is
             // the LAST thing this handler does, with nothing awaited after it, which is
@@ -380,9 +489,14 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
 
     /// The record of the call just served, or `None` when it was refused as not
     /// implemented (so nothing was served at all).
+    ///
+    /// `additional_event_data` is what the handler reported about the call beside its
+    /// parameters ([`report_additional_event_data`]), for the services whose records carry
+    /// one.
     fn served_call(
         &self,
         request_parameters: &serde_json::Value,
+        additional_event_data: Option<serde_json::Value>,
         ctx: &OperationContext<'_>,
         outcome: &Result<O::Output, O::Error>,
     ) -> Option<ServedApiCall> {
@@ -440,6 +554,11 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
             // A call signed with an AWS credential was authenticated by this account, not
             // by an external provider.
             identity_provider: None,
+            // The caller served through this wrapper made the call itself: a call one
+            // SERVICE made for a caller is recorded by
+            // [`crate::on_behalf_of_calls`], which is the one place that names the
+            // service that made it.
+            invoked_by: None,
             session,
             account_id: self.service.account_id(),
             user_agent: crate::management_events::recorded_user_agent(ctx.parts()),
@@ -453,6 +572,7 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
                 stopped_at_authorization,
             ),
             response_elements,
+            additional_event_data,
             error_code,
             error_message,
         })
@@ -505,6 +625,18 @@ pub struct RecordedCall<W, S> {
     service: Arc<S>,
 }
 
+impl<W, S> RecordedCall<W, S> {
+    /// Serve `inner` with the management event its handler HELD
+    /// ([`hold_management_event`]) recorded and delivered through `service`.
+    ///
+    /// What a service whose handlers build their own records wires its operations behind,
+    /// outermost: [`AuditedTable`] files every row behind this same layer, so one and the
+    /// same code writes the record and makes the deliveries either way.
+    pub fn new(inner: W, service: Arc<S>) -> Self {
+        Self { inner, service }
+    }
+}
+
 impl<W: ErasedOperation, S: AuditedService> ErasedOperation for RecordedCall<W, S> {
     fn run<'r>(
         &'r self,
@@ -520,11 +652,12 @@ impl<W: ErasedOperation, S: AuditedService> ErasedOperation for RecordedCall<W, 
             let resp = self.inner.run(svc, req, ctx).await;
             let pending = taken_record();
             // The record is written only now, because its `requestID` is the id the CALLER
-            // is answered under, and that id is the rendered response's. A response the
-            // renderer named no request in is named one here, which every layer outside
-            // this one then reports unchanged, so the record and the caller can never hold
-            // two ids for one call.
-            let (resp, answered_as) = named_request(resp);
+            // is answered under, and that id is the rendered response's — read in the form
+            // the serving service spells its ids in
+            // ([`AuditedService::names_the_request`]). A response the renderer named no
+            // request in is named one here, which every layer outside this one then reports
+            // unchanged, so the record and the caller can never hold two ids for one call.
+            let (resp, answered_as) = self.service.names_the_request(resp);
             if let Some(call) = pending {
                 // The record, and — while the account's CloudTrail is logging calls of its
                 // kind — the event that same record is fanned out onto the default event bus

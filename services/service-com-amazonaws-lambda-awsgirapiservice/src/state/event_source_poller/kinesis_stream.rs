@@ -6,17 +6,20 @@
 //!
 //! Everything a mapping does with the batch once it has it — metering its age, invoking
 //! the function, checkpointing past what was processed — is the one rule for every shard
-//! source and lives in [`super`]. This module is only the Kinesis half of the two
-//! questions that differ per source, the other half being
-//! [`super::dynamodb_stream`].
+//! source and lives in [`super`]. This module is only the Kinesis half of the questions
+//! that differ per source, the other half being
+//! [`super::dynamodb_stream`]: how the shards are listed, what one record is handed over as,
+//! and what a `FilterCriteria` pattern is matched against ([`filter_event`]).
 //!
 //! The stream is read through the Kinesis surface of this same emulator (`ListShards`,
 //! `GetShardIterator`, `GetRecords`) over the in-process callback, so a record is consumed
 //! only through the data plane a client would consume it through.
 
+use std::borrow::Cow;
+
 use ::serde_json::{json, Value};
 
-use super::{Clients, ShardRecord, ShardSourcedMapping, MAX_SHARD_PAGES};
+use super::{Clients, ShardRecord, ShardSourcedMapping, StreamShards, MAX_SHARD_PAGES};
 use crate::state::ShardCursor;
 
 /// The `eventSource` a Kinesis record envelope reports, and the `eventName` each record
@@ -30,11 +33,14 @@ const KINESIS_SCHEMA_VERSION: &str = "1.0";
 const KINESIS_EVENT_VERSION: &str = "1.0";
 
 /// Every open and closed shard of the mapped stream, in the order the stream reports them.
+///
+/// A record of this source carries its own partition key, so the listing reports no
+/// attribute to read one from ([`partition_key`]).
 pub(super) async fn shard_ids(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     clients: &mut Clients,
     run: &ShardSourcedMapping,
-) -> Result<Vec<String>, String> {
+) -> Result<StreamShards, String> {
     let mut shards: Vec<String> = Vec::new();
     let mut next_token: Option<String> = None;
     for _ in 0..MAX_SHARD_PAGES {
@@ -63,7 +69,22 @@ pub(super) async fn shard_ids(
             None => break,
         }
     }
-    Ok(shards)
+    Ok(StreamShards {
+        shards,
+        partition_key_attribute: None,
+    })
+}
+
+/// The PARTITION KEY of one record of this source: "Identifies which shard in the stream the
+/// data record is assigned to" (`Record$PartitionKey`), which the record itself carries, so
+/// grouping the records of a pass by it needs nothing of the stream's listing.
+pub(super) fn partition_key(envelope: &Value) -> String {
+    envelope
+        .get("kinesis")
+        .and_then(|record| record.get("partitionKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// One batch off `shard` at `cursor`, each record already rendered as the envelope Lambda
@@ -187,11 +208,47 @@ fn record_envelope(
     envelope
 }
 
+/// One record as the FILTER sees it: the record's OWN fields, as the Kinesis data plane
+/// reports them, with the payload it carries as base64 text read as the document that text
+/// spells.
+///
+/// The criteria decide a record of the SOURCE — the fields that source reported, before the
+/// record is wrapped in the envelope an invocation carries ([`super::admitted_of`]) — so a
+/// clause names the fields one Kinesis record HAS: `partitionKey`, `sequenceNumber`,
+/// `approximateArrivalTimestamp` and `data`. A DynamoDB stream record is decided the same
+/// way, and because the record THAT source reports is already the envelope, a clause there
+/// names `eventName` and `dynamodb`.
+///
+/// A record's data is bytes a producer put, which travel base64-encoded, and a clause for
+/// that member is written for the document those bytes spell: so the member is read as that
+/// document where they spell one — an object or a list, which is what a clause names fields
+/// inside — and left as the text it travels as where they do not, a bare scalar and bytes
+/// that are no text at all included, so a clause naming fields in such a payload admits the
+/// record no more than one whose values disagreed. It is the rule a queue source follows for
+/// a structured body ([`crate::state::sqs_poller`]), stated here because the member it is
+/// about is this source's own.
+pub(super) fn filter_event(envelope: &Value) -> Cow<'_, Value> {
+    let mut event = envelope
+        .get("kinesis")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let payload = event
+        .get("data")
+        .and_then(Value::as_str)
+        .and_then(|data| ::aws_smithy_types::base64::decode(data).ok())
+        .and_then(|bytes| ::serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|document| document.is_object() || document.is_array());
+    if let Some(document) = payload {
+        event["data"] = document;
+    }
+    Cow::Owned(event)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{record_envelope, ShardSourcedMapping};
+    use super::{filter_event, record_envelope, ShardSourcedMapping};
     use crate::state::event_source_poller::MAX_RECORDS_PER_BATCH;
     use crate::state::{ShardCursor, ShardSource};
 
@@ -205,7 +262,12 @@ mod tests {
             function_name: "consume".to_string(),
             invoke_identity_arn: Some("arn:aws:iam::000000000000:role/consume".to_string()),
             batch_size: MAX_RECORDS_PER_BATCH,
+            in_flight_batches: 1,
+            filters: Vec::new(),
             reports_batch_item_failures: false,
+            attempts_allowed: None,
+            bisects_on_function_error: false,
+            on_failure_destination: None,
             cursors: std::collections::BTreeMap::new(),
             initial_cursor: ShardCursor::TrimHorizon,
         }
@@ -270,6 +332,61 @@ mod tests {
                 ::serde_json::json!(format!("shardId-000000000000:{sequence_number}")),
                 "case {case:?}: the record must be identified by its shard and sequence \
                  number, got {envelope:?}"
+            );
+        }
+    }
+
+    /// RULE: the record a filter is matched against carries the record's OWN fields, as the
+    /// Kinesis data plane reports them, with the payload it carries as base64 text read as the
+    /// document that text spells; every other payload stays the text the record travels it as.
+    ///
+    /// The rows differ along what the rule generalises over: what the payload holds — an
+    /// object, an array, a bare scalar, text that is no document at all, bytes that are no
+    /// text at all, and no payload at all.
+    #[test]
+    fn a_filter_sees_the_records_own_fields_with_its_payload_as_the_document_it_spells() {
+        let run = run();
+        let sequence_number = "49590338271490256608559692538361571095921575989136588898";
+        // (case, the record's data, what the filter must see under `data`; `None` where the
+        // bytes spell no document and the member stays the text it travels as)
+        let rows: Vec<(&str, &[u8], Option<::serde_json::Value>)> = vec![
+            (
+                "a-json-object",
+                br#"{"city":"Seattle","count":2}"#,
+                Some(::serde_json::json!({ "city": "Seattle", "count": 2 })),
+            ),
+            (
+                "a-json-array",
+                b"[1,2,3]",
+                Some(::serde_json::json!([1, 2, 3])),
+            ),
+            // A bare scalar names nothing to descend into, so it stays the text the member
+            // travels as.
+            ("a-bare-scalar", b"12", None),
+            ("text-that-is-no-document", b"not a document", None),
+            ("bytes-that-are-no-text-at-all", b"\x00\xff\x80payload", None),
+            ("an-empty-payload", b"", None),
+        ];
+        for (case, data, expected) in rows {
+            let record = record(sequence_number, data, None);
+            let envelope = record_envelope(&record, "shardId-000000000000", &run);
+            let event = filter_event(&envelope);
+            let expected = expected
+                .unwrap_or_else(|| ::serde_json::json!(::aws_smithy_types::base64::encode(data)));
+            assert_eq!(
+                event["data"], expected,
+                "case {case:?}: expected the filter to see data {expected}, got {event}"
+            );
+            // The record's other fields are the ones the source reported for it.
+            assert_eq!(
+                event["partitionKey"],
+                ::serde_json::json!("orders"),
+                "case {case:?}: expected the record's own partition key, got {event}"
+            );
+            assert_eq!(
+                event["sequenceNumber"],
+                ::serde_json::json!(sequence_number),
+                "case {case:?}: expected the record's own sequence number, got {event}"
             );
         }
     }

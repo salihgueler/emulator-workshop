@@ -14,6 +14,10 @@ the built site is static files.
   never becomes active, an EventBridge target that is a Glue workflow is not
   delivered to, and STS verifies no web identity token issued by a Cognito user
   pool.
+- No CloudWatch Logs. An EventBridge bus with log delivery configured writes
+  no logs, and a DynamoDB table import writes no import log group.
+- No outbound web identity federation. IAM and STS cannot sign a web identity
+  token, because the signing key code needs native crypto.
 - No SQS long polling. A `ReceiveMessage` with `WaitTimeSeconds` above 0 holds
   the emulator worker for the whole wait, so other calls queue behind it.
 - Very deeply nested EventBridge `Detail` JSON is rejected (the parser needs a
@@ -105,8 +109,8 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
 - Each command in the lab has its own Run card and check, also when the lab
   puts several independent commands in one code block.
 - The labs need DynamoDB reads with `ProjectionExpression` and with
-  `IndexName`, which the emulator now serves itself; they stay covered by
-  `emulator-wasm/tests/dynamodb_reads.rs`. Nested projection paths still answer
+  `IndexName`, which the emulator now serves itself; `npm run workshop:e2e`
+  covers them. Nested projection paths still answer
   501.
 - `npm run workshop:e2e` runs every command of every workshop in order (124
   commands), once on the real AWS CLI and once on the built-in one, each
@@ -117,10 +121,12 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
 ## Layout
 
 - `vendor/`, `services/`: copies of the emulator crates from
-  [aws/aws-emulator](https://github.com/aws/aws-emulator) at `c479b9c7e`
-  (v1.0.352). The workspace builds the four services and the IAM, STS and
-  CloudWatch crates they call; the other crates under `services/` are there
-  only because native builds of those crates depend on them. The WebAssembly
+  [aws/aws-emulator](https://github.com/aws/aws-emulator) at `167cfdc2b`
+  (v1.0.488). The workspace builds the four services and the IAM, STS and
+  CloudWatch crates they call, plus the Account and S3 Tables crates that IAM
+  and S3 now link to (they are compiled in but not mounted; S3 Tables' KMS key
+  check is skipped). The other crates under `services/` are there only because
+  native builds of those crates depend on them. The WebAssembly
   changes are listed in `wasm-port.patch`.
 - `emulator-wasm/`: the router with the services mounted, plus the WASI exports
   (`input_buffer`, `handle`, `output_ptr`, `reset`).
@@ -145,7 +151,7 @@ npm run build   # static site in web/dist
 
 `npm run wasm` strips the build machine's home directory from panic paths and
 refuses to pack a module that still contains it. The module ships gzipped
-(about 5.3 MB instead of 20.8 MB) because CloudFront compresses only files up to
+(about 5.7 MB instead of 23.1 MB) because CloudFront compresses only files up to
 10 MB; the worker decompresses it with `DecompressionStream`.
 
 ## Check
@@ -154,9 +160,14 @@ refuses to pack a module that still contains it. The module ships gzipped
 cd web
 npm run smoke                                  # Node: the shipped module through the SDK
 npm run workshop:e2e                           # Node: every workshop, then state and shell checks
-cargo test -p emulator-wasm                    # native Rust tests (run from the repo root)
 npm run serve                                  # loopback only: http://127.0.0.1:4317/
 ```
+
+The Rust tests in `emulator-wasm/tests/` no longer build natively at v1.0.488:
+a native build of EventBridge links Glue, which links Lambda, and Lambda embeds
+the Smithy models of about 20 services that this repo does not carry. The
+WebAssembly build leaves that link out, and `npm run workshop:e2e` covers the
+same DynamoDB reads.
 
 ## Deploy
 

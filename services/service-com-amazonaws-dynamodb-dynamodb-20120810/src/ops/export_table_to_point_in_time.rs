@@ -121,6 +121,15 @@
 #[allow(unused_imports)]
 use super::types::*;
 
+/// The longest point in time recovery window this service offers, in days: "the number of
+/// preceding days for which continuous backups are taken and maintained"
+/// (`PointInTimeRecoverySpecification$RecoveryPeriodInDays`, @range min 1 max 35 —
+/// `smithy_query(query="shape", shape="PointInTimeRecoverySpecification")`). No table's
+/// window reaches further back than this, whatever its settings say, which is what makes an
+/// instant older than it one no export could be taken at
+/// ([`export_time_beyond_any_window`]).
+const MAX_RECOVERY_PERIOD_IN_DAYS: u64 = 35;
+
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
 // expansion fails with `cannot find macro 'smithy' in this scope` and the
@@ -246,6 +255,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     return Err(export_conflict());
                 }
             }
+            // The `ExportTime` the request NAMES is held to the instants an export could be
+            // taken at at all, before the table's recovery settings are consulted: an
+            // instant in the future, one before the table existed, or one further back than
+            // the longest recovery window this service offers is outside EVERY point in
+            // time recovery window a table could have, so what is wrong with such a request
+            // is the time it asked for ([`export_time_beyond_any_window`]) rather than the
+            // table's recovery being off.
+            if export_time_beyond_any_window(input.export_time.as_ref(), table, now) {
+                return Err(invalid_export_time());
+            }
             // "The table must have point in time recovery enabled, and you can export data
             // from any time within the point in time recovery window" (this operation's
             // doc): a table whose recovery is off has no such window, so there is no point
@@ -257,7 +276,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             };
             // The point in time this export reads the table at: the one the request named,
             // held inside that window, or the newest exportable one where it named none.
-            let export_time = export_point(input.export_time.as_ref(), earliest, latest)?;
+            let export_time = export_point(input.export_time.as_ref(), earliest, latest, now)?;
             // A capability this emulator cannot write real exported data for is refused as
             // "not written yet" rather than accepted and answered with a record of the
             // export the caller did not ask for. AFTER the modelled refusals above: what
@@ -303,10 +322,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // What ONE export renders is bounded before anything is rendered: the items it
             // would read and the item data they hold, against this emulator's own
             // per-export ceilings ([`crate::state::MAX_EXPORTED_ITEMS`],
-            // [`crate::state::MAX_EXPORTED_BYTES`]). A table larger than that is not
-            // refused by DynamoDB, so the refusal says whose ceiling it is.
+            // [`crate::state::MAX_EXPORTED_BYTES`]). Measured on the data the task would
+            // render, which is not what the record is BILLED for
+            // ([`crate::state::Export::billed_size_bytes`]). A table larger than that is
+            // not refused by DynamoDB, so the refusal says whose ceiling it is.
+            let rendered_bytes = exported.values().fold(0_i64, |total, item| {
+                total.saturating_add(crate::state::item_size(item))
+            });
             if export.item_count > crate::state::MAX_EXPORTED_ITEMS
-                || export.billed_size_bytes > crate::state::MAX_EXPORTED_BYTES
+                || rendered_bytes > crate::state::MAX_EXPORTED_BYTES
             {
                 return Err(ExportTableToPointInTimeErrorModeled::LimitExceededException(
                     LimitExceededException {
@@ -483,15 +507,22 @@ fn unsupported_capability(
 /// snapshot of the table's state at this point in time" (`$ExportTime`), and "you can
 /// export data from any time within the point in time recovery window" (this operation's
 /// doc) — so a named instant must lie inside that window, which is what
-/// `InvalidExportTimeException` states. A request that names none exports the newest point
-/// the window reaches.
+/// `InvalidExportTimeException` states.
+///
+/// A request that names NONE exports the table as it stands at the instant of the request:
+/// the member is optional and documents the current time as what it defaults to, so the
+/// snapshot holds every item the table holds when the export is taken — including one
+/// written a moment before the call, which is behind the window's own newest RESTORABLE
+/// point ("typically 5 minutes before the current time") and would otherwise be left out of
+/// an export nobody asked to take in the past.
 fn export_point(
     requested: Option<&::aws_smithy_types::DateTime>,
     earliest: ::std::time::SystemTime,
     latest: ::std::time::SystemTime,
+    now: ::std::time::SystemTime,
 ) -> Result<::std::time::SystemTime, ExportTableToPointInTimeError> {
     let Some(requested) = requested else {
-        return Ok(latest);
+        return Ok(now);
     };
     let point = ::std::time::SystemTime::try_from(*requested).map_err(|_| invalid_export_time())?;
     // The window's bounds are reported at the precision a timestamp carries on the wire,
@@ -504,6 +535,43 @@ fn export_point(
         return Err(invalid_export_time());
     }
     Ok(point)
+}
+
+/// Whether the `ExportTime` this request names lies outside EVERY point in time recovery
+/// window the addressed table could have, whatever its recovery settings say.
+///
+/// Three instants are outside every such window: one in the FUTURE (an export is "a
+/// snapshot of the table's state at this point in time" — `$ExportTime` — and the table has
+/// not been in a future state yet), one BEFORE THE TABLE EXISTED (there was no table to
+/// snapshot), and one further back than the longest recovery period the service offers
+/// ([`MAX_RECOVERY_PERIOD_IN_DAYS`], `PointInTimeRecoverySpecification$RecoveryPeriodInDays`
+/// @range max 35 — "the number of preceding days for which continuous backups are taken and
+/// maintained"), since no window reaches further than that. Each is a fault of the TIME the
+/// request asked for rather than of the table it addressed, which is why it is settled
+/// before the table's recovery is looked at.
+///
+/// A request naming NO `ExportTime` names no such instant: it exports the table as it
+/// stands ([`export_point`]).
+fn export_time_beyond_any_window(
+    requested: Option<&::aws_smithy_types::DateTime>,
+    table: &crate::state::Table,
+    now: ::std::time::SystemTime,
+) -> bool {
+    let Some(requested) = requested else {
+        return false;
+    };
+    let Ok(point) = ::std::time::SystemTime::try_from(*requested) else {
+        return true;
+    };
+    let point = crate::state::at_nearest_timestamp_precision(point);
+    let longest = ::std::time::Duration::from_secs(MAX_RECOVERY_PERIOD_IN_DAYS * 24 * 60 * 60);
+    // The table's creation instant AS IT IS REPORTED (`TableDescription$CreationDateTime`,
+    // at the millisecond precision a timestamp carries on the wire), so the earliest
+    // instant a client may name is exactly the one it read back for the table rather than
+    // the fraction of a millisecond above it.
+    let created = crate::state::at_timestamp_precision(table.creation_date_time);
+    let floor = now.checked_sub(longest).unwrap_or(now).max(created);
+    point > now || point < floor
 }
 
 /// The modelled refusal of an export from a table that has no point in time to export

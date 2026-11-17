@@ -28,17 +28,25 @@
 //!   reach a host file, process or descriptor raises;
 //! * `socket` is one of those: no socket EXTENSION is registered — `_socket` and `_ssl` stay
 //!   off the allow-list above, so the standard library's own `socket` has nothing to be built
-//!   on and no guest code can create a host socket, resolve a name or open a connection. What
-//!   this runtime supplies on the import path instead ([`super::guest_http`], with the
-//!   datagram half of [`super::xray_daemon`]) opens nothing: its one reachable destination is
-//!   the in-process X-Ray daemon, whose datagrams travel over the SAME bounded AWS SDK seam
-//!   below, and every other destination raises the error a host with no route to it answers;
-//! * the only host functions the guest can call are the six on [`HOST_MODULE`]: the
+//!   on and no guest code holds a host socket or a host descriptor. What this runtime supplies
+//!   on the import path instead ([`super::guest_http`], with the sockets of
+//!   [`super::xray_daemon`] and the connections of [`super::guest_socket`]) reaches THIS
+//!   emulator and nothing else: a datagram's one destination is the in-process X-Ray daemon,
+//!   whose datagrams travel over the SAME bounded AWS SDK seam below, and a stream socket's
+//!   one destination is an address this emulator itself opened a resource's data-plane
+//!   listener at — every other destination raises the error a host answers for it, and no name
+//!   but this machine's own resolves;
+//! * the only host functions the guest can call are the nine on [`HOST_MODULE`]: the
 //!   invocation log, a sleep clamped to what is left of the run, ONE AWS SDK call into this
 //!   same emulator ([`super::aws_api`], which decides which services are reachable, signs the
 //!   request itself and bounds it by what the run has left), the authentication token an
-//!   SDK mints in its client, the one request a handler sends itself and the one URL it has
-//!   signed. No host path, host environment variable, host credential or
+//!   SDK mints in its client, the one request a handler sends itself, the one URL it has
+//!   signed, what a called operation's own model says about paging, the one call a handler
+//!   makes on a stream socket it opened ([`super::guest_socket`], which decides which
+//!   addresses are dialable and bounds every wait by what the run has left), and ONE
+//!   checkpoint of the durable execution this run is the run of
+//!   ([`super::super::durable_steps`]). No host path,
+//!   host environment variable, host credential or
 //!   other function's state is reachable from guest code, and NO bound of the run — no
 //!   deadline, no step count and no memory baseline — is reachable from it either: where one
 //!   PHASE of a run ends and the next begins is decided by the HOST, between two calls it
@@ -90,7 +98,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use rustpython_vm::function::FuncArgs;
+use rustpython_vm::function::{FuncArgs, OptionalArg};
 use rustpython_vm::builtins::PyModule;
 use rustpython_vm::{AsObject, Interpreter, PyObjectRef, PyRef, PyResult, Settings, VirtualMachine};
 
@@ -103,12 +111,26 @@ pub use super::outcome::{Budget, Completion, Finished, Stop};
 // the host buried inside each check.
 pub use super::run_clock::Clock;
 
-use super::aws_api::{AwsAccess, Refusal, MAX_CALLS_PER_RUN};
+// Where a run of a DURABLE function reports the steps it took, so the execution it is the
+// run of carries them in its history ([`super::super::durable_steps`]).
+use super::super::durable_steps::DurableStepJournal;
+use super::aws_api::{AwsAccess, CallerIdentity, Refusal, MAX_CALLS_PER_RUN};
 use super::outcome::{captured, Capture};
 use super::package::PackageModule;
+use super::run_memory::{faulted_bytes, Held};
 
 /// The name of the module the host functions live on, as the runtime source imports it.
 const HOST_MODULE: &str = "_lambda_host";
+
+/// The prefix a DATA entry of the deployment package is keyed under among the entries the
+/// run is handed ([`super::package::python_resources_within`]).
+///
+/// A package's data file is not a module — nothing imports it — so it is keyed where no
+/// module name can resolve to it: the runtime's own finder resolves a module name to
+/// `<name>.py` or `<name>/__init__.py` ([`super::bootstrap`]), and no module name begins
+/// with this. What reads these entries is the resource reading of the standard library, which
+/// the runtime's loader answers from the same held entries.
+pub const RESOURCE_ID_PREFIX: &str = "resource:";
 
 /// Every native module this interpreter registers, out of the engine's own two pools.
 ///
@@ -129,7 +151,11 @@ const HOST_MODULE: &str = "_lambda_host";
 /// `syslog`, `_signal`, `_interpreters`, `_interpchannels`, `_interpqueues`,
 /// `_testinternalcapi`, and every other module whose calls land on the host. `posix` and
 /// `_thread` are absent for the same reason, and this module supplies its OWN of each
-/// instead (see [`host_posix_module`], [`host_thread_module`]).
+/// instead (see [`host_posix_module`], [`host_thread_module`]). Where one of those names a
+/// module of the standard library a handler imports (`socket`, `ssl`, `select`, `signal`,
+/// `subprocess`), the module ITSELF is supplied on the import path in Python
+/// ([`runtime_stdlib`]), so the import succeeds and only the call needing the absent
+/// capability is refused.
 ///
 /// Two of the names here are registered but PATCHED before guest code runs, because the
 /// frozen standard library needs the rest of each: `_io`, whose host file-opening calls
@@ -200,9 +226,6 @@ const SUPPLIED_MODULES: &[&str] = &[HOST_MODULE, "posix"];
 /// dominate the run; the RUN's own memory is sampled at every event ([`Bounds::step`]).
 const STEPS_BETWEEN_PROCESS_SAMPLES: u64 = 2_048;
 
-/// The size of a page of this process's memory, which the faulted-page count is scaled by.
-const PAGE_BYTES: u64 = 4_096;
-
 /// The resident size this WHOLE process may reach while a handler is running, whatever any
 /// one run has added.
 ///
@@ -225,6 +248,10 @@ pub struct Run<'a> {
     /// The environment the invocation runs with: the function's own variables plus the
     /// ones the runtime sets.
     pub environment: &'a BTreeMap<String, String>,
+    /// The `Architectures` entry the function is configured for, which is the instruction
+    /// set its execution environment has — what the run reports as its own machine
+    /// ([`super::host_posix::install_environment_identity`]).
+    pub architecture: &'a str,
     /// The event payload, as the caller sent it.
     pub event: Option<&'a str>,
     /// The invocation's request id.
@@ -241,6 +268,11 @@ pub struct Run<'a> {
     /// supplies it, or `None` for a run with no seam to dispatch a call on — whose
     /// `boto3` reports every call as one that was not made.
     pub aws: Option<&'a AwsAccess>,
+    /// Where this run reports the STEPS of the durable execution it is the run of
+    /// ([`super::super::durable_steps`]), and `None` for an invocation that is no durable
+    /// execution's run — whose durable SDK then records no checkpoint, because there is no
+    /// execution to record one on.
+    pub durable: Option<&'a DurableStepJournal>,
 }
 
 /// Run `request`'s handler to completion.
@@ -301,6 +333,9 @@ pub(super) struct Prepared {
     /// The runtime's BIND entry point, which puts the next invocation's own request on the
     /// prepared environment.
     bind: PyObjectRef,
+    /// The two mappings this environment's invocations have their own variables written into,
+    /// captured by the HOST ([`EnvironmentSinks`]).
+    environ: EnvironmentSinks,
     /// The log and the bounds the INITIALIZATION was spent against, until the invocation it
     /// was built for has been served.
     ///
@@ -329,7 +364,7 @@ impl Prepared {
     pub(super) fn start(request: &Run<'_>, clock: &Clock) -> Result<Self, Box<Finished>> {
         let capture = Arc::new(Mutex::new(Capture::new(request.budget.log_bytes)));
         let bounds = Arc::new(Bounds::new(&request.budget, clock.clone()));
-        let session = Session::new(&capture, &bounds, request.aws);
+        let session = Session::new(&capture, &bounds, request.aws, request.durable);
         let input = match runtime_input(request) {
             Ok(input) => input,
             Err(error) => {
@@ -379,6 +414,7 @@ impl Prepared {
                 held,
                 invoke: entries.invoke,
                 bind: entries.bind,
+                environ: entries.environ,
                 initializing: ::std::cell::RefCell::new(Some((capture, bounds))),
                 // Taken on the environment's OWN thread, which is the one every invocation
                 // served in it runs on: what it has faulted in beyond this is what the
@@ -461,7 +497,8 @@ impl Prepared {
             None => {
                 let capture = Arc::new(Mutex::new(Capture::new(request.budget.log_bytes)));
                 let bounds = Arc::new(Bounds::new(&request.budget, clock.clone()));
-                self.session.bind(&capture, &bounds, request.aws);
+                self.session
+                    .bind(&capture, &bounds, request.aws, request.durable);
                 watch_run(&bounds);
                 (capture, bounds, true)
             }
@@ -508,8 +545,9 @@ impl Prepared {
         let capture = Arc::new(Mutex::new(Capture::new(budget.log_bytes)));
         let bounds = Arc::new(Bounds::new(&budget, clock.clone()));
         // No SDK seam: a callback running as the environment is torn down belongs to no
-        // invocation, so there is no caller whose identity a call could be made as.
-        self.session.bind(&capture, &bounds, None);
+        // invocation, so there is no caller whose identity a call could be made as — and no
+        // durable execution either, so nothing it does is checkpointed on one.
+        self.session.bind(&capture, &bounds, None, None);
         watch_run(&bounds);
         self.torn_down();
     }
@@ -522,11 +560,15 @@ impl Prepared {
             held,
             invoke,
             bind,
+            environ,
             initializing: _,
             faulted_at_build: _,
         } = self;
         drop(invoke);
         drop(bind);
+        // The mappings this environment wrote every invocation's variables through are the
+        // interpreter's objects, so they go before it is finalized.
+        drop(environ);
         interpreter.finalize(None);
         // Only now: the hook and this cell hold each other, so emptying it is what lets the
         // one the environment installed go.
@@ -560,6 +602,10 @@ pub(super) struct Session {
     serving: Mutex<Serving>,
     /// How many calls into this emulator the invocation being served has made.
     calls: AtomicU64,
+    /// The CONNECTIONS the invocation being served has open, and what it has carried on them
+    /// ([`super::guest_socket`]). Held by the environment, like the session itself, and given
+    /// up with the invocation that opened them.
+    sockets: super::guest_socket::Sockets,
 }
 
 /// The invocation an environment is serving right now.
@@ -570,6 +616,8 @@ struct Serving {
     bounds: Arc<Bounds>,
     /// How its handler reaches the rest of this emulator, when it was given a seam.
     aws: Option<AwsAccess>,
+    /// Where it reports the steps of the durable execution it is the run of, when it is one.
+    durable: Option<DurableStepJournal>,
 }
 
 impl Session {
@@ -578,14 +626,17 @@ impl Session {
         capture: &Arc<Mutex<Capture>>,
         bounds: &Arc<Bounds>,
         aws: Option<&AwsAccess>,
+        durable: Option<&DurableStepJournal>,
     ) -> Arc<Self> {
         Arc::new(Self {
             serving: Mutex::new(Serving {
                 capture: Arc::clone(capture),
                 bounds: Arc::clone(bounds),
                 aws: aws.cloned(),
+                durable: durable.cloned(),
             }),
             calls: AtomicU64::new(0),
+            sockets: super::guest_socket::Sockets::default(),
         })
     }
 
@@ -597,13 +648,18 @@ impl Session {
         capture: &Arc<Mutex<Capture>>,
         bounds: &Arc<Bounds>,
         aws: Option<&AwsAccess>,
+        durable: Option<&DurableStepJournal>,
     ) {
         let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
         serving.capture = Arc::clone(capture);
         serving.bounds = Arc::clone(bounds);
         serving.aws = aws.cloned();
+        serving.durable = durable.cloned();
         drop(serving);
         self.calls.store(0, Ordering::SeqCst);
+        // Nothing of the invocation before it is carried over on a connection either: every
+        // socket it opened is closed here, and the next invocation starts with none.
+        self.sockets.release();
     }
 
     /// Where the invocation being served writes its output.
@@ -628,6 +684,16 @@ impl Session {
         )
     }
 
+    /// Where the invocation being served reports the steps of the durable execution it is
+    /// the run of, and `None` for one that is no execution's run.
+    fn durable(&self) -> Option<DurableStepJournal> {
+        self.serving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .durable
+            .clone()
+    }
+
     /// How the invocation being served reaches the rest of this emulator.
     fn aws(&self) -> Option<AwsAccess> {
         self.serving
@@ -638,12 +704,38 @@ impl Session {
     }
 
     /// Stop holding the SDK seam of the invocation just served, so an environment standing
-    /// idle holds no credential of the caller whose invocation it served.
+    /// idle holds no credential of the caller whose invocation it served — and close every
+    /// connection that invocation opened, so an environment standing idle holds no socket of
+    /// it either.
     fn release_access(&self) {
-        self.serving
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.aws = None;
+        // Nor the durable execution it was the run of: an environment standing idle is no
+        // run, so there is no execution for it to checkpoint on.
+        serving.durable = None;
+        drop(serving);
+        self.sockets.release();
+    }
+
+    /// ONE call the invocation being served made on a STREAM socket of its own
+    /// ([`super::guest_socket`]): the connections are this environment's, WHERE a connection
+    /// may be opened is decided by the register of the planes this emulator has opened, and
+    /// the plane's own handler runs on the async runtime the invocation's seam holds. An
+    /// invocation with no seam reaches no plane, which is what a run with no seam is.
+    fn socket_call(&self, verb: &str, document: &str, within: Duration) -> Option<String> {
+        let access = self
+            .serving
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .aws = None;
+            .aws
+            .clone()?;
+        Some(self.sockets.answered(
+            access.dialing().as_ref(),
+            &access.runtime(),
+            verb,
+            document,
+            within,
+        ))
     }
 
     /// Whether the invocation being served may make one more call into this emulator, which
@@ -667,10 +759,13 @@ fn settled(
         Some(stop) => Completion::Stopped(stop),
         None => completion,
     };
+    let written = captured(capture);
     Finished {
         completion,
-        log: captured(capture).text.clone(),
+        log: written.text.clone(),
+        log_records: written.records(),
         elapsed,
+        max_memory_bytes: Some(bounds.max_memory_bytes()),
     }
 }
 
@@ -688,6 +783,9 @@ struct Entries {
     invoke: PyObjectRef,
     /// Binding the next invocation's request onto the environment.
     bind: PyObjectRef,
+    /// Where this environment's invocations have their variables written
+    /// ([`EnvironmentSinks`]).
+    environ: EnvironmentSinks,
 }
 
 /// Install the host surface, evaluate the runtime source and run the INIT phase.
@@ -699,7 +797,13 @@ fn initialize(
     bounds: &Arc<Bounds>,
     held: &TraceCell,
 ) -> PyResult<Initialized> {
-    prepare(vm, request.environment, request.budget.recursion_limit, session)?;
+    let environ = prepare(
+        vm,
+        request.environment,
+        request.architecture,
+        request.budget.recursion_limit,
+        session,
+    )?;
     let scope = vm.new_scope_with_builtins();
     let code = vm
         .compile(
@@ -714,6 +818,7 @@ fn initialize(
     let entries = Entries {
         invoke: scope.globals.get_item("__lambda_invoke", vm)?,
         bind: scope.globals.get_item("__lambda_bind", vm)?,
+        environ,
     };
     let prepared = scope.globals.get_item("__lambda_prepare", vm)?;
     install_trace_hook(vm, session, held)?;
@@ -748,7 +853,7 @@ fn initialize(
 /// by the initialization, and every later invocation's REPLACE the ones of the invocation
 /// before it, so what a handler reads out of `os.environ` is its own invocation's environment
 /// (the X-Ray trace header AWS documents as changing with each invocation included) and never
-/// a variable left behind ([`install_environment`]). What the GUEST itself left in the
+/// a variable left behind ([`EnvironmentSinks::install`]). What the GUEST itself left in the
 /// interpreter, its module-level objects and whatever it cached in them, does stand: that is
 /// the reuse AWS documents.
 ///
@@ -765,7 +870,7 @@ fn served(
     bounds: &Arc<Bounds>,
     reused: bool,
 ) -> PyResult<Completion> {
-    install_environment(vm, environment, reused)?;
+    prepared.environ.install(vm, environment, reused)?;
     let bound = prepared.bind.call((vm.ctx.new_str(input.to_owned()),), vm)?;
     let bound: String = bound.try_into_value(vm)?;
     if !bound.is_empty() {
@@ -894,9 +999,10 @@ fn interpreter(contained: &Arc<AtomicBool>) -> Interpreter {
 fn prepare(
     vm: &VirtualMachine,
     environment: &BTreeMap<String, String>,
+    architecture: &str,
     recursion_limit: usize,
     session: &Arc<Session>,
-) -> PyResult<()> {
+) -> PyResult<EnvironmentSinks> {
     let modules = vm.sys_module.as_object().get_attr("modules", vm)?;
     // Every allow-listed native module is created ONCE, here, so each is the single
     // patched object `sys.modules` holds from now on. Nothing is imported from a host
@@ -910,11 +1016,19 @@ fn prepare(
     // the `open` flags — installed before any import of `os`, because that is where `os`
     // takes them from ([`super::host_posix::install_data_surface`]).
     super::host_posix::install_data_surface(vm)?;
+    // What the execution environment this run is in IS, which `os.uname` answers and the
+    // standard library's `platform` module is built on: the HOST states it, from the
+    // function's own configuration ([`super::host_posix::install_environment_identity`]),
+    // rather than anything of the machine this process is on.
+    super::host_posix::install_environment_identity(vm, environment, architecture)?;
     // The codec registry, AFTER the two installations above: whatever it imports then sees
     // the same patched `io` and the same complete `os` every later import sees, so it can
     // hold neither an unpatched way of opening a host file nor a half-built `os`.
     install_codec_registry(vm)?;
-    install_environment(vm, environment, false)?;
+    // The mappings the invocation's environment is written into, captured by the HOST while
+    // no guest code has run ([`EnvironmentSinks`]).
+    let environ = EnvironmentSinks::capture(vm)?;
+    environ.install(vm, environment, false)?;
     refuse_guest_threads(vm)?;
     clamp_guest_sleep(vm, session)?;
     // Put the host module in `sys.modules` under the name the runtime source imports it
@@ -955,72 +1069,108 @@ fn prepare(
     vm.sys_module
         .as_object()
         .set_attr("builtin_module_names", vm.ctx.new_tuple(names), vm)?;
-    clamp_recursion(vm, recursion_limit)
+    clamp_recursion(vm, recursion_limit)?;
+    Ok(environ)
 }
 
-/// Install the invocation's own environment into the module `os` builds `os.environ` out
-/// of, and — for an invocation served in an environment that is already standing — into the
-/// copy `os` built for itself.
+/// WHERE an invocation's own environment is written: the two mappings a handler reads its
+/// variables out of, each captured by the HOST.
 ///
-/// Done HERE rather than from the runtime source, so the guest's environment is the
-/// host's statement of it and no Python code of this emulator's own needs an
-/// operating-system module. The mapping is the one [`super::host_posix`] created for this
-/// interpreter and starts EMPTY, so what a handler reads is the function's own variables
-/// and nothing of this process's environment. The entries are bytes, which is the form
-/// `os` decodes a POSIX environment from.
-fn install_environment(
-    vm: &VirtualMachine,
-    variables: &BTreeMap<String, String>,
-    replacing: bool,
-) -> PyResult<()> {
-    let system = vm.import("posix", 0)?;
-    let environ = system.get_attr("environ", vm)?;
-    if replacing {
-        // The variables an invocation sees are exactly the ones of its own environment: a
-        // variable the invocation before it had — or one its guest code wrote itself — is not
-        // left in the mapping for this one to read, and the variable AWS documents as
-        // changing with each invocation (the X-Ray trace header) is this invocation's.
-        let _ = vm.call_method(&environ, "clear", ());
-    }
-    for (name, value) in variables {
-        let key: PyObjectRef = vm.ctx.new_bytes(name.as_bytes().to_vec()).into();
-        let held: PyObjectRef = vm.ctx.new_bytes(value.as_bytes().to_vec()).into();
-        environ.set_item(&*key, held, vm)?;
-    }
-    if replacing {
-        replace_imported_environment(vm, variables)?;
-    }
-    Ok(())
+/// `posix.environ` is the mapping [`super::host_posix`] created for this interpreter, and
+/// `os.environ` is the copy `os` builds from it. Both objects are taken ONCE, by [`capture`]
+/// while no guest code has run, and every invocation's variables are written through the
+/// objects held here rather than through whatever those two attribute names resolve to at the
+/// time. `posix` and `os` are modules a guest can import and whose attributes it can rebind,
+/// and what a guest leaves in a standing execution environment survives into the invocations
+/// served in it after it ([`served`]) — so a sink resolved per invocation could be an object a
+/// PREVIOUS invocation put there, and the host would then write the NEXT invocation's
+/// variables into it. Holding the host's own objects is what keeps one invocation's
+/// environment out of another's reach.
+///
+/// Each attribute is re-asserted to the captured object and read back before anything is
+/// written ([`Self::held`]), so an environment whose guest rebound either name has the host's
+/// own mapping back, and one where that cannot be restored serves no invocation at all.
+struct EnvironmentSinks {
+    /// The mapping `os` builds `os.environ` out of, which starts EMPTY, so what a handler
+    /// reads is the function's own variables and nothing of this process's environment.
+    posix: PyObjectRef,
+    /// The copy `os` keeps once it has been imported. Writing through it reaches the mapping
+    /// above ([`super::host_posix`]'s `putenv`) and nothing of this process's own environment.
+    system: PyObjectRef,
 }
 
-/// Replace the mapping `os` holds, where `os` has already been imported: what a handler
-/// reads through `os.environ` is then this invocation's own environment.
-///
-/// `os` builds `os.environ` out of the module above the first time it is imported and keeps
-/// its own copy from then on, so an environment that has already served an invocation has a
-/// copy to replace as well as the mapping it was built from. Writing through that object is
-/// what keeps the two in step: each write reaches the module above ([`super::host_posix`]'s
-/// `putenv`), and reaches nothing of this process's own environment. Nothing is imported
-/// here: an environment whose guest never imported `os` has no copy to replace.
-fn replace_imported_environment(
-    vm: &VirtualMachine,
-    variables: &BTreeMap<String, String>,
-) -> PyResult<()> {
-    let modules = vm.sys_module.as_object().get_attr("modules", vm)?;
-    let name: PyObjectRef = vm.ctx.new_str("os").into();
-    let Ok(system) = modules.get_item(&*name, vm) else {
-        return Ok(());
-    };
-    let Ok(environ) = system.get_attr("environ", vm) else {
-        return Ok(());
-    };
-    let _ = vm.call_method(&environ, "clear", ());
-    for (name, value) in variables {
-        let key: PyObjectRef = vm.ctx.new_str(name.clone()).into();
-        let held: PyObjectRef = vm.ctx.new_str(value.clone()).into();
-        let _ = environ.set_item(&*key, held, vm);
+impl EnvironmentSinks {
+    /// Take both mappings, before a line of guest code is read.
+    ///
+    /// `os` is imported HERE, by the host, for the same reason: the copy it builds is captured
+    /// while nothing of the guest's has run, so the object this environment writes through is
+    /// never one guest code chose.
+    fn capture(vm: &VirtualMachine) -> PyResult<Self> {
+        Ok(Self {
+            posix: vm.import("posix", 0)?.get_attr("environ", vm)?,
+            system: vm.import("os", 0)?.get_attr("environ", vm)?,
+        })
     }
-    Ok(())
+
+    /// Install `variables` as the environment of the invocation about to be served.
+    ///
+    /// Done HERE rather than from the runtime source, so the guest's environment is the host's
+    /// statement of it and no Python code of this emulator's own needs an operating-system
+    /// module. The entries of the POSIX mapping are bytes, which is the form `os` decodes a
+    /// POSIX environment from; the copy takes the same names and values as text, which is what
+    /// a handler reads off `os.environ`.
+    ///
+    /// `replacing` is set for an invocation served in an environment that has already served
+    /// one: both mappings are CLEARED first, so the variables an invocation sees are exactly
+    /// the ones of its own environment — a variable the invocation before it had, or one its
+    /// guest code wrote itself, is not left for this one to read, and the variable AWS
+    /// documents as changing with each invocation (the X-Ray trace header) is this
+    /// invocation's.
+    fn install(
+        &self,
+        vm: &VirtualMachine,
+        variables: &BTreeMap<String, String>,
+        replacing: bool,
+    ) -> PyResult<()> {
+        self.held(vm, "posix", &self.posix)?;
+        self.held(vm, "os", &self.system)?;
+        if replacing {
+            let _ = vm.call_method(&self.posix, "clear", ());
+            let _ = vm.call_method(&self.system, "clear", ());
+        }
+        for (name, value) in variables {
+            let key: PyObjectRef = vm.ctx.new_bytes(name.as_bytes().to_vec()).into();
+            let held: PyObjectRef = vm.ctx.new_bytes(value.as_bytes().to_vec()).into();
+            self.posix.set_item(&*key, held, vm)?;
+            let key: PyObjectRef = vm.ctx.new_str(name.clone()).into();
+            let held: PyObjectRef = vm.ctx.new_str(value.clone()).into();
+            let _ = self.system.set_item(&*key, held, vm);
+        }
+        Ok(())
+    }
+
+    /// Re-assert `<module>.environ` as the mapping the host captured and read it back: the
+    /// host's own confirmation that the sink about to be written is still its own object, in
+    /// the shape [`installed_refusal`] confirms a containment patch in.
+    ///
+    /// A name a guest rebound is restored by the assertion; a name that cannot be restored is
+    /// a sink of someone else's choosing, so no invocation is served through it.
+    fn held(
+        &self,
+        vm: &VirtualMachine,
+        module: &'static str,
+        mapping: &PyObjectRef,
+    ) -> PyResult<()> {
+        let holder = vm.import(module, 0)?;
+        holder.set_attr("environ", mapping.clone(), vm)?;
+        if holder.get_attr("environ", vm)?.is(mapping) {
+            return Ok(());
+        }
+        Err(vm.new_runtime_error(format!(
+            "the environment mapping this emulator holds for {module}.environ is no longer the \
+             one it created, so no function is run in this interpreter"
+        )))
+    }
 }
 
 /// Put the standard library's CODEC REGISTRY on its feet, the way a Python interpreter's own
@@ -1274,22 +1424,30 @@ fn invocation_input(request: &Run<'_>) -> Result<String, String> {
 
 /// The modules this RUNTIME supplies on the handler's import path, beside the deployment
 /// package's own: the AWS SDK a managed `python3.x` runtime ships
-/// ([`super::aws_sdk_guest`]).
+/// ([`super::aws_sdk_guest`]), and the durable-execution programming model it ships beside it
+/// ([`super::durable_sdk_guest`]).
 fn runtime_modules() -> ::serde_json::Map<String, ::serde_json::Value> {
     super::aws_sdk_guest::runtime_modules()
         .into_iter()
+        .chain(super::durable_sdk_guest::runtime_modules())
         .map(|module| (module.path, ::serde_json::Value::String(module.source)))
         .collect()
 }
 
 /// The modules of the STANDARD LIBRARY this runtime supplies in place of the frozen ones:
-/// the socket module a Python program expects of its operating system and the HTTP client
-/// built on one ([`super::guest_http`]). Resolved before the frozen standard library and
-/// after the deployment package's own entries, which is where a runtime's own standard
-/// library sits.
+/// the socket module a Python program expects of its operating system, the HTTP client
+/// built on one and the TLS layer beside it ([`super::guest_http`]), the waiting
+/// interface the standard library's own `selectors` is built out of
+/// ([`super::guest_select`]), and the signal and child-process interfaces beside them
+/// ([`super::guest_signal`], [`super::guest_process`]). Resolved before the frozen standard
+/// library and after the deployment package's own entries, which is where a runtime's own
+/// standard library sits.
 fn runtime_stdlib() -> ::serde_json::Map<String, ::serde_json::Value> {
     super::guest_http::runtime_stdlib_modules()
         .into_iter()
+        .chain(super::guest_select::runtime_stdlib_modules())
+        .chain(super::guest_signal::runtime_stdlib_modules())
+        .chain(super::guest_process::runtime_stdlib_modules())
         .map(|module| (module.path, ::serde_json::Value::String(module.source)))
         .collect()
 }
@@ -1376,12 +1534,14 @@ fn clamp_recursion(vm: &VirtualMachine, limit: usize) -> PyResult<()> {
 }
 
 /// The module the host functions live on, and the whole of what guest code can call of
-/// this process: `log`, `sleep`, `aws`, `db_auth_token`, `request`, `presign` and
-/// `pagination` — the invocation log, a sleep clamped to what the run has left, ONE AWS SDK
+/// this process: `log`, `sleep`, `aws`, `db_auth_token`, `request`, `presign`, `pagination`,
+/// `net` and `durable` — the invocation log, a sleep clamped to what the run has left, ONE AWS SDK
 /// call into this same emulator, the authentication token an SDK mints in its client, the one
-/// request a handler sends itself, the one URL it has signed, and what the called service's
-/// own model states about paging one operation through. Nothing else of the host is
-/// reachable from guest code, and nothing here moves a bound.
+/// request a handler sends itself, the one URL it has signed, what the called service's
+/// own model states about paging one operation through, the one call a handler makes on a
+/// stream socket it opened to a data-plane listener of this emulator, and one checkpoint of
+/// the durable execution this invocation is the run of. Nothing else of the
+/// host is reachable from guest code, and nothing here moves a bound.
 ///
 /// Installed ONCE per execution environment, with its interpreter: every one of these
 /// functions reads the invocation being served from the environment's [`Session`], so the log
@@ -1425,8 +1585,13 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
         &module,
         "aws",
         move |args: FuncArgs, vm: &VirtualMachine| {
-            let (service, operation, region, body): (String, String, String, String) =
-                args.bind(vm)?;
+            let (service, operation, region, body, credentials): (
+                String,
+                String,
+                String,
+                String,
+                OptionalArg<String>,
+            ) = args.bind(vm)?;
             let call_bounds = calling.bounds();
             // A run whose budget is already spent makes no further call: the latched stop
             // is its answer, so work it starts afterwards is work nothing will report.
@@ -1450,6 +1615,15 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
                     ))
                     .into());
             };
+            // Signed as the credentials the SDK CLIENT this call was made through was built
+            // with, where it was built with any, and otherwise as the invocation's own
+            // identity ([`signing_as_client`]).
+            let access = match signing_as_client(access, credentials.as_ref().map(String::as_str).into()) {
+                Ok(access) => access,
+                Err(detail) => {
+                    return Ok(vm.ctx.new_str(refusal_answer("not_made", &detail)).into())
+                }
+            };
             let remaining = call_bounds.remaining();
             if remaining.is_zero() {
                 return Err(vm.new_runtime_error(Stop::Deadline.reason().to_owned()));
@@ -1470,7 +1644,13 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
         &module,
         "db_auth_token",
         move |args: FuncArgs, vm: &VirtualMachine| {
-            let (host, port, user, region): (String, u16, String, String) = args.bind(vm)?;
+            let (host, port, user, region, credentials): (
+                String,
+                u16,
+                String,
+                String,
+                OptionalArg<String>,
+            ) = args.bind(vm)?;
             if let Some(stop) = minting.bounds().stopped() {
                 return Err(vm.new_runtime_error(stop.reason().to_owned()));
             }
@@ -1488,6 +1668,12 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
                          token was minted",
                     ))
                     .into());
+            };
+            let access = match signing_as_client(access, credentials.as_ref().map(String::as_str).into()) {
+                Ok(access) => access,
+                Err(detail) => {
+                    return Ok(vm.ctx.new_str(refusal_answer("not_made", &detail)).into())
+                }
             };
             let answer = match access.db_auth_token(&host, port, &user, &region) {
                 Ok(token) => ::serde_json::json!({ "token": token }).to_string(),
@@ -1537,7 +1723,13 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
                 return Err(vm.new_runtime_error(Stop::Deadline.reason().to_owned()));
             }
             let answered = access.send(&method, &url, &headers, &body, remaining);
-            Ok(vm.ctx.new_str(request_answer(&answered)).into())
+            // What one request came to is the same document for every runtime's own HTTP
+            // client ([`super::guest_http::answer_document`]), which this module's
+            // `http.client` reads.
+            Ok(vm
+                .ctx
+                .new_str(super::guest_http::answer_document(&answered))
+                .into())
         },
     );
     // The URL a handler asks the SDK to PRESIGN. Nothing is sent, so this spends neither
@@ -1550,12 +1742,13 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
         &module,
         "presign",
         move |args: FuncArgs, vm: &VirtualMachine| {
-            let (service, operation, region, body, expires): (
+            let (service, operation, region, body, expires, credentials): (
                 String,
                 String,
                 String,
                 String,
                 u64,
+                OptionalArg<String>,
             ) = args.bind(vm)?;
             let Some(access) = presigning.aws() else {
                 return Ok(vm
@@ -1565,6 +1758,12 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
                         "this invocation was given no AWS SDK seam, so no URL was signed",
                     ))
                     .into());
+            };
+            let access = match signing_as_client(access, credentials.as_ref().map(String::as_str).into()) {
+                Ok(access) => access,
+                Err(detail) => {
+                    return Ok(vm.ctx.new_str(refusal_answer("not_made", &detail)).into())
+                }
             };
             let signed = access.presigned(
                 &service,
@@ -1578,6 +1777,84 @@ fn host_module(vm: &VirtualMachine, session: &Arc<Session>) -> PyResult<PyRef<Py
                 Err(refused) => refusal_answer_for(&refused),
             };
             Ok(vm.ctx.new_str(answered).into())
+        },
+    );
+    // The ONE call a handler makes on a STREAM SOCKET of its own, for a data plane whose wire
+    // protocol is its own rather than HTTP. WHERE a connection may be opened, the connections
+    // themselves and how many bytes one invocation may carry are all
+    // [`super::guest_socket`]'s; the two bounds that are this run's — how many calls it may
+    // make when it OPENS one, and how long any one call may wait — are held here, where no
+    // guest code can reach them.
+    let dialing = Arc::clone(session);
+    set_function(
+        vm,
+        &module,
+        "net",
+        move |args: FuncArgs, vm: &VirtualMachine| {
+            let (verb, document): (String, String) = args.bind(vm)?;
+            let call_bounds = dialing.bounds();
+            if let Some(stop) = call_bounds.stopped() {
+                return Err(vm.new_runtime_error(stop.reason().to_owned()));
+            }
+            // OPENING a connection is one of the calls an invocation is allowed; carrying
+            // bytes on one that is already open is not, because a wire protocol's session is
+            // many reads and writes on the one connection.
+            if verb == "connect" && !dialing.may_call() {
+                return Err(vm.new_runtime_error(format!(
+                    "one invocation may make at most {MAX_CALLS_PER_RUN} calls into this \
+                     emulator"
+                )));
+            }
+            let remaining = call_bounds.remaining();
+            if remaining.is_zero() {
+                return Err(vm.new_runtime_error(Stop::Deadline.reason().to_owned()));
+            }
+            let answered = dialing.socket_call(&verb, &document, remaining).unwrap_or_else(
+                || {
+                    ::serde_json::json!({
+                        "error": {
+                            "kind": "other",
+                            "errno": ::serde_json::Value::Null,
+                            "message": "this invocation was given no seam to open a \
+                                        connection on, so none was opened",
+                        }
+                    })
+                    .to_string()
+                },
+            );
+            Ok(vm.ctx.new_str(answered).into())
+        },
+    );
+    // ONE CHECKPOINT of the durable execution this invocation is the run of: the runtime's
+    // own durable-execution SDK reports each step it starts, succeeds at or fails an attempt
+    // of through here, and the HOST is what writes it onto that execution's history
+    // ([`super::super::durable_steps`]). Nothing is dispatched and no service answers, so
+    // this spends neither the call count nor the deadline; what the guest decides is only
+    // what its own run DID. An invocation that is no durable execution's run has no
+    // execution to record on, so its checkpoints record nothing.
+    //
+    // The one bound that is this run's is held HERE, where no guest code can reach it, for the
+    // reason every other guest-to-host seam of this module holds one: a handler decides what it
+    // checkpoints, so a document larger than one checkpoint may carry
+    // ([`DurableStepJournal`]'s own ceiling) is REFUSED rather than written, and one invocation
+    // cannot turn a step into an unbounded write.
+    let checkpointing = Arc::clone(session);
+    set_function(
+        vm,
+        &module,
+        "durable",
+        move |args: FuncArgs, vm: &VirtualMachine| {
+            let document: String = args.bind(vm)?;
+            if document.len() > super::super::durable_steps::MAX_CHECKPOINT_BYTES {
+                return Err(vm.new_runtime_error(format!(
+                    "a durable execution's checkpoint may carry at most {} bytes",
+                    super::super::durable_steps::MAX_CHECKPOINT_BYTES
+                )));
+            }
+            if let Some(journal) = checkpointing.durable() {
+                journal.record(&document);
+            }
+            Ok(vm.ctx.none())
         },
     );
     // What the SDK's own PAGINATOR for one operation drives: the input member a continuation
@@ -1622,6 +1899,8 @@ const HOST_MODULE_FUNCTIONS: &[&str] = &[
     "request",
     "presign",
     "pagination",
+    "net",
+    "durable",
 ];
 
 /// What the guest reads back from one AWS SDK call: the service's own answer, or the
@@ -1640,6 +1919,7 @@ fn call_answer(answered: &Result<super::aws_api::Answer, Refusal>) -> String {
             "requestId": answer.request_id,
             "streams": answer.streams,
             "blobs": answer.blobs,
+            "payloadBlobs": answer.payload_blobs,
         })
         .to_string(),
         Err(refused) => refusal_answer_for(refused),
@@ -1674,28 +1954,25 @@ fn refusal_answer_for(refused: &Refusal) -> String {
     }
 }
 
-/// What the guest reads back from one request it sent itself: the service's own status,
-/// headers and body, or the reason no request was made.
-fn request_answer(answered: &Result<super::guest_http::Answered, Refusal>) -> String {
-    use ::base64::Engine;
-
-    match answered {
-        Ok(answer) => ::serde_json::json!({
-            "status": answer.status,
-            "reason": ::http::StatusCode::from_u16(answer.status)
-                .ok()
-                .and_then(|status| status.canonical_reason()),
-            "headers": answer.headers,
-            "body": ::base64::engine::general_purpose::STANDARD.encode(&answer.body),
-        })
-        .to_string(),
-        Err(refused) => refusal_answer_for(refused),
-    }
-}
-
 /// The answer for a call that was not made, naming which refusal it was.
 fn refusal_answer(refused: &str, detail: &str) -> String {
     ::serde_json::json!({ "refused": refused, "detail": detail }).to_string()
+}
+
+/// The access ONE call of an SDK client the guest built is made with: the seam the invocation
+/// was given, signing as the credentials THAT CLIENT was built with where it was built with
+/// any, and otherwise as the identity the invocation itself was given.
+///
+/// Every AWS SDK signs a call with the credentials its client holds, so a handler that was
+/// vended a session — by assuming another role, for instance — and built a client with it is
+/// calling as that session and is judged on the policies in force on it
+/// ([`CallerIdentity::supplied`]). `Err` carries why a document that is not a credential at
+/// all made no call, so such a call is never quietly signed as the invocation's own identity.
+fn signing_as_client(access: AwsAccess, credentials: Option<&str>) -> Result<AwsAccess, String> {
+    match CallerIdentity::supplied(credentials.unwrap_or_default())? {
+        Some(identity) => Ok(access.signing_as(Some(identity))),
+        None => Ok(access),
+    }
 }
 
 /// The names Python's `os` looks for on the module it is built on, every one of which
@@ -1721,7 +1998,7 @@ const REFUSED_POSIX_CALLS: &[&str] = &[
     "pathconf", "fpathconf", "process_cpu_count", "sched_getaffinity", "sched_setaffinity",
     "sysconf", "waitstatus_to_exitcode", "lockf", "getrandom",
     "stat", "statvfs", "symlink", "sync", "system", "tcgetpgrp", "tcsetpgrp", "times", "truncate",
-    "ttyname", "umask", "uname", "unlink", "utime", "wait", "wait3", "wait4", "waitpid", "write",
+    "ttyname", "umask", "unlink", "utime", "wait", "wait3", "wait4", "waitpid", "write",
     "writev",
 ];
 
@@ -1835,20 +2112,15 @@ pub struct Bounds {
     memory_bytes: u64,
     /// How large the handler's response may be.
     response_bytes: usize,
-    /// This thread's faulted bytes when the run's own code was about to run, which is what
-    /// the run's own ceiling measures its growth against. Taken by
-    /// [`Self::measure_memory_from_here`], which only the HOST calls — no guest call re-takes
-    /// it, so no guest can raise the baseline it is judged against.
-    faulted_at_start: AtomicU64,
+    /// What this run holds of the host, measured from the instant the HOST marked as the
+    /// run's own ([`Self::measure_memory_from_here`]) — which is what the run's own ceiling
+    /// is judged on and what the run is reported to have used
+    /// ([`Self::max_memory_bytes`]). Only the host marks that instant, so no guest can raise
+    /// the baseline it is judged against.
+    held: Held,
     /// What this PROCESS held resident at that same instant, which is what the process
     /// ceiling measures this run's own growth against. Taken there too, for the same reason.
     resident_at_start: AtomicU64,
-    /// Whether those baselines have been taken yet ([`Self::measure_memory_from_here`]),
-    /// which is the instant from which a memory reading says something about THIS RUN — and
-    /// so the instant from which the host's own watch judges one ([`Self::watch`]). It is
-    /// taken before any of the run's own code is read, the module-level code of the
-    /// deployment package included, so no stretch of guest work falls outside the watch.
-    measured: AtomicBool,
     /// Which bound was breached, once one was. Latched: the answer to a run that spent its
     /// budget is that stop, whatever the guest does afterwards.
     stopped: Mutex<Option<Stop>>,
@@ -1882,9 +2154,8 @@ impl Bounds {
             spent: AtomicU64::new(0),
             memory_bytes: budget.memory_bytes,
             response_bytes: budget.response_bytes,
-            faulted_at_start: AtomicU64::new(faulted_bytes()),
+            held: Held::new(),
             resident_at_start: AtomicU64::new(resident_bytes()),
-            measured: AtomicBool::new(false),
             stopped: Mutex::new(None),
             breached: AtomicBool::new(false),
             spending: AtomicBool::new(false),
@@ -1901,13 +2172,11 @@ impl Bounds {
     /// not on the module the guest can reach: a run that could re-take its own baseline
     /// could hold the ceiling's worth of memory again after every call.
     fn measure_memory_from_here(&self) {
-        self.faulted_at_start
-            .store(faulted_bytes(), Ordering::Relaxed);
         self.resident_at_start
             .store(resident_bytes(), Ordering::Relaxed);
         // Last, so the host's own watch ([`Self::watch`]) never judges a run against a
         // baseline that is still the one taken when these bounds were built.
-        self.measured.store(true, Ordering::SeqCst);
+        self.held.measure_from_here();
     }
 
     /// Begin the INVOKE phase: the handler's deadline runs from HERE, so what the deadline
@@ -1977,7 +2246,7 @@ impl Bounds {
             self.breach(Stop::Deadline);
             return;
         }
-        if self.measured.load(Ordering::SeqCst) && self.past_process_ceiling() {
+        if self.held.measured() && self.past_process_ceiling() {
             self.breach(Stop::Memory);
         }
     }
@@ -2024,8 +2293,14 @@ impl Bounds {
     /// faulted pages, against what this thread had faulted when the run's own code was
     /// about to be read ([`Self::measure_memory_from_here`]).
     fn past_run_ceiling(&self) -> bool {
-        faulted_bytes().saturating_sub(self.faulted_at_start.load(Ordering::Relaxed))
-            > self.memory_bytes
+        self.held.sample() > self.memory_bytes
+    }
+
+    /// The MOST memory this run was measured holding, in bytes ([`Held::max_bytes`]).
+    ///
+    /// Called on the run's own thread, where the reading is this run's.
+    fn max_memory_bytes(&self) -> u64 {
+        self.held.max_bytes()
     }
 
     /// Whether THIS RUN has grown the whole process past [`PROCESS_RESIDENT_CEILING_BYTES`].
@@ -2070,17 +2345,6 @@ impl Bounds {
     /// How long the run has left.
     fn remaining(&self) -> Duration {
         self.deadline().saturating_duration_since(self.clock.now())
-    }
-}
-
-/// How many bytes of memory THIS thread has faulted in, as the host reports it.
-fn faulted_bytes() -> u64 {
-    match ::nix::sys::resource::getrusage(::nix::sys::resource::UsageWho::RUSAGE_THREAD) {
-        Ok(usage) => {
-            let pages = usage.minor_page_faults().saturating_add(usage.major_page_faults());
-            u64::try_from(pages).unwrap_or(0).saturating_mul(PAGE_BYTES)
-        }
-        Err(_) => 0,
     }
 }
 
@@ -2205,6 +2469,7 @@ mod tests {
                         modules: &modules,
                         handler: &handler,
                         environment: &environment,
+                        architecture: crate::state::DEFAULT_ARCHITECTURE,
                         event: event.as_deref(),
                         request_id: "11111111-2222-3333-4444-555555555555",
                         invoked_function_arn:
@@ -2215,6 +2480,8 @@ mod tests {
                         // These runs are the interpreter's own containment and bounds: no
                         // emulator is standing behind them, so there is no SDK seam either.
                         aws: None,
+                        // Nor a durable execution: nothing here is the run of one.
+                        durable: None,
                     },
                     &clock,
                 );
@@ -2796,23 +3063,46 @@ mod tests {
     /// looked for while the handler's module is being imported between two allocations that
     /// TOGETHER pass the run's ceiling — a run that must still be stopped, because the
     /// ceiling is measured from the one baseline the host took.
+    ///
+    /// EVERY run here is judged against a clock whose span this host's own speed cannot
+    /// spend ([`super::super::run_clock`]), the row that reads the surface included: what
+    /// each row comes to is then the run's own doing, and a host slow enough to spend a span
+    /// of its own time while the interpreter is standing up answers none of them with the
+    /// deadline instead.
+    ///
+    /// The span the row about the DEADLINE needs is passed by the run ASKING to wait for it
+    /// rather than by this host running the run long enough to deliver it: so neither which
+    /// bound answers that row nor how much of this host it takes to get there is a reading of
+    /// how fast this host happens to be running.
     #[test]
     fn no_guest_code_can_begin_its_own_invoke_phase() {
         // The names the host module really carries, read from inside a run: a surface this
         // small is the whole of what a guest can call, and none of these is a phase or a
         // bound. A name added to it has to be added here too, which is the point.
-        let listed = ran(
+        //
+        // The run is judged against a clock that does not advance, like the rows below: this
+        // row is about the SURFACE and not about a span of time, so no deadline may answer
+        // it — the step budget and the response cap are the only bounds it leaves reachable,
+        // and neither is a reading of how fast this host happens to be running.
+        let surface = "the host surface a run can call";
+        let listed = ran_against(
             "def handler(event, context):\n    \
                  host = __import__('_lambda_host')\n    \
                  return sorted(n for n in dir(host) if not n.startswith('_'))\n",
             "lambda_function.handler",
             None,
+            &BTreeMap::new(),
+            budget(),
+            &Clock::still(),
+            surface,
         );
-        let reachable = returned(&listed, "the host surface a run can call");
+        let reachable = returned(&listed, surface);
         let expected = ::serde_json::json!([
             "aws",
             "db_auth_token",
+            "durable",
             "log",
+            "net",
             "pagination",
             "presign",
             "request",
@@ -2826,6 +3116,21 @@ mod tests {
 
         /// How many megabytes each half of the memory row below allocates.
         const ALLOCATIONS: usize = 40;
+        /// How long each turn of the handler of the row about the DEADLINE asks to wait for,
+        /// in seconds.
+        ///
+        /// A wait a run asks for is spent on the run's OWN clock ([`Clock::wait`]): against a
+        /// clock the host drives the span is ADVANCED on that clock rather than slept on this
+        /// host, and the host clamps it to what the run has left. So the span that row's
+        /// deadline needs passes because the run asked for it, in a handful of turns, instead
+        /// of being earned by delivering the hundred thousand traced events a span of that
+        /// clock's time otherwise takes — work whose cost is this host's own, and which on a
+        /// loaded host outlasts the backstop this module gives a run to end in
+        /// ([`RUN_ANSWER_CEILING`]) rather than being answered by the run's own bound.
+        ///
+        /// A fraction of the span that row gives the handler, so the hunt below really does
+        /// run turn after turn before the deadline falls.
+        const ASKED_PER_TURN_SECONDS: f64 = 0.25;
         // Every name the host module carries, called by the guest in the hope that one of
         // them starts its invoke phase over.
         let hunts = "_host = __import__('_lambda_host')\n\
@@ -2835,12 +3140,18 @@ mod tests {
                          getattr(_host, name)()\n        \
                      except BaseException:\n            \
                          pass\n";
+        // The wait is the one time-moving call the guest does have, and it moves the run
+        // TOWARDS its deadline rather than past it: the host clamps it to what the run has
+        // left ([`bounded_sleep`]), so a handler that never returns and keeps asking is
+        // answered by its deadline whatever it asked for.
         let hunts_the_deadline = format!(
             "{hunts}\
              _hunt()\n\
+             import time\n\
              def handler(event, context):\n    \
                  while True:\n        \
-                     _hunt()\n"
+                     _hunt()\n        \
+                     time.sleep({ASKED_PER_TURN_SECONDS})\n"
         );
         let hunts_the_baseline = format!(
             "{hunts}\
@@ -2881,13 +3192,14 @@ mod tests {
             let mut tight = budget();
             // The bound each row names has to be the only one that can answer it, and WHICH
             // clock the run's deadline is read against is what settles that: the row about
-            // the DEADLINE is judged against a clock its own traced events drive, so the
-            // deadline falls after a number of events rather than after a span of this
-            // host's time, and the row about the BASELINE against a clock that does not
-            // advance, so no deadline falls for it at all however slowly this host faults
-            // its allocations in. Both are given far more steps than either spends, so the
-            // step budget answers neither, and the row about the deadline is given a ceiling
-            // out of reach, so the memory bound answers it no more than the clock does.
+            // the DEADLINE is judged against a clock the run's own readings and the run's own
+            // waits drive, so its deadline falls where what the RUN did took it rather than
+            // after a span of this host's time, and the row about the BASELINE against a
+            // clock that does not advance, so no deadline falls for it at all however slowly
+            // this host faults its allocations in. Both are given far more steps than either
+            // spends, so the step budget answers neither, and the row about the deadline is
+            // given a ceiling out of reach, so the memory bound answers it no more than the
+            // clock does.
             tight.wall_clock = *wall_clock;
             tight.steps = 2_000_000_000;
             tight.memory_bytes = *memory_bytes;

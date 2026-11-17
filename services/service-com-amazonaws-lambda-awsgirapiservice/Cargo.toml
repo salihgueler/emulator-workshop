@@ -22,7 +22,7 @@ aws-smithy-types = { workspace = true }
 # (`state::event_source_poller`) waits between passes with `tokio::time::sleep` rather
 # than parking a worker thread, and `sync` for the run slots an invocation takes one of
 # (`state::execution`).
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 bytes = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
@@ -31,6 +31,11 @@ tracing = { workspace = true }
 # which lives in the Amazon SQS emulator's queue store: it is reached through the shared
 # engine, which needs the owning service's state TYPE.
 service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+# An event source mapping on an Amazon MQ broker is accepted only against a broker that
+# EXISTS, and brokers live in the Amazon MQ emulator's own store
+# (`state::event_source_request`): it is reached through the shared engine, which needs the
+# owning service's state TYPE.
+service-com-amazonaws-mq-mq = { workspace = true }
 # A mapping is also accepted against what the invoked function's EXECUTION ROLE may read on
 # the event source (`state::event_source_authorization`): the role's policies live in the
 # IAM emulator's store, reached through that same shared engine. The same store holds the
@@ -44,6 +49,12 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 # needs that service's state TYPE.
 service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
 service-com-amazonaws-dynamodb-dynamodb-20120810 = { workspace = true }
+# Attaching a function to a VPC IS an elastic network interface per configured subnet, and
+# those interfaces are the ACCOUNT's own EC2 records (`state::vpc_interfaces`): they are
+# written into, and taken back out of, the Amazon EC2 emulator's inventory over the shared
+# engine — which needs that service's state TYPE — so the subnets they sit in resolve to the
+# VPC the function reports and a client reading `DescribeNetworkInterfaces` sees them.
+service-com-amazonaws-ec2-amazonec2 = { workspace = true }
 # A container-image package names an image in the Amazon ECR registry, and Lambda follows
 # that reference when the package is stored (`state::image_source`): the registry's own
 # image and tag records are reached through the shared engine, which needs the owning
@@ -104,6 +115,21 @@ uuid = { version = "1", features = ["v4"] }
 aws-sdk-kinesis = { version = "1", default-features = false }
 aws-sdk-dynamodbstreams = { version = "1", default-features = false }
 aws-sdk-lambda = { version = "1", default-features = false }
+# The queue the record of a batch that mapping gave up on is written to, when its
+# `DestinationConfig$OnFailure` names one (`state::event_source_poller::failure_destination`):
+# that write is Amazon SQS's own `SendMessage`, made over the same in-process callback. (A
+# topic destination is the `aws-sdk-sns` client already taken below.)
+aws-sdk-sqs = { version = "1", default-features = false }
+# The id of the invocation request such a record reports, read off the answer the SDK client
+# above got back: the request id is response METADATA rather than a modelled member, and this
+# is the trait the SDKs expose it through.
+aws-types = { version = "1", default-features = false }
+# The concurrent fan-out one pass of the queue poller makes: a mapping configured for several
+# concurrent instances hands that many batches to its function AT ONCE
+# (`state::sqs_poller`), which is this crate's `join_all` over the attempts rather than a
+# hand-rolled poll loop. Only the combinator is needed, so the executor and the I/O half of
+# the `futures` facade are left out.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Amazon S3 binds every operation to a method, a path, a query and headers of its own
 # rather than carrying an input document in the body, so a handler's `boto3.client("s3")`
 # call cannot be built by the AWS JSON path the other reachable services share: this is the
@@ -126,6 +152,22 @@ aws-sdk-cloudfront = { version = "1", default-features = false }
 # what it just handled, or SUBSCRIBES a queue to the topic it publishes to, is the shape that
 # needs it. Only the generated client is needed: the emulator supplies the transport.
 aws-sdk-sns = { version = "1", default-features = false }
+# The security token service's model declares `awsQuery` too, so a handler's
+# `boto3.client("sts")` call is built, signed and parsed by this client
+# (`state::execution::aws_sts`), over the same in-process callback. A function that ASSUMES
+# ANOTHER ROLE and then calls a service with the session it was vended — the role-chaining
+# shape AWS documents for a function that reaches across accounts or narrows its own grants
+# — is the shape that needs it. Only the generated client is needed: the emulator supplies
+# the transport.
+aws-sdk-sts = { version = "1", default-features = false }
+# Amazon RDS's model declares `awsQuery` as well, so a handler's `boto3.client("rds")` call
+# is built, signed and parsed by this client (`state::execution::aws_rds`), over the same
+# in-process callback. A credential-rotation function that puts the new master password in
+# force on the DB instance the secret belongs to (`ModifyDBInstance`), and one that EXPORTS a
+# database snapshot to Amazon S3 — the shape a CloudFormation custom resource's provider takes
+# for that integration — are the shapes that need it. Only the generated client is needed: the
+# emulator supplies the transport.
+aws-sdk-rds = { version = "1", default-features = false }
 # A function whose environment variables are encrypted with a customer managed key can
 # only be invoked while that key can decrypt them, and the key's state belongs to the key
 # service: it is asked over the same in-process callback
@@ -213,6 +255,13 @@ rand = "0.9"
 # Read with `deflate` alone — no other compression method is linked in — and never
 # extracted to a host path.
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Speaks HTTP/1.1 on the raw connection the core hands a FUNCTION URL's own listener, which
+# is what makes the published `FunctionUrl` an address a client dials by its host alone
+# (`src/state/function_url_endpoint.rs`). `hyper-util` carries the tokio IO and timer
+# adapters for it, `http-body-util` the bounded body reader and the one-shot body.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 # `InvokeWithResponseStream`'s `PayloadChunk` carries its blob as the FRAME's own payload
 # (`@eventPayload`), which the framework's event serializer does not express: that one
 # frame is written with the event-stream encoder itself.
@@ -229,6 +278,16 @@ percent-encoding = "2.3"
 # already in this workspace's lock file.
 aws-sigv4 = { version = "1", default-features = false, features = ["http1", "sign-http"] }
 aws-credential-types = "1"
+# The TLS CLIENT one of those connections negotiates its session with
+# (`state::execution::guest_socket`): a data plane whose protocol runs over TLS is reached by
+# running the client side of a real handshake against the certificate this emulator's core
+# presents on the plane it reached, whose end runs the server side of it — so the version, the
+# suite and the peer certificate a handler reads back are the ones that handshake negotiated.
+# The same implementation the core's own listeners terminate TLS with, so one process has one
+# TLS stack, and `tokio-rustls` is that implementation over the in-process stream the
+# connection is.
+rustls = { workspace = true }
+tokio-rustls = "0.26"
 # The platform's own values for the names a complete POSIX module carries as plain data —
 # the `open` flags the standard library reads off `os` while being imported
 # (`state::execution::host_posix`) — taken from the C headers rather than written out here.

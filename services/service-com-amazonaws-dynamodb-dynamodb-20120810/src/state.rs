@@ -95,6 +95,44 @@ pub const MAX_PAGE_BYTES: i64 = 1024 * 1024;
 /// internal to the check; the caller is told which quota it crossed.
 pub const ITEM_SIZE_EXCEEDED_MESSAGE: &str = "Item size has exceeded the maximum allowed size";
 
+/// How a write that GROWS a stored item past [`MAX_ITEM_SIZE_BYTES`] is refused.
+///
+/// An update states what to CHANGE rather than the whole item, so the item that crosses
+/// the quota is the one the change would leave behind — "Item size to update has
+/// exceeded the maximum allowed size", the sentence for that quota on the update path,
+/// fixed text with neither the ceiling nor the resulting size appended. The sentence
+/// above is for a request that CARRIED an oversized item.
+///
+/// Every surface that applies an update to the stored item states it: `UpdateItem`, the
+/// `Update` action of a transaction, and a PartiQL `UPDATE`.
+pub const ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE: &str =
+    "Item size to update has exceeded the maximum allowed size";
+
+/// The most data the items of ONE transaction may add up to, 4 MB ("Service, Account,
+/// and Table Quotas": "The aggregate size of the items in the transaction cannot exceed
+/// 4 MB").
+///
+/// A transaction is applied as one unit, so the ceiling is on the whole call rather than
+/// on any one of its actions: a hundred actions each inside the 400 KB item limit can
+/// still ask for more than one transaction may carry.
+pub const MAX_TRANSACTION_SIZE_BYTES: i64 = 4 * 1024 * 1024;
+
+/// How a transaction past [`MAX_TRANSACTION_SIZE_BYTES`] is refused.
+///
+/// The quota is the whole CALL's, so the sentence names neither an action nor a table: it
+/// states the ceiling the request crossed and then the payload the request actually
+/// carried, which is the one number a caller sizing or splitting a transaction from the
+/// refusal has to read — a transaction refused for being 10 bytes over and one refused for
+/// being megabytes over are told apart only by it. The ceiling is spelled as the quota is
+/// published (`4MB`) rather than as the byte count behind it, and the payload is the
+/// aggregate this call measured ([`MAX_TRANSACTION_SIZE_BYTES`]).
+///
+/// The class the refusal takes is a top-level `ValidationException` rather than a
+/// cancellation, because no action of the transaction was applicable to begin with.
+pub fn transaction_size_exceeded_message(payload: i64) -> String {
+    format!("Transaction payload size cannot exceed 4MB. Payload Size: {payload}")
+}
+
 /// How a `Key` member that is not the table's primary key is refused: AWS's
 /// FIXED sentence for that mismatch, with nothing about WHICH element differs
 /// appended — a caller learns its key does not match without the refusal
@@ -116,28 +154,28 @@ pub fn missing_item_key_message(attribute: &str) -> String {
     format!("{INVALID_PARAMETER_CLAUSE}: Missing the key {attribute} in the item")
 }
 
-/// How an `ExclusiveStartKey` that is NO KEY of the schema being paged at all is refused: a
+/// How an `ExclusiveStartKey` that is NO KEY of the schema being paged is refused: a
 /// resume token is not an item selector — a caller gets it from the previous page's
 /// `LastEvaluatedKey` — so AWS states the TOKEN invalid, in this one fixed sentence that
-/// names neither the attribute nor the schema. A map carrying an attribute the schema
-/// declares no key for, one carrying a spare attribute beside the key, and one carrying no
+/// names neither the attribute nor the schema, with NOTHING appended to it. A map carrying
+/// an attribute the schema declares no key for, one carrying a spare attribute beside the
+/// key, one that LEAVES OUT a key attribute the schema declares, and one carrying no
 /// attribute at all are all of them tokens that are not this schema's key, so all of them
-/// earn it. A token whose attributes ARE that schema's key attributes, but which does not
-/// state them as the schema declares them, is the other refusal
+/// earn it. Only a token that carries exactly that schema's key attributes while stating one
+/// of them in another TYPE than the schema declares is diagnosed further
 /// ([`START_KEY_SCHEMA_MISMATCH_MESSAGE`]).
 pub const START_KEY_INVALID_MESSAGE: &str = "The provided starting key is invalid";
 
-/// How an `ExclusiveStartKey` whose attributes are the key attributes of the schema being
-/// paged, but whose KEY ELEMENT does not match that schema, is refused: AWS states the
-/// token invalid and then says WHY after a colon — the same key-schema sentence a `Key`
+/// How an `ExclusiveStartKey` that carries the key attributes of the schema being paged,
+/// with one of them typed against that schema, is refused: AWS states the token invalid and
+/// then says WHY after a colon — the same key-schema sentence a `Key`
 /// member is refused with ([`KEY_SCHEMA_MISMATCH_MESSAGE`]), which tells the caller its
 /// token holds this schema's key attributes wrongly rather than being no key of it at all.
 /// Both halves are fixed text.
 ///
-/// TWO defects earn it, the ways one key element of the schema can be stated wrongly: an
-/// element carrying another TYPE than the schema declares for it, and an element the token
-/// leaves out while naming nothing the schema does not declare — a cursor from which a
-/// declared key attribute was dropped.
+/// ONE defect earns it: an element carrying another TYPE than the schema declares for it. A
+/// token that leaves a declared key attribute out does not carry that schema's key at all,
+/// so it is the invalid TOKEN ([`START_KEY_INVALID_MESSAGE`]) with nothing appended.
 pub const START_KEY_SCHEMA_MISMATCH_MESSAGE: &str =
     "The provided starting key is invalid: The provided key element does not match the schema";
 
@@ -149,13 +187,17 @@ pub const START_KEY_SCHEMA_MISMATCH_MESSAGE: &str =
 /// SINGLE-item write carries is the whole item, so a key attribute it does not carry is
 /// reported as the value it did not give, and one of another type as the mismatch between
 /// the two types; an `ExclusiveStartKey` is a resume token, so a map that is no key of the
-/// schema being paged at all makes it an invalid token, while a token whose attributes ARE
-/// that schema's key attributes but which states one of them wrongly — another TYPE than
-/// the schema declares, or a declared element left out — is diagnosed further
+/// schema being paged makes it an invalid token, while a token that carries exactly that
+/// schema's key attributes with one of them in another TYPE than the schema declares is
+/// diagnosed further
 /// ([`Self::typed_against_schema`]); a BATCHED write's element is held to the schema as a
 /// whole, so every way it differs from it is the one mismatch sentence; and a
 /// TRANSACTIONAL write's element is reported per defect for its TYPE, as a single-item
 /// write's is, which is the mismatch its cancellation reason states.
+///
+/// A resume token that leaves a declared key element OUT is no key of the schema being
+/// paged, so it earns that member's one invalid-token sentence rather than the further
+/// diagnosis ([`START_KEY_INVALID_MESSAGE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeySource {
     Item,
@@ -171,14 +213,13 @@ impl KeySource {
     fn absent(self, attribute: &str) -> RequestError {
         match self {
             Self::Item => RequestError::Validation(missing_item_key_message(attribute)),
-            // A resume token that names only key attributes of this schema and leaves one
-            // of them out states this schema's key element wrongly, which is the defect
-            // AWS diagnoses after the colon — the same sentence a wrongly TYPED element
-            // earns ([`Self::typed_against_schema`]).
-            Self::StartKey => {
-                RequestError::Validation(START_KEY_SCHEMA_MISMATCH_MESSAGE.to_string())
-            }
-            Self::BatchItem | Self::TransactItem | Self::Key => self.mismatch(),
+            // A resume token that leaves out a key attribute the schema declares carries
+            // no key of that schema, so it is the invalid TOKEN with nothing appended —
+            // the same sentence every other map that is not this schema's key earns, which
+            // is why it shares the arm below; only a token that carries them all with one
+            // of them TYPED against the schema is diagnosed further
+            // ([`Self::typed_against_schema`]).
+            Self::StartKey | Self::BatchItem | Self::TransactItem | Self::Key => self.mismatch(),
         }
     }
 
@@ -270,6 +311,17 @@ pub const MAX_TAGS_PER_TABLE: usize = 50;
 /// names and values are automatically assigned the `aws:` prefix, which the user
 /// cannot assign" (the `Tag` doc).
 pub const RESERVED_TAG_PREFIX: &str = "aws:";
+
+/// AWS's fixed text for a delete of a table whose deletion protection is on: "The table
+/// cannot be deleted" while the flag is set (`CreateTable$DeletionProtectionEnabled`), and
+/// the sentence names the setting standing in the way rather than the table.
+///
+/// Stated once because a table is deleted from more than one plane — this service's own
+/// `DeleteTable`, and a generic control plane that removes a resource of this account — and
+/// the flag turns every one of them down with the same words.
+pub const DELETION_PROTECTED_MESSAGE: &str =
+    "Resource cannot be deleted as it is currently protected against deletion. Disable \
+     deletion protection first.";
 
 /// The most global secondary indexes one table may carry: "One or more global
 /// secondary indexes (the maximum is 20) to be created on the table" (the
@@ -775,12 +827,31 @@ pub fn return_values_must_be_old_or_none() -> RequestError {
 /// The refusal for an item whose attributes nest deeper than
 /// [`MAX_ATTRIBUTE_DEPTH`]: AWS's fixed clause for that quota, inside the same
 /// envelope, naming the quota and nothing of which attribute reached it.
+///
+/// Like every other refusal about a value a request carried, the clause an ELEMENT of a
+/// multi-item call earns is stated on its own: the envelope reports violations of the
+/// members the request validator was handed, and the item of one `RequestItems` or
+/// `TransactItems` entry is a member of that entry ([`unenveloped`] is where each of
+/// those readers states it).
 pub fn nesting_levels_exceeded() -> RequestError {
-    refused(
-        "Nesting Levels have exceeded supported limits: Attributes in the item have nested \
-         levels beyond supported limit"
-            .to_string(),
-    )
+    refused(crate::ops::types::NESTING_LEVELS_EXCEEDED_MESSAGE.to_string())
+}
+
+/// How a write path states a refusal about a value a change would leave in the STORED
+/// item: the documented item ceiling is worded as the UPDATE path words it
+/// ([`ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]) rather than as a request that CARRIED an
+/// oversized item is refused.
+///
+/// The value rules themselves are the same wherever a value arrives
+/// ([`check_attribute_value`]); only the sentence for that one quota follows the path, so
+/// it is restated here rather than threaded through every caller of those rules.
+pub fn stated_for_an_update(error: RequestError) -> RequestError {
+    match error {
+        RequestError::Validation(message) if message == ITEM_SIZE_EXCEEDED_MESSAGE => {
+            RequestError::Validation(ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string())
+        }
+        other => other,
+    }
 }
 
 /// How a `Query` that states neither of the two members a key condition can be
@@ -1787,6 +1858,46 @@ pub struct PendingStreamRecord {
     pub by_caller: bool,
 }
 
+impl PendingStreamRecord {
+    /// Whether this change MODIFIED the item it was made on, which is what a feed of
+    /// item-level changes carries a record for.
+    ///
+    /// "DynamoDB Streams captures a time-ordered sequence of item-level MODIFICATIONS in any
+    /// DynamoDB table" (`StreamSpecification`): a write that stores exactly the values the
+    /// item already held leaves the item as it was, so it modified nothing and no record is
+    /// published for it — the same reason a delete that removed nothing publishes none. Every
+    /// other write did modify the item: one that stored an item that was not there, one that
+    /// removed one, and one whose stored attributes differ from the ones they replaced.
+    ///
+    /// An attribute is compared as the VALUE it is, by the rule a condition compares values
+    /// with ([`attribute_values_equal`]) — a number respelt is the same number, and a set's
+    /// members are a set — so what counts as a change here is what a reader of the item would
+    /// see change.
+    pub fn modifies_item(&self) -> bool {
+        match (&self.old_image, &self.new_image) {
+            (Some(before), Some(after)) => !same_item(before, after),
+            // A change with neither image describes no modification; no write path queues
+            // one.
+            (None, None) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Whether two stored items hold the same attributes with the same values: the question
+/// "did this write change the item" is asked of the whole item, attribute by attribute.
+///
+/// An attribute one version carries and the other does not is a change, whichever side
+/// carries it, which the name count settles before any value is compared.
+fn same_item(before: &Item, after: &Item) -> bool {
+    before.len() == after.len()
+        && before.iter().all(|(name, value)| {
+            after
+                .get(name)
+                .is_some_and(|stored| attribute_values_equal(value, stored))
+        })
+}
+
 /// The most changes this store queues for the streams service before a handler hands
 /// them over.
 ///
@@ -2654,11 +2765,12 @@ pub struct Table {
     /// never stored as one.
     pub vector_indexes: Vec<VectorIndex>,
     pub table_class: Option<String>,
-    /// When the table's class was last UPDATED, which is what
-    /// `TableClassSummary.LastUpdateDateTime` reports: "the date and time at which the
-    /// table class was last updated" (that member's doc). `None` while the class is
-    /// still the one the table was created with, which no call has updated.
-    pub table_class_updated_at: Option<SystemTime>,
+    /// The table-class changes this table has been given inside the quota's trailing
+    /// window ([`TableClassChanges`]): what `TableClassSummary.LastUpdateDateTime` reports
+    /// — "the date and time at which the table class was last updated" (that member's doc)
+    /// — and what bounds how many more changes `UpdateTable` admits. Empty while the class
+    /// is still the one the table was created with, which no call has updated.
+    pub table_class_changes: TableClassChanges,
     pub deletion_protection_enabled: bool,
     /// This table's continuous-backups settings: whether point-in-time recovery is on
     /// and for how long a period, as `UpdateContinuousBackups` left them and both
@@ -2941,6 +3053,15 @@ pub struct ComAmazonawsDynamodbDynamodb20120810State {
     /// themselves). Bounded by [`MAX_PENDING_STREAM_RECORDS`]; drained by
     /// [`publish_item_changes`].
     pub pending_stream_records: Vec<PendingStreamRecord>,
+    /// What the requests served against this store's tables have COUNTED — the items a read
+    /// returned, the writes a condition turned down — and this service has not published to
+    /// CloudWatch yet ([`request_outcome_metrics::publish_pending_request_outcomes`]).
+    ///
+    /// Held by the store rather than by a table, for the reason
+    /// [`Self::pending_stream_records`] is: the outcome is settled under this lock and the
+    /// series it belongs to lives in another service's store, which cannot be written under
+    /// it, so the observation waits here in between.
+    pub pending_outcomes: request_outcome_metrics::Pending,
 }
 
 /// The `ResourceNotFoundException` message the CONTROL plane answers with: the
@@ -3011,21 +3132,43 @@ pub fn resource_arn_not_found(resource_arn: &str) -> RequestError {
 ///   member it was sent in, because the value IS an ARN and the rule it broke is which
 ///   resource it names.
 pub fn invalid_resource_arn(resource_arn: &str) -> RequestError {
+    RequestError::Validation(invalid_resource_arn_message(resource_arn))
+}
+
+/// The MESSAGE of that refusal, for the one caller that states it outside a handler: the
+/// member's own bounds are declared by the model, so the validating walk can reach the
+/// value before any handler does, and `src/service.rs` restates the refusal from here
+/// rather than letting the walk's clause stand (see its `SELF_CHECKED_MEMBER_OPERATIONS`).
+pub fn invalid_resource_arn_message(resource_arn: &str) -> String {
     if resource_arn.starts_with(ARN_PREFIX) {
-        RequestError::Validation(format!(
-            "Invalid TableArn: Invalid ResourceArn provided as input {resource_arn}"
-        ))
+        format!("{INVALID_TABLE_ARN}: Invalid ResourceArn provided as input {resource_arn}")
     } else {
-        RequestError::Validation(format!(
+        format!(
             "One or more parameter values were invalid: ARNs must start with '{ARN_PREFIX}': \
              {resource_arn}"
-        ))
+        )
     }
 }
 
 /// What every ARN begins with, which is the first thing an ARN-addressed member is held
 /// to ([`invalid_resource_arn`]).
 pub const ARN_PREFIX: &str = "arn:";
+
+/// The CLASS sentence a `ResourceArn` the TAGGING surface cannot read as a table ARN of
+/// this endpoint is refused by, and the WHOLE message when there is no value to name.
+///
+/// The refusal states the failure in two parts: this sentence, which is the rule that was
+/// broken, and — when the request carried a value — the detail clause naming it
+/// ([`invalid_resource_arn`]). A request that carries NO value for the member leaves
+/// nothing to detail, so the class sentence is the whole message: fixed text, no member
+/// path, nothing echoed. `src/service.rs` is where the member's absence reaches it, because
+/// the walk is what finds a member missing.
+pub const INVALID_TABLE_ARN: &str = "Invalid TableArn";
+
+/// The member path the validating walk reports an ARN-ADDRESSED operation's selector
+/// under: the lowerCamel spelling of `ResourceArn`, which is the path a clause about that
+/// member names it by.
+pub const RESOURCE_ARN_MEMBER_PATH: &str = "resourceArn";
 
 /// The `ValidationException` message for a request whose tag list repeats a key.
 ///
@@ -3647,9 +3790,17 @@ pub fn index_arn(region: &str, table: &str, index: &str) -> String {
 // =============================================================================
 pub mod streams_seam;
 
+/// Minting a stored table from what its creator decided about it lives in
+/// `state/table_minting.rs`: the record is one piece of knowledge, and more than one plane
+/// creates a table. Re-exported below, so every caller still names it `crate::state::…`.
+pub mod table_minting;
+
+pub use table_minting::{mint_table, MintedTable, BILLING_MODE_PAY_PER_REQUEST};
+
 pub use streams_seam::{
-    disable_table_stream, publish_item_changes, register_table_stream, stream_view_type,
-    StreamFault, STREAM_VIEW_TYPE_FORBIDDEN_ON_CREATE, STREAM_VIEW_TYPE_FORBIDDEN_ON_UPDATE,
+    disable_stream_in, disable_table_stream, hand_back_table_stream, publish_item_changes,
+    register_table_stream, stream_view_type, streams_state, StreamFault, StreamsState,
+    STREAM_VIEW_TYPE_FORBIDDEN_ON_CREATE, STREAM_VIEW_TYPE_FORBIDDEN_ON_UPDATE,
     STREAM_VIEW_TYPE_REQUIRED, STREAM_VIEW_TYPE_REQUIRED_ON_ENABLE,
 };
 
@@ -3659,8 +3810,23 @@ pub use streams_seam::{
 /// `TableName` members target) states the ARN FORM rather than the name's pattern when
 /// the value it refused was an attempt at an ARN: the pattern a bare table name must
 /// satisfy says nothing about which ARN field was wrong.
-pub const ARN_FORM_REQUIREMENT: &str = "Valid ARN format is \
-     'arn:<awsPartition>:<vendor>:<region>:<awsAccountId>:<resourceType>/<resourceId>'";
+///
+/// The clause states the ARN template AND the form its RESOURCE NAME must take, which
+/// is the table name's own ([`MIN_TABLE_NAME_LENGTH`], [`MAX_TABLE_NAME_LENGTH`],
+/// [`TABLE_NAME_PATTERN`]) — so the one clause covers every way the resource name can
+/// be unacceptable, a resource name spelled as a PATH (`<table>/index/<i>`,
+/// `<table>/stream/<label>`) included, and a caller reading it is told that ARN parsing
+/// is what refused the value.
+pub fn arn_form_requirement() -> String {
+    format!(
+        "Valid ARN format is \
+         'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where \
+         Resource name must have length less than or equal to {MAX_TABLE_NAME_LENGTH}, \
+         Resource name must have length greater than or equal to {MIN_TABLE_NAME_LENGTH}, \
+         Resource name must satisfy regular expression pattern: {}",
+        unanchored(TABLE_NAME_PATTERN)
+    )
+}
 
 /// The form a table name must take: 3..=255 characters of
 /// `[a-zA-Z0-9_.-]` (the `CreateTable$TableName` doc's own length and pattern —
@@ -3691,12 +3857,17 @@ pub const TABLE_NAME_MEMBER_PATH: &str = "tableName";
 const TABLE_RESOURCE_TYPE: &str = "table";
 
 /// The refusal an ARN of this service that names a resource of ANOTHER KIND earns: the
-/// type is what is wrong with the value, so the clause states that over the ARN the
-/// request sent, with no member path and no constraint — this is the service's own ARN
-/// reader rather than a bound on the member.
-fn invalid_resource_type(arn: &str) -> RequestError {
-    refused(format!("Invalid resource type in '{arn}'"))
+/// TYPE is what is wrong with the value, so the requirement the clause states is that —
+/// reported, like every other way this member refuses a value, as the member it came in,
+/// the value the request sent and the constraint that value broke ([`invalid_member`]).
+fn invalid_resource_type(member: &str, arn: &str) -> RequestError {
+    invalid_member(member, Some(arn), INVALID_RESOURCE_TYPE_REQUIREMENT)
 }
+
+/// The requirement phrase an ARN naming a resource of another kind fails: fixed text,
+/// stating the FIELD of the ARN that is wrong rather than any form the value should have
+/// taken — the resource type is wrong whatever the rest of the ARN says.
+const INVALID_RESOURCE_TYPE_REQUIREMENT: &str = "Invalid resource type";
 
 /// The `TableName` member accepts a bare table name or the table's ARN ("You can
 /// also provide the Amazon Resource Name (ARN) of the table in this parameter" —
@@ -3724,15 +3895,17 @@ pub fn resolve_table_name_of(member: &str, table_name: &str) -> Result<String, R
     // A value spelled as an ARN is refused in one of THREE ways, and which one depends
     // on what is wrong with it:
     //
-    //   * a string that is NOT a well-formed ARN — a required field missing or empty —
-    //     is refused by the ARN FORM, because that is what is wrong with it;
+    //   * a string that is NOT a well-formed table ARN — a required field missing or
+    //     empty, or a resource name outside the form a table name takes — is refused by
+    //     the ARN FORM, because that is what is wrong with it: the value was parsed as
+    //     an ARN and the ARN is what it failed as;
     //   * an ARN OF THIS SERVICE whose resource type is not a table's names a resource
     //     of another kind, and the refusal says so over the ARN that was sent
     //     ([`invalid_resource_type`]);
     //   * any other well-formed ARN that does not name a table of this service is no way
     //     of naming a table, so it is refused as the table NAME it would have to be,
     //     by the pattern a table name must satisfy.
-    let malformed_arn = || invalid_member(member, Some(table_name), ARN_FORM_REQUIREMENT);
+    let malformed_arn = || invalid_member(member, Some(table_name), &arn_form_requirement());
     let not_a_table_arn = || {
         invalid_member(
             member,
@@ -3765,44 +3938,54 @@ pub fn resolve_table_name_of(member: &str, table_name: &str) -> Result<String, R
                 None => (*resource, ""),
             };
             if resource_type != TABLE_RESOURCE_TYPE {
-                return Err(invalid_resource_type(table_name));
+                return Err(invalid_resource_type(member, table_name));
             }
-            // A sub-resource ARN (`.../index/<i>`, `.../stream/<label>`) names
-            // something other than the table, so what is wrong with it is the resource
-            // type as well.
-            if path.is_empty() || path.contains('/') {
-                return Err(invalid_resource_type(table_name));
+            // The resource NAME of a table's ARN is the table name, so it is held to
+            // the table name's own form — and a value spelled as an ARN that breaks it
+            // is refused by the ARN FORM clause, which states that form, over the whole
+            // ARN that was sent: what is unacceptable is the ARN's resource name, not
+            // the characters of a bare name the caller never sent. A resource name that
+            // is a PATH (`<table>/index/<i>`, `<table>/stream/<label>`) addresses
+            // something deeper than the table and breaks it on the separator, as does
+            // an ARN with no resource name at all.
+            if table_name_violation(path).is_some() {
+                return Err(malformed_arn());
             }
             path
         }
         None => table_name,
     };
+    // A BARE name is refused by the clause for the bound it broke, naming the member
+    // and echoing the name itself: there is no ARN to blame.
+    match table_name_violation(name) {
+        Some(requirement) => Err(invalid_member(member, Some(name), &requirement)),
+        None => Ok(name.to_string()),
+    }
+}
+
+/// The form a table NAME must take ([`MIN_TABLE_NAME_LENGTH`]..=[`MAX_TABLE_NAME_LENGTH`]
+/// characters of [`TABLE_NAME_PATTERN`]), as the requirement phrase the value broke, or
+/// `None` for a name that takes it.
+///
+/// The one place the three rules are stated, so a name the request sent as itself and a
+/// name carried inside an ARN's resource field are held to exactly the same form — only
+/// the clause that reports a violation differs ([`arn_form_requirement`] states all
+/// three at once, which is how AWS words an ARN-shaped value's refusal).
+fn table_name_violation(name: &str) -> Option<String> {
     let length = name.chars().count();
     if length < MIN_TABLE_NAME_LENGTH {
-        return Err(invalid_member(
-            member,
-            Some(name),
-            &min_length_requirement(MIN_TABLE_NAME_LENGTH),
-        ));
+        return Some(min_length_requirement(MIN_TABLE_NAME_LENGTH));
     }
     if length > MAX_TABLE_NAME_LENGTH {
-        return Err(invalid_member(
-            member,
-            Some(name),
-            &max_length_requirement(MAX_TABLE_NAME_LENGTH),
-        ));
+        return Some(max_length_requirement(MAX_TABLE_NAME_LENGTH));
     }
     if !name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
     {
-        return Err(invalid_member(
-            member,
-            Some(name),
-            &pattern_requirement(TABLE_NAME_PATTERN),
-        ));
+        return Some(pattern_requirement(TABLE_NAME_PATTERN));
     }
-    Ok(name.to_string())
+    None
 }
 
 /// The clause AWS states for an ARN that addresses a REGION other than the one the
@@ -3935,6 +4118,26 @@ pub fn resolve_resource_arn(
         table,
         arn: resource_arn.to_string(),
     })
+}
+
+/// What a refused tagging write would have done to the resource, as
+/// [`being_deleted_message`] names it: the wording a tag WRITE states.
+pub const TAG_WRITE_ACTION: &str = "tagged";
+
+/// The same for a tag REMOVAL.
+pub const TAG_REMOVAL_ACTION: &str = "untagged";
+
+/// The `ResourceInUseException` message for a tagging write addressed at a table whose
+/// deletion is already under way.
+///
+/// "The operation conflicts with the resource's availability" (that error's own doc): a
+/// table on its way out takes no configuration change, so the write is refused rather
+/// than applied to a resource that is going. Two variable parts — the ARN as the caller
+/// sent it, and what the refused write would have done to it ([`TAG_WRITE_ACTION`] or
+/// [`TAG_REMOVAL_ACTION`]) — so the two tagging writes are refused in one wording,
+/// whichever surface addressed the table.
+pub fn being_deleted_message(resource_arn: &str, action: &str) -> String {
+    format!("Resource {resource_arn} is being deleted and cannot be {action}")
 }
 
 /// Fold a request's `TagList` into the stored [`TagSet`], refusing a list AWS does not
@@ -4245,6 +4448,65 @@ fn joined(members: impl Iterator<Item = String>, separator: &str) -> String {
     rendered.join(separator)
 }
 
+/// Hold every SET one attribute value carries to the documented set rules — a set may
+/// not be empty, and may not list one member twice — at every depth, stating the clause
+/// it earns ON ITS OWN.
+///
+/// The rules and the clauses are the ones the canonicalizing walk states
+/// ([`canonicalize_attribute_value`]) and the same renderers word them, so the two
+/// cannot drift; what differs is that this only READS the value, and that the clause is
+/// stated outside the `<N> validation error(s) detected: ` envelope
+/// ([`unenveloped`]) — a collection is refused for what it IS, whichever member of
+/// whichever operation carried it. The numeric rules are not restated here: a value's
+/// own numeric domain is stated where that value is read (a key's by its encoder,
+/// [`Table::key_value`]).
+///
+/// The walk is ITERATIVE, over an explicit stack, for the reason
+/// [`canonicalize_attribute_value`]'s is: how deeply a value nests is the caller's
+/// choice, so recursing on it would make stack use a function of the request.
+pub(crate) fn check_collection_rules(value: &AttributeValue) -> Result<(), RequestError> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            AttributeValue::Ns(members) => {
+                check_set_not_empty(SetType::Number, members.len()).map_err(unenveloped)?;
+                // Distinctness is decided on the NUMBERS and not on their texts, so two
+                // spellings of one number are one member — which is why the comparison
+                // is made over the canonical texts. A text that is no number at all is
+                // not this rule's business, so such a set is left to the numeric rule.
+                let numbers: Vec<String> = members
+                    .iter()
+                    .filter_map(|member| canonical_number_text(member).ok())
+                    .collect();
+                if numbers.len() == members.len() && has_duplicate(&numbers) {
+                    // The number-set wording names no members at all.
+                    return Err(unenveloped(duplicate_set_member(String::new())));
+                }
+            }
+            AttributeValue::Ss(members) => {
+                check_set_not_empty(SetType::String, members.len()).map_err(unenveloped)?;
+                if has_duplicate(members) {
+                    return Err(unenveloped(duplicate_set_member(echoed_strings(members))));
+                }
+            }
+            AttributeValue::Bs(members) => {
+                check_set_not_empty(SetType::Binary, members.len()).map_err(unenveloped)?;
+                if has_duplicate(members) {
+                    return Err(unenveloped(duplicate_set_member(echoed_blobs(members))));
+                }
+            }
+            AttributeValue::L(members) => pending.extend(members.iter()),
+            AttributeValue::M(entries) => pending.extend(entries.values()),
+            AttributeValue::S(_)
+            | AttributeValue::N(_)
+            | AttributeValue::B(_)
+            | AttributeValue::Null(_)
+            | AttributeValue::Bool(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Add up sizes without overflowing.
 fn sum_of(sizes: impl Iterator<Item = i64>) -> i64 {
     sizes.fold(0i64, i64::saturating_add)
@@ -4401,6 +4663,7 @@ pub use multi_item::*;
 pub mod consumed_capacity_metrics;
 
 pub use consumed_capacity_metrics::{
+    charge_refused_conditional_write, charge_refused_transactional_write,
     charge_reported_capacity, charge_reported_ledger, publish_pending_consumed, Consumed,
 };
 
@@ -4410,6 +4673,14 @@ pub use consumed_capacity_metrics::{
 pub mod provisioned_capacity_metrics;
 
 pub use provisioned_capacity_metrics::publish_due_provisioned_capacity;
+
+/// The CloudWatch series this service counts a request's OUTCOME into — the items a read
+/// returned and the writes a condition turned down — in their own file: they are about what a
+/// request DID rather than about the table and item store itself. Re-exported below, so every
+/// caller still names them `crate::state::…`.
+pub mod request_outcome_metrics;
+
+pub use request_outcome_metrics::{operation_dimensions, publish_pending_request_outcomes};
 
 // ===========================================================================
 // The PartiQL dialect `ExecuteStatement` runs
@@ -4439,6 +4710,13 @@ pub use partiql::*;
 pub mod authorization;
 mod regions;
 pub use regions::*;
+
+/// Whether the regional endpoint a request reached serves this account at all — the Region
+/// OPT-IN gate, in its own file: it is about the ACCOUNT's Regions, held in the Account
+/// API's store, while the module beside it only reads which Region a request addresses.
+/// Re-exported below, so every caller still names it `crate::state::…`.
+mod region_opt_in;
+pub use region_opt_in::*;
 
 /// The backup, import and export catalogues: the records a table's COPIES live in,
 /// their ARNs and their status vocabularies. Re-exported below, so every caller still
@@ -4471,6 +4749,13 @@ mod reads;
 /// drives. Re-exported below, so every caller still names them `crate::state::…`.
 mod policies;
 pub use policies::*;
+
+/// WHICH identity a resource-based policy names and the unique id the policy holds it by,
+/// in its own file: it is about the account's IDENTITIES, held in another service's store,
+/// while the module beside it is the document and the decision it drives. Re-exported
+/// below, so every caller still names them `crate::state::…`.
+mod policy_principals;
+pub use policy_principals::*;
 
 /// The table record itself — its key schema, its secondary indexes, its items and
 /// everything one table answers about itself. Re-exported below, so every caller still
@@ -4513,6 +4798,12 @@ pub use imports::*;
 /// Re-exported below, so every caller still names them `crate::state::…`.
 mod import_objects;
 pub use import_objects::*;
+
+/// The CloudWatch Logs side of an import: the log group its task reports what it could not
+/// import to, created where that service holds log groups. Re-exported below, so every
+/// caller still names them `crate::state::…`.
+mod import_log_groups;
+pub use import_log_groups::*;
 
 /// The objects one export writes into Amazon S3, and the write into that service's own
 /// store on this engine. Re-exported below, so every caller still names them

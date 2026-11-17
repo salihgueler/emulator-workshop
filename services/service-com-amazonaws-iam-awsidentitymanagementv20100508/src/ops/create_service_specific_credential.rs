@@ -124,15 +124,6 @@ impl From<CreateServiceSpecificCredentialErrorModeled> for CreateServiceSpecific
     }
 }
 
-/// How many times this handler asks the credential store for an id the account does not
-/// already hold before it gives up.
-///
-/// The store does not mint an id it still holds, and this handler hands each one back as soon
-/// as it is stored, so a collision is a chance event and one more attempt settles it. The
-/// bound is what makes that retry terminate: a store that kept offering a held id would
-/// otherwise spin with this account's state locked, blocking every other call on it.
-const MINT_ATTEMPTS: usize = 8;
-
 /// The `CreateServiceSpecificCredential` operation.
 ///
 /// Owns the shared engine (the constructor seam) and implements
@@ -187,15 +178,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // quota is counted against what the user holds.
         store.expire_service_specific_credentials(now);
 
-        // The credentials are usable "only for the specified service", so a service
-        // that issues no service-specific credentials at all has none to generate.
+        // The credentials are usable "only for the specified service", so the request's
+        // `ServiceName` is resolved against the catalog of services that issue them. A
+        // name that catalog holds no entry for names no such service at all, which is a
+        // reference to an entity that does not exist rather than a service that merely
+        // declines the form, and it is worded in the one place this crate states that
+        // miss (`crate::state::service_without_credentials_message`). The modelled
+        // `ServiceNotSupportedException` (awsQuery code `NotSupportedService`) would say
+        // that a service IAM knows cannot issue the credential — every entry of the
+        // catalog issues one of the two forms, so no such condition arises here.
         let Some(service) = crate::state::service_with_credentials(&input.service_name) else {
             return Err(
-                CreateServiceSpecificCredentialErrorModeled::ServiceNotSupportedException(
-                    ServiceNotSupportedException {
-                        message: Some(format!(
-                            "The service {} does not support service-specific credentials.",
-                            input.service_name
+                CreateServiceSpecificCredentialErrorModeled::NoSuchEntityException(
+                    NoSuchEntityException {
+                        message: Some(crate::state::service_without_credentials_message(
+                            &input.service_name,
                         )),
                     },
                 )
@@ -279,32 +276,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        // The id and the secret come from the emulator's credential store, never from
-        // this handler. The store never mints an id it already holds and this one is
-        // removed from it again, so an id the account already uses is possible only by
-        // chance — mint again rather than overwrite a credential the user holds, a FIXED
-        // number of times: a store that kept offering a held id would otherwise spin
-        // forever with this account's state locked, so the attempts are bounded and
-        // exhausting them is answered rather than retried.
-        let mut minted = None;
-        for _ in 0..MINT_ATTEMPTS {
-            match crate::state::mint_service_specific_credential(ctx.credential_store()) {
-                // A fresh id: this is the credential to issue.
-                Some(candidate)
-                    if !store
-                        .service_specific_credentials
-                        .contains_key(&candidate.0) =>
-                {
-                    minted = Some(candidate);
-                    break;
-                }
-                // An id the account already holds: mint again, within the bound.
-                Some(_) => continue,
-                // The store minted nothing, which another attempt cannot change.
-                None => break,
-            }
-        }
-        let Some((credential_id, secret)) = minted else {
+        // The identifier is an IAM resource identifier, so the ACCOUNT mints it: it
+        // carries the resource type's published prefix and the account's unique-id
+        // suffix, which is bijective in the counter, so no two credentials this account
+        // mints can share an id and nothing has to be retried. The SECRET is credential
+        // material, which nothing in a service may construct, so it comes from the one
+        // component that generates it.
+        let credential_id = store.next_service_specific_credential_id();
+        let Some(secret) =
+            crate::state::mint_service_specific_credential_secret(ctx.credential_store())
+        else {
             // No secret was minted, and this operation will not invent one; it models
             // no server fault, so the honest answer is "this emulator did not serve
             // it".
@@ -314,7 +295,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // Which members carry the credential is the FORM the service issues: a user
-        // name and a password, or a long-term API key's public alias and its secret.
+        // name and a password, or a long-term API key's public alias and its secret. The
+        // HANDLE is the one convention either form reports
+        // (`crate::state::service_user_name`), in the member that form carries it in.
         let (service_user_name, service_password, alias, credential_secret) = match service.form {
             crate::state::ServiceCredentialForm::UserNameAndPassword => (
                 Some(crate::state::service_user_name(&user_name)),
@@ -325,7 +308,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::ServiceCredentialForm::LongTermApiKey => (
                 None,
                 None,
-                Some(crate::state::api_key_alias(&user_name, now)),
+                Some(crate::state::service_user_name(&user_name)),
                 Some(secret),
             ),
         };

@@ -367,6 +367,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
         // `MAX_REPLICATION_RULES` rules, so asking per key what a bucket carrying no
         // configuration owes would multiply the two for nothing.
         let replicates = store.replicates_objects(&input.bucket);
+        // What the addressed bucket answers the ABAC condition keys with, read ONCE for the
+        // whole request: a batch may name up to `MAX_KEYS_PER_DELETE` identifiers and the
+        // bucket's tag set is the same for every one of them, so every identifier is judged
+        // against the same answer.
+        let addressed_tags = store
+            .bucket(&input.bucket)
+            .map(crate::service::request_authorization::AddressedBucketTags::of)
+            .unwrap_or_default();
         // Whether this request asks to bypass governance-mode restrictions, and the one
         // instant every Object Lock judgement in the batch is made at — so two identifiers
         // of one request cannot disagree about whether a period is still running.
@@ -386,6 +394,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
                 store
                     .bucket(&input.bucket)
                     .and_then(|bucket| bucket.policy.as_deref()),
+                &addressed_tags,
                 crate::service::request_authorization::delete_object_action(
                     identifier.version_id.as_deref(),
                 ),
@@ -669,7 +678,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
 /// Published by this operation's own documentation: "The request can contain a list of up
 /// to 1,000 keys that you want to delete." The model constrains the list not at all, so
 /// nothing refuses a longer one before the handler.
-const MAX_KEYS_PER_DELETE: usize = 1_000;
+///
+/// `pub`, because the one other reader of a `Delete` document bounds its own walk by the same
+/// published number ([`crate::service::data_events::data_event_resources`], which names the
+/// objects a delete's record reports and runs before this handler refuses an over-long list).
+pub const MAX_KEYS_PER_DELETE: usize = 1_000;
 
 /// The `Code` an `Errors` entry carries when the delete marker an identifier needs could
 /// not be recorded because this emulator is at its own ceiling on stored versions.

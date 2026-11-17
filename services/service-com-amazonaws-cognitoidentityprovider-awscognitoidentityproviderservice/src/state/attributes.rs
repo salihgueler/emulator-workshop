@@ -518,6 +518,9 @@ impl MfaSettingRequest<'_> {
 /// Why a submitted MFA preference is refused ([`User::set_mfa_preference`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MfaPreferenceRejection {
+    /// The request marks more than one factor as the user's preferred one, which
+    /// is a conflict within the request itself.
+    TwoPreferred,
     /// The `UserMFASettingList` setting the request asks to ACTIVATE while the
     /// user holds no delivery configuration for it.
     NoDeliveryConfig(String),
@@ -529,15 +532,29 @@ pub enum MfaPreferenceRejection {
 impl MfaPreferenceRejection {
     /// What the refusal reports.
     ///
-    /// An activation the user cannot receive reports the factor it asked for and
-    /// that the user holds no configuration to receive it with. A preference over a
-    /// factor the request leaves off reports that alone and names NO factor: "only
-    /// one factor can be set as preferred" (`SetUserMFAPreference` in this
-    /// service's model) and a factor that is off is not one a user prefers, so the
-    /// refusal is about the preference rather than about any one factor. Nothing
-    /// stored is disclosed either way.
+    /// A request marking two factors preferred reports the conflict and the one
+    /// preference a user can hold, and names neither factor: "only one factor can
+    /// be set as preferred" (`SetUserMFAPreference` in this service's model), so
+    /// what is refused is the pair of preferences rather than either factor.
+    ///
+    /// An activation the user cannot receive reports what the user is missing:
+    /// the software token is received through an authenticator the user has to
+    /// REGISTER first — "users must register a TOTP authenticator before they
+    /// set this as their preferred MFA method"
+    /// (`SetUserMFAPreference.SoftwareTokenMfaSettings` in this service's
+    /// model) — so its refusal reports that registration, while a message
+    /// factor's reports the delivery configuration its message would be sent
+    /// with, naming the factor it asked for. A preference over a factor the
+    /// request leaves off reports that alone and names NO factor, a factor that
+    /// is off not being one a user prefers, so the refusal is about the
+    /// preference rather than about any one factor. Nothing stored is disclosed
+    /// by any of them.
     pub fn message(&self) -> String {
         match self {
+            Self::TwoPreferred => TWO_PREFERRED_MFA_TYPES_MESSAGE.to_string(),
+            Self::NoDeliveryConfig(setting) if setting == SOFTWARE_TOKEN_MFA_SETTING => {
+                "User has not verified software token mfa".to_string()
+            }
             Self::NoDeliveryConfig(setting) => {
                 format!("User does not have delivery config set to turn on {setting}")
             }
@@ -545,6 +562,16 @@ impl MfaPreferenceRejection {
         }
     }
 }
+
+/// The sentence a request marking more than one MFA factor as the user's
+/// preferred one is refused with: "only one factor can be set as preferred"
+/// (`SetUserMFAPreference` in this service's model), so a request expressing two
+/// preferences expresses one the user cannot hold.
+///
+/// Entirely fixed text, with no part taken from the request: which two factors
+/// were marked does not change that only one preference can be held.
+pub const TWO_PREFERRED_MFA_TYPES_MESSAGE: &str =
+    "Two MFA types marked as preferred, only one is allowed.";
 
 /// Why a submitted `MFAOptionListType` configures no SMS MFA option
 /// ([`sms_mfa_options`]).
@@ -750,7 +777,8 @@ pub fn masked_destination(destination: &str) -> String {
         .collect()
 }
 
-/// The delivery details a message to a SIMULATED destination is reported with.
+/// The delivery details a message to a SIMULATED destination is reported with,
+/// for a request that named `username`.
 ///
 /// `PreventUserExistenceErrors` set to `ENABLED` "suppresses messages that might
 /// indicate a valid user exists" (this service's model): the account-confirmation
@@ -758,11 +786,15 @@ pub fn masked_destination(destination: &str) -> String {
 /// nobody registered exactly as they answer one naming a user that exists —
 /// reporting a delivery — rather than with a refusal that tells the caller the
 /// account does not exist. Nothing was sent and nothing is stored, so the
-/// destination reported is a SIMULATED one: a fixed masked address, which names
-/// nothing of the request and nothing of this emulator's state, so no two
-/// usernames can be told apart by the answer they get.
-pub fn simulated_code_delivery_details() -> Option<CodeDeliveryDetailsType> {
-    code_delivery_details(SIMULATED_DESTINATION_ATTRIBUTE, SIMULATED_DESTINATION)
+/// destination reported is a SIMULATED one, and it is derived from the request
+/// that asked for it ([`simulated_destination`]) rather than being a literal:
+/// a destination that is the same characters whatever the request named tells
+/// the caller, by itself, that no such user exists.
+pub fn simulated_code_delivery_details(username: &str) -> Option<CodeDeliveryDetailsType> {
+    code_delivery_details(
+        SIMULATED_DESTINATION_ATTRIBUTE,
+        &simulated_destination(username),
+    )
 }
 
 /// The attribute a simulated delivery is reported against: an email address is
@@ -770,11 +802,25 @@ pub fn simulated_code_delivery_details() -> Option<CodeDeliveryDetailsType> {
 /// travels by is the one [`delivery_medium`] maps it to.
 pub(super) const SIMULATED_DESTINATION_ATTRIBUTE: &str = "email";
 
-/// The address [`simulated_code_delivery_details`] reports, which identifies
-/// nobody: it is reported through the same masking every real destination is
-/// reported through ([`masked_destination`]), so the answer for a user nobody
-/// registered has the shape of the answer for one that exists.
-pub(super) const SIMULATED_DESTINATION: &str = "a@b";
+/// The address [`simulated_code_delivery_details`] reports a code went to, read
+/// out of the `Username` the request submitted — the one thing a request naming
+/// a user nobody registered carries.
+///
+/// It is reported through the masking every real destination is reported through
+/// ([`masked_destination`]), which discloses the first character of an address's
+/// local part and the first character of its domain and nothing else. Both come
+/// from the submitted username: a username already in address form gives each
+/// from its own part, and one that carries no domain at all is read as the local
+/// part alone, its first character standing for the domain's too. So the answer
+/// for a user nobody registered has the shape AND the derivation of the answer
+/// for one that exists, and differs between two usernames exactly as two real
+/// addresses do.
+pub(super) fn simulated_destination(username: &str) -> String {
+    match username.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => username.to_string(),
+        _ => format!("{username}@{username}"),
+    }
+}
 
 /// The delivery details for a verification message sent to `value` for
 /// `attribute`, or `None` for an attribute no message is sent for.

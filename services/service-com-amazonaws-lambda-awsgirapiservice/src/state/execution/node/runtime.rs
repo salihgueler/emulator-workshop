@@ -56,6 +56,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     var hostHkdf = globalThis.__hostHkdf;
     var hostRandomHex = globalThis.__hostRandomHex;
     var hostAwsCall = globalThis.__hostAwsCall;
+    var hostHttpSend = globalThis.__hostHttpSend;
     var hostCompileScript = globalThis.__hostCompileScript;
     var hostZoneOffsetMs = globalThis.__hostZoneOffsetMs;
     var hostEncode = globalThis.__hostEncode;
@@ -72,6 +73,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     delete globalThis.__hostHkdf;
     delete globalThis.__hostRandomHex;
     delete globalThis.__hostAwsCall;
+    delete globalThis.__hostHttpSend;
     delete globalThis.__hostCompileScript;
     delete globalThis.__hostZoneOffsetMs;
     delete globalThis.__hostEncode;
@@ -80,10 +82,18 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     // Dynamic import is the one way a module of the package is loaded as an ES module. It
     // is compiled here, once, so a run never depends on it being available at any later
-    // point.
+    // point — and through the same seam a module of the package is compiled by, under the
+    // name node holds its own ES loader at ([`internalUnitOf`]), so a frame taken inside it
+    // names a module of the runtime rather than an anonymous compilation of the host's.
     var dynamicImport = null;
     try {
-        dynamicImport = new Function('specifier', 'return import(specifier);');
+        dynamicImport = hostCompileScript(
+            internalUnitOf('modules/esm/loader'),
+            'export default function (specifier) {\n    return import(specifier);\n};\n'
+        );
+        if (typeof dynamicImport !== 'function') {
+            dynamicImport = null;
+        }
     } catch (error) {
         dynamicImport = null;
     }
@@ -98,6 +108,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // The major version of the managed runtime this invocation names, which is what the
     // layer search path's own `node<major>` directory is keyed by.
     var nodeMajor = '';
+    // The ENGINE's own `stack` accessor, kept as this runtime found it on `Error.prototype`
+    // before wrapping it ([`installErrorStack`]): it answers the frames of an error, which is
+    // what the wrapper reports under the head line a node runtime opens a stack with.
+    var engineStack = null;
 
     // ---------------------------------------------------------------- paths
 
@@ -477,13 +491,23 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     }
 
     // The module scope's function, compiled as a unit the engine knows by `name`. A core
-    // module is compiled the same way, under the `node:` name it is imported by.
+    // module is compiled the same way, under the internal name [`internalUnitOf`] states.
     function compileModule(name, wrapped) {
         var compiled = hostCompileScript(name, wrapped);
         if (typeof compiled !== 'function') {
             throw new Error("Cannot compile module '" + name + "'");
         }
         return compiled;
+    }
+
+    // The unit name the runtime's own implementation of the core module `name` is compiled
+    // under: node holds the implementation of a module a handler imports by its `node:`
+    // name under its INTERNAL namespace, and that is the name a frame taken inside one
+    // carries. It is not a name any specifier resolves to — module resolution answers
+    // package files and the `node:` core names alone ([`resolveModule`]) — so it names a
+    // source of this execution environment without being a module guest code can import.
+    function internalUnitOf(name) {
+        return 'node:internal/' + name;
     }
 
     // Whether `id` is an id this runtime itself would have produced: a core module's, or a
@@ -543,25 +567,18 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
                 // line, so every line of the module keeps the number it has in the file
                 // the caller wrote and a stack frame of it names that line.
                 //
-                // A CORE module is compiled by the engine's own function constructor
-                // instead: the name a compilation unit is known by is the name a module of
-                // it is IMPORTED by, and a core module's import name is the one its own ES
-                // wrapper is declared under ([`requiredWrapper`]), which must stay that
-                // wrapper's.
-                var compiled = core
-                    ? new Function(
-                        'exports',
-                        'require',
-                        'module',
-                        '__filename',
-                        '__dirname',
-                        source + '\n'
-                    )
-                    : compileModule(
-                        filename,
-                        'export default function (exports, require, module, __filename, '
-                            + '__dirname) {' + source + '\n};\n'
-                    );
+                // A CORE module is compiled as a unit of its own too, under the INTERNAL
+                // name the runtime holds its implementation of that module by: a frame
+                // taken inside it names that module, the way a frame inside one of node's
+                // own internals does, rather than the pseudo-file the engine's function
+                // constructor would give an anonymous compilation. The name cannot be the
+                // `node:` name the module is imported by, because that one is already the
+                // unit of its own ES wrapper ([`requiredWrapper`]).
+                var compiled = compileModule(
+                    core ? internalUnitOf(id.slice(CORE_PREFIX.length)) : filename,
+                    'export default function (exports, require, module, __filename, '
+                        + '__dirname) {' + source + '\n};\n'
+                );
                 compiled.call(
                     module.exports,
                     module.exports,
@@ -697,18 +714,60 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     var util = requireId('core:util');
 
-    function writeLine(args) {
-        hostLog(util.format.apply(null, Array.prototype.slice.call(args)) + '\n');
+    // The value of `AWS_LAMBDA_LOG_FORMAT` whose records are STRUCTURED, which is the member
+    // `LoggingConfig.LogFormat` carries: "the format in which Lambda sends your function's
+    // application and system logs to CloudWatch. Select between plain text and structured
+    // JSON".
+    var JSON_LOG_FORMAT = 'JSON';
+
+    // The frame a managed node runtime delivers a console line in, under the TEXT log
+    // format: the instant it was written, the invocation it belongs to, the LEVEL of the
+    // console method that wrote it, and the formatted text — four tab-separated fields, in
+    // that order, which is what lets a client correlate a line to an invocation and filter
+    // by level. It is the same frame the runtime's own `Invoke Error` record carries
+    // ([`logInvokeError`]), so one runtime writes one kind of line.
+    //
+    // Under the STRUCTURED format the same record is ONE JSON object instead — the level,
+    // the message, the invocation and the instant as named members — because a function whose
+    // `LogFormat` is JSON has its application records delivered as records rather than as
+    // text ([`jsonRecords`]).
+    //
+    // A line written while NO invocation is bound — at module load, before a request
+    // reaches the handler — belongs to no invocation, so it is delivered as the text it is
+    // rather than attributed to one.
+    function writeLine(level, args) {
+        var text = util.format.apply(null, Array.prototype.slice.call(args));
+        if (state === null || state.requestId === null || state.requestId === undefined) {
+            hostLog(text + '\n');
+            return;
+        }
+        if (jsonRecords()) {
+            hostLog(JSON.stringify({
+                timestamp: new Date().toISOString(),
+                level: level,
+                message: text,
+                requestId: state.requestId
+            }) + '\n');
+            return;
+        }
+        hostLog(new Date().toISOString() + '\t' + state.requestId + '\t' + level + '\t'
+            + text + '\n');
+    }
+
+    // Whether this invocation's records are the structured ones, which the invocation's own
+    // environment states as the function's configured `LogFormat`.
+    function jsonRecords() {
+        return state !== null && state.logFormat === JSON_LOG_FORMAT;
     }
 
     var console = {
-        log: function () { writeLine(arguments); },
-        info: function () { writeLine(arguments); },
-        debug: function () { writeLine(arguments); },
-        dir: function () { writeLine(arguments); },
-        warn: function () { writeLine(arguments); },
-        error: function () { writeLine(arguments); },
-        trace: function () { writeLine(arguments); }
+        log: function () { writeLine('INFO', arguments); },
+        info: function () { writeLine('INFO', arguments); },
+        debug: function () { writeLine('DEBUG', arguments); },
+        dir: function () { writeLine('INFO', arguments); },
+        warn: function () { writeLine('WARN', arguments); },
+        error: function () { writeLine('ERROR', arguments); },
+        trace: function () { writeLine('TRACE', arguments); }
     };
     globalThis.console = console;
 
@@ -844,9 +903,108 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             };
         }
         installAbort();
+        installErrorStack();
+        installErrorText();
         // "Error.stackTraceLimit ... The default value is 10": the number of frames an
         // error's own stack carries, which `NODE_OPTIONS` can set.
         Error.stackTraceLimit = 10;
+    }
+
+    // ---------------------------------------------------------------- error stacks
+
+    // The frames the ENGINE took for `error`, as its own text: one `    at <name> (<unit>)`
+    // line per frame, and nothing else — the engine's stack carries no head line.
+    //
+    // Read through the accessor `Error.prototype` carried before this runtime wrapped it, so
+    // it answers the frames even for an error whose `stack` a handler has since assigned.
+    function engineFrames(error) {
+        if (engineStack === null) {
+            return undefined;
+        }
+        try {
+            return engineStack.call(error);
+        } catch (unavailable) {
+            return undefined;
+        }
+    }
+
+    // The line a stack OPENS with: the error's own string representation — `<name>: <message>`,
+    // the name alone for an error carrying no message, and the message alone for one carrying
+    // no name.
+    //
+    // The message is the one the RUNTIME words for that error class ([`decorated`]), not the
+    // raw text the engine built: this line is what a handler that CAUGHT the error reads off
+    // its `stack` and writes to its log, and what the error document of one that did not
+    // catch it reports, so both read one wording of one failure.
+    function errorHead(error) {
+        var name = error.name === undefined || error.name === null ? 'Error' : String(error.name);
+        var message = error.message === undefined || error.message === null
+            ? ''
+            : decorated(String(error.message));
+        if (name === '') {
+            return message;
+        }
+        return message === '' ? name : name + ': ' + message;
+    }
+
+    // `stack` as a node runtime reports it: the error's own head line ([`errorHead`]), then one
+    // line per frame the engine took.
+    //
+    // The engine answers the FRAMES alone, so this runtime wraps its accessor — on
+    // `Error.prototype`, which is where the engine keeps it and where no error carries one of
+    // its own, so EVERY error reads this way whether the engine raised it or the handler
+    // constructed it. That head line is what tells code reading a failure by its `stack` WHAT
+    // failed: a handler that reports an error's stack — which is what a custom resource
+    // provider sends CloudFormation as its failure — otherwise reports frames with no class and
+    // no message in front of them.
+    //
+    // Assigning `stack` still replaces it: the assignment puts an own property on the error, as
+    // it does on a managed runtime, so what a handler put there is what reads back.
+    function installErrorStack() {
+        var held = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        if (held === undefined || typeof held.get !== 'function') {
+            return;
+        }
+        engineStack = held.get;
+        Object.defineProperty(Error.prototype, 'stack', {
+            configurable: true,
+            get: function () {
+                var taken = engineFrames(this);
+                // `Error.prepareStackTrace`: where one is installed, what IT answers is the
+                // stack — head line and all — so nothing is put in front of it.
+                if (typeof Error.prepareStackTrace === 'function') {
+                    return taken;
+                }
+                var frames = typeof taken === 'string' ? taken : '';
+                while (frames !== '' && frames.charAt(frames.length - 1) === '\n') {
+                    frames = frames.slice(0, frames.length - 1);
+                }
+                var head = errorHead(this);
+                return frames === '' ? head : head + '\n' + frames;
+            },
+            set: function (value) {
+                Object.defineProperty(this, 'stack', {
+                    value: value,
+                    writable: true,
+                    enumerable: false,
+                    configurable: true
+                });
+            }
+        });
+    }
+
+    // An error AS TEXT — `String(error)`, `` `${error}` `` and `error.toString()`, the three
+    // spellings a handler writes one to its log by: the head line a stack opens with
+    // ([`errorHead`]), which is the `<name>: <message>` an `Error.prototype.toString` answers
+    // and carries the wording this runtime states for the class.
+    function installErrorText() {
+        Object.defineProperty(Error.prototype, 'toString', {
+            configurable: true,
+            writable: true,
+            value: function () {
+                return errorHead(this);
+            }
+        });
     }
 
     // The abort pair a cancellable asynchronous call is given: a signal with the one event
@@ -1095,9 +1253,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     // What a node runtime reports for a value a handler threw. An ERROR reports its own
     // class, its message and its stack — whose first line is the "<ErrorType>: <message>"
-    // line, which this engine's stack does not carry, so it is stated here. Anything else
-    // reports the TYPE of the value and the value as text, with no trace at all, because a
-    // value that is not an error carries no stack to report.
+    // line, stated here from the class and the message this runtime reports, so the wording
+    // it reports and the wording the trace opens with are one. Anything else reports the TYPE
+    // of the value and the value as text, with no trace at all, because a value that is not an
+    // error carries no stack to report.
     function raised(error) {
         if (!(error instanceof Error)) {
             return {
@@ -1110,11 +1269,12 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         var type = typeof error.name === 'string' && error.name !== '' ? error.name : 'Error';
         var message = error.message === undefined ? '' : String(error.message);
         var trace = traceLines(type + ': ' + decorated(message));
-        if (typeof error.stack === 'string' && error.stack !== '') {
-            var frames = error.stack.split('\n');
-            for (var index = 0; index < frames.length; index += 1) {
-                if (frames[index] !== '') {
-                    trace.push(frames[index]);
+        var frames = tracedFrames(error);
+        if (frames !== '') {
+            var lines = frames.split('\n');
+            for (var index = 0; index < lines.length; index += 1) {
+                if (lines[index] !== '') {
+                    trace.push(lines[index]);
                 }
             }
         }
@@ -1124,6 +1284,15 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             errorMessage: decorated(message),
             trace: trace
         };
+    }
+
+    // The part of an error's `stack` that follows the head line it opens with
+    // ([`errorHead`]) — which, for an error whose stack a handler ASSIGNED, is the text that
+    // handler put there, since an assigned stack opens with no head line of this runtime's.
+    function tracedFrames(error) {
+        var stack = typeof error.stack === 'string' ? error.stack : '';
+        var head = errorHead(error);
+        return head !== '' && stack.indexOf(head) === 0 ? stack.slice(head.length) : stack;
     }
 
     // How many entries of a reported trace its HEAD line occupies: one per line of the
@@ -1229,11 +1398,26 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // id, the ERROR level and the error document, which is where a client reads what a
     // failed invocation came to. Written once per invocation, because one invocation fails
     // once.
+    //
+    // Under the STRUCTURED format it is ONE JSON object like every other record of such a
+    // function, carrying the error's class, message and stack as named members.
     function logInvokeError(reported) {
         if (state === null || state.loggedError) {
             return;
         }
         state.loggedError = true;
+        if (jsonRecords()) {
+            hostLog(JSON.stringify({
+                timestamp: new Date().toISOString(),
+                level: 'ERROR',
+                message: reported.errorMessage,
+                requestId: state.requestId,
+                errorType: reported.errorType,
+                errorMessage: reported.errorMessage,
+                stackTrace: reported.trace
+            }) + '\n');
+            return;
+        }
         hostLog(new Date().toISOString() + '\t' + state.requestId + '\tERROR\tInvoke Error \t'
             + JSON.stringify({
                 errorType: reported.errorType,
@@ -1646,6 +1830,8 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             callbackError: null,
             callbackValue: null,
             requestId: input.requestId,
+            // The FORM this invocation's records take, which its own environment states.
+            logFormat: input.environment.AWS_LAMBDA_LOG_FORMAT,
             esModuleHint: null,
             loggedError: false,
             rejections: []
@@ -1767,9 +1953,23 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             return out;
         },
         // The ONE call the AWS SDK this runtime supplies makes: the host decides which
-        // services are reachable, signs the request and dispatches it.
-        awsCall: function (service, operation, region, body) {
-            return hostAwsCall(service, operation, region, body);
+        // services are reachable, signs the request and dispatches it. The credentials the
+        // CLIENT was built with travel with the call, so a client built with a session the
+        // handler was vended is signed as that session; one built with none is signed as the
+        // identity the invocation was given.
+        awsCall: function (service, operation, region, body, credentials) {
+            return hostAwsCall(
+                service,
+                operation,
+                region,
+                body,
+                typeof credentials === 'string' ? credentials : ''
+            );
+        },
+        // The ONE request the `http` and `https` core modules send: the host decides which
+        // addresses are reachable, signs the request and dispatches it.
+        httpSend: function (method, url, headers, body) {
+            return hostHttpSend(method, url, headers, body);
         },
         // The offset of a named time zone at an instant, which `Intl` and the local reading
         // of `Date` stand on.

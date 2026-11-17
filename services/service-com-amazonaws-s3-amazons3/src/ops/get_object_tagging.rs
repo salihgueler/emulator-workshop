@@ -216,15 +216,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         // A delete marker is no object, so it carries no tag set to report: 405, the status
         // S3 answers an object-level call addressed to a marker with, as every other
-        // version-addressed subresource of this service answers it.
-        if version_id.is_some_and(|named| {
-            bucket
-                .stored_version(&input.key, named)
-                .is_some_and(|held| held.as_delete_marker().is_some())
-        }) {
-            return Err(crate::scaffolded::Scaffolded::method_not_allowed(
+        // version-addressed subresource of this service answers it — naming the marker in
+        // the refusal's two headers (see `crate::service::wire`'s delete-marker note).
+        if let Some(marker) =
+            version_id.and_then(|named| bucket.delete_marker_version(&input.key, named))
+        {
+            return Err(crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
                 TAGGING_READ_METHOD,
-                crate::state::DELETE_MARKER_RESOURCE_TYPE,
+                marker,
             ));
         }
         let Some(object) = bucket.addressed_object(&input.key, version_id) else {
@@ -256,11 +255,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 })
                 .collect(),
             // "The versionId of the object for which you got the tagging information":
-            // the version this read reported the tag set OF, which is the id the store
-            // holds for it. A version that has none — the current object of a bucket whose
-            // versioning was never enabled, and the null version of a suspended one —
-            // names no version, which is how S3 answers one too.
-            version_id: object.version_id.clone(),
+            // the version this read reported the tag set OF — the id the store minted for
+            // it, and `null` for the version a bucket that carries a versioning
+            // configuration stored while its status was not `Enabled`
+            // ([`crate::state::Bucket::reported_version_id`]). A bucket whose versioning
+            // was never set addresses no version, so none is reported.
+            version_id: bucket.reported_version_id(object.version_id.as_deref()),
         })
     }
 }

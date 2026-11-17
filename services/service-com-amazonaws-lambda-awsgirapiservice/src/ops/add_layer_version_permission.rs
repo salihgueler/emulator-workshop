@@ -201,6 +201,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         let region = crate::state::request_region(ctx);
+        // Whose layer version the request named is decided before anything is looked up or
+        // changed: a layer version of another account is reachable only through ITS OWN
+        // permissions policy, which this endpoint does not hold (see
+        // `crate::state::layer_authorization`).
+        crate::state::authorize_layer_access(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &input.layer_name,
+            Some(input.version_number),
+        )?;
+
         let mut store = state.lock();
         let resolved = crate::state::resolve_layer_version(
             &mut store,
@@ -320,7 +332,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let added = statement.to_json();
         policy.statements.push(statement);
 
-        let size = policy.to_json().len();
+        // The same accounting a function's policy is measured by: the document's bytes
+        // plus the per-statement cost the quota counts
+        // (`crate::state::PolicyRecord::measured_size`).
+        let size = policy.measured_size();
         if size > crate::state::MAX_POLICY_SIZE_BYTES {
             return Err(
                 AddLayerVersionPermissionErrorModeled::PolicyLengthExceededException(

@@ -57,9 +57,22 @@
 //!
 //! A statement may be CONDITIONED, and a condition is decided against the keys the request
 //! carries values for — the request's own members, the global keys this gate answers for
-//! every request, and whether the credential that signed was MFA-backed
-//! ([`authorization::multi_factor_auth_conditions`], read from the credential rather than
-//! decided here), which is what a "deny unless MFA is present" statement is written over.
+//! every request, and the two facts only the CREDENTIAL can answer: whether the one that
+//! signed was MFA-backed ([`authorization::multi_factor_auth_conditions`]), which is what a
+//! "deny unless MFA is present" statement is written over, and the instant the session it
+//! belongs to was issued ([`authorization::token_issue_time_conditions`]), which is what a
+//! statement revoking every session issued before a cut-off is written over. Both are read
+//! from the credential rather than decided here, and a long-term access key carries a value
+//! for neither. Two more come from the TAGS in play: the session tags the credential carries
+//! (`aws:PrincipalTag/<key>`) and the tags of the bucket the request addressed while ABAC is
+//! enabled on it (`aws:ResourceTag/<key>`, [`AddressedBucketTags`]) — the pair an
+//! attribute-based grant is written over, where the policy states the principal's tag as a
+//! VARIABLE and the evaluator substitutes it from this same context.
+//!
+//! A credential whose PRINCIPAL no longer exists is not judged here at all: its access key id
+//! resolves to nobody, so the request is refused at credential resolution — before any policy
+//! is read — in the code S3 answers an access key id that resolves to nothing with (see
+//! [`super::withdrawn_credential`]).
 //!
 //! A statement that names the ACCOUNT rather than the caller (the account's root ARN, or the
 //! bare account id that stands for it) delegates to the account rather than granting — "you
@@ -78,7 +91,13 @@
 //!   nor IAM holds a record for speaks for the account itself — the position AWS account root
 //!   credentials are in, which no identity-based policy bounds — so it is allowed where no
 //!   readable document denies it. This is also what every in-process call another emulated
-//!   service makes against S3 presents.
+//!   service makes against S3 presents. It is the standing of the identity whose DOCUMENTS are
+//!   in force (`sts_store::identity_is_account_credential`), so a session that credential
+//!   minted stands in the same position: nothing identity-based withholds its actions, and
+//!   what it may do is what the scope its mint passed allows — which is what a refusal of a
+//!   request outside that scope names. Standing in for the account's ROOT USER is a different
+//!   question, asked of the principal rather than of the identity in force, and only the three
+//!   bucket-policy operations ask it ([`policy_operation_denial`]).
 //! * **A principal holding an attachment this emulator cannot read.** An AWS-managed policy
 //!   is owned by AWS rather than by the account, so the account's store holds no document for
 //!   it; refusing on a grant this emulator cannot see would deny access AWS permits. An
@@ -155,6 +174,27 @@ pub const GET_ENCRYPTION_CONFIGURATION_ACTION: &str = "s3:GetEncryptionConfigura
 /// The IAM action a bucket-policy write is authorized under: "the `s3:PutBucketPolicy`
 /// permission is required in a policy" (`PutBucketPolicy`'s own documentation).
 pub const PUT_BUCKET_POLICY_ACTION: &str = "s3:PutBucketPolicy";
+
+/// The IAM action a listing of the ACCOUNT's buckets is authorized under: "to grant IAM
+/// permission to use this operation, you must add the `s3:ListAllMyBuckets` policy action"
+/// (`ListBuckets`'s own documentation). It is not covered by the permission to list ONE
+/// bucket's objects ([`LIST_BUCKET_ACTION`]), which is a different action on a different
+/// resource.
+pub const LIST_ALL_MY_BUCKETS_ACTION: &str = "s3:ListAllMyBuckets";
+
+/// The IAM action a listing of the account's DIRECTORY buckets is authorized under: "you
+/// must have the `s3express:ListAllMyDirectoryBuckets` permission in an IAM identity-based
+/// policy instead of a bucket policy" (`ListDirectoryBuckets`'s own documentation). It
+/// addresses no resource of its own either, and it belongs to the directory-bucket action
+/// namespace rather than to `s3`, so a grant of the general purpose listing does not cover
+/// it.
+pub const LIST_ALL_MY_DIRECTORY_BUCKETS_ACTION: &str = "s3express:ListAllMyDirectoryBuckets";
+
+/// The resource an action that addresses no resource of its own is decided over: IAM's own
+/// wildcard, which is the only `Resource` element a statement granting such an action can
+/// carry — the account's bucket listing names no bucket, so a grant scoped to one bucket's
+/// ARN does not reach it, while `"Resource": "*"` does.
+const ACCOUNT_WIDE_RESOURCE: &str = "*";
 
 /// What a refusal names as the principal of a request whose session credential has already
 /// expired: that credential speaks for nobody, and the key it presented is not quoted back.
@@ -238,6 +278,15 @@ pub struct Caller {
     /// session, else the principal's own ARN. It is what `aws:PrincipalArn` answers with
     /// (`authorization::global_conditions`), and empty for a caller that speaks for nobody.
     pub identity_arn: String,
+    /// The UNIQUE ID of the principal the credential speaks for, as `sts:GetCallerIdentity`
+    /// reports it for that credential: the value `aws:userid` answers with
+    /// (`authorization::global_conditions`). For a role session it is the session's own
+    /// composite rather than the role's id, which is what lets a document pin access to one
+    /// named session. Empty for a caller that speaks for nobody, whose key is then absent.
+    pub user_id: String,
+    /// The Region the request was ADDRESSED to, read off the request itself
+    /// (`crate::state::request_region`): the value `aws:RequestedRegion` answers with.
+    pub requested_region: String,
     /// The spellings that name the ACCOUNT the principal belongs to rather than the
     /// principal: they decide a deny and never grant (see the module docs).
     pub account_principals: Vec<String>,
@@ -253,9 +302,25 @@ pub struct Caller {
     /// long-term access key, which carries no value for the key
     /// (`sts_store::Caller::multi_factor_auth_present`).
     pub multi_factor_auth_present: Option<bool>,
-    /// Set when this request presents the account's own published credential, which holds no
-    /// IAM policies (see the module docs).
+    /// What the request's SESSION-ISSUE-TIME key answers for the credential presented: `Some`
+    /// for a credential that belongs to a session, carrying the instant it was issued as the
+    /// registry recorded it (`sts_store::Caller::token_issue_time`), and `None` for a
+    /// long-term access key, which belongs to no session and carries no value for the key.
+    pub token_issue_time: Option<String>,
+    /// Set when the identity whose documents are in force for this request is the account's
+    /// own published credential, which holds no IAM policies (see the module docs) — the
+    /// credential itself, and a session it minted, whose permissions are the intersection of
+    /// that identity's policies and the scope the mint passed.
     pub account_credential: bool,
+    /// Set when the PRINCIPAL this request speaks for is that credential ITSELF rather than a
+    /// session minted with it: the position AWS's account root user is in, which is what the
+    /// three bucket-policy operations are never refused ([`policy_operation_denial`]).
+    ///
+    /// Held beside [`Self::account_credential`] because the two questions have different
+    /// answers for one credential: a session the account's own credential minted is judged on
+    /// that identity's (unbounded) documents, and is still a principal of its own — scoped by
+    /// the session policies its mint passed — so it is not the root principal of anything.
+    pub account_root_principal: bool,
     /// Set when the principal carries a policy whose document the IAM store does not hold —
     /// an AWS-managed policy (see the module docs).
     pub unreadable_attachment: bool,
@@ -318,6 +383,13 @@ impl Caller {
 /// already made due: that write is owed at the same instant whether or not anybody called,
 /// which is why a REPORTING operation of this service may take this decision too.
 ///
+/// The key id is read WHEREVER SigV4 put it ([`::service_common::request_access_key_id`]):
+/// the `Authorization` header of a header-signed request, and the `X-Amz-Credential` scope of
+/// a query-signed (presigned) one. A presigned URL is signed by whoever minted it and carries
+/// that credential's own scope, so the later request it names is judged on the policies in
+/// force on THAT principal — which is what makes a presigned URL no more than its signer may
+/// do — rather than on nobody's.
+///
 /// A request another service made as its own SERVICE PRINCIPAL is that principal and nothing
 /// else ([`service_principal_call`], and the module docs for why): its credential is one the
 /// emulator minted for that one call, so no session and no IAM identity stands behind it.
@@ -325,6 +397,9 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
 ) -> Caller {
+    // Which endpoint this request addressed, which every caller answers `aws:RequestedRegion`
+    // with: a property of the request alone, so it is read before the credential is resolved.
+    let requested_region = crate::state::request_region(ctx.parts());
     if let Some(call) = service_principal_call(engine, ctx) {
         ::tracing::debug!(
             principal = %call.principal,
@@ -332,9 +407,12 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
             "this request is one another service is making as its own service principal, so it \
              is authorized as that principal acting for that resource"
         );
-        return Caller::of_service_principal(call);
+        return Caller {
+            requested_region,
+            ..Caller::of_service_principal(call)
+        };
     }
-    let access_key_id = ::engine::extract_akid(&ctx.parts().headers);
+    let access_key_id = ::service_common::request_access_key_id(ctx.parts());
     let iam_state = sts_store::iam_state(engine);
     // A long-term access key speaks for the IAM user that holds it, which is the identity
     // STS itself reports for it; a key no store holds is the account's own credential.
@@ -353,6 +431,10 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
         .map(|caller| {
             (
                 caller.identity.arn.clone(),
+                // The unique id of the principal the credential speaks for, which is what
+                // `sts:GetCallerIdentity` answers for it and what `aws:userid` is decided
+                // against — the session's own composite for a session.
+                caller.identity.user_id.clone(),
                 caller.role_arn.clone(),
                 // WHOSE identity-based documents are in force for this credential, which is
                 // not always the principal it speaks for: the role behind an assumed-role
@@ -361,6 +443,10 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
                 caller.identity_policies_arn().to_string(),
                 caller.session_policies.clone(),
                 caller.multi_factor_auth_present(),
+                // The instant the session was issued, as the registry recorded it: what the
+                // request's `aws:TokenIssueTime` key answers, rendered by STS's own one
+                // reading of it (`sts_store::Caller::token_issue_time`).
+                caller.token_issue_time(),
                 // The tags are the registry's record of the session, so they are known
                 // exactly for a credential it minted.
                 caller.kind.is_some(),
@@ -371,9 +457,11 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
         // long-term identity it was resolved to, and is judged on that identity's documents.
         None => Ok((
             long_term.arn.clone(),
+            long_term.user_id.clone(),
             None,
             long_term.arn.clone(),
             sts_store::SessionPolicies::default(),
+            None,
             None,
             false,
             Vec::new(),
@@ -383,25 +471,42 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
     // principal spelling, so every action it asks for falls to the implicit deny.
     let Ok((
         arn,
+        user_id,
         role_arn,
         policies_arn,
         session_policies,
         multi_factor_auth_present,
+        token_issue_time,
         tags_known,
         tags,
     )) = resolved
     else {
         return Caller {
             arn: EXPIRED_CREDENTIAL_PRINCIPAL.to_string(),
+            requested_region,
             ..Caller::default()
         };
     };
     let mut caller = Caller {
-        account_credential: arn == sts_store::ambient_identity().arn,
+        // Whether NOTHING identity-based bounds this request is a question about the identity
+        // whose documents are in force for the credential presented, not about the principal
+        // it speaks for: a federated-user session is judged on the IAM user whose long-term
+        // credentials minted it, so a session the account's own published credential minted is
+        // bounded by no document exactly as that credential itself is, while the principal a
+        // refusal names stays the federated user
+        // (`sts_store::identity_is_account_credential`).
+        account_credential: sts_store::identity_is_account_credential(&policies_arn),
+        // Whether the request presents that credential ITSELF is the other question, asked of
+        // the principal: a session it minted speaks for a principal of its own and is capped by
+        // the scope the mint passed, so it is not AWS's account root user.
+        account_root_principal: sts_store::identity_is_account_credential(&arn),
         principals: vec![arn.clone()],
         account_principals: iam::account_principals(&arn),
         arn,
+        user_id,
+        requested_region,
         multi_factor_auth_present,
+        token_issue_time,
         tags,
         tags_known,
         ..Caller::default()
@@ -483,10 +588,18 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
 /// connections from the specified VPC ID" (`VpcConfiguration$VpcId`), so a request that
 /// reached it from outside that VPC is refused for the NETWORK it came over, in the sentence
 /// an explicit resource-policy deny is worded in — and no grant in any document lifts it.
+///
+/// ## The ADDRESSED bucket's own tags
+///
+/// `addressed_tags` is what the bucket the request addressed answers the
+/// `aws:ResourceTag/<key>` family with ([`AddressedBucketTags`]), which is how a statement
+/// conditioned on the resource's own tags — the ABAC shape, where the grant holds only for a
+/// principal whose session tag matches the bucket's — is decided at all.
 #[must_use]
 pub fn denial(
     caller: &Caller,
     policy: Option<&str>,
+    addressed_tags: &AddressedBucketTags,
     action: &str,
     resource: &str,
     conditions: &[(String, String)],
@@ -530,48 +643,37 @@ pub fn denial(
     // standing undecided. A request that came through an access point also answers the two
     // keys naming it, which is what a bucket policy that delegates to its access points is
     // written over.
-    let mut context = conditions.to_vec();
-    context.extend(authorization::global_conditions(&caller.identity_arn));
-    context.extend(authorization::multi_factor_auth_conditions(
-        caller.multi_factor_auth_present,
-    ));
-    // The session tags the principal carries, which is what an ABAC policy conditioned on
-    // `aws:PrincipalTag/<key>` is decided against. The family is DECLARED only for a
-    // session whose tags are known in full, so a clause over a tag the principal does not
-    // carry is decided as absent there and stays undecided for a credential whose tags this
-    // gate cannot read.
-    for (key, value) in &caller.tags {
-        context.push((
-            format!("{PRINCIPAL_TAG_CONDITION_KEY_FAMILY}{key}"),
-            value.clone(),
-        ));
-    }
+    let mut context = caller_conditions(caller, conditions);
     if let Some(route) = &through {
         context.extend(authorization::access_point_conditions(route));
     }
-    // The keys this decision PUBLISHES: a service principal's call knows two more than any
-    // other request does (the resource it acts for and that resource's account), and every
-    // other request is judged against the list as it stands — borrowed rather than copied,
-    // since that is the common case.
-    let published: ::std::borrow::Cow<'_, [&str]> = match &caller.service_principal {
-        None if !caller.tags_known => ::std::borrow::Cow::Borrowed(PUBLISHED_CONDITION_KEYS),
-        None => {
-            let mut published = PUBLISHED_CONDITION_KEYS.to_vec();
-            published.push(PRINCIPAL_TAG_CONDITION_KEY_FAMILY);
-            ::std::borrow::Cow::Owned(published)
-        }
-        Some(call) => {
-            context.extend(authorization::service_principal_conditions(
-                &call.source_arn,
-                &call.source_account,
-            ));
-            let mut published = PUBLISHED_CONDITION_KEYS.to_vec();
-            published.extend(authorization::SERVICE_PRINCIPAL_CONDITION_KEYS);
-            if caller.tags_known {
-                published.push(PRINCIPAL_TAG_CONDITION_KEY_FAMILY);
-            }
-            ::std::borrow::Cow::Owned(published)
-        }
+    // The keys this decision PUBLISHES beside the list every request is judged against: a
+    // service principal's call knows two more (the resource it acts for and that resource's
+    // account), and a request addressed to a bucket under ABAC knows the whole family naming
+    // that bucket's tags.
+    let mut also_published: Vec<&'static str> = Vec::new();
+    if let Some(call) = &caller.service_principal {
+        context.extend(authorization::service_principal_conditions(
+            &call.source_arn,
+            &call.source_account,
+        ));
+        also_published.extend(authorization::SERVICE_PRINCIPAL_CONDITION_KEYS);
+    }
+    // The tags of the bucket the request ADDRESSED, which is what a statement conditioned on
+    // `aws:ResourceTag/<key>` is decided against. The family is published only where the
+    // bucket answers it, so a clause over a tag key such a bucket does not carry is decided
+    // as absent while the same clause about a bucket outside ABAC stays undecided.
+    if let Some(tags) = addressed_tags.answered() {
+        context.extend(tags.iter().cloned());
+        also_published.push(state::RESOURCE_TAG_CONDITION_KEY_FAMILY);
+    }
+    // Borrowed rather than copied where nothing is added, since that is the common case.
+    let published: ::std::borrow::Cow<'_, [&str]> = if also_published.is_empty() {
+        published_keys(caller)
+    } else {
+        let mut published = published_keys(caller).to_vec();
+        published.extend(also_published);
+        ::std::borrow::Cow::Owned(published)
     };
     let conditions: &[(String, String)] = &context;
     let published: &[&str] = &published;
@@ -678,6 +780,63 @@ pub fn denial(
     ))
 }
 
+/// Why the policies in force refuse `caller` an IAM `action` that addresses NO resource of
+/// its own — the sentence S3 words that refusal in — or `None` when they permit it.
+///
+/// The account's own bucket listing is such an action: it names no bucket, so no bucket
+/// policy is in force on it and nothing but the documents in force on the calling identity —
+/// and the scope its credential was minted with — can allow it. The decision is therefore the
+/// identity half of [`denial`]'s rule, unchanged and over the one resource such a statement
+/// can name ([`ACCOUNT_WIDE_RESOURCE`]): an explicit `Deny` refuses whatever a grant says, an
+/// `Allow` among the caller's documents permits it, a grant the scope does not also allow is
+/// refused naming the scope, and with no grant at all the request falls to IAM's implicit
+/// deny. The callers [`denial`] does not bound are not bounded here either (see the module
+/// docs).
+#[must_use]
+pub fn account_wide_denial(caller: &Caller, action: &str) -> Option<String> {
+    // A call another service made as its own service principal is refused in S3's own
+    // published wording, exactly as in [`denial`]: the sentence IAM words names a USER, and
+    // no IAM identity made that call.
+    let refusal = |reason: &str| {
+        Some(if caller.service_principal.is_some() {
+            state::ACCESS_DENIED_MESSAGE.to_string()
+        } else {
+            state::account_wide_authorization_denial(&caller.arn, action, reason)
+        })
+    };
+    let context = caller_conditions(caller, &[]);
+    let published = published_keys(caller);
+    let request = request_over(
+        action,
+        ACCOUNT_WIDE_RESOURCE,
+        &caller.principals,
+        &context,
+        &published,
+    );
+    let documents = iam::prepare_documents(&caller.documents);
+    let said = iam::identity_outcome_prepared(&documents, &request);
+    if authorization::deny_is_decided(&said, &published) {
+        return refusal(IDENTITY_POLICY_DENY_REASON);
+    }
+    // What the SCOPE the credential was minted with says about this request, read by the
+    // tree's one reading of a resolved scope: a session policy caps what the documents in
+    // force grant and grants nothing of its own, so a request it explicitly denies is refused
+    // whatever any grant says, and a request it does not allow is refused once a grant is
+    // found, naming THEM as the document that withheld it.
+    let scoped = caller.scope.decision(&request);
+    if scoped == Decision::Denied {
+        return refusal(iam::SESSION_POLICY_EXPLICIT_DENY);
+    }
+    if said.decision == Decision::Allowed || caller.identity_is_unbounded() {
+        return if scoped == Decision::Allowed {
+            None
+        } else {
+            refusal(&iam::no_session_policy_allows(action))
+        };
+    }
+    refusal(&iam::no_identity_policy_allows(action))
+}
+
 /// The reason clause IAM publishes for a request an identity-based document explicitly
 /// denies — the identity half of [`state::RESOURCE_POLICY_DENY_REASON`].
 const IDENTITY_POLICY_DENY_REASON: &str = "with an explicit deny in an identity-based policy";
@@ -686,6 +845,92 @@ const IDENTITY_POLICY_DENY_REASON: &str = "with an explicit deny in an identity-
 /// after the tag key it carries: `aws:PrincipalTag/tenant` holds the value of the session
 /// tag `tenant`.
 const PRINCIPAL_TAG_CONDITION_KEY_FAMILY: &str = "aws:PrincipalTag/";
+
+/// What the bucket a request addressed answers the condition-key family naming a bucket's
+/// tags ([`state::RESOURCE_TAG_CONDITION_KEY_FAMILY`]) with, for the decision taken on that
+/// request.
+///
+/// S3 decides access by a bucket's own tags only while ABAC is ENABLED on it — "if ABAC is
+/// enabled on your bucket, you can use tags on the bucket for access control"
+/// (`GetBucketAbac`'s own documentation) — so a bucket under ABAC answers one key per tag it
+/// holds, and the family is PUBLISHED for that decision, which is what lets a clause over a
+/// tag key the bucket does not carry be decided as absent. Every other decision answers the
+/// family not at all: a clause over one of its members stays undecided there, which grants
+/// nothing while a `Deny` carrying it still refuses.
+///
+/// The tags are the BUCKET's for an object resource too: ABAC on a general purpose bucket is
+/// the bucket's property, and the objects it holds are reached under it.
+#[derive(Debug, Clone, Default)]
+pub struct AddressedBucketTags(Option<Vec<(String, String)>>);
+
+impl AddressedBucketTags {
+    /// What `bucket` answers the family with, through the store's one reading of that
+    /// ([`Bucket::resource_tag_conditions`]).
+    #[must_use]
+    pub fn of(bucket: &Bucket) -> Self {
+        Self(bucket.resource_tag_conditions())
+    }
+
+    /// The pairs the family is answered with, or `None` for a decision that does not answer
+    /// it — a request addressed to a bucket outside ABAC, or to no bucket this emulator holds
+    /// (which is what [`AddressedBucketTags::default`] states).
+    fn answered(&self) -> Option<&[(String, String)]> {
+        self.0.as_deref()
+    }
+}
+
+/// The condition context every decision of this gate is taken over: the keys the REQUEST
+/// itself carried (`conditions`), plus the keys this gate holds for EVERY request — who the
+/// caller is, its unique id, which account it belongs to, the Region the request addressed,
+/// whether the credential that signed was
+/// MFA-backed, and the session tags the principal carries — so a statement written over one
+/// of those is decided rather than left undecided.
+///
+/// One place, so a decision taken over a resource ([`denial`]) and one taken over an
+/// account-wide action ([`account_wide_denial`]) answer the same keys.
+fn caller_conditions(caller: &Caller, conditions: &[(String, String)]) -> Vec<(String, String)> {
+    let mut context = conditions.to_vec();
+    context.extend(authorization::global_conditions(
+        &caller.identity_arn,
+        &caller.user_id,
+        &caller.requested_region,
+    ));
+    context.extend(authorization::multi_factor_auth_conditions(
+        caller.multi_factor_auth_present,
+    ));
+    // The instant the session the credential belongs to was issued, which is what a statement
+    // revoking the sessions issued before a cut-off is decided against — and nothing at all
+    // for a long-term key, which belongs to no session.
+    context.extend(authorization::token_issue_time_conditions(
+        caller.token_issue_time.as_deref(),
+    ));
+    // The session tags the principal carries, which is what an ABAC policy conditioned on
+    // `aws:PrincipalTag/<key>` is decided against.
+    for (key, value) in &caller.tags {
+        context.push((
+            format!("{PRINCIPAL_TAG_CONDITION_KEY_FAMILY}{key}"),
+            value.clone(),
+        ));
+    }
+    context
+}
+
+/// The condition keys a decision about `caller` DECLARES it answers: the list this service
+/// publishes for every request, plus the session-tag FAMILY for a caller whose tags are known
+/// in full.
+///
+/// The family is declared only for such a caller, so a clause over a tag the principal does
+/// not carry is decided as absent there and stays undecided for a credential whose tags this
+/// gate cannot read. Borrowed rather than copied where nothing is added, since that is the
+/// common case.
+fn published_keys(caller: &Caller) -> ::std::borrow::Cow<'static, [&'static str]> {
+    if !caller.tags_known {
+        return ::std::borrow::Cow::Borrowed(PUBLISHED_CONDITION_KEYS);
+    }
+    let mut published = PUBLISHED_CONDITION_KEYS.to_vec();
+    published.push(PRINCIPAL_TAG_CONDITION_KEY_FAMILY);
+    ::std::borrow::Cow::Owned(published)
+}
 
 /// One decision's request: `action` on `resource`, asked for the principal spellings
 /// `principals`, in the condition context `conditions`, declaring the keys `published`.
@@ -716,18 +961,26 @@ fn request_over<'a>(
 /// module docs), so those three are never refused it — which is what keeps a document that
 /// denies everything from making the bucket's policy unreadable and unremovable. Every other
 /// principal is judged by the rule above.
+///
+/// It is the credential ITSELF that stands in for the root user
+/// ([`Caller::account_root_principal`]), not a session it minted: a temporary credential
+/// speaks for a principal of its own and may do only what the session policies its mint
+/// passed allow — "if you do not pass any session policies, then the resulting federated user
+/// session has no permissions" (`GetFederationTokenRequest$Policy`) — so these three
+/// operations are decided for it by the rule above, scope and all.
 #[must_use]
 pub fn policy_operation_denial(
     caller: &Caller,
     policy: Option<&str>,
+    addressed_tags: &AddressedBucketTags,
     action: &str,
     resource: &str,
     conditions: &[(String, String)],
 ) -> Option<String> {
-    if caller.account_credential {
+    if caller.account_root_principal {
         return None;
     }
-    denial(caller, policy, action, resource, conditions)
+    denial(caller, policy, addressed_tags, action, resource, conditions)
 }
 
 /// Why S3 refuses a read of `key` — the bytes or the metadata of the version the request
@@ -760,10 +1013,14 @@ pub fn object_read_denial(
 ) -> Option<String> {
     let conditions = authorization::read_conditions();
     let policy = bucket.policy.as_deref();
+    // The bucket's own tags are in force on a read of it and on a read of anything it holds
+    // alike, while ABAC is enabled on it ([`AddressedBucketTags`]).
+    let addressed_tags = AddressedBucketTags::of(bucket);
     if addressed.is_some() {
         return denial(
             caller,
             policy,
+            &addressed_tags,
             get_object_action(version_id),
             &state::object_arn(name, key),
             &conditions,
@@ -772,6 +1029,7 @@ pub fn object_read_denial(
     denial(
         caller,
         policy,
+        &addressed_tags,
         LIST_BUCKET_ACTION,
         &bucket.arn(name),
         &conditions,
@@ -896,7 +1154,14 @@ mod tests {
                 documents,
                 ..caller.clone()
             };
-            let answer = denial(&caller, policy, action, object, &[]);
+            let answer = denial(
+                &caller,
+                policy,
+                &AddressedBucketTags::default(),
+                action,
+                object,
+                &[],
+            );
             assert_eq!(
                 answer.is_some(),
                 refused,
@@ -951,7 +1216,14 @@ mod tests {
                 documents,
                 ..caller.clone()
             };
-            let answer = denial(&caller, policy, "s3:GetObject", object, &[]);
+            let answer = denial(
+                &caller,
+                policy,
+                &AddressedBucketTags::default(),
+                "s3:GetObject",
+                object,
+                &[],
+            );
             match clause {
                 Some(clause) => {
                     let message = answer.unwrap_or_default();
@@ -981,6 +1253,7 @@ mod tests {
                 Caller {
                     arn: sts_store::ambient_identity().arn,
                     account_credential: true,
+                    account_root_principal: true,
                     ..Caller::default()
                 },
             ),
@@ -993,13 +1266,27 @@ mod tests {
             ),
         ];
         for (case, caller) in unbounded {
-            let admitted = denial(&caller, None, "s3:GetObject", object, &[]);
+            let admitted = denial(
+                &caller,
+                None,
+                &AddressedBucketTags::default(),
+                "s3:GetObject",
+                object,
+                &[],
+            );
             assert!(
                 admitted.is_none(),
                 "case {case:?}: expected no refusal, got {admitted:?}"
             );
             let deny = document("Deny", "s3:GetObject", object, Some("*"));
-            let refused = denial(&caller, Some(&deny), "s3:GetObject", object, &[]);
+            let refused = denial(
+                &caller,
+                Some(&deny),
+                &AddressedBucketTags::default(),
+                "s3:GetObject",
+                object,
+                &[],
+            );
             assert!(
                 refused.is_some(),
                 "case {case:?}: expected the explicit deny to refuse, got {refused:?}"
