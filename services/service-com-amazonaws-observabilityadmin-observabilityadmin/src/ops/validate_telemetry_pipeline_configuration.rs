@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: CC0-1.0
+
+//! @op ValidateTelemetryPipelineConfiguration
+//!
+//! Reads the request's `Configuration` as a pipeline definition and answers the
+//! defects found in it — one `ValidationError` per defect, each naming the field of the
+//! document it is about — or no `Errors` at all for a configuration this emulator would
+//! run. The call "[v]alidates a pipeline configuration without creating the pipeline",
+//! so it mints no pipeline, stores nothing and reads no stored one.
+//!
+//! ## What a defect is
+//!
+//! The document is the same YAML (or JSON, which YAML 1.2 is a superset of) definition
+//! `CreateTelemetryPipeline` stores and `TestTelemetryPipeline` runs, so it is read
+//! through that operation's bounded reader
+//! ([`crate::ops::test_telemetry_pipeline`]) rather than through a second one that
+//! could disagree with it. Four kinds of defect are reported:
+//!
+//! * the body is not a document this emulator reads — a syntax error, an alias, or
+//!   nesting past what it reads — which is the one defect reported for such a body,
+//!   since a body that was never read has no fields to report anything else against;
+//! * the document declares no pipeline at all, which is the one property the pipeline
+//!   schema requires of a DOCUMENT (`pipeline`) being absent, and the only defect
+//!   reported for such a document: a document that declares no pipeline has no
+//!   section whose own properties could be reported;
+//! * the sections the document does declare do not form ONE chain: a sink naming a
+//!   section the document does not declare, a cycle, a fan-out to two pipelines, or a
+//!   section nothing reaches;
+//! * a section does not declare a property the pipeline schema requires of it, or
+//!   declares one the schema does not define, or declares one carrying a number of
+//!   items the schema does not allow — each reported the way a schema validator
+//!   reports that keyword: an ABSENT required property under the report's `name` key,
+//!   which is the property's own name, and everything else at the PATH in the document
+//!   it is about, named relative to the document's own pipeline;
+//! * a section reading log events AWS vends runs a processor the schema's branch for
+//!   that source does not admit, or more of them than it admits, or leaves out a
+//!   property that branch's source requires — each reported under the restriction's own
+//!   reason, keyed by the restriction's descriptors ([`vended_log_schema`]);
+//! * a position of a section's `processor` sequence names a processor the schema does
+//!   not define — which processors it defines depends on the section's own source — or
+//!   configures a processor it does define with an option the schema does not define for
+//!   it, each reported as the undefined property it is; what this emulator can RUN is
+//!   not a property of the document and is reported about none of them;
+//! * a field of the document whose name names an ARN (its last name token is `arn`:
+//!   the role a source assumes, the resource a sink writes to) does not carry one,
+//!   measured against the ARN syntax this service's own model declares — the narrower
+//!   IAM role syntax for a field that names the role a plugin assumes.
+//!
+//! A defect is REPORTED, not refused: this operation's own output is where the error
+//! list lives ("[a] list of validation errors found in the pipeline configuration, if
+//! any"), so a 200 carrying no `Errors` is the only answer that says the configuration
+//! is valid. The modelled `AccessDeniedException` is deliberately unreachable here: the
+//! emulator verifies every request's signature centrally and models no IAM policy
+//! evaluation, so a 200 from this operation is not evidence that a principal is
+//! authorized.
+//!
+//! ## Shape of an operation
+//!
+//! Each operation is a struct that owns the shared engine and implements
+//! [`smithy_server_runtime::Operation`]. The framework constructs one per service via
+//! `ValidateTelemetryPipelineConfiguration::new(engine)` and drives it through the centralized request walk:
+//! deserialize → validate → `handle` → serialize. You write ONLY the `handle` body.
+//!
+//! ## Reaching this service's state
+//!
+//! The engine is held on `self` (constructor-injected), NOT passed per request — so
+//! engine access is guaranteed by the time any request runs. Reach the store through
+//! [`crate::state::service_state`] and read and write it through the guard it hands back:
+//!
+//! ```ignore
+//!     let state = crate::state::service_state(&*self.engine)
+//!         .ok_or(/* a modelled server error */)?;
+//!     state.lock().your_field = /* ... */;
+//! ```
+//!
+//! `ctx` ([`smithy_server_runtime::OperationContext`]) carries request metadata only —
+//! headers, URI, method, and anything middleware placed in `ctx.parts().extensions`.
+//! The engine is NOT reached through `ctx`.
+//!
+//! @generated by the emulator core scaffold op-stub generator.
+//! Shared types live in `super::types`; the error channel in `crate::scaffolded`.
+//!
+//! ---
+//!
+//! # Modeled contract for `ValidateTelemetryPipelineConfiguration`
+//!
+//! What AWS documents for this operation, from this service's Smithy model. HTML is
+//! stripped and long entries are clipped at ` …`. For the FULL text of any one item,
+//! ask the model rather than reading the raw JSON:
+//!
+//! ```text
+//! smithy_query(query="doc",shape="<Shape>",member="<Member>",model_path="services/service-com-amazonaws-observabilityadmin-observabilityadmin/smithy-model/com-amazonaws-observabilityadmin-observabilityadmin.json")
+//! ```
+//!
+//! Validates a pipeline configuration without creating the pipeline. This operation checks
+//! the configuration for syntax errors and compatibility issues.
+//!
+//! ## Input
+//!
+//! * `Configuration` (TelemetryPipelineConfiguration) **required** — The pipeline
+//!   configuration to validate for syntax and compatibility.
+//!
+//! ## Output
+//!
+//! * `Errors` (ValidationErrors) — A list of validation errors found in the pipeline
+//!   configuration, if any.
+//!
+//! ## Errors
+//!
+//! * `AccessDeniedException` (HTTP 400) — Indicates you don't have permissions to perform the
+//!   requested operation. The user or role that is making the request must have at least one
+//!   IAM permissions policy attached that grants the required permissions. For more
+//!   information, see Access management for Amazon Web Services resources in the IAM user
+//!   guide.
+//! * `InternalServerException` (HTTP 500) — Indicates the request has failed to process
+//!   because of an unknown server error, exception, or failure.
+//! * `TooManyRequestsException` (HTTP 429) — The request throughput limit was exceeded.
+//! * `ValidationException` (HTTP 400) — Indicates input validation failed. Check your request
+//!   parameters and retry the request.
+
+#[allow(unused_imports)]
+use super::types::*;
+
+use ::std::collections::HashMap;
+use ::std::sync::LazyLock;
+
+use ::regex::Regex;
+
+use crate::ops::test_telemetry_pipeline::{
+    declared_sections, is_section, parse_configuration, processor_chain, processor_options,
+    step_defect, Node, PROCESSOR_KEY, SINK_KEY, SOURCE_KEY,
+};
+
+/// The vended-log branches of the pipeline schema, which the walk below reports a
+/// document's defects against alongside the schema's own properties. `pub(crate)`
+/// because the kind of source it splits plugins by is the same split a pipeline's
+/// summary reports a data source by (`crate::state`).
+///
+/// The `#[path]` is what every module under `ops/` carries, for the reason the
+/// generated `ops/mod.rs` states: this file is reached through an explicit path, so a
+/// bare `mod` item in it resolves against `ops/` rather than against this operation's
+/// own directory.
+#[path = "validate_telemetry_pipeline_configuration/vended_log_schema.rs"]
+pub(crate) mod vended_log_schema;
+
+// `#[operation_error]` below expands to an invocation of the LOCAL declarative
+// `smithy!` macro, which this line is what emits into the module. Without it the
+// expansion fails with `cannot find macro 'smithy' in this scope` and the
+// `ValidateTelemetryPipelineConfigurationError` enum is never produced.
+smithy_macros::smithy_model!("smithy-model/com-amazonaws-observabilityadmin-observabilityadmin.json");
+
+// The operation's MODELED errors. `#[operation_error]` accepts only variants the
+// model declares for this operation, so the scaffold's `NotImplemented` cannot live
+// here — hence the `ValidateTelemetryPipelineConfigurationError` alias below. An operation that models no errors
+// generates an UNINHABITED enum here, which is correct and expected: there is nothing
+// to construct until the model says otherwise.
+#[smithy_macros::operation_error("com.amazonaws.observabilityadmin#ValidateTelemetryPipelineConfiguration")]
+#[derive(Debug)]
+pub enum ValidateTelemetryPipelineConfigurationErrorModeled {
+    AccessDeniedException(AccessDeniedException),
+    InternalServerException(InternalServerException),
+    TooManyRequestsException(TooManyRequestsException),
+    ValidationException(ValidationException),
+}
+
+/// This operation's error channel, as the generated `impl Operation` names it
+/// (`crate::ops::validate_telemetry_pipeline_configuration::ValidateTelemetryPipelineConfigurationError`). Wrapping the modeled enum is what
+/// lets a scaffolded operation answer 501 for one whose model declares no errors at all.
+pub type ValidateTelemetryPipelineConfigurationError = crate::scaffolded::Scaffolded<ValidateTelemetryPipelineConfigurationErrorModeled>;
+
+/// Lets `?` and `.into()` lift a modeled failure into the error channel, so an
+/// implemented handler writes `Err(SomeModeledError.into())` rather than naming the
+/// wrapper variant. See `crate::scaffolded` for how to drop the wrapper entirely once
+/// this operation is implemented.
+impl From<ValidateTelemetryPipelineConfigurationErrorModeled> for ValidateTelemetryPipelineConfigurationError {
+    fn from(modeled: ValidateTelemetryPipelineConfigurationErrorModeled) -> Self {
+        crate::scaffolded::Scaffolded::Modeled(modeled)
+    }
+}
+
+/// The `ValidateTelemetryPipelineConfiguration` operation.
+///
+/// Owns the shared engine (the constructor seam) and implements
+/// [`smithy_server_runtime::Operation`]. Generic over the engine type `Eng`, so this
+/// crate names no concrete engine type: a migrated service that needs state picks a
+/// concrete engine where it mounts the service, not here.
+pub struct ValidateTelemetryPipelineConfiguration<Eng> {
+    engine: ::std::sync::Arc<Eng>,
+}
+
+impl<Eng> ValidateTelemetryPipelineConfiguration<Eng> {
+    /// Construct the operation from the shared engine. INFALLIBLE — the engine is a
+    /// construction-time dependency, so engine access is guaranteed by the time any
+    /// request runs. Called by the generated `EmulatedService::new(engine)` constructor.
+    pub fn new(engine: ::std::sync::Arc<Eng>) -> Self {
+        Self { engine }
+    }
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_runtime::Operation
+    for ValidateTelemetryPipelineConfiguration<Eng>
+{
+    type Input = ValidateTelemetryPipelineConfigurationInput;
+    type Output = ValidateTelemetryPipelineConfigurationOutput;
+    type Error = ValidateTelemetryPipelineConfigurationError;
+
+    const NAME: &'static str = "ValidateTelemetryPipelineConfiguration";
+    const INPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::VALIDATE_TELEMETRY_PIPELINE_CONFIGURATION_INPUT_SCHEMA;
+    const OUTPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::VALIDATE_TELEMETRY_PIPELINE_CONFIGURATION_OUTPUT_SCHEMA;
+    const SUCCESS_STATUS: u16 = 200u16;
+
+    async fn handle(
+        &self,
+        input: Self::Input,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+    ) -> Result<Self::Output, Self::Error> {
+        // `Configuration`'s presence and its required `Body` of 1..24000 characters are
+        // modelled, so the centralized request walk has already refused anything
+        // outside them. The engine is NOT reached at all: this call validates a
+        // configuration "without creating the pipeline", so it stores nothing and reads
+        // no stored pipeline, and `self.engine` stays bound for the constructor seam.
+        let _ = &self.engine;
+
+        let errors = configuration_defects(&input.configuration.body);
+
+        // Audit record for the call: who asked and how the document came out. The
+        // document itself is deliberately not in it.
+        ::tracing::info!(
+            target: "audit",
+            operation = Self::NAME,
+            outcome = if errors.is_empty() { "valid" } else { "invalid" },
+            principal = %::emulator_server::extract_akid(&ctx.parts().headers),
+            region = %crate::state::request_region(ctx.parts()),
+            findings = errors.len(),
+            "validated a telemetry pipeline configuration"
+        );
+
+        Ok(ValidateTelemetryPipelineConfigurationOutput {
+            // "A list of validation errors found in the pipeline configuration, if
+            // any", so a configuration carrying no defect answers no list at all.
+            errors: (!errors.is_empty()).then_some(errors),
+        })
+    }
+}
+
+/// The member a defect is reported against when it is about the document as a whole,
+/// rather than about one field the document declares.
+const BODY_FIELD: &str = "Configuration.Body";
+
+/// The path a report names the document's own root by.
+const ROOT_PATH: &str = "root";
+
+/// The property a configuration document declares its pipeline under, which is the one
+/// property the schema requires of the DOCUMENT: a document declaring no pipeline is
+/// reported as this property being absent, and the recorded report names exactly this
+/// property for such a document.
+const PIPELINE_PROPERTY: &str = "pipeline";
+
+/// The `FieldMap` key an absent required property is reported under: what such a defect
+/// is about is the property's NAME, so that is the key and the name is its value.
+const NAME_KEY: &str = "name";
+
+/// The `FieldMap` key every other defect of a property is reported under: WHERE in the
+/// document the property is written, which is what tells two properties of one name
+/// apart.
+///
+/// `pub(crate)` because the key shape belongs to the report, not to one check: the
+/// other operations that answer `ValidationError`s about a configuration document
+/// ([`crate::ops::update_telemetry_pipeline`]) key theirs here too, so a client reads
+/// one contract.
+pub(crate) const PATH_KEY: &str = "path";
+
+/// The one property a configuration document carries beside its pipeline sections:
+/// the format's version key.
+const VERSION_KEY: &str = "version";
+
+/// The properties a pipeline section declares: its source, its optional processor
+/// sequence, and its sink.
+const SECTION_PROPERTIES: &[&str] = &[SOURCE_KEY, PROCESSOR_KEY, SINK_KEY];
+
+/// The properties a pipeline section MUST declare. `processor` is not one of them: a
+/// pipeline that transforms nothing still reads and still writes.
+const REQUIRED_SECTION_PROPERTIES: &[&str] = &[SOURCE_KEY, SINK_KEY];
+
+/// The plugins ONE `source` or `sink` property names. `Source`'s own documentation
+/// (`smithy_query(query="shape", shape="Source")`) says the pipeline "currently
+/// supports a single source per pipeline, but is structured as a list to accommodate
+/// multiple pipelines in the configuration", and a section's records leave through one
+/// sink for the same reason: a second one is a fan-out. One is also the FEWEST it may
+/// name — a property naming none reads from, or writes to, nothing.
+const MAX_PLUGINS_PER_PROPERTY: usize = 1;
+const MIN_PLUGINS_PER_PROPERTY: usize = 1;
+
+/// `ValidationError$Reason` for a required property of the schema that the document
+/// does not declare.
+const REASON_MISSING_FIELD: &str = "MISSING_FIELD";
+
+/// `ValidationError$Reason` for a property the schema does not define, at a place the
+/// schema admits no further properties.
+const REASON_UNKNOWN_PROPERTY: &str = "UNKNOWN_PROPERTY";
+
+/// `ValidationError$Reason` for a body that could not be read as a document at all:
+/// the category code this service answers for a configuration body it cannot parse.
+const REASON_PARSE_ERROR: &str = "PIPELINE_CONFIGURATION_PARSE_ERROR";
+
+/// `ValidationError$Reason` for a document that WAS parsed and declares something a
+/// pipeline definition may not — the same category, for the stage after parsing.
+pub(crate) const REASON_VALIDATION_ERROR: &str = "PIPELINE_CONFIGURATION_VALIDATION_ERROR";
+
+/// `ValidationError$Reason` for a field whose value does not have the form that field
+/// takes.
+const REASON_INVALID_PATTERN: &str = "INVALID_PATTERN";
+
+/// The ARN syntax this service's own model declares for an ARN and for the ARN of a
+/// ROLE, from `smithy_query(query="shape", shape="ResourceArn,IamRoleArn")`: the
+/// `pattern` trait on the shape every ARN member targets, and the one on the shape a
+/// role member targets. A field of a pipeline definition that names an ARN carries one
+/// of the first; one that names the ROLE a plugin assumes carries one of the second,
+/// since what it names is an IAM role.
+const ARN_PATTERN: &str = r"^arn:aws([a-z0-9\-]+)?:([a-zA-Z0-9\-]+):([a-z0-9\-]+)?:([0-9]{12})?:(.+)$";
+
+const ROLE_ARN_PATTERN: &str = r"^arn:aws[a-zA-Z-]*:iam::\d{12}:role/[\w+=,.@/-]+$";
+
+static ARN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(ARN_PATTERN).expect("the modelled ARN pattern compiles"));
+
+static ROLE_ARN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(ROLE_ARN_PATTERN).expect("the modelled role ARN pattern compiles")
+});
+
+/// Every defect in `body`, in the order the document is read in.
+///
+/// A defect is reported per PROBLEM the document has with the schema a pipeline
+/// definition follows, named the way a schema validator names it: the property the
+/// document is missing, the property the schema does not define and where it is
+/// written, the list that carries more items than the schema allows. The document is
+/// read once, through the one bounded reader this crate has, and the checks below are
+/// all independent of each other — so a document with four problems answers four
+/// errors rather than the first conclusion a reader stopped at.
+fn configuration_defects(body: &str) -> Vec<ValidationError> {
+    let root = match parse_configuration(body) {
+        Ok(root) => root,
+        // A body the reader never read has no fields to report a defect against, so
+        // the syntax error is the whole answer.
+        Err(why) => return vec![defect(BODY_FIELD, REASON_PARSE_ERROR, why)],
+    };
+
+    let sections = declared_sections(&root);
+    // The schema's vended-log branches first: what a pipeline reading AWS-vended log
+    // events may run is a restriction on the properties the document declares, so it is
+    // reported ahead of the defects of those properties themselves.
+    let mut defects = vended_log_schema::vended_log_defects(&sections);
+    defects.extend(schema_defects(&root, &sections));
+    // The chain is a property of the document as a whole: which section reads which.
+    // A document that declares no section has no chain to report anything about —
+    // what it is missing is the pipeline itself, which `schema_defects` has just
+    // reported.
+    if !sections.is_empty() {
+        if let Err(why) = processor_chain(&root) {
+            defects.push(defect(BODY_FIELD, REASON_VALIDATION_ERROR, why));
+        }
+    }
+    arn_defects(&root, "", &mut defects);
+    defects
+}
+
+/// Every defect the document has against the schema's properties: the required ones it
+/// does not declare, the ones the schema does not define, the ones carrying a number of
+/// items the schema does not allow, and the processors this emulator does not run.
+///
+/// `sections` is the pipeline sections the document declares
+/// ([`declared_sections`]), read once by the caller because the chain check needs the
+/// same answer.
+fn schema_defects(root: &Node, sections: &[(&str, &Node)]) -> Vec<ValidationError> {
+    let mut defects = Vec::new();
+    let entries = root.as_mapping().unwrap_or_default();
+    let root_is_section = is_section(root);
+    // The compiled patterns one request holds, counted across every processor position
+    // of every section rather than per position: the per-pattern bounds alone would
+    // leave the SUM of the compiled automata to the document's own length.
+    let mut patterns = 0usize;
+
+    // What the document may write at its root: the version key, one pipeline section
+    // per name — and, when it writes its one pipeline at the top level, that section's
+    // own properties.
+    for (property, value) in entries {
+        let defined = property == VERSION_KEY
+            || (root_is_section && SECTION_PROPERTIES.contains(&property.as_str()))
+            || (!root_is_section && is_section(value));
+        if !defined {
+            defects.push(unknown_property(property, ROOT_PATH));
+        }
+    }
+
+    if sections.is_empty() {
+        // The document declares no pipeline, so the property the schema requires of a
+        // document is what is absent — not the properties of a section the document
+        // never declared.
+        defects.push(missing_field(PIPELINE_PROPERTY));
+        return defects;
+    }
+
+    for (name, section) in sections {
+        let prefix = defect_prefix(name);
+        // A section the document declares under a NAME is checked against the same
+        // section schema; a document writing its pipeline at the top level had those
+        // properties checked by the root walk above, where the version key is defined
+        // too.
+        if !name.is_empty() {
+            for (property, _) in section.as_mapping().unwrap_or_default() {
+                if !SECTION_PROPERTIES.contains(&property.as_str()) {
+                    defects.push(unknown_property(property, &property_path(prefix, property)));
+                }
+            }
+        }
+        defects.extend(section_defects(prefix, section, &mut patterns));
+    }
+    defects
+}
+
+/// The prefix a defect INSIDE the section declared under `name` is reported at.
+///
+/// The document's own pipeline — the one it declares under the [`PIPELINE_PROPERTY`]
+/// the schema requires, and the one a document writing its `source`/`processor`/`sink`
+/// at the top level is — carries no prefix: a defect in it is named relative to the
+/// document, which is how the recorded report names a processor position
+/// (`processor[0]`). Any OTHER section the document declares is a pipeline of its own,
+/// so a defect in it is named under that section's name, which is what tells the two
+/// sections' defects apart.
+fn defect_prefix(name: &str) -> &str {
+    if name == PIPELINE_PROPERTY {
+        return "";
+    }
+    name
+}
+
+/// The path the property `property` of the section at `prefix` is WRITTEN at, which is
+/// what a defect of that property is reported by: the property's own name inside the
+/// document's pipeline, and that name under its section's for any other section — the
+/// same relative naming a processor position takes ([`processor_path`]).
+fn property_path(prefix: &str, property: &str) -> String {
+    if prefix.is_empty() {
+        return property.to_string();
+    }
+    format!("{prefix}.{property}")
+}
+
+/// One defect per property of `section` that the schema requires and the section does
+/// not declare, and one per property naming a number of plugins the schema does not
+/// allow for it.
+///
+/// A property the section does not declare at all is a MISSING one; a property it
+/// declares that names no plugin, or more than the schema allows, is a property whose
+/// VALUE is wrong, and is reported as the item count it carries.
+fn section_defects(prefix: &str, section: &Node, patterns: &mut usize) -> Vec<ValidationError> {
+    let mut defects = Vec::new();
+    for property in REQUIRED_SECTION_PROPERTIES {
+        let Some(value) = section.get(property) else {
+            defects.push(missing_field(property));
+            continue;
+        };
+        let named = plugins_named(value);
+        if named < MIN_PLUGINS_PER_PROPERTY {
+            defects.push(too_few_items(&property_path(prefix, property), named));
+        } else if named > MAX_PLUGINS_PER_PROPERTY {
+            defects.push(too_many_items(&property_path(prefix, property), named));
+        }
+    }
+    defects.extend(processor_defects(prefix, section, patterns));
+    defects
+}
+
+/// One defect per POSITION of a section's `processor` sequence that the schema does not
+/// define, and one per property of such a position the schema does not define for the
+/// processor it names.
+///
+/// Each position is judged on its own, so a defect at one position never hides the
+/// defect at another; the `FieldMap` carries the path the offending property is WRITTEN
+/// at, which is what tells a caller which processor of the sequence, or which of its
+/// options, the message is about.
+///
+/// A position naming a processor the schema does not define is the schema's
+/// unknown-property defect ([`unknown_property`]), the same category and wording as any
+/// other property the schema does not define: which processors the schema defines
+/// depends on the section's own source — the vended-log branch's vocabulary for a
+/// section reading AWS-vended log events ([`vended_log_schema::restricts_processors`]),
+/// and the general processor vocabulary this format defines for any other section.
+/// Which processors this emulator happens to RUN is not a property of the document, so
+/// it is never reported here.
+///
+/// A position naming a processor the schema DOES define is measured against that
+/// processor's own properties: an option the schema does not define for it is reported
+/// as the undefined property it is, and anything else its compile refuses — an option
+/// carrying a value of the wrong form, or a required one left out — is a defect of what
+/// the document declares and carries that category. Only the general vocabulary
+/// declares the options a processor takes, so a position naming one of the vended-log
+/// parsers is measured by that branch's own restrictions alone.
+fn processor_defects(prefix: &str, section: &Node, patterns: &mut usize) -> Vec<ValidationError> {
+    let Some(Node::Sequence(items)) = section.get(PROCESSOR_KEY) else {
+        return Vec::new();
+    };
+    let vended = vended_log_schema::restricts_processors(section);
+    let mut defects = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        // An entry naming no plugin, or more than one, is a defect of the sequence's
+        // own form and is reported as that.
+        let Some([(name, options)]) = item.as_mapping() else {
+            continue;
+        };
+        let path = processor_path(prefix, index);
+        if !defines_processor(name, vended) {
+            defects.push(unknown_property(name, &path));
+            continue;
+        }
+        let Some(allowed) = processor_options(name) else {
+            continue;
+        };
+        let undefined = undefined_options(&path, name, options, allowed);
+        if !undefined.is_empty() {
+            // The position declares a property the schema does not define, which is
+            // what is reported about it: the rest of its compile is measured against
+            // options the document did not write as the schema writes them.
+            defects.extend(undefined);
+            continue;
+        }
+        if let Err(why) = step_defect(name, options, patterns) {
+            defects.push(at_path(&path, REASON_VALIDATION_ERROR, why));
+        }
+    }
+    defects
+}
+
+/// Whether the pipeline schema defines a processor named `name` for a section whose
+/// processor vocabulary is the vended-log branch's (`vended`) or the general one.
+///
+/// Both vocabularies are read off the one record each has — the vended-log branch table
+/// and the processor catalogue this format's chain compiles against — so no second list
+/// can disagree with them about which names the schema defines.
+fn defines_processor(name: &str, vended: bool) -> bool {
+    if vended {
+        return vended_log_schema::defines_processor(name);
+    }
+    processor_options(name).is_some()
+}
+
+/// One defect per property of the processor at `path` that the schema does not define
+/// for a processor of that name, reported at the path the property is written at: inside
+/// the position, under the name of the processor it configures.
+///
+/// A position whose options are not a mapping at all declares no property to report, so
+/// the form of its value is reported by its compile instead.
+fn undefined_options(
+    path: &str,
+    name: &str,
+    options: &Node,
+    allowed: &[&str],
+) -> Vec<ValidationError> {
+    options
+        .as_mapping()
+        .unwrap_or_default()
+        .iter()
+        .filter(|(option, _)| !allowed.contains(&option.as_str()))
+        .map(|(option, _)| unknown_property(option, &format!("{path}.{name}.{option}")))
+        .collect()
+}
+
+/// The path of the `processor` entry at `index` of the section at `prefix`.
+fn processor_path(prefix: &str, index: usize) -> String {
+    if prefix.is_empty() {
+        return format!("{PROCESSOR_KEY}[{index}]");
+    }
+    format!("{prefix}.{PROCESSOR_KEY}[{index}]")
+}
+
+/// The defect of a required property the document does not declare, worded the way a
+/// schema validator words it.
+///
+/// The `FieldMap` carries the missing property's own NAME, under the [`NAME_KEY`] the
+/// recorded report keys such a defect by: the one variable part of this defect is the
+/// name of the property the document failed to declare, which is what a console or CLI
+/// reads to point at the field to add.
+fn missing_field(property: &str) -> ValidationError {
+    ValidationError {
+        message: Some(missing_property_message(property)),
+        reason: Some(REASON_MISSING_FIELD.to_string()),
+        field_map: Some(HashMap::from([(
+            NAME_KEY.to_string(),
+            property.to_string(),
+        )])),
+    }
+}
+
+/// The defect of a property the schema does not define, worded the way a schema
+/// validator words it. The `FieldMap` carries the path the property is written at,
+/// which is what tells two properties of one name apart.
+fn unknown_property(property: &str, path: &str) -> ValidationError {
+    at_path(
+        path,
+        REASON_UNKNOWN_PROPERTY,
+        undefined_property_message(property),
+    )
+}
+
+/// The sentence a schema validator words an ABSENT required property with. The
+/// template is the report's own, so every check that reports one — a property of the
+/// document, a property of a section, a property a vended-log branch requires
+/// ([`vended_log_schema`]) — words it identically and only the property's name differs.
+pub(crate) fn missing_property_message(property: &str) -> String {
+    format!("required property '{property}' not found")
+}
+
+/// The sentence a schema validator words a property the schema does not DEFINE with,
+/// at a place the schema admits no further properties. Shared for the reason
+/// [`missing_property_message`] is.
+pub(crate) fn undefined_property_message(property: &str) -> String {
+    format!(
+        "property '{property}' is not defined in the schema and the schema does not allow \
+         additional properties"
+    )
+}
+
+/// The sentence a schema validator words a property carrying more items than the schema
+/// allows with: the limit that property has, and how many items it carries. Shared for
+/// the reason [`missing_property_message`] is — the limit is the one the check that
+/// reports it applies, which is the plugin count for a `source` or a `sink` and the
+/// processors a vended-log branch admits for a `processor` sequence.
+pub(crate) fn at_most_items_message(limit: usize, found: usize) -> String {
+    format!("must have at most {limit} items but found {found}")
+}
+
+/// The defect of a property carrying more items than the schema allows for it, worded
+/// the way a schema validator words it, and reported at the path the property is written
+/// at — what is wrong is that property's VALUE, so the report names where it is.
+///
+/// The CATEGORY is this service's own: the recording shows that wording only under a
+/// data-source restriction's reason, which this problem is not, and the reason the real
+/// service answers for a plain item-count violation is not in the model — so nothing
+/// here claims it was verified.
+fn too_many_items(path: &str, found: usize) -> ValidationError {
+    at_path(
+        path,
+        REASON_VALIDATION_ERROR,
+        at_most_items_message(MAX_PLUGINS_PER_PROPERTY, found),
+    )
+}
+
+/// The defect of a property carrying fewer items than the schema allows for it, worded
+/// and keyed the way [`too_many_items`] is.
+fn too_few_items(path: &str, found: usize) -> ValidationError {
+    at_path(
+        path,
+        REASON_VALIDATION_ERROR,
+        format!("must have at least {MIN_PLUGINS_PER_PROPERTY} items but found {found}"),
+    )
+}
+
+/// One defect per field of the document whose NAME names an ARN and whose value is
+/// not one.
+///
+/// A pipeline definition names an ARN wherever a plugin needs an identity or a
+/// resource to reach — the role a source assumes, the resource a sink writes to — and
+/// the name of such a field ends in the token `arn`. `path` is where in the document
+/// the walk currently is, so the defect says which of them carries the value.
+///
+/// The walk recurses over a tree the reader has already bounded — a document past its
+/// node count or its nesting depth never becomes one — so the depth of this recursion
+/// is bounded by those constants rather than by the request.
+fn arn_defects(node: &Node, path: &str, defects: &mut Vec<ValidationError>) {
+    match node {
+        Node::Mapping(entries) => {
+            for (key, value) in entries {
+                let here = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if let Some(constraint) = arn_constraint(key) {
+                    if !constraint.pattern.is_match(scalar_text(value)) {
+                        defects.push(pattern_defect(&here, value, constraint));
+                    }
+                }
+                arn_defects(value, &here, defects);
+            }
+        }
+        Node::Sequence(items) => {
+            for (index, item) in items.iter().enumerate() {
+                arn_defects(item, &format!("{path}[{index}]"), defects);
+            }
+        }
+        Node::Null | Node::Scalar { .. } => {}
+    }
+}
+
+/// The pattern the value of `key` has to match, for a field of a pipeline definition
+/// that names an ARN — a field whose last name token is `arn`. A field whose name ends
+/// in the two tokens `role`, `arn` names an IAM role, so it takes the narrower of the
+/// two patterns.
+fn arn_constraint(key: &str) -> Option<ArnConstraint> {
+    let tokens = name_tokens(key);
+    let mut tail = tokens.iter().rev();
+    if tail.next().map(String::as_str) != Some("arn") {
+        return None;
+    }
+    if tail.next().map(String::as_str) == Some("role") {
+        return Some(ArnConstraint {
+            pattern: &ROLE_ARN,
+            source: ROLE_ARN_PATTERN,
+        });
+    }
+    Some(ArnConstraint {
+        pattern: &ARN,
+        source: ARN_PATTERN,
+    })
+}
+
+/// A field name's tokens, lowercased: the words a document's key is built from,
+/// however it separates them. This format writes `sts_role_arn`, and the same document
+/// written as JSON may write `stsRoleArn`, so both read as the same field.
+fn name_tokens(key: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    for character in key.chars() {
+        if matches!(character, '_' | '-' | '.') {
+            if !token.is_empty() {
+                tokens.push(::std::mem::take(&mut token));
+            }
+        } else if character.is_ascii_uppercase() && !token.is_empty() {
+            tokens.push(::std::mem::take(&mut token));
+            token.push(character.to_ascii_lowercase());
+        } else {
+            token.extend(character.to_lowercase());
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// One ARN constraint: the compiled pattern a value is measured against, and the
+/// pattern as the report spells it.
+struct ArnConstraint {
+    pattern: &'static Regex,
+    source: &'static str,
+}
+
+/// The text a scalar carries; anything else carries none, which no pattern matches.
+fn scalar_text(node: &Node) -> &str {
+    match node {
+        Node::Scalar { text, .. } => text.as_str(),
+        _ => "",
+    }
+}
+
+/// How many plugins a section's `source` or `sink` names: one per entry of the mapping
+/// a `source` is, and one per entry of each single-plugin mapping of the sequence a
+/// `sink` is written as. Anything else names no plugin at all.
+fn plugins_named(node: &Node) -> usize {
+    match node {
+        Node::Mapping(entries) => entries.len(),
+        Node::Sequence(items) => items.iter().map(plugins_named).sum(),
+        Node::Null | Node::Scalar { .. } => 0,
+    }
+}
+
+/// One reported defect about the document as a WHOLE: what is wrong, which category it
+/// falls in, and the input member the document arrived in — a body that was never read,
+/// or a set of sections that do not form one chain, is about no single field of it.
+fn defect(field: &str, reason: &str, message: String) -> ValidationError {
+    ValidationError {
+        message: Some(message.clone()),
+        reason: Some(reason.to_string()),
+        field_map: Some(HashMap::from([(field.to_string(), message)])),
+    }
+}
+
+/// One reported defect PINNED TO A FIELD of the document: what is wrong, which category
+/// it falls in, and WHERE in the document the field is.
+///
+/// The `FieldMap` carries that location under the report's own [`PATH_KEY`], whose value
+/// is the field's full dotted document path — never the field's own bare name, which
+/// says nothing about which of two fields of that name the defect is about and is not
+/// the key a client following the report's contract reads.
+pub(crate) fn at_path(path: &str, reason: &str, message: String) -> ValidationError {
+    ValidationError {
+        message: Some(message),
+        reason: Some(reason.to_string()),
+        field_map: Some(HashMap::from([(
+            PATH_KEY.to_string(),
+            path.to_string(),
+        )])),
+    }
+}
+
+/// The defect of a field whose value does not have the form that field takes: the
+/// value, where in the document it is and the constraint it did not satisfy, worded
+/// the way AWS words a constraint violation. A field carrying no scalar at all shows
+/// an empty value, which is what it has.
+fn pattern_defect(path: &str, value: &Node, constraint: ArnConstraint) -> ValidationError {
+    let shown = scalar_text(value);
+    at_path(
+        path,
+        REASON_INVALID_PATTERN,
+        format!(
+            "Value '{shown}' at '{path}' failed to satisfy constraint: Member must satisfy \
+             regular expression pattern: {}",
+            constraint.source
+        ),
+    )
+}

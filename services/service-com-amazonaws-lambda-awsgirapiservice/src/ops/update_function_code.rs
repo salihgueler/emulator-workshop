@@ -356,6 +356,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let now = ::std::time::SystemTime::now();
         let region = crate::state::request_region(ctx);
 
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the member carrying this model's "an
+        // ARN, or nothing at all" expression is judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before the record is
+        // read or touched.
+        if let Some(message) = crate::state::arn_or_empty_refusal(&[(
+            &["SourceKMSKeyArn"],
+            input.source_kms_key_arn.as_deref(),
+        )]) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
         // A Lambda function is a REGIONAL resource, so a `FunctionName` given as an ARN of
         // another Region names no function at this endpoint and is refused exactly as a
         // name no function is held under is
@@ -392,6 +405,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             _ => None,
         };
 
+        // A new package's own encryption key is resolved in the key service before the store
+        // is reached, for the reason the Amazon S3 read above is: it is a call out of this
+        // handler and no store guard may be held across one. The reference comes from the
+        // request, so nothing of the record is needed to resolve it; whether it refuses this
+        // update is decided where the package is resolved below, so the order a client sees
+        // this operation's refusals in is unchanged (see
+        // [`crate::state::absent_source_key_refusal`], including the answers that establish
+        // nothing about the key and refuse nothing). A request bringing a CONTAINER IMAGE
+        // carries no .zip package for such a key to encrypt, so there is nothing to ask about
+        // for one.
+        let source_key_refusal = if input.image_uri.is_some() {
+            None
+        } else {
+            crate::state::absent_source_key_refusal(
+                ctx.callback(),
+                &region,
+                input.source_kms_key_arn.as_deref(),
+            )
+            .await
+        };
+
         // A new CONTAINER IMAGE is FOLLOWED into the registry before the store is reached,
         // for the same reason the Amazon S3 read above is: it is a call back into the engine,
         // and no store guard may be held across one — a guard held across a call that
@@ -403,6 +437,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let image_digest = input.image_uri.as_deref().map(|image_uri| {
             crate::state::image_package_digest(&*self.engine, ctx, &region, image_uri)
         });
+
+        // WHO signed the .zip package this request SUBMITS — the bytes it carried inline, or
+        // the ones Amazon S3 handed over for the location it named — read out of the
+        // signature the package itself carries and verified against the signing service that
+        // made it (see [`crate::state::verified_package_signature`]). Read HERE, before the
+        // store is reached, for both reasons the three resolutions above are: it is a call
+        // back into the engine, across which no store guard may be held, and reading the
+        // archive is work this emulator does off the thread serving the request. Whether
+        // these bytes are a package this function admits at all is decided below, where the
+        // package is resolved, so the order a client sees this operation's refusals in is
+        // unchanged.
+        let submitted_package = input
+            .zip_file
+            .as_deref()
+            .map(<[u8]>::to_vec)
+            .or_else(|| match &s3_package {
+                Some(crate::state::S3Package::Read(bytes)) => Some(bytes.clone()),
+                _ => None,
+            });
+        let package_signature = crate::state::verified_package_signature(
+            &*self.engine,
+            submitted_package.as_deref(),
+        )
+        .await;
 
         let mut store = state.lock();
 
@@ -494,6 +552,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(invalid_parameter)?;
 
+        // The key the new .zip package is encrypted with, as the key service answered for it
+        // above: a key it holds no record of is a package Lambda could never unpack, so the
+        // update is refused with nothing changed. Decided HERE, after the package resolution
+        // above has already refused a request whose members the function's package type does
+        // not admit — so what reaches this line named a key, brought no image, and carries it
+        // on the .zip package this update stores.
+        if let Some(message) = source_key_refusal {
+            return Err(invalid_parameter(message));
+        }
+
         // The object the Amazon S3 location named, as this handler already read it: a
         // refusal Amazon S3 answered about a bucket it holds refuses this update with
         // nothing changed, and the bytes it handed over ARE the new deployment package.
@@ -529,12 +597,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // attribute to one of that configuration's allowed publishers BLOCKED, with
         // nothing stored, and the same deployment lands under the `Warn` policy — the one
         // reading of the policy both deployment operations share
-        // ([`crate::state::untrusted_deployment_refusal`]). The function this deployment is
-        // of exists, so the refusal names its ARN.
+        // ([`crate::state::untrusted_deployment_refusal`]), made against the publisher the
+        // package's own signature was verified as coming from above. The function this
+        // deployment is of exists, so the refusal names its ARN.
         if let Some(config) = &signing_config {
             if let Some(message) = crate::state::untrusted_deployment_refusal(
                 config,
-                crate::state::DeployedArtifact::Package(&code),
+                crate::state::DeployedArtifact::Package(&code, package_signature.as_ref()),
                 &record.arn,
             ) {
                 return Err(code_verification_failed(message));
@@ -595,6 +664,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let mut config = record.config.clone();
             config.code_size = code_size;
             config.code_sha256 = code_sha256;
+            // The publisher of that same validated package, for the same reason.
+            config.signing_profile_version_arn = package_signature
+                .as_ref()
+                .map(|signature| signature.profile_version_arn.clone());
+            config.signing_job_arn = package_signature
+                .as_ref()
+                .and_then(|signature| signature.signing_job_arn.clone());
             return Ok(function_configuration(
                 record.configuration(crate::state::VERSION_LATEST, &config),
             ));
@@ -603,9 +679,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The update itself: the stored package, the size and digest computed from it,
         // the architecture when the caller named one, and a fresh revision — "The latest
         // updated revision of the function or alias" changes with every change made.
-        record.code = code;
+        //
+        // The package the function SERVES does not change here: "During this time, you
+        // can't modify the function, but you can still invoke it", and an invocation that
+        // arrives inside the window runs the deployment that was already in place until the
+        // clock makes this update's completion due
+        // (`crate::state::FunctionRecord::deploy_code`). What this call reports — the size,
+        // the digest, the code location and a version it publishes — is the new package
+        // from this instant.
+        record.deploy_code(code);
         record.config.code_size = code_size;
         record.config.code_sha256 = code_sha256;
+        // The publisher of the package this call deployed, which is the package's own
+        // signature: a function serving an unsigned package reports neither member.
+        record.config.signing_profile_version_arn = package_signature
+            .as_ref()
+            .map(|signature| signature.profile_version_arn.clone());
+        record.config.signing_job_arn = package_signature
+            .as_ref()
+            .and_then(|signature| signature.signing_job_arn.clone());
         if let Some(architectures) = input.architectures.clone() {
             record.config.architectures = architectures;
         }

@@ -239,10 +239,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             })
             .collect();
         let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-            return Err(ChangeMessageVisibilityBatchErrorModeled::QueueDoesNotExist(
-                sqs::queue_does_not_exist(),
-            )
-            .into());
+            return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                .into_error(
+                    ChangeMessageVisibilityBatchErrorModeled::InvalidAddress,
+                    ChangeMessageVisibilityBatchErrorModeled::QueueDoesNotExist,
+                )
+                .into());
         };
         queue.materialise_due(now);
 
@@ -308,7 +310,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // exists — and for that entry alone.
                 Err(sqs::VisibilityRefusal::MalformedHandle)
                 | Err(sqs::VisibilityRefusal::NoSuchMessage) => {
-                    let (code, message) = sqs::unresolvable_receipt_handle_batch_failure(origin);
+                    let (code, message) = sqs::unresolvable_receipt_handle_batch_failure(origin, ctx.parts());
                     failed.push(BatchResultErrorEntry {
                         id: entry.id.clone(),
                         // The caller supplied the handle, so the fault is the sender's.

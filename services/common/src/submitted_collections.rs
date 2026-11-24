@@ -91,6 +91,7 @@
 use std::collections::{HashMap, HashSet};
 
 use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse};
+use aws_smithy_schema::Schema;
 use aws_smithy_schema_server::constraints::ViolationKind;
 use smithy_server_runtime::{
     BoxFuture, ErasedOperation, Operation, OperationContext, OperationRoutingTable, Refused,
@@ -432,7 +433,16 @@ pub fn quoting_refusal<Op: Operation>(
     req: &RtRequest,
     stated: &StatedClause,
 ) -> Option<RtResponse> {
-    let refusing = refusing_violations_with_mapped_echoes::<Op>(svc.definition().protocol(), req).0;
+    // The codec the request is SERVED in, resolved the way the framework's own dispatch
+    // resolves it: the author's `override_protocol` when the service replaces the
+    // model-derived one, else the definition's (the same resolution
+    // [`crate::front_door`] makes). A pass that read the request with a different codec
+    // from the operation behind it would find a different violation set — or none at all,
+    // for a service whose own codec is what reads its bodies.
+    let protocol = svc
+        .override_protocol()
+        .unwrap_or_else(|| svc.definition().protocol());
+    let refusing = refusing_violations_with_mapped_echoes::<Op>(protocol, req).0;
     let mut restated_a_clause = false;
     // The request's own maps, read at most once per member whatever the clause count.
     let mut submitted = SubmittedMaps::of(req);
@@ -456,7 +466,7 @@ pub fn quoting_refusal<Op: Operation>(
                 continue;
             }
             if let Some((member, clause)) =
-                map_value_clause::<Op>(&violation, &mut submitted, pattern)
+                map_value_clause::<Op>(&violation, &mut submitted, pattern, stated.entry_order)
             {
                 restated_a_clause = true;
                 violations.push(violation);
@@ -521,29 +531,148 @@ fn map_value_clause<Op: Operation>(
     violation: &Violation,
     submitted: &mut SubmittedMaps<'_>,
     pattern: PatternRendering,
+    order: MapEntryOrder,
 ) -> Option<(String, String)> {
-    let (member, key) = entry_of(&violation.path)?;
-    let declared = element_constraint_set(&[Op::INPUT_SCHEMA], member)?;
-    let entries = submitted.of_path(member)?;
-    if !entries.iter().any(|(held, _)| held == key) {
-        return None;
+    stated_map_value_clause(
+        violation,
+        submitted,
+        &[Op::INPUT_SCHEMA],
+        pattern,
+        order,
+    )
+}
+
+/// The clause each of `violations` earns as a MAP VALUE's, keyed by the member path that
+/// earned it — for a service that words its constraint refusal in its own PRE-DISPATCH layer
+/// rather than through [`QuotingSubmittedCollections`], and whose recordings show a
+/// constraint broken by one of a map's values stated at the MAP MEMBER.
+///
+/// A violation that is not a map value's contributes no entry, which is what such a layer
+/// keeps the framework's own per-entry clause for
+/// ([`crate::validation_message::aws_validation_refusal_over_collections_quoting`], the
+/// renderer this is handed to). The rule, the sentence, the set read off `input_schemas` and
+/// every bound on what one clause may quote are [`stated_map_value_clause`]'s, so a
+/// pre-dispatch layer and the wrapper cannot word one map two ways; the request is read at
+/// most once per member path and for at most [`MAX_PARSED_PATHS`] paths, so the parses one
+/// refusal performs stay bounded by constants.
+///
+/// Two entries of one map earn the SAME clause — it names the member, the whole map and the
+/// whole set — so a renderer stating the clauses once per distinct text states one
+/// validation error for one offending map. That is also why the clause is BUILT once per
+/// map member here and reused for every further violation under it
+/// ([`member_clause`]): the walk can report one violation per ENTRY of an offending map, so
+/// rendering the whole map inside the per-violation loop would be work one request chooses
+/// twice over — in its body's length and in its entry count. With the clause built per
+/// member, the renderings one refusal performs are bounded by the map members it names (at
+/// most [`MAX_PARSED_PATHS`], the same bound that caps the parses) and the clauses it
+/// returns by [`crate::validation::MAX_VIOLATIONS`], the ceiling the framework's own walk
+/// collects under.
+#[must_use]
+pub fn stated_map_value_clauses(
+    violations: &[Violation],
+    req: &RtRequest,
+    input_schemas: &[&'static Schema],
+    pattern: PatternRendering,
+    order: MapEntryOrder,
+) -> HashMap<String, String> {
+    let mut submitted = SubmittedMaps::of(req);
+    // What each map member earns, built the first time a violation names it — the NEGATIVE
+    // answer included, so a member no clause can be stated at is decided once too.
+    let mut stated: HashMap<String, Option<MemberClause>> = HashMap::new();
+    let mut clauses: HashMap<String, String> = HashMap::new();
+    for violation in violations.iter().take(crate::validation::MAX_VIOLATIONS) {
+        // A violation the walk marked `@sensitive` earns none: such a member is one the
+        // service never discloses, so the map it sat in is quoted nowhere — the clause that
+        // states no value at all is the framework's own, which this leaves in place.
+        if violation.sensitive {
+            continue;
+        }
+        let Some((member, key)) = entry_of(&violation.path) else {
+            continue;
+        };
+        if !stated.contains_key(member) {
+            let built = member_clause(member, &mut submitted, input_schemas, pattern, order);
+            stated.insert(member.to_string(), built);
+        }
+        let Some(Some(member_clause)) = stated.get(member) else {
+            continue;
+        };
+        // The key half stays per violation: a clause is stated only for an entry the
+        // REQUEST carried under that member, which is a set lookup rather than a scan of
+        // the map once per violation.
+        if member_clause.keys.contains(key) {
+            clauses.insert(violation.path.clone(), member_clause.clause.clone());
+        }
     }
-    let pairs: Vec<(&str, &str)> = entries
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
+    clauses
+}
+
+/// What one MAP member earns: the clause stated at it, and the keys the request carried
+/// under it — which is what decides whether a violation reported below that member belongs
+/// to an entry the request actually sent.
+struct MemberClause {
+    /// The clause, identical for every violation under this member.
+    clause: String,
+    /// The keys the request's own map carried, as a set.
+    keys: HashSet<String>,
+}
+
+/// The clause stated at the map member `member` and the keys its map carried, or `None`
+/// when no clause can be stated there — the ONE place that clause is built, whichever layer
+/// states it.
+///
+/// THREE facts have to hold together, and each is read rather than assumed: the operation's
+/// input declares that member with a constraint set for its collection's values
+/// ([`element_constraint_set`]), the REQUEST carried that member as a map of strings, and
+/// the service states an order for its entries. The whole map renders ONCE here, so a
+/// refusal renders at most one map per member it names.
+fn member_clause(
+    member: &str,
+    submitted: &mut SubmittedMaps<'_>,
+    input_schemas: &[&'static Schema],
+    pattern: PatternRendering,
+    order: MapEntryOrder,
+) -> Option<MemberClause> {
+    let declared = element_constraint_set(input_schemas, member)?;
+    let entries = submitted.of_path(member)?;
+    let keys: HashSet<String> = entries.iter().map(|(key, _)| key.clone()).collect();
+    let pairs = order(entries)?;
     let requirements: Vec<String> = declared
         .into_iter()
         .map(|kind| stated_requirement(kind, pattern))
         .collect();
-    Some((
-        member.to_string(),
-        format!(
+    Some(MemberClause {
+        clause: format!(
             "Value '{}' at '{member}' failed to satisfy constraint: {}",
             quoted_echo(&rendered_map(&pairs)),
             map_value_set_requirement(&requirements),
         ),
-    ))
+        keys,
+    })
+}
+
+/// The MAP member `violation` belongs to and the clause stated at it, or `None` when
+/// `violation` is not a map VALUE's.
+///
+/// The clause and every guard around it are [`member_clause`]'s; this is the per-violation
+/// half — the `@sensitive` withholding the walk applied, and whether the entry the
+/// violation names is one the request carried.
+fn stated_map_value_clause(
+    violation: &Violation,
+    submitted: &mut SubmittedMaps<'_>,
+    input_schemas: &[&'static Schema],
+    pattern: PatternRendering,
+    order: MapEntryOrder,
+) -> Option<(String, String)> {
+    if violation.sensitive {
+        return None;
+    }
+    let (member, key) = entry_of(&violation.path)?;
+    let stated = member_clause(member, submitted, input_schemas, pattern, order)?;
+    stated
+        .keys
+        .contains(key)
+        .then_some((member.to_string(), stated.clause))
 }
 
 /// The member and the entry KEY a path of the form `<member>.<key>` names, or `None` for a
@@ -765,21 +894,59 @@ pub fn submitted_map_entries(body: &[u8], member: &str) -> Option<Vec<(String, S
 /// without being built.
 #[must_use]
 pub fn submitted_map_entries_at(body: &[u8], path: &[&str]) -> Option<Vec<(String, String)>> {
+    read_member_entries(body, path, AdmittedValues::StringsOnly)
+}
+
+/// [`submitted_map_entries_at`] over a map whose values are SCALARS of any kind: a string as
+/// sent, and a number or a boolean as the document wrote it.
+///
+/// For a clause about a map whose VALUE SHAPE is not a string — a map of doubles under a
+/// `@range`, say — which the reader above answers `None` for, because a clause quoting a map
+/// may never quote one it read only part of. Everything else is that reader's: the same
+/// parser seam keeping the document's order, the same case-insensitive matching of a member,
+/// the same single parse per question, and the same `None` for a member the body carries no
+/// map of scalars at. How a value is RENDERED into a clause belongs to the service that
+/// states it, because the form a value is written in is that value's own shape's.
+#[must_use]
+pub fn submitted_scalar_map_entries_at(
+    body: &[u8],
+    path: &[&str],
+) -> Option<Vec<(String, String)>> {
+    read_member_entries(body, path, AdmittedValues::Scalars)
+}
+
+/// The one reading both entry points above go through: `path`'s member, read as the map of
+/// `admitted` values it holds.
+fn read_member_entries(
+    body: &[u8],
+    path: &[&str],
+    admitted: AdmittedValues,
+) -> Option<Vec<(String, String)>> {
     if path.is_empty() {
         return None;
     }
     let mut deserializer = ::serde_json::Deserializer::from_slice(body);
-    ::serde::de::DeserializeSeed::deserialize(MemberEntries { path }, &mut deserializer)
+    ::serde::de::DeserializeSeed::deserialize(MemberEntries { path, admitted }, &mut deserializer)
         .ok()
         .flatten()
 }
 
-/// Reads the member a PATH names as the string map it holds, keeping the order the
-/// document wrote the entries in. Every member off the path is skipped without being
+/// Which values a map read back from a request body may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmittedValues {
+    /// Strings alone: a map holding anything else is read as no map at all.
+    StringsOnly,
+    /// Any scalar — a string, a number or a boolean — each as the document wrote it.
+    Scalars,
+}
+
+/// Reads the member a PATH names as the map of [`AdmittedValues`] it holds, keeping the order
+/// the document wrote the entries in. Every member off the path is skipped without being
 /// built, and a path of more than one step descends through the structure members ahead of
 /// the map by reading each of them with this same seed.
 struct MemberEntries<'a> {
     path: &'a [&'a str],
+    admitted: AdmittedValues,
 }
 
 impl<'de> ::serde::de::DeserializeSeed<'de> for MemberEntries<'_> {
@@ -815,11 +982,21 @@ impl<'de> ::serde::de::Visitor<'de> for MemberEntries<'_> {
         while let Some(name) = members.next_key::<String>()? {
             if found.is_none() && name.eq_ignore_ascii_case(step) {
                 found = if rest.is_empty() {
-                    Some(members.next_value::<OrderedStringMap>()?.0)
+                    match self.admitted {
+                        AdmittedValues::StringsOnly => {
+                            Some(members.next_value::<OrderedStringMap>()?.0)
+                        }
+                        AdmittedValues::Scalars => {
+                            Some(members.next_value::<OrderedScalarMap>()?.0)
+                        }
+                    }
                 } else {
                     // The map is deeper: the member on the path is itself read with this
                     // same seed, over the rest of the path.
-                    members.next_value_seed(MemberEntries { path: rest })?
+                    members.next_value_seed(MemberEntries {
+                        path: rest,
+                        admitted: self.admitted,
+                    })?
                 };
             } else {
                 members.next_value::<::serde::de::IgnoredAny>()?;
@@ -856,6 +1033,56 @@ impl<'de> ::serde::Deserialize<'de> for OrderedStringMap {
         }
 
         deserializer.deserialize_map(Entries)
+    }
+}
+
+/// A JSON object of SCALARS as the entries it holds, in document order, each value as the
+/// document wrote it: a string as sent, and a number or a boolean in the text `serde_json`
+/// read it as.
+struct OrderedScalarMap(Vec<(String, String)>);
+
+impl<'de> ::serde::Deserialize<'de> for OrderedScalarMap {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+
+        impl<'de> ::serde::de::Visitor<'de> for Entries {
+            type Value = OrderedScalarMap;
+
+            fn expecting(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                formatter.write_str("a JSON object of scalars")
+            }
+
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut held: Vec<(String, String)> = Vec::new();
+                while let Some((key, value)) = entries.next_entry::<String, Scalar>()? {
+                    held.push((key, value.0));
+                }
+                Ok(OrderedScalarMap(held))
+            }
+        }
+
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+/// One scalar of a JSON document as the text it was written with. A value of any other kind
+/// fails the read, which is what makes a map carrying one "no map of scalars".
+struct Scalar(String);
+
+impl<'de> ::serde::Deserialize<'de> for Scalar {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let held = ::serde_json::Value::deserialize(deserializer)?;
+        match held {
+            ::serde_json::Value::String(text) => Ok(Self(text)),
+            ::serde_json::Value::Number(number) => Ok(Self(number.to_string())),
+            ::serde_json::Value::Bool(held) => Ok(Self(held.to_string())),
+            other => Err(::serde::de::Error::custom(format!(
+                "a map entry carrying no scalar value: {other}"
+            ))),
+        }
     }
 }
 
@@ -967,6 +1194,57 @@ mod tests {
         ] {
             assert!(
                 submitted_map_entries_at(body, path).is_none(),
+                "case {case:?}: expected nothing to be read"
+            );
+        }
+    }
+
+    /// RULE: a map of SCALARS is read back with each value as the document wrote it — a
+    /// string as sent, a number and a boolean in their own text — while the reader of a map
+    /// of STRINGS answers nothing for the same body; and a map carrying a value that is no
+    /// scalar is read by neither.
+    ///
+    /// The rows span the value kinds a JSON document writes: a string, an integral and a
+    /// fractional number, a negative one, an exponent form, a boolean, and the two composites
+    /// that are no scalar at all.
+    #[test]
+    fn a_map_of_scalars_is_read_back_with_each_value_as_written() {
+        let body = br#"{"RoutingConfig":{"AdditionalVersionWeights":{"2":1.5,"3":2,"4":-0.25,"5":1e3,"6":"x","7":true}}}"#;
+        let path = &["routingConfig", "additionalVersionWeights"][..];
+        let entries = submitted_scalar_map_entries_at(body, path)
+            .expect("the nested member is a map of scalars");
+        let read: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                ("2", "1.5"),
+                ("3", "2"),
+                ("4", "-0.25"),
+                ("5", "1000.0"),
+                ("6", "x"),
+                ("7", "true"),
+            ],
+            "expected every scalar in document order as the document wrote it, got {read:?}"
+        );
+        assert!(
+            submitted_map_entries_at(body, path).is_none(),
+            "a map of numbers is no map of STRINGS, so the string reader must read nothing"
+        );
+
+        // (case, body) — a value that is no scalar is read by neither.
+        for (case, body) in [
+            (
+                "an entry carrying an object",
+                &br#"{"Tags":{"a":{"b":"c"}}}"#[..],
+            ),
+            ("an entry carrying a list", &br#"{"Tags":{"a":[1]}}"#[..]),
+            ("an entry carrying null", &br#"{"Tags":{"a":null}}"#[..]),
+        ] {
+            assert!(
+                submitted_scalar_map_entries_at(body, &["tags"]).is_none(),
                 "case {case:?}: expected nothing to be read"
             );
         }

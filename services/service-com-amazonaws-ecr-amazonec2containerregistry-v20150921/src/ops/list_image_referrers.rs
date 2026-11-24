@@ -279,6 +279,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .into(),
             );
         };
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read
         // (`crate::state::authorization`).
@@ -291,8 +302,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(denied);
         }
 
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
-
         let filter = input.filter.unwrap_or_default();
         // A value outside `ArtifactStatusFilter` was already refused at the boundary, so
         // what arrives here is one of the modelled values.
@@ -302,6 +311,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let artifact_types = filter.artifact_types.unwrap_or_default();
 
         let now = ::std::time::SystemTime::now();
+        let region = crate::state::request_region(ctx.parts());
         let mut store = state.lock();
         // The subject is addressed inside one repository, so the repository has to exist
         // before anything can refer to anything: an unknown one is refused with
@@ -309,7 +319,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // NOT a refusal — this operation models no image-not-found error, and nothing
         // refers to an image that is not there, which is an empty list.
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(&region, &input.repository_name)
             .map_err(fault_error)?;
         // A restore the clock has already made due is written down before the artifacts
         // are reported, so this read reports the status each one was already in.

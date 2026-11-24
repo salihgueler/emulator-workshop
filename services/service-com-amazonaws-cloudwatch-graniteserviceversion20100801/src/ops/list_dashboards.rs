@@ -157,7 +157,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The maximum length is 255, and valid characters are A-Z, a-z, 0-9, ".", "-", and
         // "_"." (`ListDashboardsInput$DashboardNamePrefix`) — prose the model carries no
-        // constraint for, so a prefix outside it is refused here.
+        // constraint for, so a prefix outside it is refused here. The documentation lists the
+        // "." as well, and the SERVICE does not accept it: its own refusal of a prefix names
+        // the set it does accept, and that set is the alphanumerics, the dash and the
+        // underscore and nothing else — a prefix is the opening characters of a dashboard
+        // NAME, which may carry none of the three either
+        // (`crate::state::dashboard_name_prefix_error`).
         let prefix = input.dashboard_name_prefix.clone().unwrap_or_default();
         if let Some(message) =
             crate::state::dashboard_name_prefix_error("DashboardNamePrefix", &prefix)
@@ -206,8 +211,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 dashboard_arn: Some(crate::state::dashboard_arn(name)),
                 last_modified: Some(crate::state::to_timestamp(stored.last_modified_secs)),
                 // "The size of the dashboard, in bytes." (`DashboardEntry$Size`) — the size of
-                // the document this dashboard holds.
-                size: Some(i64::try_from(stored.body.len()).unwrap_or(i64::MAX)),
+                // the document this dashboard holds, which is the body the write submitted
+                // completed with the top-level members it left to the service, as that write
+                // counted it (`crate::state::stored_dashboard_document`).
+                size: Some(i64::try_from(stored.document_bytes).unwrap_or(i64::MAX)),
             })
             .collect();
 

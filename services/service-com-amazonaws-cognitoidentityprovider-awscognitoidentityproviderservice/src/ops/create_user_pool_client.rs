@@ -351,6 +351,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(message.to_string()));
         }
 
+        // An app client that ROTATES its refresh tokens does not also enable the
+        // legacy refresh-token sign-in: the rotation configuration describes the
+        // renewal that replaces it, so the two together describe an app client
+        // that cannot exist ([`crate::state::rotation_auth_flow_violation`]). The
+        // rule lives in `state.rs` so this path and the update path enforce the
+        // same one, and it is asked among the other parameter rules — before any
+        // app client is minted, so a refused create leaves the pool with none.
+        if let Some(message) = crate::state::rotation_auth_flow_violation(
+            input.explicit_auth_flows.as_deref(),
+            input.refresh_token_rotation.as_ref(),
+        ) {
+            return Err(invalid_parameter(message));
+        }
+
         // The machine-to-machine grant is the only OAuth flow an app client that
         // issues it may carry: a request combining it with a user-facing grant
         // describes an app client that cannot exist, which is a parameter
@@ -362,6 +376,91 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .and_then(crate::state::invalid_oauth_flow_violation)
         {
             return Err(invalid_oauth_flow(message.to_string()));
+        }
+
+        // The OAuth authorization server an app client turns on issues a token
+        // only for a grant it allows and only with a scope it may authorize, so a
+        // request that turns it on without both configures a server that can
+        // issue nothing ([`crate::state::oauth_configuration_incomplete`]). The
+        // rule lives in `state.rs` so this path and the update path enforce the
+        // same one, and it is asked before any resource is looked up, the way the
+        // framework's own constraint checks run before this handler at all.
+        if crate::state::oauth_configuration_incomplete(
+            input.allowed_o_auth_flows_user_pool_client,
+            input.allowed_o_auth_flows.as_deref(),
+            input.allowed_o_auth_scopes.as_deref(),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::OAUTH_CONFIGURATION_REQUIRED_MESSAGE.to_string(),
+            ));
+        }
+
+        // An app client whose authorization server allows the code or implicit
+        // grant registers somewhere to deliver that grant's response, so a write
+        // that allows one while registering no callback URL configures a server
+        // that can answer no authorization request
+        // ([`crate::state::redirect_grant_without_a_callback_url`]). The rule
+        // lives in `state.rs` so this path and the update path enforce the same
+        // one, before anything is stored.
+        if crate::state::redirect_grant_without_a_callback_url(
+            input.allowed_o_auth_flows_user_pool_client,
+            input.allowed_o_auth_flows.as_deref(),
+            input.callback_ur_ls.as_deref(),
+        ) {
+            return Err(invalid_oauth_flow(
+                crate::state::CALLBACK_URL_REQUIRED_MESSAGE.to_string(),
+            ));
+        }
+
+        // Every URL this app client would redirect a browser to is an absolute
+        // URI, which a value naming no scheme is not
+        // ([`crate::state::redirect_uri_without_a_scheme`]). Asked through the
+        // same `state.rs` rule the update path asks, over every redirect member
+        // the request carries, before anything is stored.
+        if let Some(url) = crate::state::redirect_uri_without_a_scheme(registered_redirect_urls(
+            &input,
+        )) {
+            return Err(invalid_parameter(
+                crate::state::scheme_less_redirect_uri_message(url),
+            ));
+        }
+
+        // Every URL this app client would redirect a browser to is one the
+        // authorization server can redirect to, which a URI carrying a fragment
+        // component is not ([`crate::state::redirect_uri_with_a_fragment`]).
+        // Asked through the same `state.rs` rule the update path asks, over every
+        // redirect member the request carries, before anything is stored.
+        if let Some(url) = crate::state::redirect_uri_with_a_fragment(registered_redirect_urls(
+            &input,
+        )) {
+            return Err(invalid_parameter(
+                crate::state::fragment_redirect_uri_message(url),
+            ));
+        }
+
+        // Every URL this app client would redirect a browser to is one Amazon
+        // Cognito registers: HTTPS, or cleartext to the loopback interface alone
+        // ([`crate::state::http_redirect_uri`]). Asked through the same `state.rs`
+        // rule the update path asks, over every redirect member the request
+        // carries, before anything is stored.
+        if let Some(url) = crate::state::http_redirect_uri(registered_redirect_urls(&input)) {
+            return Err(invalid_parameter(crate::state::http_redirect_uri_message(
+                url,
+            )));
+        }
+
+        // The default redirect URI an app client is configured with is one of the
+        // callback URLs it registers
+        // ([`crate::state::unregistered_default_redirect_uri`]). Asked through
+        // the same `state.rs` rule the update path asks, over the configuration
+        // the request carries, before anything is stored.
+        if let Some(url) = crate::state::unregistered_default_redirect_uri(
+            input.default_redirect_uri.as_deref(),
+            input.callback_ur_ls.as_deref(),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::default_redirect_uri_not_registered_message(url),
+            ));
         }
 
         let now = ::std::time::SystemTime::now();
@@ -457,6 +556,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .unwrap_or_default();
         let client = crate::state::UserPoolClient {
             client_id: client_id.clone(),
+            // An app client this operation mints is an ordinary app client of the
+            // pool, which is the kind it carries from here on: the type is stamped
+            // on the record so every read path reports it from the STORED client
+            // rather than deciding it again.
+            client_type: crate::state::REGULAR_CLIENT_TYPE.to_string(),
             client_secrets,
             user_pool_id: pool.id.clone(),
             client_name: input.client_name.clone(),
@@ -486,7 +590,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             logout_urls: input.logout_ur_ls,
             default_redirect_uri: input.default_redirect_uri,
             allowed_oauth_flows: input.allowed_o_auth_flows,
-            allowed_oauth_scopes: input.allowed_o_auth_scopes,
+            // The scopes an app client may authorize are a SET of scope text, which
+            // the pool holds in that text's own order
+            // ([`crate::state::held_scopes`]) rather than as the sequence the request
+            // wrote, so every read of this app client states that one order.
+            allowed_oauth_scopes: input
+                .allowed_o_auth_scopes
+                .clone()
+                .map(crate::state::held_scopes),
             allowed_oauth_flows_user_pool_client: input.allowed_o_auth_flows_user_pool_client,
             analytics_configuration: input.analytics_configuration,
             prevent_user_existence_errors: crate::state::effective_prevent_user_existence_errors(
@@ -508,16 +619,40 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         pool.clients.insert(client_id.clone(), client);
 
-        // Rendered from the STORED client, so the response is what a later read sees.
-        let stored = pool
+        // Rendered from the STORED client, so the response is what a later read sees
+        // but for the one member this create answers its own way, below.
+        let mut stored = pool
             .clients
             .get(&client_id)
             .ok_or_else(internal_error)?
             .to_user_pool_client_type();
+        // The one member of that rendering this create answers its OWN way: this
+        // response is the app-client configuration the REQUEST carried, so the
+        // permitted scopes come back as the sequence it was handed, while the pool
+        // holds that SET in the scope text's own order and every later READ of the
+        // app client states the order it holds it in. A request that permitted no
+        // scope at all configures none, so the member is absent either way
+        // ([`crate::state::configured_list`]).
+        stored.allowed_o_auth_scopes =
+            crate::state::configured_list(input.allowed_o_auth_scopes.as_deref());
         Ok(CreateUserPoolClientOutput {
             user_pool_client: Some(stored),
         })
     }
+}
+
+/// Every URL this request would leave the app client registered for a browser
+/// redirect with, read through the one definition of that set
+/// ([`crate::state::registered_redirect_urls`]), so each redirect rule this
+/// handler asks judges the same values in the same order the request listed them.
+fn registered_redirect_urls(
+    input: &CreateUserPoolClientInput,
+) -> impl Iterator<Item = &str> {
+    crate::state::registered_redirect_urls(
+        input.callback_ur_ls.as_deref(),
+        input.logout_ur_ls.as_deref(),
+        input.default_redirect_uri.as_deref(),
+    )
 }
 
 /// This operation's `ResourceNotFoundException` for an absent user pool.

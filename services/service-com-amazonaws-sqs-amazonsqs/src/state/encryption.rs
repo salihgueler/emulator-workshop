@@ -63,6 +63,15 @@
 //! failed with, so each message is KMS's own sentence with the metadata block an AWS error
 //! carries — see [`relayed`].
 //!
+//! # A consumer that is not a request's caller
+//!
+//! A queue is also consumed by a POLLER another service runs over it as an IAM ROLE (a
+//! Lambda event source mapping's), which presents no credential of its own, so there is no
+//! request caller to resolve. The question is the same one and
+//! [`authorize_queue_key_as_role`] asks it of the key for that role — through KMS's OWN
+//! authorizer, which is how every service in this tree that uses a key AS a role decides it,
+//! so such a consumer is also permitted by a GRANT issued to the role on the key.
+//!
 //! When no KMS service is mounted beside this one the lookup answers nothing about the
 //! key, and the call proceeds: a condition nobody attributed to the key never refuses a
 //! send or a receive.
@@ -71,9 +80,9 @@ use std::collections::{BTreeMap, HashMap};
 
 // WASM SPIKE: KMS (aws-lc-rs) is not built for wasm, so the browser build takes
 // the module's existing "no KMS mounted beside SQS" path for every queue key.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use ::service_common::iam_authorization::{self as iam, Decision};
 
 use crate::ops::types::InvalidAttributeName;
@@ -113,10 +122,9 @@ const VIA_SERVICE_CONDITION_KEY: &str = "kms:ViaService";
 /// The condition key naming the account whose principal is making the KMS request.
 const CALLER_ACCOUNT_CONDITION_KEY: &str = "kms:CallerAccount";
 
-/// The encryption context entry Amazon SQS seals a queue's messages under: the queue's
-/// own ARN, under the `aws:sqs:arn` key. A key policy may be conditioned on it, so the
-/// decision carries it.
-const QUEUE_ENCRYPTION_CONTEXT_KEY: &str = "kms:EncryptionContext:aws:sqs:arn";
+/// The prefix a key policy conditions on ONE entry of a KMS request's encryption context
+/// with: the condition key is that prefix followed by the entry's own name.
+const KMS_ENCRYPTION_CONTEXT_CONDITION_PREFIX: &str = "kms:EncryptionContext:";
 
 /// The customer master key a queue's attribute set puts it on, or `None` for a queue
 /// encrypted with an Amazon SQS owned key.
@@ -259,6 +267,22 @@ pub enum KeyRefusal {
     AccessDenied(String),
 }
 
+impl KeyRefusal {
+    /// The sentence KMS refused the call with, which every reader of a refusal reports:
+    /// the operation that relays it as its own modelled error, and the consumer that
+    /// records why a poll of an encrypted queue took nothing out of it.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotFound(message)
+            | Self::Disabled(message)
+            | Self::InvalidState(message)
+            | Self::InvalidKeyUsage(message)
+            | Self::AccessDenied(message) => message,
+        }
+    }
+}
+
 /// The service name KMS's own error metadata carries.
 const KMS_SERVICE_NAME: &str = "AWSKMS";
 
@@ -274,7 +298,7 @@ const KMS_REFUSAL_STATUS: u16 = 400;
 /// `code` is KMS's own error code for the class, which is not the `KMS.*` code this
 /// service answers with: the first names the shape KMS returned, the second the shape SQS
 /// relays it as.
-fn relayed(message: &str, code: &str) -> String {
+pub(crate) fn relayed(message: &str, code: &str) -> String {
     format!(
         "{message} (Service: {KMS_SERVICE_NAME}; Status Code: {KMS_REFUSAL_STATUS}; \
          Error Code: {code}; Request ID: {}; Proxy: null)",
@@ -282,21 +306,40 @@ fn relayed(message: &str, code: &str) -> String {
     )
 }
 
+/// The KMS key a queue's messages are sealed under, as a call that may use it sees it.
+///
+/// What the authorization answers with rather than a bare `Ok(())`: the call that is
+/// allowed to use the key is the call that goes on to USE it, and it needs the queue the
+/// data key is generated for and the key it is generated under — both resolved once, here,
+/// so the data-key component ([`super::data_keys`]) resolves no identifier a second time
+/// and the two cannot disagree about which key a queue is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueKey {
+    /// The queue whose messages the key seals: the value of the `aws:sqs:arn` entry of the
+    /// encryption context every call on this queue's key carries.
+    pub queue_arn: String,
+    /// The ARN of the KMS key itself, as KMS resolved the queue's `KmsMasterKeyId` to —
+    /// which is the identifier a later call resolves the same key by whatever form the
+    /// attribute carries (a key id, an ARN, an alias).
+    pub key_arn: String,
+}
+
 /// Whether the queue at `queue_url` may have its key used for `action` on behalf of this
 /// request's caller — the step a send and a receive each run BEFORE they touch the
 /// message plane, so a call the key does not permit changes nothing.
 ///
-/// `Ok(())` for a url that addresses no queue and for a queue on the Amazon SQS owned
+/// `Ok(None)` for a url that addresses no queue and for a queue on the Amazon SQS owned
 /// key: neither needs anything of KMS, and a url naming no queue is what the operation's
-/// own `QueueDoesNotExist` reports, out of the store it goes on to read.
+/// own `QueueDoesNotExist` reports, out of the store it goes on to read. `Ok(Some(key))`
+/// names the queue and the key the call may now use.
 pub fn authorize_queue_key<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
     queue_url: &str,
     action: &str,
-) -> Result<(), KeyRefusal> {
+) -> Result<Option<QueueKey>, KeyRefusal> {
     let Some(store) = crate::state::service_state(engine) else {
-        return Ok(());
+        return Ok(None);
     };
     let region = crate::state::request_region(ctx.parts());
     // The lock is released before KMS is consulted: nothing of this service's state is
@@ -310,9 +353,183 @@ pub fn authorize_queue_key<Eng: Send + Sync + 'static>(
         })
     };
     let Some((queue_arn, master_key_id)) = configured else {
-        return Ok(());
+        return Ok(None);
     };
-    authorize_master_key(engine, ctx, &region, &queue_arn, &master_key_id, action)
+    let key_arn =
+        authorize_master_key(engine, ctx, &region, &queue_arn, &master_key_id, action)?;
+    Ok(Some(QueueKey {
+        queue_arn,
+        key_arn,
+    }))
+}
+
+/// The SAME question as [`authorize_queue_key`], for a consumer that reads a queue ACTING
+/// AS an IAM role rather than on a credential of its own — a poller another service runs as
+/// a function's execution role — asked about the queue by its ARN, which is what such a
+/// caller holds.
+///
+/// A queue encrypted with a customer managed key is read through that key whoever the
+/// consumer is, so the same two things decide it: the key has to be usable at all, and the
+/// authorities in force have to let that principal use it. For a role the decision is KMS's
+/// OWN ([`kms_store::authorization::authorize_use`], taken for the role as the principal),
+/// which is how every service in this tree that uses a key AS a role decides it: the key's
+/// own policy and the role's identity-based documents — either of which can grant the use,
+/// while an explicit deny in either refuses it — and the GRANTS issued to that role on the
+/// key, which are permission of their own. The use arrives THROUGH this service, which is
+/// what a key policy scoped by `kms:ViaService` is written against, and carries the queue's
+/// own encryption context.
+///
+/// `Ok(None)` for an ARN that addresses no queue of this store and for a queue on the Amazon
+/// SQS owned key, neither of which needs anything of KMS, and for every case that shows
+/// nothing about the key: no KMS store beside this service, and an Amazon Web Services
+/// managed key, whose policy AWS manages for the service that owns it.
+///
+/// A READ of the stores: it decides, and takes nothing out of the queue — which is what lets
+/// the consumer leave the messages where they are when the key is refused. Call it with no
+/// store of this service locked.
+pub fn authorize_queue_key_as_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    region: &str,
+    queue_arn: &str,
+    role_arn: &str,
+    action: &str,
+) -> Result<Option<QueueKey>, KeyRefusal> {
+    let Some(store) = crate::state::service_state(engine) else {
+        return Ok(None);
+    };
+    // The lock is released before KMS or IAM is consulted: nothing of this service's state
+    // is read or written while the decision is being made.
+    let configured = {
+        let state = store.lock();
+        state
+            .queue_by_arn(queue_arn)
+            .and_then(|queue| queue.master_key_id().map(str::to_string))
+    };
+    let Some(master_key_id) = configured else {
+        return Ok(None);
+    };
+    // WASM SPIKE: the browser build mounts no KMS, so it takes the "no KMS store" path.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))]
+    {
+        let _ = (region, role_arn, action);
+        Ok(Some(QueueKey {
+            queue_arn: queue_arn.to_string(),
+            key_arn: master_key_id,
+        }))
+    }
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+    {
+    let Some(kms) = kms_store::service_state(engine) else {
+        // Visible to an operator, for the reason [`authorize_master_key`] states it.
+        ::tracing::warn!(
+            master_key_id,
+            action,
+            "no KMS service is mounted beside Amazon SQS; the queue's key is accepted"
+        );
+        return Ok(Some(QueueKey {
+            queue_arn: queue_arn.to_string(),
+            key_arn: master_key_id,
+        }));
+    };
+    // The role's own documents are read BEFORE the KMS store is locked, so the IAM store is
+    // never reached while another service's guard is held.
+    let caller = kms_store::authorization::role_caller(engine, role_arn);
+    // The entry every call on this queue's key carries, which is what an authority scoped
+    // to one queue's context is claimed for that queue and for no other.
+    let context: HashMap<String, String> = [(
+        super::data_keys::QUEUE_ENCRYPTION_CONTEXT_NAME.to_string(),
+        queue_arn.to_string(),
+    )]
+    .into_iter()
+    .collect();
+    let kms = kms.lock();
+    let kms_store::KeyRef::Found(found) = kms.resolve(region, &master_key_id) else {
+        // Every other reading of the queue's `KmsMasterKeyId` is the one
+        // [`authorize_master_key`] takes of it: an identifier KMS cannot resolve names no
+        // key that could open anything.
+        return Err(KeyRefusal::NotFound(relayed(
+            &kms_store::key_not_found_message(region, &master_key_id),
+            "NotFoundException",
+        )));
+    };
+    let key = KeySnapshot::of(found);
+    if let Some(refusal) = unusable(&key) {
+        return Err(refusal);
+    }
+    // An Amazon Web Services managed key's policy is managed by AWS for the service that
+    // owns the alias, so no identity needs a grant of its own on it.
+    if key.aws_managed {
+        return Ok(Some(QueueKey {
+            queue_arn: queue_arn.to_string(),
+            key_arn: key.arn,
+        }));
+    }
+    match kms_store::authorization::authorize_use(
+        &caller,
+        &kms,
+        region,
+        found,
+        kms_store::authorization::RequestedUse::through_service(
+            action.strip_prefix("kms:").unwrap_or(action),
+            &via_service(region),
+        ),
+        Some(&context),
+        None,
+    ) {
+        Ok(()) => Ok(Some(QueueKey {
+            queue_arn: queue_arn.to_string(),
+            key_arn: key.arn,
+        })),
+        Err(why) => Err(KeyRefusal::AccessDenied(relayed(
+            &why,
+            "AccessDeniedException",
+        ))),
+    }
+    }
+}
+
+/// The value of the `kms:ViaService` condition key for a use of a key this service makes on
+/// a caller's behalf: this service's own regional endpoint name.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+fn via_service(region: &str) -> String {
+    format!("{}.{region}.amazonaws.com", crate::state::ARN_SERVICE)
+}
+
+/// Why the key cannot be used in a cryptographic operation AT ALL, whoever asks — it is
+/// disabled, it is in a state no such operation can use, or it is not a key a data key can
+/// be sealed under — or `None` when it can.
+///
+/// The one reading of those conditions, so a call made on a request's own credential and one
+/// made acting as a role are refused the same key for the same reason.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+fn unusable(key: &KeySnapshot) -> Option<KeyRefusal> {
+    if key.state == kms_store::KEY_STATE_DISABLED {
+        return Some(KeyRefusal::Disabled(relayed(
+            &key.state_message,
+            "DisabledException",
+        )));
+    }
+    if !key.usable {
+        return Some(KeyRefusal::InvalidState(relayed(
+            &key.state_message,
+            "KMSInvalidStateException",
+        )));
+    }
+    // "For encrypting, decrypting, re-encrypting, and generating data keys, the KeyUsage
+    // must be ENCRYPT_DECRYPT", and a data key is generated under a symmetric encryption
+    // key, so a key that is neither cannot seal this queue's messages.
+    if !key.encrypt_decrypt {
+        return Some(KeyRefusal::InvalidKeyUsage(relayed(
+            &format!(
+                "{} cannot be used to encrypt or decrypt a message; its KeyUsage must be \
+                 {} and its key spec a symmetric encryption spec.",
+                key.arn,
+                kms_store::KEY_USAGE_ENCRYPT_DECRYPT
+            ),
+            "InvalidKeyUsageException",
+        )));
+    }
+    None
 }
 
 /// Whether the queue's customer master key may be used for `action` on behalf of this
@@ -324,10 +541,12 @@ pub fn authorize_queue_key<Eng: Send + Sync + 'static>(
 /// `queue_arn` the queue whose messages the key seals, which is the encryption context a
 /// conditioned key policy is decided against.
 ///
-/// `Ok(())` for a queue whose key KMS can use for this caller, and for a lookup that says
-/// nothing about the key (no KMS mounted beside this service). See the module docs for
-/// the rule.
-#[cfg(target_family = "wasm")]
+/// The key's own ARN for a queue whose key KMS can use for this caller, and the
+/// identifier the queue carries for a lookup that says nothing about the key (no KMS
+/// mounted beside this service). See the module docs for the rule.
+///
+/// WASM SPIKE: the browser build mounts no KMS, so it takes the "nothing answered" path.
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -335,16 +554,16 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     _queue_arn: &str,
     master_key_id: &str,
     action: &str,
-) -> Result<(), KeyRefusal> {
+) -> Result<String, KeyRefusal> {
     ::tracing::warn!(
         master_key_id,
         action,
         "no KMS service is mounted beside Amazon SQS; the queue's key is accepted"
     );
-    Ok(())
+    Ok(master_key_id.to_string())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -352,7 +571,7 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
     queue_arn: &str,
     master_key_id: &str,
     action: &str,
-) -> Result<(), KeyRefusal> {
+) -> Result<String, KeyRefusal> {
     let Some(kms) = kms_store::service_state(engine) else {
         // Visible to an operator: a lookup nothing answered is accepted, so without
         // this line it would be indistinguishable from a key KMS permitted.
@@ -361,7 +580,7 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
             action,
             "no KMS service is mounted beside Amazon SQS; the queue's key is accepted"
         );
-        return Ok(());
+        return Ok(master_key_id.to_string());
     };
     let key = {
         let mut store = kms.lock();
@@ -409,55 +628,37 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
         }
     };
 
-    if key.state == kms_store::KEY_STATE_DISABLED {
-        return Err(KeyRefusal::Disabled(relayed(
-            &key.state_message,
-            "DisabledException",
-        )));
-    }
-    if !key.usable {
-        return Err(KeyRefusal::InvalidState(relayed(
-            &key.state_message,
-            "KMSInvalidStateException",
-        )));
-    }
-    // "For encrypting, decrypting, re-encrypting, and generating data keys, the KeyUsage
-    // must be ENCRYPT_DECRYPT", and a data key is generated under a symmetric encryption
-    // key, so a key that is neither cannot seal this queue's messages.
-    if !key.encrypt_decrypt {
-        return Err(KeyRefusal::InvalidKeyUsage(relayed(
-            &format!(
-                "{} cannot be used to encrypt or decrypt a message; its KeyUsage must be \
-                 {} and its key spec a symmetric encryption spec.",
-                key.arn,
-                kms_store::KEY_USAGE_ENCRYPT_DECRYPT
-            ),
-            "InvalidKeyUsageException",
-        )));
+    // Whether the key can be used in a cryptographic operation at all, which is the same
+    // question for every caller ([`unusable`]).
+    if let Some(refusal) = unusable(&key) {
+        return Err(refusal);
     }
     // An Amazon Web Services managed key's policy is managed by AWS for the service that
     // owns the alias, so the caller needs no grant of its own on it.
     if key.aws_managed {
-        return Ok(());
+        return Ok(key.arn);
     }
 
     let caller = caller(engine, ctx);
     let context = [
         (
             VIA_SERVICE_CONDITION_KEY.to_string(),
-            format!("{}.{region}.amazonaws.com", crate::state::ARN_SERVICE),
+            via_service(region),
         ),
         (
             CALLER_ACCOUNT_CONDITION_KEY.to_string(),
             caller.account.clone(),
         ),
         (
-            QUEUE_ENCRYPTION_CONTEXT_KEY.to_string(),
+            format!(
+                "{KMS_ENCRYPTION_CONTEXT_CONDITION_PREFIX}{}",
+                super::data_keys::QUEUE_ENCRYPTION_CONTEXT_NAME
+            ),
             queue_arn.to_string(),
         ),
     ];
     match withheld_by(&key, &caller, action, &context) {
-        None => Ok(()),
+        None => Ok(key.arn.clone()),
         // The sentence IAM gives for a principal that may not perform an action on a
         // resource: who asked, what for, on what, and which document withheld it.
         Some(reason) => Err(KeyRefusal::AccessDenied(relayed(
@@ -472,7 +673,7 @@ pub fn authorize_master_key<Eng: Send + Sync + 'static>(
 
 /// Which document withholds `action` on the key from `caller`, as the reason clause the
 /// refusal states, or `None` when the key lets the call through.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 fn withheld_by(
     key: &KeySnapshot,
     caller: &Caller,
@@ -529,7 +730,7 @@ fn withheld_by(
 
 /// Everything a KMS access decision is made about the key itself, taken out of the KMS
 /// store so the decision is made without its lock held.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 #[derive(Debug, Clone)]
 struct KeySnapshot {
     /// The key's ARN: the resource a policy statement's `Resource` names, and what a
@@ -552,7 +753,7 @@ struct KeySnapshot {
     policy: String,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 impl KeySnapshot {
     fn of(key: &kms_store::Cmk) -> Self {
         Self {
@@ -584,6 +785,6 @@ impl KeySnapshot {
 /// sources every service in this tree that authorizes reads — STS's own caller resolver for
 /// a session credential, the IAM store's access key map for a long-term key, and the
 /// account's own published credential for a key neither holds.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))]
 use super::authorization::{caller, Caller};
 

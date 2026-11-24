@@ -220,6 +220,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // authorization, so a caller that may not write the rule at all reads that first.
         let handed_roles_denied =
             crate::state::pass_role::handed_roles_denial(&caller, [input.role_arn.as_deref()]);
+        // The pattern this call submits, as the authorization pass below and the pattern
+        // reading further down both take it: a member carrying nothing but whitespace
+        // submits no pattern at all.
+        let submitted_pattern = input
+            .event_pattern
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
         let mut store = state.lock();
 
         // Writing a rule is the action `events:PutRule` on that rule, so the policies
@@ -229,13 +236,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // no rule under carries no tag yet, so a create is decided against the ARN such
         // a rule would carry and an empty tag set
         // (`crate::state::rule_authorization`).
-        if let Some(message) = crate::state::rule_authorization::rule_mutation_denial(
+        //
+        // This call also SUBMITS the rule's event pattern, so it publishes the
+        // event-content condition keys that pattern establishes — `events:source`,
+        // `events:detail-type` and the keys under the event's `detail` document — which is
+        // what scopes a grant to the rules a principal may author: a pattern fixing a
+        // field to a list of literal values admits only events carrying one of them, so
+        // those literals are the values this call carries for that field's key.
+        if let Some(message) = crate::state::rule_authorization::pattern_rule_denial(
             &store,
             &caller,
             Self::NAME,
             &region,
             &bus_name,
             &input.name,
+            submitted_pattern,
         ) {
             return Err(PutRuleErrorModeled::AccessDeniedException(AccessDeniedException {
                 message: Some(message),
@@ -252,39 +267,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        // A rule is bound to an event bus, so a bus that does not exist is a
-        // missing resource — never a bus this call brings into being. The bus is
-        // resolved BEFORE the request's own members are judged: a caller naming a
-        // bus that is gone has to read that it is gone, not a verdict on its
-        // request body, because the two call for different remedies.
-        if store.bus(&region, &bus_name).is_none() {
-            return Err(PutRuleErrorModeled::ResourceNotFoundException(
-                ResourceNotFoundException {
-                    message: Some(crate::state::no_such_event_bus(&bus_name)),
-                },
-            )
-            .into());
-        }
-
         // "A rule must contain at least an EventPattern or ScheduleExpression"
         // (this operation's own documentation). The model cannot express a
         // requirement spanning two optional members, so it is refused here.
-        let event_pattern = input.event_pattern.filter(|text| !text.trim().is_empty());
+        let event_pattern = submitted_pattern.map(str::to_string);
         let schedule_expression = input
             .schedule_expression
             .filter(|text| !text.trim().is_empty());
-        if event_pattern.is_none() && schedule_expression.is_none() {
-            return Err(crate::scaffolded::Scaffolded::validation(
-                "Parameter(s) EventPattern or ScheduleExpression must be specified.",
-            ));
-        }
 
+        // The PATTERN is read before any resource the request names is resolved,
+        // so a pattern the language does not admit is reported as the invalid
+        // pattern it is whatever else the request names — the precedence every
+        // operation of this service that carries a pattern follows
+        // (`crate::ops::create_archive`, `crate::ops::update_archive`). A client
+        // that catches `InvalidEventPatternException` to report a bad pattern to
+        // its user must not be told instead that a resource is missing.
         if let Some(pattern) = event_pattern.as_deref() {
             // The pattern's SIZE is charged before it is read: the bound is on
             // the text the request carried, so a pattern past it is refused
             // whatever it would have compiled to, and the rule keeps the
             // pattern it had.
-            if let Some(reason) = crate::state::event_pattern::length_violation(pattern) {
+            if let Some(reason) =
+                crate::state::event_pattern::length_violation(&input.name, pattern)
+            {
                 return Err(PutRuleErrorModeled::InvalidEventPatternException(
                     InvalidEventPatternException {
                         message: Some(reason),
@@ -306,6 +311,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // A rule is bound to an event bus, so a bus that does not exist is a
+        // missing resource — never a bus this call brings into being.
+        if store.bus(&region, &bus_name).is_none() {
+            return Err(PutRuleErrorModeled::ResourceNotFoundException(
+                ResourceNotFoundException {
+                    message: Some(crate::state::no_such_event_bus(&bus_name)),
+                },
+            )
+            .into());
+        }
+
+        if event_pattern.is_none() && schedule_expression.is_none() {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                "Parameter(s) EventPattern or ScheduleExpression must be specified.",
+            ));
+        }
+
         if let Some(expression) = schedule_expression.as_deref() {
             if let Some(reason) =
                 crate::state::request_validation::schedule_expression_violation(expression)
@@ -323,17 +345,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        // `RuleState` is a modelled enum, but the boundary validator does not
-        // narrow an enum-typed string to its values, so a value the enum does
-        // not admit is refused here rather than stored.
+        // `RuleState` is a modelled enum, so a value the enum does not admit is
+        // refused rather than stored. The refusal is worded through the same
+        // builders a constraint violation found at the boundary is — the clause
+        // naming the member, the value it carried and the admissible set in the
+        // order this service lists that type's values in
+        // (`crate::state::enum_value_set`) — so a caller reads one sentence for
+        // this requirement wherever it is found.
         let rule_state = match input.state {
             None => crate::state::DEFAULT_RULE_STATE.to_string(),
             Some(value) if crate::state::is_rule_state(&value) => value,
             Some(value) => {
-                let admitted = RULE_STATE_VALUES.join(" | ");
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "Parameter State is not valid. Reason: {value:?} is not one of {admitted}."
-                )));
+                return Err(crate::scaffolded::Scaffolded::validation(
+                    crate::state::validation_envelope(&[crate::state::constraint_clause(
+                        STATE_MEMBER_PATH,
+                        Some(&value),
+                        &crate::state::enum_value_set::requirement_over(RULE_STATE_VALUES),
+                    )]),
+                ));
             }
         };
 
@@ -436,10 +465,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // brought such a rule into existence (`crate::state::schedule`). The store's lock
         // is dropped first: starting the clock takes it.
         drop(store);
-        crate::state::schedule::drive_schedule_clock(&self.engine, ctx.callback());
+        crate::state::schedule::drive_schedule_clock(
+            &self.engine,
+            ctx.callback(),
+            ctx.endpoint().as_str(),
+        );
 
         Ok(PutRuleOutput {
             rule_arn: Some(arn),
         })
     }
 }
+
+/// The member path a refusal of this request's `State` names it at: the member as
+/// the wire names it, which is what the boundary's own constraint walk reports for
+/// an input member of this `awsJson1_1` service.
+const STATE_MEMBER_PATH: &str = "state";

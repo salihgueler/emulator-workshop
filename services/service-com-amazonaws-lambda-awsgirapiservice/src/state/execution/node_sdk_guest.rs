@@ -24,10 +24,24 @@
 //!   operation's input and answering a promise of its output (or calling a node callback when
 //!   one is passed). A method of it sends the very command `send` takes, so a handler written
 //!   either way makes one call made one way.
+//! * A client's `config` is the RESOLVED configuration a v3 client reports: every option it
+//!   was built with, with `region` normalised into the async provider a v3 client normalises
+//!   it into — `await client.config.region()` answers the Region the client's calls are
+//!   addressed to, which for a client built with none is the one the runtime exported to the
+//!   run.
+//! * A client's `config.credentials` is the PROVIDER a v3 client normalises whatever it was
+//!   built with into — an async function answering the credentials its calls are signed with,
+//!   which for a client built with none is the default chain's: the reserved credential
+//!   variables the runtime exported to the run ([`super::runtime_environment`]). What a call
+//!   is signed with is still decided from what the client was built with, so reading the
+//!   provider changes nothing about the call.
 //! * A refusal is thrown as an instance of the error class the service's own model names for
 //!   it, with the `$metadata` the answer carried — the shape a v3 client throws — so a
 //!   handler that catches one by its class or by its name reads the emulated service's own
-//!   answer.
+//!   answer. The MEMBERS that error shape declares stand on the thrown error beside its
+//!   message, because an error shape is a structure like any other: a handler reads
+//!   `error.CancellationReasons`, or whichever members its model gives that class, the way it
+//!   reads a command's own output.
 //! * The names a package exports are the ones the SDK's own package for that service
 //!   exports: the client, a command class per operation and an error class per error shape,
 //!   read from the service's model ([`exports`]). They are exported as NAMES
@@ -337,7 +351,7 @@ function serviceError(answered) {
         ? (document.Message === undefined ? '' : document.Message)
         : document.message;
     var Thrown = errorClass(named);
-    return new Thrown({
+    var error = new Thrown({
         message: message,
         $metadata: {
             httpStatusCode: answered.status,
@@ -345,6 +359,30 @@ function serviceError(answered) {
         },
         $fault: answered.status >= 500 ? 'server' : 'client'
     });
+    // The MEMBERS the refusal's own error shape declares stand on the error a v3 client throws:
+    // an error shape is a structure like any other, so a handler reads
+    // `error.CancellationReasons` — or whichever members its model gives that class — the way it
+    // reads a command's own output. WHICH members one carries, and the key the wire carries each
+    // of them in, is the called service's model's to say; the value is the service's own. A key
+    // that differs from the member's only in CASE is the same member, which is how an AWS JSON
+    // refusal spells its message.
+    var carried = answered.errorMembers;
+    if (carried !== null && typeof carried === 'object') {
+        var folded = Object.create(null);
+        var keys = Object.keys(document);
+        for (var key = 0; key < keys.length; key += 1) {
+            folded[keys[key].toLowerCase()] = document[keys[key]];
+        }
+        var members = Object.keys(carried);
+        for (var at = 0; at < members.length; at += 1) {
+            var wire = String(carried[members[at]]);
+            var held = document[wire] === undefined ? folded[wire.toLowerCase()] : document[wire];
+            if (held !== undefined) {
+                error[members[at]] = held;
+            }
+        }
+    }
+    return error;
 }
 
 // The input members a handler may hand the TEXT of its bytes, by service: a client of one
@@ -446,6 +484,24 @@ function streamedBody(base64Text) {
     };
 }
 
+// The member an answer binds to the WHOLE body whose blob is not a streaming one is handed
+// over the way a v3 client hands over a body it COLLECTED: the caller is given the bytes
+// themselves, as a byte array carrying the two transforms a collected body also answers. So a
+// handler reads such a payload as bytes — `Buffer.from(payload)`, `payload.length`, an index —
+// exactly as it does on a managed runtime, where only a streaming body is handed over unread.
+//
+// The transforms of a COLLECTED body answer their value directly, where a streamed body's
+// answer a promise ([`streamedBody`]): the bytes are already read, so there is nothing for a
+// caller to await.
+function collectedBody(base64Text) {
+    var bytes = new Uint8Array(globalThis.Buffer.from(base64Text, 'base64'));
+    bytes.transformToByteArray = function () { return bytes; };
+    bytes.transformToString = function (encoding) {
+        return globalThis.Buffer.from(bytes).toString(encoding === undefined ? 'utf8' : encoding);
+    };
+    return bytes;
+}
+
 // Every OTHER value an answer carries BYTES in is handed over as the byte array a v3 client
 // gives a caller for a blob member, decoded from the base64 a JSON protocol travels it as.
 // `path` is the keys and indices that reach the one value from the document's root, as the
@@ -487,13 +543,144 @@ function notMade(answered) {
 
 function Client(configuration) {
     var held = configuration === undefined || configuration === null ? {} : configuration;
-    this.config = {
-        region: held.region === undefined ? globalThis.process.env.AWS_REGION : held.region,
+    var region = held.region === undefined ? globalThis.process.env.AWS_REGION : held.region;
+    // The RESOLVED configuration, which is what a v3 client reports as its own: every option
+    // it was built with, with the two a client normalises turned into the PROVIDERS it
+    // normalises them into ([`credentialProvider`], [`regionProvider`]) — so an option this
+    // seam does not read is still the option the handler passed, and `config.region` and
+    // `config.credentials` are read the way a v3 client's are, by calling them.
+    this.config = Object.assign({}, held, {
+        region: regionProvider(region),
+        credentials: credentialProvider(held.credentials),
+        endpoint: held.endpoint,
         serviceId: SERVICE
-    };
+    });
+    // The credentials the client was built WITH, exactly as they were given: what a call is
+    // signed with is decided from these ([`signedWith`]), and not from the provider above,
+    // which a handler may read and which resolves the environment's for a client built with
+    // none.
+    this.builtWith = held.credentials;
+    // The Region this client's calls are addressed to, resolved when the client was built.
+    // Held beside the configuration because `config.region` is a provider, and answered to
+    // the host as text ([`Client.prototype.send`]); it is not an option of the SDK's own
+    // client, so it is not a member a handler reads off one.
+    Object.defineProperty(this, 'inRegion', {
+        value: typeof region === 'string' ? region : '',
+        enumerable: false
+    });
 }
 
 Object.defineProperty(Client, 'name', { value: '__CLIENT_NAME__' });
+
+// The three reserved variables a managed runtime exports the invocation's own credentials in,
+// which is where the SDK's DEFAULT credential chain reads them.
+var CREDENTIAL_VARIABLES = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'];
+
+// WHAT `client.config.credentials` IS: a v3 client normalises whatever it was built with into
+// a PROVIDER — an async function answering the credentials the client signs with — so a
+// handler reads its own identity by calling it. A client built with a credentials object is
+// given a provider answering that object; one built with a provider function keeps it; and one
+// built with NONE is given the default chain's, which in a Lambda execution environment is the
+// three reserved environment variables the runtime exported.
+//
+// A chain with no credentials to find answers the error the SDK's own chain answers for an
+// environment holding none, rather than an empty credential a call would be signed with.
+//
+// The environment it reads is the RUN's own — the map the runtime built for this invocation
+// ([`super::runtime_environment`]), which is all a guest has — and never this host's process
+// environment, which no code here can reach.
+function credentialProvider(credentials) {
+    if (typeof credentials === 'function') {
+        return credentials;
+    }
+    if (credentials !== undefined && credentials !== null) {
+        return function () { return Promise.resolve(credentials); };
+    }
+    return function () {
+        var environment = globalThis.process.env;
+        var keyId = environment[CREDENTIAL_VARIABLES[0]];
+        var secret = environment[CREDENTIAL_VARIABLES[1]];
+        if (typeof keyId !== 'string' || keyId === ''
+            || typeof secret !== 'string' || secret === '') {
+            var missing = new Error('Could not load credentials from any providers');
+            missing.name = 'CredentialsProviderError';
+            return Promise.reject(missing);
+        }
+        var resolved = { accessKeyId: keyId, secretAccessKey: secret };
+        var token = environment[CREDENTIAL_VARIABLES[2]];
+        if (typeof token === 'string' && token !== '') {
+            resolved.sessionToken = token;
+        }
+        return Promise.resolve(resolved);
+    };
+}
+
+// WHAT `client.config.region` IS: a v3 client normalises the Region it was built with into a
+// PROVIDER too — an async function answering the Region its calls are addressed to — which is
+// what `await client.config.region()` reads. A client built with none is given the provider of
+// the default chain, which in a Lambda execution environment answers the reserved Region
+// variable the runtime exported to the run.
+function regionProvider(region) {
+    if (typeof region === 'function') {
+        return region;
+    }
+    var resolved = typeof region === 'string' ? region : '';
+    return function () { return Promise.resolve(resolved); };
+}
+
+// WHICH CREDENTIALS a client's calls are signed with, as the document the runtime signs with:
+// the ones the client was built with (`new Client({ credentials: { accessKeyId,
+// secretAccessKey, sessionToken } })`), which is how a handler calls a service with a session
+// it was vended, and the empty document for a client built with none — whose calls are signed
+// as the identity the invocation was given. Part of a credential is not a credential, and the
+// SDK says so rather than signing as something else. A credentials PROVIDER — the function
+// form the SDK also takes — is reported as a call this runtime does not make, naming it,
+// rather than signed as the invocation's own identity.
+function signedWith(credentials) {
+    if (credentials === undefined || credentials === null) {
+        return '';
+    }
+    if (typeof credentials === 'function') {
+        var refused = new Error('This emulator makes no call with a credentials provider'
+            + ' function; build the client with credentials: { accessKeyId, secretAccessKey,'
+            + ' sessionToken }');
+        refused.name = 'NotImplemented';
+        refused.$metadata = {};
+        throw refused;
+    }
+    if (typeof credentials !== 'object') {
+        throw new TypeError('Credentials must carry an accessKeyId and a secretAccessKey');
+    }
+    var keyId = credentials.accessKeyId;
+    var secret = credentials.secretAccessKey;
+    if (typeof keyId !== 'string' || typeof secret !== 'string') {
+        throw new TypeError('Credentials must carry an accessKeyId and a secretAccessKey');
+    }
+    return JSON.stringify({
+        accessKeyId: keyId,
+        secretAccessKey: secret,
+        sessionToken: typeof credentials.sessionToken === 'string'
+            ? credentials.sessionToken
+            : ''
+    });
+}
+
+// WHERE a client's calls are addressed: the endpoint the client was built with
+// (`new Client({ endpoint: 'https://host/stage' })`), which is where the SDK sends every call
+// of such a client. A client built with none is addressed at the service's own regional
+// endpoint, which the empty value stands for. A `URL` — or anything else carrying the address
+// written out under `href`, which is how the SDK reads such a value — is addressed at that;
+// an endpoint given as parts or as a provider function is not one this runtime reads, so such
+// a client is addressed as one built with none rather than at an address assembled here.
+function addressedAt(endpoint) {
+    if (typeof endpoint === 'string') {
+        return endpoint;
+    }
+    if (endpoint !== null && typeof endpoint === 'object' && typeof endpoint.href === 'string') {
+        return endpoint.href;
+    }
+    return '';
+}
 
 Client.prototype.send = function (command) {
     var self = this;
@@ -503,14 +690,16 @@ Client.prototype.send = function (command) {
             reject(new TypeError('The argument must be a command of this client'));
             return;
         }
-        var region = typeof self.config.region === 'string' ? self.config.region : '';
+        var region = typeof self.inRegion === 'string' ? self.inRegion : '';
         var answered;
         try {
             answered = JSON.parse(host().awsCall(
                 SERVICE,
                 operation,
                 region,
-                JSON.stringify(sentInput(command.input === undefined ? {} : command.input))
+                JSON.stringify(sentInput(command.input === undefined ? {} : command.input)),
+                signedWith(self.builtWith),
+                addressedAt(self.config.endpoint)
             ));
         } catch (error) {
             reject(error);
@@ -543,6 +732,14 @@ Client.prototype.send = function (command) {
             : answered.blobs;
         blobs.forEach(function (path) {
             materialiseBytes(document, path);
+        });
+        var collected = answered.payloadBlobs === undefined || answered.payloadBlobs === null
+            ? []
+            : answered.payloadBlobs;
+        collected.forEach(function (member) {
+            if (typeof document[member] === 'string') {
+                document[member] = collectedBody(document[member]);
+            }
         });
         document.$metadata = {
             httpStatusCode: answered.status,

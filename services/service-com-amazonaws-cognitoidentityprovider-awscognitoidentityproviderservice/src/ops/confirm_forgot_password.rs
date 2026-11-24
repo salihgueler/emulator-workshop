@@ -228,6 +228,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
+        // A source address reaches this pool's threat protection only from an app
+        // client configured to propagate it: "if you don't include
+        // [EnablePropagateAdditionalUserContextData], you can't send the source IP
+        // address to Amazon Cognito threat protection features" (this service's
+        // model), so a request that sends one to any other app client of the pool
+        // sends a value that app client may not use
+        // ([`crate::state::propagated_address_forbidden`]), and no password is
+        // replaced.
+        if state.lock().propagated_address_forbidden(
+            &input.client_id,
+            input
+                .user_context_data
+                .as_ref()
+                .and_then(|context| context.ip_address.as_deref()),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::PROPAGATED_ADDRESS_FORBIDDEN_MESSAGE.to_string(),
+            ));
+        }
         // A code's validity is read against the clock, so an expired one is refused
         // whether or not anything has swept it.
         let now = ::std::time::SystemTime::now();
@@ -246,12 +265,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // what resolves the pool whose user is reset.
             let pool = guard
                 .pool_of_client(&input.client_id)
-                .ok_or_else(|| client_not_found(&input.client_id))?;
+                .ok_or_else(client_not_found)?;
             let user_pool_id = pool.id.clone();
             let client = pool
                 .clients
                 .get(&input.client_id)
-                .ok_or_else(|| client_not_found(&input.client_id))?;
+                .ok_or_else(client_not_found)?;
             if let Some(defect) =
                 client.secret_hash_defect(&input.username, input.secret_hash.as_deref())
             {
@@ -291,9 +310,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // own policy, as every other password this API accepts does. Refused BEFORE
             // anything is written, and without spending the code: the reset the user asked
             // for is still outstanding, so a corrected password can still complete it.
+            // The refusal carries THIS API's own wording for a policy the password
+            // missed, which is the sentence the password-setting APIs answer and not
+            // the self-service one
+            // ([`crate::state::PasswordPolicyWording::ConfirmsPasswordReset`]).
             if let Some(message) = pool.check_password(
                 &input.password,
-                crate::state::PasswordPolicyWording::UserSuppliesPassword,
+                crate::state::PasswordPolicyWording::ConfirmsPasswordReset,
             ) {
                 return Err(invalid_password(message));
             }
@@ -339,7 +362,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         if let Some(dispatch) = dispatch {
-            crate::state::lambda_triggers::invoke(ctx, &dispatch)
+            crate::state::lambda_triggers::invoke_following(ctx, &dispatch)
                 .await
                 .map_err(trigger_failed)?;
         }
@@ -373,6 +396,17 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> ConfirmFor
             )
             .into()
         }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            ConfirmForgotPasswordErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
     }
 }
 
@@ -398,9 +432,15 @@ fn code_rejected(rejection: crate::state::CodeRejection) -> ConfirmForgotPasswor
 }
 
 /// This operation's `ResourceNotFoundException` for a `ClientId` no stored pool holds.
-fn client_not_found(client_id: &str) -> ConfirmForgotPasswordError {
+///
+/// The user this operation acts on is resolved from the `Username` and the `ClientId` of
+/// the request TOGETHER — it models no `UserPoolId` — so an app client no stored pool
+/// holds leaves that PAIR unresolved, and the refusal is the one sentence for a pair that
+/// resolves to nothing ([`crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE`]), which quotes
+/// neither half and says which half failed no more than [`user_not_found`] does.
+fn client_not_found() -> ConfirmForgotPasswordError {
     ConfirmForgotPasswordErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
-        message: Some(crate::state::app_client_not_found_message(client_id)),
+        message: Some(crate::state::USERNAME_CLIENT_NOT_FOUND_MESSAGE.to_string()),
     })
     .into()
 }
@@ -431,6 +471,17 @@ fn user_not_found() -> ConfirmForgotPasswordError {
 fn not_authorized(message: &str) -> ConfirmForgotPasswordError {
     ConfirmForgotPasswordErrorModeled::NotAuthorizedException(NotAuthorizedException {
         message: Some(message.to_string()),
+    })
+    .into()
+}
+
+/// This operation's `InvalidParameterException`, carrying `message`.
+fn invalid_parameter(message: String) -> ConfirmForgotPasswordError {
+    ConfirmForgotPasswordErrorModeled::InvalidParameterException(InvalidParameterException {
+        message: Some(message),
+        // `reasonCode` is AWS's own classification of the bad parameter and this
+        // service's model documents no value for it, so nothing is invented here.
+        reason_code: None,
     })
     .into()
 }

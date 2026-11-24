@@ -48,7 +48,8 @@
 //!   having read a caller's text correctly;
 //! * the CONSTRUCTS whose single interpreter step has no bound the engine can
 //!   interrupt ([`UNBOUNDED_CONSTRUCT_NODES`]), refused on the engine's own parse
-//!   before anything is evaluated;
+//!   before anything is evaluated, and the WIDTH one such step is sized by
+//!   ([`unboundable_pad`]);
 //! * the DEPTH and the WALL CLOCK of the evaluation ([`MAX_EVALUATION_DEPTH`], the
 //!   caller's own millisecond allowance), and the MEMORY its values take
 //!   ([`MAX_EVALUATION_ARENA_BYTES`], installed on the arena so `bumpalo` refuses an
@@ -170,11 +171,14 @@ compile_error!(
 ///   literal, so this covers them while the same functions over plain strings are
 ///   evaluated);
 /// * `$distinct` compares each member against the ones before it, so its one step is
-///   QUADRATIC in a member count the arena ceiling alone does not bound;
-/// * `$pad` builds its result on the GLOBAL heap, sized by a NUMBER written in the
-///   expression rather than by any value it was given, so neither the arena's limit
-///   nor the answer ceiling precedes it and the system allocator's refusal ABORTS
-///   where the arena's unwinds.
+///   QUADRATIC in a member count the arena ceiling alone does not bound.
+///
+/// `$pad` is NOT on the list: it builds its result on the GLOBAL heap, sized by the
+/// WIDTH it is given rather than by any value it was given, so neither the arena's
+/// limit nor the answer ceiling precedes it — but that width is read off the same parse
+/// and held to what the evaluation may build ([`unboundable_pad`]), which is a bound
+/// ahead of the step, so a `$pad` whose width is inside it is evaluated and one whose
+/// width is larger, or is not written in the expression at all, is refused.
 ///
 /// EVERYTHING ELSE IS EVALUATED: the growth of every other function is charged to the
 /// arena, which refuses an over-ceiling layout before asking the system for it, and
@@ -191,8 +195,200 @@ compile_error!(
 const UNBOUNDED_CONSTRUCT_NODES: &[(&str, &str)] = &[
     ("Regex(", "a regular-expression literal"),
     (r#"Var("distinct")"#, "$distinct"),
-    (r#"Var("pad")"#, "$pad"),
 ];
+
+/// How one `$pad` call opens in the engine's own parse ([`unboundable_pad`]).
+const PAD_CALL: &str = r#"Function { name: "pad""#;
+
+/// How the `$pad` BINDING itself is written in that parse, wherever the expression
+/// reaches it: the callee of a call written `$pad(…)` is one, and so is a reference
+/// that hands the function somewhere else.
+const PAD_TERM: &str = r#"Var("pad")"#;
+
+/// Where the arguments of a call follow its name in that parse.
+const CALL_ARGUMENTS: &str = "args: [";
+
+/// How each argument of a call opens, and the field its own kind is written in.
+const ARGUMENT_KIND: &str = "kind: ";
+
+/// How a NUMBER literal is written in that parse.
+const NUMBER_LITERAL: &str = "Number(";
+
+/// Which argument of `$pad` is the width it builds its result to: "$pad(str, width
+/// [, char])".
+const PAD_WIDTH_ARGUMENT: usize = 1;
+
+/// The `$pad` this module cannot bound ahead of the step, as the refusal states it, or
+/// `None` when every way the expression reaches `$pad` is a call whose own width is a
+/// number no larger than `allowance`.
+///
+/// `$pad` is the one function whose single step allocates on the GLOBAL heap to a size
+/// the expression names rather than to the size of a value it was handed, so the arena's
+/// own limit does not precede it and the system allocator's refusal of a vast layout
+/// ends the process rather than unwinding into a refusal. The width is therefore read
+/// off the engine's parse BEFORE anything is evaluated and held to the bytes this
+/// evaluation may build at all.
+///
+/// It FAILS CLOSED, in every direction the parse can be read: the only shape that is
+/// evaluated is a call WRITTEN as `$pad(str, <number>, …)` whose number is inside the
+/// allowance. A width the expression computes, a call whose rendering cannot be read to
+/// the end, a call that does not write a width where this function reads one — a chained
+/// or piped invocation — and a reference that reaches the binding WITHOUT calling it
+/// there (binding it to a variable, handing it to a higher-order function) are each
+/// refused, since none of them names a width this reading can bound. That is what the
+/// count below holds: every appearance of the binding must be the callee of a call this
+/// scan bounded, so no other way of reaching `$pad` is evaluated.
+fn unboundable_pad(rendered: &str, allowance: usize) -> Option<String> {
+    let mut bounded = 0usize;
+    for opened in unquoted_matches(rendered, PAD_CALL) {
+        let rest = &rendered[opened + PAD_CALL.len()..];
+        let Some(arguments) = rest.find(CALL_ARGUMENTS) else {
+            return Some("a call this emulator cannot read the width of".to_string());
+        };
+        let Some(listed) = balanced(&rest[arguments + CALL_ARGUMENTS.len()..], b']') else {
+            return Some("a call this emulator cannot read the width of".to_string());
+        };
+        match argument_kind(listed, PAD_WIDTH_ARGUMENT) {
+            // A call that writes no width where this reading takes one — the width
+            // piped in by a chain, or supplied by a partial application — names no
+            // number to hold to the allowance.
+            None => return Some("a call that writes its width elsewhere".to_string()),
+            Some(kind) => match literal_number(kind) {
+                Some(width) if width.abs() <= allowance as f64 => bounded += 1,
+                Some(width) => return Some(format!("a width of {width}")),
+                None => return Some("a width it computes".to_string()),
+            },
+        }
+    }
+    // And every OTHER way the expression reaches the binding: a reference that is not
+    // the callee of one of the calls above is a `$pad` whose width this reading never
+    // saw, so the expression is not evaluated for it.
+    match unquoted_matches(rendered, PAD_TERM).len() > bounded {
+        true => Some("a reference this emulator cannot read a width for".to_string()),
+        false => None,
+    }
+}
+
+/// Where `needle` appears in `rendered` OUTSIDE a string literal the rendering quotes,
+/// as the byte offsets those appearances begin at.
+///
+/// The rendering of a parse quotes every string the expression itself carries, escaping
+/// the quotes inside it, so a caller's own literal can spell any text this module looks
+/// for. Matching such a literal would COUNT it: a literal spelling a bounded call would
+/// answer for a reference that is really there, which is the one direction this reading
+/// must not fail in. So only an appearance the rendering wrote as structure is matched,
+/// and everything a caller's data can spell is skipped.
+///
+/// `needle` must open with an ASCII byte, which every term this module looks for does:
+/// that is what makes an offset it matches at a character boundary of `rendered`.
+fn unquoted_matches(rendered: &str, needle: &str) -> Vec<usize> {
+    let opens = match needle.as_bytes().first() {
+        Some(byte) if byte.is_ascii() => *byte,
+        _ => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, byte) in rendered.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            found_byte
+                if !quoted
+                    && *found_byte == opens
+                    && rendered[offset..].starts_with(needle) =>
+            {
+                found.push(offset);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The text up to the `closing` delimiter that balances the list or object `rendered`
+/// opens, with the nesting inside it and the delimiters written inside a string
+/// literal ignored, or `None` for a rendering that does not close.
+fn balanced(rendered: &str, closing: u8) -> Option<&str> {
+    let bytes = rendered.as_bytes();
+    let mut depth = 0_usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' if depth > 0 => depth -= 1,
+            found if *found == closing => return Some(&rendered[..offset]),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `kind` of the argument at `index` of the rendered argument list `listed`: the
+/// text from that argument's own `kind` field to the end of its rendering.
+///
+/// Each argument is one node, rendered as an object of its own, so the arguments are the
+/// commas of the list at its OWN nesting level and each one's kind is the first `kind`
+/// field inside it — the kinds of the nodes nested in it come after.
+fn argument_kind(listed: &str, index: usize) -> Option<&str> {
+    let mut depth = 0_usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut at = 0_usize;
+    let mut start = 0_usize;
+    let bytes = listed.as_bytes();
+    for (offset, byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' if depth > 0 => depth -= 1,
+            b',' if depth == 0 => {
+                if at == index {
+                    return kind_of(&listed[start..offset]);
+                }
+                at += 1;
+                start = offset + 1;
+            }
+            _ => {}
+        }
+    }
+    match at == index {
+        true => kind_of(&listed[start..]),
+        false => None,
+    }
+}
+
+/// The text of one argument's own `kind` field, from that field to the end of the
+/// argument's rendering.
+fn kind_of(argument: &str) -> Option<&str> {
+    let at = argument.find(ARGUMENT_KIND)?;
+    Some(&argument[at + ARGUMENT_KIND.len()..])
+}
+
+/// The value of a NUMBER literal `kind`, or `None` for a kind that is not one.
+fn literal_number(kind: &str) -> Option<f64> {
+    let written = kind.strip_prefix(NUMBER_LITERAL)?;
+    let end = written.find(')')?;
+    written[..end].parse().ok()
+}
 
 /// Why an expression was not evaluated.
 ///
@@ -319,6 +515,106 @@ pub fn evaluate(expression: &Expression<'_>) -> Result<Option<(Value, usize)>, R
     answered
 }
 
+/// Why `text` is not an expression of the language at all, or `None` when the engine
+/// PARSES it.
+///
+/// The seam for a caller that has to answer for an expression BEFORE anything is
+/// evaluated over it: a service whose API validates a submitted document reports an
+/// expression that does not parse as a defect of that document, which is a different
+/// answer from an expression that parsed and then failed over some data. Only the parse
+/// runs here — no context document is read, no variable is bound and nothing is
+/// evaluated — so an expression this answers `None` for is not thereby an expression
+/// [`evaluate`] will produce a value for.
+///
+/// It is held to the same ceilings the parse inside [`evaluate`] is, each before the
+/// work it bounds: the text's length and its groupings, the live-parse count, and the
+/// sized thread the recursive-descent parse runs on. The answer is the engine's own
+/// diagnostic sentence ([`parse_sentence`]).
+pub fn parse_failure(text: &str) -> Option<String> {
+    // The two ceilings this module puts ahead of a parse are the EMULATOR's, not the
+    // language's: a text they stop say nothing about whether the language admits it, so
+    // nothing is reported about such a text and the caller is told only what the parser
+    // itself found. (What those ceilings do decide is that the expression is not
+    // EVALUATED — [`evaluate`] refuses it there.)
+    if text.len() > MAX_EXPRESSION_BYTES {
+        return None;
+    }
+    let groupings = text
+        .bytes()
+        .filter(|byte| matches!(byte, b'(' | b'[' | b'{'))
+        .count();
+    if groupings > MAX_EXPRESSION_GROUPINGS {
+        return None;
+    }
+    let _live = LiveEvaluation::start()?;
+    ::std::thread::scope(|scope| {
+        let spawned = ::std::thread::Builder::new()
+            .stack_size(EVALUATION_STACK_BYTES)
+            .spawn_scoped(scope, || parsed(text));
+        match spawned {
+            Ok(thread) => thread.join().unwrap_or(None),
+            // A host that will not give the thread its stack shows nothing about the
+            // expression, so nothing is reported about it.
+            Err(_) => None,
+        }
+    })
+}
+
+/// The parse itself, on the thread [`parse_failure`] sized for it.
+///
+/// Inside [`::std::panic::catch_unwind`] for the reason the evaluation is: the arena's
+/// refusal of an over-ceiling allocation and the engine's own `unreachable!()` on some
+/// malformed expressions are unwinding panics, and a caller's expression must not be
+/// able to end the process. A panic shows nothing about whether the LANGUAGE admits the
+/// text — the arena's ceiling is this emulator's own — so nothing is reported for one.
+fn parsed(text: &str) -> Option<String> {
+    let answered = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let arena = ::bumpalo::Bump::new();
+        arena.set_allocation_limit(Some(MAX_EVALUATION_ARENA_BYTES));
+        ::jsonata_rs::JsonAta::new(text, &arena)
+            .err()
+            .map(|why| parse_sentence(&why))
+    }));
+    answered.unwrap_or(None)
+}
+
+/// The DIAGNOSTIC SENTENCE for an expression that does not parse, as the LANGUAGE words
+/// one: the message alone, with the error code and the offset it stopped at dropped.
+///
+/// The engine renders a parse failure as `<code> @ <offset>: <message>`, where the code
+/// classifies the failure and the offset is a position in the caller's own text. What a
+/// calling service states about a field of a submitted document is the sentence: it
+/// classifies the failure in its own vocabulary and locates it at its own pointer into
+/// that document, so neither the engine's code nor its offset is carried.
+///
+/// ONE class is NORMALISED, for the reason [`thrown_account`] normalises the engine's
+/// renderings of an evaluation's failures: a parse that stopped because the text ENDED
+/// before the expression was complete is a class the language has a sentence of its own
+/// for ([`ENDED_EARLY`]), while this engine words it as whichever token it was holding
+/// when the text ran out — the end token used where an operand was due, or a closing
+/// token it never reached. Both are the same thing to say to a caller: the expression
+/// ends too early.
+fn parse_sentence(why: &::jsonata_rs::Error) -> String {
+    let rendered = why.to_string().replace('`', "\"");
+    let message = match rendered.split_once(": ") {
+        Some((_classified, message)) => message,
+        None => rendered.as_str(),
+    };
+    if message.contains(END_TOKEN) || message.contains(RAN_OUT) {
+        return ENDED_EARLY.to_string();
+    }
+    message.to_string()
+}
+
+/// How the language words the parse of an expression whose text ENDED before the
+/// expression was complete.
+const ENDED_EARLY: &str = "Unexpected end of expression";
+
+/// The engine's two spellings of a parse that ran out of text: the end-of-input token it
+/// was holding, and the clause it writes where it was waiting for a closing token.
+const END_TOKEN: &str = "\"(end)\"";
+const RAN_OUT: &str = "end of expression";
+
 /// How deeply `value` nests, counted ITERATIVELY — over an explicit stack rather than
 /// by recursion — so reading a caller's document is not itself bounded by this
 /// thread's own stack.
@@ -370,6 +666,15 @@ fn contained(
             return Err(Refused::NotEvaluated(format!(
                 "'{text}' uses {construct}, whose cost this emulator cannot bound, so it was not \
                  evaluated"
+            )));
+        }
+        // And the one step whose cost is a WIDTH the expression names: read off that
+        // same parse and held to what this evaluation may build at all.
+        if let Some(width) = unboundable_pad(&format!("{:?}", parsed.ast()), expression.allowance) {
+            return Err(Refused::NotEvaluated(format!(
+                "'{text}' uses $pad with {width}, which this emulator cannot bound against the {} \
+                 bytes this evaluation may build, so it was not evaluated",
+                expression.allowance
             )));
         }
         for (name, value) in expression.variables {
@@ -475,17 +780,33 @@ fn evaluation_failure(text: &str, why: &::jsonata_rs::Error, allowed_ms: usize) 
     }
 }
 
-/// The engine's own account of an expression that THREW, as the language states one:
-/// the error CODE the failure carries, then the message for it.
+/// The engine's own account of an expression that THREW, as the LANGUAGE states one:
+/// the error CODE the failure carries, then the message for it, with every value and
+/// token the message substitutes written as the JSON text of that value.
 ///
-/// The engine renders both in one line, with the offset into the expression text at
-/// which it stopped and with the token the message quotes in the backquotes this
-/// implementation writes it in. The OFFSET is a position in a caller's text rather than
-/// part of the account, and the quoting of a token is the implementation's rather than
-/// the language's, so the account is normalised here: the code and the message, with
-/// every quoted token in the double quotes the language's own messages carry.
+/// The language's own implementation substitutes each value into its message template
+/// as JSON — a string and a token in double quotes, a number as JSON writes one — and
+/// the error a caller matches on is that sentence. This engine renders the same
+/// failures in Rust's own terms instead: the offset into the expression text at which
+/// it stopped, a token in the backquotes this implementation writes it in or with no
+/// quotes at all, and a number in the debug form of the double it is held as
+/// (`10.0`). The account is therefore NORMALISED here, in the one place that reads the
+/// engine's failures: the offset is dropped, every token is written in double quotes,
+/// and every number is written as the language writes one ([`language_number`]).
 fn thrown_account(why: &::jsonata_rs::Error) -> String {
-    let rendered = why.to_string().replace('`', "\"");
+    // The one failure whose message substitutes VALUES as well as a token, which the
+    // engine renders with the token unquoted: it is built from the parts rather than
+    // repaired from the sentence, so each part is written as the language writes it.
+    if let ::jsonata_rs::Error::T2009BinaryOpMismatch(_, left, right, operator) = why {
+        return format!(
+            "T2009: The values {} and {} either side of operator {} must be of the same data \
+             type",
+            substituted(left),
+            substituted(right),
+            substituted(operator)
+        );
+    }
+    let rendered = language_numbers(&why.to_string().replace('`', "\""));
     let Some((code, message)) = rendered.split_once(": ") else {
         return rendered;
     };
@@ -493,6 +814,52 @@ fn thrown_account(why: &::jsonata_rs::Error) -> String {
         Some((code, _offset)) => format!("{code}: {message}"),
         None => rendered,
     }
+}
+
+/// One value the language substitutes into a message, as the JSON text of it: a value
+/// the engine already rendered as JSON (a quoted string, a number, a literal) with
+/// its numbers written as the language writes them, and every other token — an
+/// operator, a function name — in the double quotes JSON writes a string in.
+fn substituted(value: &str) -> String {
+    if ::serde_json::from_str::<Value>(value).is_ok() {
+        return language_number(value).unwrap_or_else(|| value.to_string());
+    }
+    Value::String(value.to_string()).to_string()
+}
+
+/// `text` with every number OUTSIDE a quoted value in it written as the language
+/// writes one.
+///
+/// A quoted value is a caller's own data — a string the expression read, which may
+/// itself hold a figure and spaces — so the scan is over the spans BETWEEN the double
+/// quotes the engine wrote the values in: a number inside one is left exactly as the
+/// engine rendered it, however the text around it reads. The figures the normalisation
+/// is about sit in the message's own words, which is where the engine substituted a
+/// number of its own.
+fn language_numbers(text: &str) -> String {
+    text.split('"')
+        .enumerate()
+        .map(|(span, text)| match span % 2 {
+            // Between the quotes: a value the message quotes, carried as rendered.
+            1 => text.to_string(),
+            _ => text
+                .split(' ')
+                .map(|word| language_number(word).unwrap_or_else(|| word.to_string()))
+                .collect::<Vec<_>>()
+                .join(" "),
+        })
+        .collect::<Vec<_>>()
+        .join("\"")
+}
+
+/// `word` as the language writes the NUMBER it is, or `None` when it is not one.
+///
+/// The engine holds every number as a double and renders a whole one with the
+/// fractional part JSON does not write (`10.0`), which is the one difference between
+/// the two renderings: a number with a fractional part reads the same either way.
+fn language_number(word: &str) -> Option<String> {
+    let whole = word.strip_suffix(".0")?;
+    whole.parse::<i64>().ok().map(|number| number.to_string())
 }
 
 /// Whether the JSON text of `value` fits in what is left of `allowance`, spending it
@@ -665,6 +1032,86 @@ mod tests {
         }
     }
 
+    /// An expression that does not PARSE is reported by the engine's own diagnostic
+    /// sentence, and one that parses is reported as nothing — whether or not evaluating
+    /// it over some document would succeed.
+    ///
+    /// Rows vary along what is wrong with the text (an operator with no right-hand
+    /// side, an unclosed grouping, a text that is not the language at all) and, as the
+    /// counter-cases, along expressions that parse but read terms nothing binds.
+    #[test]
+    fn an_expression_that_does_not_parse_is_reported_by_its_own_diagnostic() {
+        // (case, the expression, the sentence it must be reported by)
+        let unparsed: [(&str, &str, &str); 4] = [
+            (
+                "an operator with no right-hand side",
+                "$states.input.value * ",
+                "Unexpected end of expression",
+            ),
+            (
+                "a grouping left open",
+                "$sum([1,2",
+                "Unexpected end of expression",
+            ),
+            (
+                "a string literal left unterminated",
+                "'abc",
+                "String literal must be terminated by a matching quote",
+            ),
+            (
+                "a name that is not the language",
+                "1 2",
+                "Syntax error \"2\"",
+            ),
+        ];
+        for (case, text, sentence) in unparsed {
+            let found = parse_failure(text);
+            assert_eq!(
+                found.as_deref(),
+                Some(sentence),
+                "case {case:?}: expected the diagnostic {sentence:?}, got {found:?}"
+            );
+        }
+
+        // (case, an expression the engine parses)
+        let parses: [(&str, &str); 4] = [
+            ("arithmetic over the context item", "$states.input.value * 2"),
+            ("a function call", "$sum([1,2,3])"),
+            ("a term nothing binds here", "$states.errorOutput.Error"),
+            // Parsing says nothing about what evaluating it comes to.
+            ("an expression that throws when evaluated", "'text' + 1"),
+        ];
+        for (case, text) in parses {
+            let found = parse_failure(text);
+            assert!(
+                found.is_none(),
+                "case {case:?}: the engine parses this, got {found:?}"
+            );
+        }
+
+        // A text one of THIS module's own ceilings stops short of the parse shows
+        // nothing about whether the language admits it, so nothing is reported for it
+        // — only [`evaluate`] refuses such a text, as its own table asserts.
+        let beyond: [(&str, String); 2] = [
+            (
+                "a text longer than this parses",
+                "1 + ".repeat(MAX_EXPRESSION_BYTES) + "1",
+            ),
+            (
+                "a text carrying more brackets than this parses",
+                format!("[{}]", "[".repeat(MAX_EXPRESSION_GROUPINGS)),
+            ),
+        ];
+        for (case, text) in beyond {
+            let found = parse_failure(&text);
+            assert!(
+                found.is_none(),
+                "case {case:?}: this module's own ceiling is no verdict on the language, got \
+                 {found:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_expression_is_evaluated_over_its_document_and_its_variables() {
         let input = json!({ "n": 20 });
@@ -753,8 +1200,57 @@ mod tests {
                 "NotEvaluated",
             ),
             (
-                "an expression carrying $pad",
-                "$pad('x', 8)",
+                "an expression carrying a $pad wider than the allowance it was given",
+                "$pad('x', 2048)",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                "an expression whose $pad computes the width it builds to",
+                "$pad('x', 4 * 2)",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                // The binding reached without being called there: the width this
+                // reading never saw.
+                "an expression that binds $pad to a variable and calls the binding",
+                "( $p := $pad; $p('x', 1e12) )",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                "an expression that hands $pad to a higher-order function",
+                "$map(['x'], $pad)",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                // The chain pipes the string in, so the width is not where this
+                // reading takes one.
+                "an expression that pipes a string into $pad",
+                "'x' ~> $pad(1e12)",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                // One bounded call does not answer for the aliased one beside it.
+                "an expression that calls $pad boundedly and also aliases it",
+                "$pad('x', 8) & ( $p := $pad; $p('y', 1e12) )",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                // A literal spelling this module's own reading of the parse is the
+                // caller's DATA, so it answers for nothing.
+                "an expression whose literal spells a bounded call beside an aliased $pad",
+                "'Function { name: \"pad\", args: [kind: Number(1)]' & ( $p := $pad; $p('y', 1e12) )",
                 json!({}),
                 1024,
                 "NotEvaluated",
@@ -830,6 +1326,71 @@ mod tests {
             nesting(&deep) > MAX_EVALUATION_DEPTH,
             "a document past the ceiling is reported past it"
         );
+    }
+
+    /// An expression the engine evaluated and that THREW is accounted for as the
+    /// language words such a failure: its error code, and the message that code
+    /// carries with every value and token written as JSON text.
+    ///
+    /// Rows vary along the shape of the message the code carries — values and a token,
+    /// a token alone, neither — and along the value types either side of the operator,
+    /// so the number and the quoting rules are each pinned on more than one code.
+    #[test]
+    fn a_thrown_expression_is_accounted_for_as_the_language_words_it() {
+        // (case, the expression, the account the language words)
+        let cases: [(&str, &str, &str); 7] = [
+            (
+                "a whole number against a string",
+                "'abc' > 10",
+                "T2009: The values \"abc\" and 10 either side of operator \">\" must be of the \
+                 same data type",
+            ),
+            (
+                "the same values the other way round",
+                "10 > 'abc'",
+                "T2009: The values 10 and \"abc\" either side of operator \">\" must be of the \
+                 same data type",
+            ),
+            (
+                "a fractional number keeps its fraction",
+                "'a' < 2.5",
+                "T2009: The values \"a\" and 2.5 either side of operator \"<\" must be of the \
+                 same data type",
+            ),
+            (
+                "a negative whole number",
+                "'a' >= -3",
+                "T2009: The values \"a\" and -3 either side of operator \">=\" must be of the \
+                 same data type",
+            ),
+            (
+                "a quoted value holding a figure of its own",
+                "'a 10.0 b' > 1",
+                "T2009: The values \"a 10.0 b\" and 1 either side of operator \">\" must be of \
+                 the same data type",
+            ),
+            (
+                "a code whose message substitutes a token alone",
+                "'text' + 1",
+                "T2001: The left side of the \"+\" operator must evaluate to a number",
+            ),
+            (
+                "a code whose message substitutes nothing",
+                "$notafunction(1)",
+                "T1006: Attempted to invoke a non-function",
+            ),
+        ];
+
+        for (case, text, expected) in cases {
+            let answered = over(text, &json!({}));
+            let Some(Refused::Threw(account)) = answered.as_ref().err() else {
+                panic!("case {case:?}: expected a thrown refusal, got {answered:?}");
+            };
+            assert_eq!(
+                account, expected,
+                "case {case:?}: expected the account {expected:?}, got {account:?}"
+            );
+        }
     }
 
     /// The size of a value is charged the way its JSON text is written, so the text is

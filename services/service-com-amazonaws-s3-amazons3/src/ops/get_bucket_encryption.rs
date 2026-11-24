@@ -217,20 +217,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(GetBucketEncryptionErrorModeled::NoSuchBucket(NoSuchBucket {}).into());
         };
 
-        // "To use this operation, you must have permission to perform the
-        // `s3:GetEncryptionConfiguration` action" (this operation's own documentation) — an
-        // action whose name does not follow the operation's, so a policy granting the
-        // `s3:GetBucket*` family does NOT cover it. Judged against the documents in force on
-        // the principal the request signed for and against the bucket's own policy
-        // ([`crate::service::request_authorization`] carries IAM's order), before anything
-        // about the bucket's configuration is reported.
-        if let Some(message) = crate::service::request_authorization::denial(
-            &caller,
-            bucket.policy.as_deref(),
-            crate::service::request_authorization::GET_ENCRYPTION_CONFIGURATION_ACTION,
-            &bucket.arn(&input.bucket),
-            &crate::service::authorization::read_conditions(),
-        ) {
+        // "The `s3:GetEncryptionConfiguration` permission is required in a policy" (this
+        // operation's own documentation) — an action whose name does not follow the
+        // operation's, so a policy granting the `s3:GetBucket*` family does NOT cover it.
+        // Charged through the one decision the whole subresource is authorized by
+        // ([`crate::service::request_authorization::encryption_configuration_denial`], which
+        // carries IAM's order and the directory-bucket namespace), before anything about the
+        // bucket's configuration is reported.
+        if let Some(message) =
+            crate::service::request_authorization::encryption_configuration_denial(
+                &caller,
+                bucket,
+                &input.bucket,
+                crate::service::request_authorization::EncryptionConfigurationAccess::Read,
+            )
+        {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 crate::state::ACCESS_DENIED_CODE,
                 ACCESS_DENIED_STATUS,
@@ -267,6 +268,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                             rule.bucket_key_enabled
                                 .unwrap_or(crate::state::DEFAULT_BUCKET_KEY_ENABLED),
                         ),
+                        // Reported on every rule in force: blocking an encryption type is
+                        // "a bucket-level setting for Amazon S3 general purpose buckets
+                        // used to prevent the upload of new objects encrypted with the
+                        // specified server-side encryption type"
+                        // (`ServerSideEncryptionRule$BlockedEncryptionTypes`), so a rule
+                        // that named no set is in force with the set the bucket carries
+                        // anyway and a rule that named one is in force with that
+                        // (`crate::state::Bucket::effective_encryption_rules`).
                         blocked_encryption_types: rule.blocked_encryption_types.clone().map(
                             |encryption_type| BlockedEncryptionTypes {
                                 encryption_type: Some(encryption_type),

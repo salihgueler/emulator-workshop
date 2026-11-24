@@ -4,13 +4,17 @@
 //! IMPLEMENTED: looks the item up by the primary key extracted from `Key` and
 //! reports exactly the `AttributeValue` map [`crate::ops::put_item`] stored. A key
 //! with no item is a 200 with `Item` absent, not an error; an unknown — or not yet
-//! `ACTIVE` — table is `ResourceNotFoundException`.
+//! `ACTIVE` — table is `ResourceNotFoundException`. The member's absence is what says
+//! the key held NO item, so an item it did hold is reported whatever its projection
+//! narrowed it to, the empty map included.
 //!
 //! What the response carries of the item is the request's projection — a
 //! `ProjectionExpression` with its `ExpressionAttributeNames` aliases, or the legacy
 //! `AttributesToGet` list, read into the one path list every read of this service
 //! reports through ([`crate::state::requested_projection`]) — and the whole item when
-//! the request names no projection. `ConsistentRead` needs no handling beyond its effect
+//! the request names no projection; a projection that names no location of the item found
+//! reports `Item` as the empty map it projected to, the absent member standing for the
+//! absent item alone ([`crate::state::reported_item`]). `ConsistentRead` needs no handling beyond its effect
 //! on `ConsumedCapacity`: this store has one copy of each item, so every read of it is
 //! strongly consistent.
 //!
@@ -219,7 +223,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table this read addresses, resolved in the Region the request reached. An ARN
+        // naming ANOTHER Region reaches no table of this endpoint, and this read states that
+        // refusal as the table-name member's own constraint — the ARN echoed over the
+        // `tableName` path — rather than as the sentence alone
+        // ([`crate::state::resolve_table_name_in_clause`] holds both forms).
+        let name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         // A request states its intent through the expression members or through the
         // legacy ones they replaced, never through both. The legacy member points at the
@@ -274,17 +284,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
-        let item = {
+        let (item, size) = {
             let table = store.active_table(&region, &name, now).map_err(lift)?;
+            // The one rule about this read's PROJECTION that the table settles: a key
+            // attribute is declared as a scalar, so a path that reaches inside one
+            // addresses no location this table can hold
+            // ([`crate::state::check_scalar_key_paths`]). Asked here, where the table's key
+            // schema is in hand, while every rule about the projection's own text was
+            // settled before the lookup — and before the decisions below, because a
+            // request whose projection addresses nothing is the malformed request it is
+            // whoever sent it.
+            crate::state::check_scalar_key_paths(table, projected.iter().flatten())
+                .map_err(lift)?;
             // A table the policies in force do not let this caller read answers the
             // denial, not the item: it is decided before anything is read, against the
-            // partition this read addresses.
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+            // partition this read addresses and the attributes it asks for.
+            if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
                 "dynamodb:GetItem",
                 now,
-                &crate::state::authorization::AddressedKeys::of_maps(table, [&input.key]),
+                &crate::state::authorization::RequestKeys::projected(
+                    crate::state::authorization::AddressedKeys::of_maps(table, [&input.key]),
+                    projected.as_deref(),
+                ),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
             }
@@ -302,10 +325,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .key_of_key_map(&input.key)
                 .map_err(crate::state::unenveloped)
                 .map_err(lift)?;
-            table.items.get(&key).cloned()
+            let found = table.items.get(&key).cloned();
+            // What the read is BILLED for is the item as this table meters one
+            // ([`crate::state::Table::metered_item_size`]), which counts a vector at the
+            // four bytes per dimension it is held as rather than at the decimal text it
+            // was written with — so it is weighed here, while the table that meters it is
+            // still in hand.
+            let size = found
+                .as_ref()
+                .map_or(0, |item| table.metered_item_size(item));
+            (found, size)
         };
 
-        let size = item.as_ref().map_or(0, crate::state::item_size);
         let units =
             crate::state::read_capacity_units(size, input.consistent_read.unwrap_or(false));
         // The read is ADMITTED against the read capacity the table is provisioned for:
@@ -354,12 +385,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         Ok(GetItemOutput {
             // "Item - A map of attribute names to AttributeValue objects, as specified
             // by ProjectionExpression": what the request asked for of the item it found,
-            // and the whole item when it asked for no projection at all.
+            // and the whole item when it asked for no projection at all. Only a key that
+            // holds NO item reports no member — "if there is no matching item, GetItem does
+            // not return any data and there will be no Item element in the response" — so a
+            // projection that matches no location of the item found reports the map with
+            // nothing in it that it projected to ([`crate::state::reported_item`]).
             item: crate::state::reported_item(item, projected.as_deref()),
             consumed_capacity: crate::state::consumed_capacity(
                 input.return_consumed_capacity.as_deref(),
                 &name,
                 units,
+                crate::state::KindReport::Itemised,
             ),
         })
     }

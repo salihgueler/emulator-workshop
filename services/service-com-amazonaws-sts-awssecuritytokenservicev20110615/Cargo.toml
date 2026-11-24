@@ -62,7 +62,7 @@ ring = "0.17"
 x509-cert = "0.2"
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
 service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { workspace = true }
 
 [build-dependencies]

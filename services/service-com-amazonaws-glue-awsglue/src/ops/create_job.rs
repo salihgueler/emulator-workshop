@@ -5,10 +5,20 @@
 //! Creates a job definition and persists it in [`crate::state`] under its name, which
 //! `CreateJob$Name` documents as unique in the account; a later `GetJob` reads back
 //! what this stored. The members the SERVICE fills (the documented defaults for an
-//! absent `JobMode`, `GlueVersion`, `ExecutionProperty` and `Timeout`, the capacity the
+//! absent `JobMode`, `GlueVersion`, `ExecutionProperty`, `Timeout` and the `PythonVersion`
+//! nested in the submitted `Command`, the capacity the
 //! worker configuration maps to, and the create instant) are filled by
 //! [`crate::state::JobEntry::from_create_input`], so every read reports the same
 //! projection.
+//!
+//! The name is this create's idempotency identifier, so a repeat create that submits the
+//! stored job definition is a RETRY: it is answered with the stored name and writes
+//! nothing ([`crate::state::JobEntry::matches_create_input`] decides that), and only a
+//! repeat submitting a DIFFERENT definition is refused — with
+//! `IdempotentParameterMismatchException`, which is how the recorded responses word this
+//! name collision. That is why nothing here constructs the `AlreadyExistsException` the
+//! model also declares for this operation: no repeat of a stored name earns it, so an
+//! already-exists leg added back here would answer a retry the recording answers 200.
 //!
 //! ## Shape of an operation
 //!
@@ -274,34 +284,42 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The name or Amazon Resource Name (ARN) of the IAM role associated with this
         // job": `RoleString` carries no length constraint, so a blank role reaches here
-        // and names no role at all.
+        // and names no role at all — stated the way a job definition's missing member is
+        // stated ([`crate::state::messages::job_definition_member_null`]).
         if input.role.trim().is_empty() {
             return Err(CreateJobErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some("Role is required and cannot be blank".to_string()),
+                    message: Some(crate::state::messages::job_definition_member_null("Role")),
                     from_federation_source: None,
                 },
             )
             .into());
         }
 
-        // "For an Apache Spark ETL job, this must be `glueetl`. For a Python shell job,
-        // it must be `pythonshell`. For an Apache Spark streaming ETL job, this must be
-        // `gluestreaming`. For a Ray job, this must be `glueray`." A command naming
-        // anything else names no job this service can run.
-        let command_name = input.command.name.as_deref().unwrap_or_default();
-        if !crate::state::JOB_COMMAND_NAMES.contains(&command_name) {
-            return Err(CreateJobErrorModeled::InvalidInputException(
-                InvalidInputException {
-                    message: Some(format!(
-                        "Command Name should be one of {:?}, got {command_name:?}",
-                        crate::state::JOB_COMMAND_NAMES
-                    )),
-                    from_federation_source: None,
-                },
-            )
-            .into());
+        // "In Spark jobs, `GlueVersion` determines the versions of Apache Spark and Python
+        // that Glue available in a job": the member's `@pattern` admits any dotted word, so
+        // a well-formed value may still name an engine version the service does not run,
+        // which is no job it could start.
+        if let Some(glue_version) = input.glue_version.as_deref() {
+            if !crate::state::is_supported_glue_version(glue_version) {
+                return Err(CreateJobErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(crate::state::messages::glue_version_invalid(glue_version)),
+                        from_federation_source: None,
+                    },
+                )
+                .into());
+            }
         }
+
+        // `JobCommand$Name` is an OPTIONAL `GenericString` with no enum, length or pattern:
+        // the names the member documents per job kind ("for an Apache Spark ETL job, this
+        // must be `glueetl` …") tell a caller which name to use, they do not close the set
+        // the create admits. A job definition's references — its command, its role and its
+        // script location — are stored as submitted and resolved when a run of the job is
+        // started, so nothing about the command is refused here; the documented names only
+        // pick the defaults the service fills in (see [`crate::state::default_capacity`]).
+        let command_name = input.command.name.as_deref().unwrap_or_default();
 
         // "Jobs must have timeout values less than 7 days or 10080 minutes. Otherwise,
         // the jobs will throw an exception."
@@ -372,9 +390,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "It must be unique in your account." Glue is regional, so the name has to be
         // free in THIS Region: the same name in another Region names another job. The
         // name is also this create's idempotency identifier, so a create under a name
-        // already taken is told which of the two it is: a retry of the create that stored
-        // the job definition, or one request associating that identifier with a second,
-        // different definition.
+        // already taken is told which of the two it is: a RETRY of the create that stored
+        // the job definition, which this operation is idempotent over — it is answered
+        // with the stored name and writes nothing, so a client that resubmits an unchanged
+        // definition proceeds — or one request associating that identifier with a second,
+        // different definition, which is the one case
+        // `IdempotentParameterMismatchException` ("the same unique identifier was
+        // associated with two different records") states.
         if let Some(stored) = store.job(&region, &input.name) {
             if !stored.matches_create_input(&input) {
                 return Err(CreateJobErrorModeled::IdempotentParameterMismatchException(
@@ -388,12 +410,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into());
             }
-            return Err(CreateJobErrorModeled::AlreadyExistsException(
-                AlreadyExistsException {
-                    message: Some(crate::state::messages::JOB_ALREADY_EXISTS.to_string()),
-                },
-            )
-            .into());
+            // The STORED name, read off the record this create is a retry of, so the
+            // answer names what is in the store rather than echoing the request.
+            let stored_name = stored.name.clone();
+            ::tracing::info!(
+                operation = "CreateJob",
+                job = %stored_name,
+                region = %region,
+                "a repeat CreateJob submitted the stored job definition, so nothing was written"
+            );
+            return Ok(CreateJobOutput {
+                // "The unique name that was provided for this job definition."
+                name: Some(stored_name),
+            });
         }
         // The store is resident memory and this create is reachable by any caller, so
         // the number of records one process will hold is bounded. Past the ceiling the

@@ -10,7 +10,9 @@ import type { Bash, CustomCommand, IFileSystem } from "just-bash";
 import type { HttpHandler } from "@smithy/protocol-http";
 import type { AwsCliRequest, AwsCliResult } from "../../emulator/awscli/runtime.ts";
 import { ArgError, type FileSystem } from "./coerce.ts";
-import { fail, runAws, topHelp, type CliContext, type Program, type RunResult } from "./run.ts";
+import { fail, notInBuild, runAws, topHelp, type CliContext, type Program, type RunResult } from "./run.ts";
+import { serviceInBuild } from "./services.ts";
+import { runZip } from "./zip.ts";
 
 /** Runs the real AWS CLI on a copy of the shell's files. */
 export type RealCli = (request: AwsCliRequest) => Promise<AwsCliResult>;
@@ -34,7 +36,6 @@ const NOTES: Record<string, string> = {
   curl: "This terminal has no internet access. The files this workshop needs are already in this folder: run ls.",
   wget: "This terminal has no internet access. The files this workshop needs are already in this folder: run ls.",
   unzip: "The workshop's files are already unpacked in this folder: run ls.",
-  zip: "zip is not available here. The files stay in this folder.",
   watch:
     "watch is not available here. Run the command inside the quotes on its own; run it again to see the status change.",
 };
@@ -141,6 +142,15 @@ export class Shell {
   /** `aws` on the real CLI: every file under HOME goes in, and comes back changed. */
   private realAws(cli: RealCli) {
     return async (args: string[], ctx: { fs: IFileSystem; cwd: string }) => {
+      // A service the loaded build does not serve gets the same answer on both CLIs.
+      const service = args.find((a) => !a.startsWith("-"));
+      if (service && !["s3", "help", "configure"].includes(service) && !serviceInBuild(service)) {
+        return asExec(notInBuild(service));
+      }
+      // AWS CLI version 1 already reads a blob given as text as its raw bytes, and has no
+      // `--cli-binary-format`; labs written for version 2 pass it.
+      const format = args.indexOf("--cli-binary-format");
+      if (format >= 0 && args[format + 1] === "raw-in-base64-out") args = [...args.slice(0, format), ...args.slice(format + 2)];
       const before: Record<string, Uint8Array> = {};
       for (const path of ctx.fs.getAllPaths()) {
         if (!path.startsWith(`${HOME}/`)) continue;
@@ -187,6 +197,30 @@ export class Shell {
       defineCommand("aws", (args, ctx) => {
         const cli = this.options.awsCli;
         return cli ? this.realAws(cli)(args, ctx) : this.withFiles(runAws)(args, ctx);
+      }),
+      defineCommand("zip", async (args, ctx) => {
+        const at = (path: string) => (path.startsWith("/") ? path : join(ctx.cwd, path));
+        const result = await runZip(
+          {
+            isFile: async (path) => (await ctx.fs.exists(at(path))) && (await ctx.fs.stat(at(path))).isFile,
+            isDir: async (path) => (await ctx.fs.exists(at(path))) && (await ctx.fs.stat(at(path))).isDirectory,
+            read: (path) => ctx.fs.readFileBuffer(at(path)),
+            filesUnder: async (dir) => {
+              const prefix = `${at(dir).replace(/\/$/, "")}/`;
+              const base = ctx.cwd.endsWith("/") ? ctx.cwd : `${ctx.cwd}/`;
+              const found: string[] = [];
+              for (const path of ctx.fs.getAllPaths()) {
+                if (path.startsWith(prefix) && (await ctx.fs.stat(path)).isFile) {
+                  found.push(path.startsWith(base) ? path.slice(base.length) : path);
+                }
+              }
+              return found;
+            },
+            write: (path, bytes) => ctx.fs.writeFile(at(path), bytes),
+          },
+          args,
+        );
+        return { stdout: result.output ? `${result.output}\n` : "", stderr: "", exitCode: result.status };
       }),
       defineCommand("python", python),
       defineCommand("python3", python),

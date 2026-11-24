@@ -12,8 +12,8 @@
 //! same name and schema. This module is therefore where the group of regional tables is
 //! kept in step — each one records the other Regions of its group, the store holds the
 //! group itself ([`super::ComAmazonawsDynamodbDynamodb20120810State::global_table_groups`],
-//! which `ListGlobalTables` pages over), and an item written to any of them is written to
-//! the others.
+//! under the CURRENT global tables version, which is the version every regional table of it
+//! then reports), and an item written to any of them is written to the others.
 //!
 //! Every status here is the clock's: a replica is `CREATING`, `UPDATING` or `DELETING`
 //! until [`super::STATUS_TRANSITION`] after the call that asked for it, and `ACTIVE` — or
@@ -21,17 +21,18 @@
 //! by the next request ([`super::ComAmazonawsDynamodbDynamodb20120810State::apply_due_transitions`]).
 
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::ops::types::{
-    ReplicaDescription, ReplicationGroupUpdate, TableClassSummary, TableWarmThroughputDescription,
+    GlobalTableWitnessGroupUpdate, ReplicaDescription, ReplicationGroupUpdate, TableClassSummary,
+    TableWarmThroughputDescription,
 };
 
 use super::{
     index_arn, new_table_id, table_arn, CapacityBudget, ComAmazonawsDynamodbDynamodb20120810State,
     ContributorInsights, IndexStatus, Item, ItemKey, KeyWriteBudgets, MeteredCounters,
-    OnDemandCeilings, PointInTimeRecovery, RequestError, ResourceTags, Table, ThroughputHistory,
-    TimeToLive, STATUS_TRANSITION,
+    OnDemandCeilings, PointInTimeRecovery, RequestError, ResourceTags, Table, TableClassChanges,
+    ThroughputHistory, TimeToLive, STATUS_TRANSITION,
 };
 
 /// What one replica OVERRIDES of the table it is a replica of: the Region it lives in and
@@ -135,6 +136,14 @@ pub struct TableReplica {
     /// The change the clock still owes this replica, and when it falls due — `None` for a
     /// settled replica, which is `ACTIVE`.
     pub pending: Option<PendingReplicaChange>,
+    /// When the table HOLDING this record acted as the SOURCE Region for the add of this
+    /// replica — the instant the `UpdateTable` that created it was made against that table
+    /// — and `None` on every other table's record of it, which sourced nothing.
+    ///
+    /// What it is for is the protection window a newly sourced replica puts the source
+    /// Region under ([`sourced_a_replica_within_window`]): the source has to keep serving
+    /// the group while the new replica catches up, so it cannot be deleted yet.
+    pub sourced_at: Option<SystemTime>,
 }
 
 /// A replica change in flight: what it is, and when the clock makes it due.
@@ -176,10 +185,15 @@ pub const REPLICA_ACTIVE: &str = "ACTIVE";
 impl TableReplica {
     /// A replica as the call that asked for it leaves it: the settings it named, and the
     /// change the clock owes.
+    ///
+    /// `sourced` says whether the table this record is being put on is the one the call was
+    /// made against, which is the Region that acted as the SOURCE for the add
+    /// ([`Self::sourced_at`]).
     pub fn starting(
         settings: TableReplicaSettings,
         kind: ReplicaChange,
         now: SystemTime,
+        sourced: bool,
     ) -> Self {
         Self {
             region: settings.region.clone(),
@@ -188,6 +202,7 @@ impl TableReplica {
                 kind,
                 due_at: now + STATUS_TRANSITION,
             }),
+            sourced_at: (sourced && kind == ReplicaChange::Creating).then_some(now),
         }
     }
 
@@ -250,7 +265,21 @@ impl TableReplica {
                     max_read_request_units: Some(units),
                 }
             }),
-            warm_throughput: Some(warm),
+            // "Represents the warm throughput value for this replica"
+            // (`ReplicaDescription$WarmThroughput`) — the REPLICA's, not the source
+            // table's: warm throughput is "the minimum provisioned capacity maintained for
+            // immediate data access" (the `TableWarmThroughputDescription` doc), and the
+            // read capacity this replica is provisioned for is the one it overrides
+            // ([`TableReplicaSettings::read_capacity_units`]), so that is what it keeps
+            // warm for reads. A replica that overrides nothing keeps the source table's
+            // pair warm, which is what `warm` carries.
+            warm_throughput: Some(TableWarmThroughputDescription {
+                read_units_per_second: self
+                    .settings
+                    .read_capacity_units
+                    .or(warm.read_units_per_second),
+                ..warm
+            }),
             // "Replica-specific global secondary index settings": one entry per index this
             // replica overrides a setting of, and no list at all for a replica whose
             // indexes all follow the source table's settings.
@@ -440,7 +469,7 @@ fn one_action(
     if let Some(create) = update.create.as_ref() {
         let region = checked_region(&create.region_name)?;
         if region == table_region {
-            return Err(local_region_create(&region));
+            return Err(local_region_add_or_delete());
         }
         return Ok(ReplicaAction::Create(TableReplicaSettings {
             table_name: table_name.to_string(),
@@ -484,7 +513,7 @@ fn one_action(
     if let Some(delete) = update.delete.as_ref() {
         let region = checked_region(&delete.region_name)?;
         if region == table_region {
-            return Err(local_region_delete(&region));
+            return Err(local_region_add_or_delete());
         }
         return Ok(ReplicaAction::Delete(region));
     }
@@ -593,17 +622,25 @@ fn checked_region(region: &str) -> Result<String, RequestError> {
     Ok(region.to_string())
 }
 
-/// How a `Create` naming the Region the table is already in is refused: the local table
-/// is not a replica of itself, so there is nothing in that Region to create.
-pub fn local_region_create(region: &str) -> RequestError {
-    RequestError::Validation(format!(
-        "One or more parameter values were invalid: Cannot create a replica in {region}, which is \
-         the Region the table is in"
-    ))
+/// How a `Create` or a `Delete` naming the Region the table is already in is refused: the
+/// local table is not a replica of itself, so `ReplicaUpdates` is not the member that adds
+/// or removes it — AWS's own sentence for that, which names the operations that do and
+/// takes nothing from the request.
+pub const LOCAL_REGION_THROUGH_REPLICA_UPDATES: &str =
+    "Cannot add or delete the local region through ReplicaUpdates. Use CreateTable, \
+     DeleteTable, or UpdateTable as required.";
+
+/// That refusal, as the request error this crate answers it with.
+pub fn local_region_add_or_delete() -> RequestError {
+    RequestError::Validation(LOCAL_REGION_THROUGH_REPLICA_UPDATES.to_string())
 }
 
-/// The same for an `Update`: the local table's own settings are changed by the members of
-/// the request beside `ReplicaUpdates`, not by a replica update naming its Region.
+/// How an `Update` naming the Region the table is already in is refused: the local table's
+/// own settings are changed by the members of the request beside `ReplicaUpdates`, not by a
+/// replica update naming its Region. The sentence above states the rule for an ADD and a
+/// DELETE, so it is not the one for this action, and no recording shows how AWS words this
+/// one: the refusal states the rule inside the clause this service opens every refusal of
+/// an invalid parameter value with.
 pub fn local_region_update(region: &str) -> RequestError {
     RequestError::Validation(format!(
         "One or more parameter values were invalid: Cannot update a replica in {region}, which is \
@@ -611,17 +648,23 @@ pub fn local_region_update(region: &str) -> RequestError {
     ))
 }
 
-/// The same for a `Delete`: the local table is removed by `DeleteTable`, and disassociated
-/// from its group by the `Disassociate` action.
-pub fn local_region_delete(region: &str) -> RequestError {
-    RequestError::Validation(format!(
-        "One or more parameter values were invalid: Cannot delete the replica in {region}, which \
-         is the Region the table is in"
-    ))
+/// How an `Update` or `Delete` entry of `ReplicaUpdates` naming a Region the table has no
+/// replica in is refused: the action addresses a replica of the replication group, and that
+/// group has none there — AWS's own sentence for it, which names the two actions it is the
+/// answer to and takes nothing from the request.
+pub fn replica_update_target_not_found() -> RequestError {
+    RequestError::Validation(
+        "Replica specified in the Replica Update or Replica Delete action of the request was not \
+         found."
+            .to_string(),
+    )
 }
 
-/// How an `Update` or `Delete` naming a Region the table has no replica in is refused: the
-/// action addresses a replica of the replication group, and that group has none there.
+/// The same question on the AUTO SCALING surface, where the member naming a Region is
+/// `UpdateTableReplicaAutoScaling`'s own `ReplicaUpdates`: that operation models
+/// `ReplicaNotFoundException` of its own and no recording shows its wording, so the refusal
+/// states the rule inside this service's invalid-parameter clause rather than borrowing the
+/// sentence of another operation's action.
 pub fn replica_not_in_group(region: &str) -> RequestError {
     RequestError::Validation(format!(
         "One or more parameter values were invalid: The replica in {region} is not part of this \
@@ -629,23 +672,54 @@ pub fn replica_not_in_group(region: &str) -> RequestError {
     ))
 }
 
-/// How a `Create` naming a Region the table already has a replica in is refused.
-pub fn replica_already_in_group(region: &str) -> RequestError {
+/// How a `Create` naming a Region that ALREADY HOLDS a table of the group's name is
+/// refused — whether that table is a replica of this group or a table of its own, because
+/// the replica is created in that Region under the group's name ("The table must have the
+/// same name as all of the other replicas") and that name is taken either way.
+///
+/// AWS's own sentence for it, typographic quotes and all, whose only variable is the table
+/// name the request named.
+pub fn replica_table_already_exists(name: &str) -> RequestError {
     RequestError::Validation(format!(
-        "One or more parameter values were invalid: The replica in {region} is already part of \
-         this table's replication group"
+        "Failed to create a the new replica of table with name: \u{2018}{name}\u{2019} because \
+         one or more replicas already existed as tables."
     ))
 }
 
-/// How a `Create` is refused when the destination Region already holds a table of that
-/// name that is NOT a replica of this one: the replica is created there under the group's
-/// name ("The table must have the same name as all of the other replicas"), and that name
-/// is taken.
-pub fn replica_name_taken(region: &str, name: &str) -> RequestError {
-    RequestError::Validation(format!(
-        "One or more parameter values were invalid: Region {region} already has a table named \
-         {name}"
-    ))
+// =============================================================================
+// THE SOURCE REGION'S PROTECTION WINDOW
+//
+// A Region that has just sourced a new replica cannot be taken out of the group: the
+// replica it sourced is still catching up with it, so the group would lose the copy that
+// is ahead.
+// =============================================================================
+
+/// How long after sourcing a replica add a Region cannot be deleted: 24 hours, the window
+/// AWS states in the refusal itself ([`sourced_replica_recently`]).
+pub const REPLICA_SOURCE_PROTECTION_WINDOW: Duration = super::DAY;
+
+/// Whether the table acted as the SOURCE Region for a replica added inside the protection
+/// window ending at `now`, which is what makes it one the group cannot lose yet.
+fn sourced_a_replica_within_window(table: &Table, now: SystemTime) -> bool {
+    table.replicas.iter().any(|replica| {
+        replica.sourced_at.is_some_and(|sourced_at| {
+            now.duration_since(sourced_at)
+                .is_ok_and(|elapsed| elapsed < REPLICA_SOURCE_PROTECTION_WINDOW)
+                // An add recorded at an instant later than `now` is inside every window
+                // that ends at `now`.
+                || sourced_at > now
+        })
+    })
+}
+
+/// How the delete of a replica that has sourced an add inside the window is refused: AWS's
+/// own sentence for it, which states the role the Region played and the window.
+pub fn sourced_replica_recently() -> RequestError {
+    RequestError::Validation(
+        "Replica cannot be deleted because it has acted as a source region for new replica(s) \
+         being added to the table in the last 24 hours."
+            .to_string(),
+    )
 }
 
 /// How a `Disassociate` on a table that belongs to no replication group is refused: there
@@ -654,6 +728,169 @@ pub fn not_a_global_table(name: &str) -> RequestError {
     RequestError::Validation(format!(
         "One or more parameter values were invalid: Table {name} is not part of a global table"
     ))
+}
+
+// =============================================================================
+// MULTI-REGION CONSISTENCY
+//
+// Which replication groups multi-Region STRONG consistency (MRSC) is offered for: the
+// `MultiRegionConsistency` member states the mode, and `GlobalTableWitnessUpdates` adds or
+// removes the WITNESS a group can stand in for its third replica.
+//
+// Each refusal below states its rule in the MODEL's own words, inside the clause this
+// service opens every refusal of an invalid parameter value with. WHAT AWS WORDS EACH OF
+// THEM WITH is not recorded anywhere this crate can read: the sentences here are therefore
+// the documented rule rather than the observed text, and the wording of this family is
+// filed as its own gap issue, the way the consistency mode and the witness this slice does
+// not store yet are.
+// =============================================================================
+
+/// The value of `MultiRegionConsistency` that asks for multi-Region STRONG consistency:
+/// "`STRONG`: Configures a new global table for multi-Region strong consistency (MRSC)"
+/// (`UpdateTable$MultiRegionConsistency`).
+pub const MULTI_REGION_CONSISTENCY_STRONG: &str = "STRONG";
+
+/// How many Regions one MRSC replication group spans: "A MRSC global table can be
+/// configured with either three replicas, or with two replicas and one witness"
+/// (`CreateGlobalTableWitnessGroupMemberAction`) — three Regions either way, of which at
+/// most one is a witness.
+pub const MRSC_GROUP_REGIONS: usize = 3;
+
+/// How an entry of `GlobalTableWitnessUpdates` that does not state exactly one action is
+/// refused: the entry "represents one of the following: a new witness to be added ... an
+/// existing witness to be removed" (`GlobalTableWitnessGroupUpdate`), so one of them and
+/// not both or neither — the same rule a `ReplicaUpdates` entry is held to
+/// ([`ONE_REPLICA_ACTION_MESSAGE`]).
+pub const ONE_WITNESS_ACTION_MESSAGE: &str =
+    "One or more parameter values were invalid: Each GlobalTableWitnessUpdate must contain \
+     exactly one of Create or Delete";
+
+/// How a `MultiRegionConsistency` sent by a request that creates no replica is refused:
+/// "this parameter is only valid when you create a global table by specifying one or more
+/// Create actions in the ReplicaUpdates action list" (that member's doc).
+pub const CONSISTENCY_WITHOUT_CREATE_MESSAGE: &str =
+    "One or more parameter values were invalid: MultiRegionConsistency is only valid when the \
+     request creates a global table with one or more Create actions in ReplicaUpdates";
+
+/// How a witness `Create` on a request that is not creating an MRSC global table is
+/// refused: "the witness must be added when creating the MRSC global table"
+/// (`GlobalTableWitnessGroupUpdate$Create`), so there is no group for it to join.
+pub const WITNESS_WITHOUT_MRSC_MESSAGE: &str =
+    "One or more parameter values were invalid: A witness Region can only be added when creating \
+     a global table with MultiRegionConsistency STRONG";
+
+/// How a configuration that is not one of the two an MRSC group takes is refused: the rule
+/// as the model itself states it, inside the clause this service opens every refusal of an
+/// invalid parameter value with (the wording its `ReplicaUpdates` refusals share).
+pub const MRSC_GROUP_SHAPE_MESSAGE: &str =
+    "One or more parameter values were invalid: A MRSC global table can be configured with \
+     either three replicas, or with two replicas and one witness";
+
+/// How a witness `Delete` naming a witness the group does not hold is refused: the action
+/// addresses "an existing witness to be removed from an existing global table"
+/// (`GlobalTableWitnessGroupUpdate$Delete`), and this group has none in that Region.
+pub fn witness_not_in_group(region: &str) -> RequestError {
+    RequestError::Validation(format!(
+        "One or more parameter values were invalid: The witness in {region} is not part of this \
+         table's global table"
+    ))
+}
+
+/// How a witness `Create` naming a Region the group holds a replica in is refused: "the
+/// witness must be in a different Region than the replicas"
+/// (`CreateGlobalTableWitnessGroupMemberAction$RegionName`).
+pub fn witness_region_is_a_replica(region: &str) -> RequestError {
+    RequestError::Validation(format!(
+        "One or more parameter values were invalid: The witness Region {region} must be a Region \
+         other than the Regions of this table's replicas"
+    ))
+}
+
+/// Why one request's multi-Region consistency configuration is not one AWS serves, or
+/// `None` when the request asks for a configuration that is.
+///
+/// Both members state a configuration of the REPLICATION GROUP, so what they ask for is
+/// decided against the group the request would leave behind: the local table, the replicas
+/// it already has and the ones this request creates, plus the witness it adds. The rules are
+/// the model's own:
+///
+/// * an entry of `GlobalTableWitnessUpdates` states exactly one action
+///   ([`ONE_WITNESS_ACTION_MESSAGE`]), and a `Delete` addresses a witness the group holds
+///   ([`witness_not_in_group`]);
+/// * `MultiRegionConsistency` "is only valid when you create a global table by specifying
+///   one or more Create actions in the ReplicaUpdates action list"
+///   ([`CONSISTENCY_WITHOUT_CREATE_MESSAGE`]), and a witness belongs to the MRSC group that
+///   create establishes ([`WITNESS_WITHOUT_MRSC_MESSAGE`]);
+/// * an MRSC group is "either three replicas, or ... two replicas and one witness"
+///   ([`MRSC_GROUP_SHAPE_MESSAGE`]), whose witness is in a Region of its own
+///   ([`witness_region_is_a_replica`]).
+///
+/// A request naming neither member asks for no such configuration and is left alone.
+pub fn unsupported_consistency_configuration(
+    consistency: Option<&str>,
+    witness_updates: Option<&Vec<GlobalTableWitnessGroupUpdate>>,
+    actions: &[ReplicaAction],
+    table: &Table,
+) -> Option<RequestError> {
+    let witnesses: &[GlobalTableWitnessGroupUpdate] =
+        witness_updates.map_or(&[], |updates| updates.as_slice());
+    for update in witnesses {
+        let named = usize::from(update.create.is_some()) + usize::from(update.delete.is_some());
+        if named != 1 {
+            return Some(RequestError::Validation(
+                ONE_WITNESS_ACTION_MESSAGE.to_string(),
+            ));
+        }
+        // This store holds no witness for any table, so every `Delete` addresses one the
+        // group does not have.
+        if let Some(delete) = update.delete.as_ref() {
+            return Some(witness_not_in_group(&delete.region_name));
+        }
+    }
+    let added: Vec<&str> = witnesses
+        .iter()
+        .filter_map(|update| update.create.as_ref())
+        .map(|create| create.region_name.as_str())
+        .collect();
+    if consistency.is_none() && added.is_empty() {
+        return None;
+    }
+    let creates = actions
+        .iter()
+        .filter(|action| matches!(action, ReplicaAction::Create(_)))
+        .count();
+    if consistency.is_some() && creates == 0 {
+        return Some(RequestError::Validation(
+            CONSISTENCY_WITHOUT_CREATE_MESSAGE.to_string(),
+        ));
+    }
+    let strong = consistency == Some(MULTI_REGION_CONSISTENCY_STRONG);
+    if !strong {
+        return added.first().map(|_| {
+            RequestError::Validation(WITNESS_WITHOUT_MRSC_MESSAGE.to_string())
+        });
+    }
+    // The local table is a replica of the group it is about to become part of, so the
+    // group's Regions are it, the replicas it already has and the ones this request creates.
+    // Both shapes the model admits are decided by that count: `GlobalTableWitnessUpdates`
+    // carries at most one entry (its `@length`), so three Regions of which the witness is
+    // one leaves two replicas.
+    let replicas = 1 + table.replicas.len() + creates;
+    if replicas + added.len() != MRSC_GROUP_REGIONS {
+        return Some(RequestError::Validation(MRSC_GROUP_SHAPE_MESSAGE.to_string()));
+    }
+    for region in added {
+        if let Err(refusal) = checked_region(region) {
+            return Some(refusal);
+        }
+        if region == table.region
+            || table.replica(region).is_some()
+            || actions.iter().any(|action| action.region() == region)
+        {
+            return Some(witness_region_is_a_replica(region));
+        }
+    }
+    None
 }
 
 impl Table {
@@ -754,7 +991,19 @@ impl Table {
     /// ([`ReplicaIndexSettings`]) — so the regional table this returns IS the replica the
     /// action asked for rather than a copy that reports the overrides without applying
     /// them.
-    fn replicated_into(&self, settings: &TableReplicaSettings, now: SystemTime) -> Table {
+    ///
+    /// `stream` is the stream REGISTERED for this replica's own Region, which the caller
+    /// takes from the streams registry before anything is written: a global table
+    /// replicates over "DynamoDB Streams enabled, with the stream containing both the new
+    /// and the old images of the item", and a stream is a resource of ONE Region, so the
+    /// replica's change feed is its own rather than the source table's. `None` for a replica
+    /// of a table that has no enabled stream, which has no change feed to mirror.
+    fn replicated_into(
+        &self,
+        settings: &TableReplicaSettings,
+        stream: Option<super::TableStream>,
+        now: SystemTime,
+    ) -> Table {
         let region = settings.region.clone();
         let provisioned_throughput = self.provisioned_throughput.as_ref().map(|throughput| {
             crate::ops::types::ProvisionedThroughput {
@@ -789,6 +1038,10 @@ impl Table {
                     contributor_insights: ContributorInsights::default(),
                     transient_status: IndexStatus::Creating,
                     active_at: now + STATUS_TRANSITION,
+                    // The replica's index is created WITH the replica's own table, so it
+                    // reports no `Backfilling` whatever the source index was reporting
+                    // ([`super::IndexBackfill`]).
+                    backfill: super::IndexBackfill::WithTable,
                     // An index the action overrides a setting of carries that setting in
                     // this Region; every other index follows the source table's.
                     provisioned_throughput: overridden_index_throughput(
@@ -815,6 +1068,9 @@ impl Table {
                     reported_counters: MeteredCounters::new(now),
                     transient_status: IndexStatus::Creating,
                     active_at: now + STATUS_TRANSITION,
+                    // Created WITH the replica's own table, by the same rule its secondary
+                    // indexes follow ([`super::IndexBackfill`]).
+                    backfill: super::IndexBackfill::WithTable,
                     ..index.clone()
                 })
                 .collect(),
@@ -822,7 +1078,7 @@ impl Table {
                 .table_class
                 .clone()
                 .or_else(|| self.table_class.clone()),
-            table_class_updated_at: None,
+            table_class_changes: TableClassChanges::default(),
             deletion_protection_enabled: false,
             point_in_time_recovery: PointInTimeRecovery::default(),
             tags: ResourceTags::seeded(BTreeMap::new(), now),
@@ -834,13 +1090,14 @@ impl Table {
             // A resource-based policy is attached to ONE table by its own ARN, so the
             // replica carries none until a policy is put on it.
             resource_policy: crate::state::ResourcePolicySlot::default(),
-            // Its stream's policy is the stream's own, and the replica is created with no
-            // stream at all.
+            // Its stream's policy is the stream's own, and no policy is put on a stream the
+            // replica's own create registered.
             stream_resource_policy: crate::state::ResourcePolicySlot::default(),
-            // The replica's change feed is a stream of its own Region, which only a
-            // `StreamSpecification` on this table creates; the replica is created without
-            // one rather than reporting an ARN nothing registered.
-            stream: None,
+            // The replica's change feed is a stream of its OWN Region, registered for it
+            // before anything was written: a global table's replicas are added over a
+            // stream carrying both images of each item, and that stream is a resource of
+            // the Region the replica lives in.
+            stream,
             items: self.items.clone(),
             reported_counters: MeteredCounters::new(now),
             stored_bytes: self.stored_bytes,
@@ -889,28 +1146,41 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
         region: &str,
         name: &str,
         actions: &[ReplicaAction],
+        now: SystemTime,
     ) -> Result<(), RequestError> {
         let table = self.table(region, name)?;
         for action in actions {
             match action {
                 ReplicaAction::Create(settings) => {
-                    if table.replica(&settings.region).is_some() {
-                        return Err(replica_already_in_group(&settings.region));
-                    }
-                    if self.contains_table(&settings.region, name) {
-                        return Err(replica_name_taken(&settings.region, name));
+                    // One refusal for a destination Region that already holds a table of the
+                    // group's name, whether that table is a replica of this group or a
+                    // table of its own ([`replica_table_already_exists`]).
+                    if table.replica(&settings.region).is_some()
+                        || self.contains_table(&settings.region, name)
+                    {
+                        return Err(replica_table_already_exists(name));
                     }
                     check_overridden_indexes(table, settings)?;
                 }
                 ReplicaAction::Update(settings) => {
                     if table.replica(&settings.region).is_none() {
-                        return Err(replica_not_in_group(&settings.region));
+                        return Err(replica_update_target_not_found());
                     }
                     check_overridden_indexes(table, settings)?;
                 }
                 ReplicaAction::Delete(region) => {
                     if table.replica(region).is_none() {
-                        return Err(replica_not_in_group(region));
+                        return Err(replica_update_target_not_found());
+                    }
+                    // A replica that has just SOURCED an add is one the group cannot lose
+                    // yet, whichever Region the delete is asked from: the question is asked
+                    // of the addressed replica's own regional table, which is where the
+                    // record of what it sourced lives ([`sourced_replica_recently`]).
+                    if self
+                        .table(region, name)
+                        .is_ok_and(|replica| sourced_a_replica_within_window(replica, now))
+                    {
+                        return Err(sourced_replica_recently());
                     }
                 }
                 ReplicaAction::Disassociate(_) => {
@@ -921,6 +1191,18 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
             }
         }
         Ok(())
+    }
+
+    /// Whether the table in `region` is one the replication group cannot lose yet: it acted
+    /// as the SOURCE Region for a replica added inside the protection window
+    /// ([`REPLICA_SOURCE_PROTECTION_WINDOW`]), so deleting it would take away the copy the
+    /// new replica is still catching up with.
+    ///
+    /// What the two destroying calls ask before they accept: `DeleteTable` of that regional
+    /// table, and a `ReplicaUpdates` `Delete` naming it.
+    pub fn sourced_a_replica_recently(&self, region: &str, name: &str, now: SystemTime) -> bool {
+        self.table(region, name)
+            .is_ok_and(|table| sourced_a_replica_within_window(table, now))
     }
 
     /// Which QUOTA one request's replica creates would cross, if any: the message the
@@ -979,22 +1261,69 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
         None
     }
 
+    /// Whether a replica action's `TableClassOverride` would take that replica's own table
+    /// past the table-class change quota, and the sentence it is refused with.
+    ///
+    /// A `TableClassOverride` moves the CLASS of the replica's regional table ("replica-specific
+    /// table class", `UpdateReplicationGroupMemberAction$TableClassOverride`), so it is one of
+    /// that table's changes and is held to the same quota a class change made against the table
+    /// itself is ([`super::TableClassChanges`]) — asked here, before anything is written, so a
+    /// refused update leaves every regional table as it was. An override that re-states the
+    /// class the replica is already in changes nothing and spends none of the quota.
+    pub fn replica_class_changes_over_limit(
+        &self,
+        name: &str,
+        actions: &[ReplicaAction],
+        now: SystemTime,
+    ) -> Option<String> {
+        for settings in actions.iter().filter_map(|action| match action {
+            ReplicaAction::Create(settings) | ReplicaAction::Update(settings) => Some(settings),
+            _ => None,
+        }) {
+            let Some(class) = settings.table_class.as_deref() else {
+                continue;
+            };
+            let Ok(replica) = self.table(&settings.region, name) else {
+                // A replica this request CREATES is a new table, whose class the create sets
+                // rather than changes.
+                continue;
+            };
+            if replica.table_class.as_deref() != Some(class)
+                && replica.table_class_changes.exhausted(now)
+            {
+                return Some(super::table_class_change_limit_message());
+            }
+        }
+        None
+    }
     /// Apply the replica actions of one `UpdateTable`, having checked them
     /// ([`Self::check_replica_actions`]).    ///
     /// Every regional table of the group is kept in step here: a created replica is a new
     /// table in its own Region holding the group's data, and every table of the group —
     /// the local one included — records it. A deleted replica's table is removed on the
     /// same span its record reports `DELETING` for.
+    ///
+    /// `streams` carries the stream REGISTERED for each created replica's own Region, by
+    /// Region ([`Self::create_replica`]): a stream is a resource of one Region and of the
+    /// streams service, so the registration is made by the handler before anything here is
+    /// written, and what reaches the store is the stream it answered.
     pub fn apply_replica_actions(
         &mut self,
         region: &str,
         name: &str,
         actions: &[ReplicaAction],
+        streams: &[(String, super::TableStream)],
         now: SystemTime,
     ) {
         for action in actions {
             match action {
-                ReplicaAction::Create(settings) => self.create_replica(region, name, settings, now),
+                ReplicaAction::Create(settings) => {
+                    let stream = streams
+                        .iter()
+                        .find(|(registered_region, _)| registered_region == &settings.region)
+                        .map(|(_, stream)| stream.clone());
+                    self.create_replica(region, name, settings, stream, now);
+                }
                 ReplicaAction::Update(settings) => {
                     self.change_replica(name, settings, now);
                 }
@@ -1009,17 +1338,19 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
     fn group_regions(&self, name: &str) -> Vec<String> {
         self.global_table_groups
             .get(name)
-            .map(|regions| regions.iter().cloned().collect())
+            .map(|group| group.regions.iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    /// Create one replica: the regional table in its own Region, the record of it on every
-    /// table of the group, and the group itself.
+    /// Create one replica: the regional table in its own Region — carrying the `stream`
+    /// registered for that Region, if the group's table publishes its changes — the record
+    /// of it on every table of the group, and the group itself.
     fn create_replica(
         &mut self,
         region: &str,
         name: &str,
         settings: &TableReplicaSettings,
+        stream: Option<super::TableStream>,
         now: SystemTime,
     ) {
         let Ok(source) = self.table(region, name) else {
@@ -1047,13 +1378,16 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
             table_class: None,
             indexes: Vec::new(),
         });
-        let mut replica_table = source.replicated_into(settings, now);
+        let mut replica_table = source.replicated_into(settings, stream, now);
         replica_table.replicas = peers
             .into_iter()
             .map(|settings| TableReplica {
                 region: settings.region.clone(),
                 settings,
                 pending: None,
+                // The NEW replica sourced none of the group's members: it is the one being
+                // added.
+                sourced_at: None,
             })
             .collect();
         let regions_to_record = self.group_regions(name);
@@ -1071,13 +1405,26 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
                         settings.clone(),
                         ReplicaChange::Creating,
                         now,
+                        // Only the Region the request was MADE against acted as the source
+                        // for this add; the other members of the group just record it.
+                        peer_region == region,
                     ));
                 }
             }
         }
-        let group = self.global_table_groups.entry(name.to_string()).or_default();
-        group.insert(region.to_string());
-        group.insert(settings.region.clone());
+        // Adding a replica to a table establishes a group of the CURRENT version — "to
+        // create a global table by specifying one or more Create actions in the
+        // ReplicaUpdates" — which is the version `DescribeTable` then reports for every
+        // regional table of it, and the one that decides which surface addresses the
+        // group ([`super::GlobalTableGroup`]).
+        let group = self
+            .global_table_groups
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                super::GlobalTableGroup::established_under(super::GlobalTablesVersion::Current)
+            });
+        group.regions.insert(region.to_string());
+        group.regions.insert(settings.region.clone());
     }
 
     /// Apply new parameters to one replica: the record every table of the group holds for
@@ -1097,7 +1444,9 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
         }
         if let Ok(table) = self.table_mut(&settings.region, name) {
             if let Some(class) = settings.table_class.clone() {
-                table.table_class_updated_at = Some(now);
+                if table.table_class.as_deref() != Some(class.as_str()) {
+                    table.table_class_changes.record(now);
+                }
                 table.table_class = Some(class);
             }
             if let Some(units) = settings.read_capacity_units {
@@ -1161,7 +1510,7 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
             table.updated_at = Some(now + STATUS_TRANSITION);
         }
         if let Some(group) = self.global_table_groups.get_mut(name) {
-            group.remove(region);
+            group.regions.remove(region);
         }
         self.close_emptied_group(name);
     }
@@ -1177,7 +1526,7 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
         if self
             .global_table_groups
             .get(name)
-            .is_some_and(|regions| regions.len() < 2)
+            .is_some_and(|group| group.regions.len() < 2)
         {
             self.global_table_groups.remove(name);
         }
@@ -1196,7 +1545,7 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
         }
         for (name, region) in departed {
             if let Some(group) = self.global_table_groups.get_mut(&name) {
-                group.remove(&region);
+                group.regions.remove(&region);
             }
             self.close_emptied_group(&name);
         }
@@ -1225,6 +1574,9 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
             return;
         }
         let targets = source.replicating_regions(now);
+        // What each replica's own change feed owes for this change, queued once the walk
+        // over the regional tables is done, because the queue is the STORE's.
+        let mut replicated: Vec<super::PendingStreamRecord> = Vec::new();
         for target in targets {
             let Ok(table) = self.table_mut(&target, name) else {
                 continue;
@@ -1240,6 +1592,29 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
             // A replicated change is an item-level change of the replica, so the version
             // it replaced is kept for that table's own continuous backups.
             table.record_item_version(now, key, replaced.as_ref());
+            // ...and "DynamoDB Streams captures a time-ordered sequence of item-level
+            // modifications in any DynamoDB table": the change landed in the replica's own
+            // table, so the replica's own stream owes a record for it. Charged to no
+            // caller's access: the write the caller made was the one in the source Region.
+            if let Some(stream_arn) = table.enabled_stream_arn() {
+                let new_image = item.cloned();
+                let keys = match new_image.as_ref().or(replaced.as_ref()) {
+                    Some(image) => table.stream_keys(image),
+                    None => Item::default(),
+                };
+                replicated.push(super::PendingStreamRecord {
+                    region: target.clone(),
+                    table_name: table.name.clone(),
+                    keys,
+                    stream_arn: Some(stream_arn),
+                    old_image: replaced,
+                    new_image,
+                    by_caller: false,
+                });
+            }
+        }
+        for change in replicated {
+            self.queue_stream_record(Some(change));
         }
     }
 }

@@ -262,36 +262,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map(|keys| keys.keys.len())
             .sum();
         if requested > crate::state::MAX_BATCH_GET_KEYS {
-            return Err(lift(crate::state::too_many_batch_items("BatchGetItem")));
+            return Err(lift(crate::state::too_many_batch_items(
+                crate::state::BATCH_GET_CALL,
+            )));
         }
         // The tables are walked in name order, so which refusal a bad batch earns does
         // not depend on the request map's iteration order.
         let mut addressed: Vec<(&String, &KeysAndAttributes)> =
             input.request_items.iter().collect();
         addressed.sort_by(|left, right| left.0.cmp(right.0));
-        // A request states its intent through the expression members or through the
-        // legacy ones they replaced, never through both — a rule about the REQUEST, so
-        // the two sides are collected over EVERY table's entry: a batch that projects one
-        // table the legacy way and another the expression way states its intent two ways
-        // at once, exactly as one entry carrying both members does.
-        crate::state::check_expression_parameter_mix(
-            &[crate::state::stated_legacy(
-                "AttributesToGet",
-                addressed.iter().any(|(_, keys)| {
-                    keys.attributes_to_get
-                        .as_ref()
-                        .is_some_and(|names| !names.is_empty())
-                }),
-                PROJECTION_ASK,
-            )],
-            &[(
-                PROJECTION_EXPRESSION,
-                addressed
-                    .iter()
-                    .any(|(_, keys)| keys.projection_expression.is_some()),
-            )],
-        )
-        .map_err(lift)?;
         // What each table's entry REPORTS of the items it addresses, settled before the
         // store is reached: a projection the service would refuse is refused whatever
         // the tables hold. Read by the one reader every read of this service reads it
@@ -300,6 +279,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut projections: std::collections::HashMap<&String, Vec<crate::state::DocumentPath>> =
             std::collections::HashMap::new();
         for (table_name, keys) in &addressed {
+            // An ask is stated through the expression member or through the legacy one it
+            // replaced, never through both. What states this batch's ask is ONE table's
+            // entry: "RequestItems — a map of one or more table names [...] and, for each
+            // table, a map that describes one or more items to retrieve from that table"
+            // (`BatchGetItem$RequestItems`), and the projection members sit INSIDE that
+            // per-table map, so each entry states its own projection and is held to the
+            // rule on its own ([`crate::state::check_expression_parameter_mix`]) — a batch
+            // that projects one table the legacy way and another the expression way states
+            // each of its asks exactly once and is served.
+            crate::state::check_expression_parameter_mix(
+                &[crate::state::stated_legacy(
+                    "AttributesToGet",
+                    keys.attributes_to_get
+                        .as_ref()
+                        .is_some_and(|names| !names.is_empty()),
+                    PROJECTION_ASK,
+                )],
+                &[(PROJECTION_EXPRESSION, keys.projection_expression.is_some())],
+            )
+            .map_err(lift)?;
             // The projection first: a projection this service cannot apply is the defect
             // the entry is refused for, whatever else it also got wrong.
             let read = crate::state::requested_projection(
@@ -309,8 +308,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 keys.expression_attribute_names.as_ref(),
             )
             .map_err(lift)?;
-            // Every token one table's entry DEFINES must be one its projection uses, and
-            // the refusal is that ENTRY's, so it is stated on its own.
+            // Then this entry's substitution table against this entry's projection. A
+            // `RequestItems` entry is one ELEMENT of the batch: the projection member, the
+            // legacy list that states the same ask and the names table that resolves the
+            // projection's aliases are all members of the ENTRY, so what each table SAYS is
+            // held to the element's own scope — its keys are substitution tokens, it is not
+            // empty, and every token its projection dereferences is defined
+            // ([`crate::state::Substitutions::check_all_referenced_in_element`]). The one
+            // rule that is the REQUEST's — that a substitution table was sent with an
+            // expression to be substituted into at all — is the request validator's over a
+            // call's OWN expression members, and this entry's members are not those, so an
+            // entry that carries a names table and states its projection another way, or
+            // none, is served. The refusal is that entry's, so it is stated on its own, and
+            // it is earned whichever generation the batch's OTHER entries stated their
+            // projection in — which is the scope the generation rule above is held in too.
             crate::state::Substitutions::new(keys.expression_attribute_names.as_ref(), None)
                 .check_all_referenced_in_element(&[(
                     PROJECTION_EXPRESSION,
@@ -319,6 +330,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .map_err(lift)?;
             if let Some(projected) = read {
                 projections.insert(table_name, projected);
+            }
+            // "Provided list of item keys contains duplicates": one entry asking for the
+            // same key twice is a defect of the LIST it sent, which the request settles on
+            // its own — two identical key maps are one key whichever schema they are read
+            // against — so it is answered before any table is looked up. Two keys that are
+            // spelled differently and denote the SAME key of a schema are the same defect
+            // and can only be seen against that schema, which is where the walk below sees
+            // them.
+            let mut written: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for key_map in &keys.keys {
+                if !written.insert(crate::state::canonical_item_text(key_map)) {
+                    return Err(crate::scaffolded::Scaffolded::validation(
+                        crate::state::DUPLICATE_BATCH_KEYS_MESSAGE,
+                    ));
+                }
             }
         }
 
@@ -371,16 +398,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
             let consistent_read = requested_keys.consistent_read.unwrap_or(false);
             let table = store.active_table_mut(&region, &name, now).map_err(lift)?;
+            // The one rule about this entry's PROJECTION that the table settles: a key
+            // attribute is declared as a scalar, so a path that reaches inside one
+            // addresses no location this table can hold
+            // ([`crate::state::check_scalar_key_paths`]). Every rule about the
+            // projection's own text was settled above, before any table was looked up.
+            if let Some(projected) = projections.get(table_name) {
+                crate::state::check_scalar_key_paths(table, projected).map_err(lift)?;
+            }
             // A table the policies in force do not let this caller read answers the
-            // denial, not its items — decided against the partitions these keys address.
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+            // denial, not its items — decided against the partitions these keys address
+            // and the attributes this entry asks for.
+            if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
                 "dynamodb:BatchGetItem",
                 now,
-                &crate::state::authorization::AddressedKeys::of_maps(
-                    table,
-                    requested_keys.keys.iter(),
+                &crate::state::authorization::RequestKeys::projected(
+                    crate::state::authorization::AddressedKeys::of_maps(
+                        table,
+                        requested_keys.keys.iter(),
+                    ),
+                    projections.get(table_name).map(Vec::as_slice),
                 ),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
@@ -421,7 +460,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // A key that holds no item still consumed the read it asked for, which
                 // is why the capacity is charged for every key and the list only grows
                 // for the ones that were there.
-                let size = item.as_ref().map_or(0, crate::state::item_size);
+                let size = item
+                    .as_ref()
+                    .map_or(0, |item| table.metered_item_size(item));
                 let units = crate::state::read_capacity_units(size, consistent_read);
                 // What this table's entry would REPORT of the item it found — its own
                 // projection applied — because the budget is on the bytes the response
@@ -536,7 +577,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // client's retry loop terminate, and carrying the keys a table had no
             // capacity left for — or the response no room left for — when it did not.
             unprocessed_keys: Some(unprocessed),
-            consumed_capacity: ledger.consumed_capacity(input.return_consumed_capacity.as_deref()),
+            consumed_capacity: ledger.consumed_capacity(
+                input.return_consumed_capacity.as_deref(),
+                crate::state::KindReport::Itemised,
+            ),
         })
     }
 }

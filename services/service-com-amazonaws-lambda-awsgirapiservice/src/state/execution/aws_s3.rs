@@ -47,7 +47,7 @@ use ::serde_json::{Map, Value};
 use ::smithy_server_runtime::EmbeddedEmulator;
 
 use super::aws_api::{Answer, CallerIdentity, Refusal, MAX_RESPONSE_BYTES};
-use super::sdk_call::insert_flag;
+use super::sdk_call::{insert_flag, insert_number, insert_text, insert_timestamp};
 
 /// The bucket-wide half of this seam: a bucket's own configuration subresources, and the
 /// operations that act on its objects as a set.
@@ -73,13 +73,29 @@ pub const BOUND_OPERATIONS: &[&str] = &[
     "CopyObject",
     "DeleteObject",
     "ListObjectsV2",
+    // An object's own TAG SET, which is a subresource of the object rather than of its
+    // bytes: what a handler that classifies or marks the objects it is handed reads,
+    // replaces and removes.
+    "GetObjectTagging",
+    "PutObjectTagging",
+    "DeleteObjectTagging",
     // The bucket-wide half ([`bucket`]): what a handler administering a bucket calls —
-    // reading and replacing the bucket's own notification and tagging subresources, listing
-    // the versions it holds, and removing a set of them in one call.
+    // probing whether the bucket is there and usable, listing the account's buckets,
+    // reading the Region a bucket resides in,
+    // reading and replacing the bucket's own notification, tagging, versioning and default
+    // encryption subresources, listing the versions it holds, and removing a set of them in
+    // one call.
+    "HeadBucket",
+    "ListBuckets",
+    "GetBucketLocation",
     "GetBucketNotificationConfiguration",
     "PutBucketNotificationConfiguration",
     "GetBucketTagging",
     "PutBucketTagging",
+    "GetBucketVersioning",
+    "PutBucketVersioning",
+    "GetBucketEncryption",
+    "PutBucketEncryption",
     "ListObjectVersions",
     "DeleteObjects",
 ];
@@ -92,6 +108,7 @@ pub async fn call(
     region: &str,
     operation: &str,
     body: &str,
+    chain: Option<&str>,
 ) -> Result<Answer, Refusal> {
     let input = Input::read(body)?;
     let observed = Observed::default();
@@ -101,6 +118,7 @@ pub async fn call(
         region,
         observed.clone(),
         input.text("Bucket")?.as_deref(),
+        chain,
     );
     match operation {
         "GetObject" => get_object(&client, &input, &observed).await,
@@ -108,7 +126,13 @@ pub async fn call(
         "PutObject" => put_object(&client, &input, &observed).await,
         "CopyObject" => copy_object(&client, &input, &observed).await,
         "DeleteObject" => delete_object(&client, &input, &observed).await,
+        "GetObjectTagging" => get_object_tagging(&client, &input, &observed).await,
+        "PutObjectTagging" => put_object_tagging(&client, &input, &observed).await,
+        "DeleteObjectTagging" => delete_object_tagging(&client, &input, &observed).await,
         "ListObjectsV2" => list_objects_v2(&client, &input, &observed).await,
+        "HeadBucket" => bucket::head_bucket(&client, &input, &observed).await,
+        "ListBuckets" => bucket::list_buckets(&client, &input, &observed).await,
+        "GetBucketLocation" => bucket::get_bucket_location(&client, &input, &observed).await,
         "GetBucketNotificationConfiguration" => {
             bucket::get_bucket_notification_configuration(&client, &input, &observed).await
         }
@@ -117,6 +141,10 @@ pub async fn call(
         }
         "GetBucketTagging" => bucket::get_bucket_tagging(&client, &input, &observed).await,
         "PutBucketTagging" => bucket::put_bucket_tagging(&client, &input, &observed).await,
+        "GetBucketVersioning" => bucket::get_bucket_versioning(&client, &input, &observed).await,
+        "PutBucketVersioning" => bucket::put_bucket_versioning(&client, &input, &observed).await,
+        "GetBucketEncryption" => bucket::get_bucket_encryption(&client, &input, &observed).await,
+        "PutBucketEncryption" => bucket::put_bucket_encryption(&client, &input, &observed).await,
         "ListObjectVersions" => bucket::list_object_versions(&client, &input, &observed).await,
         "DeleteObjects" => bucket::delete_objects(&client, &input, &observed).await,
         other => Err(Refusal::NotMade(format!(
@@ -148,6 +176,7 @@ fn client(
     region: &str,
     observed: Observed,
     bucket: Option<&str>,
+    chain: Option<&str>,
 ) -> Client {
     let config = ::aws_sdk_s3::Config::builder()
         .behavior_version(::aws_sdk_s3::config::BehaviorVersion::latest())
@@ -156,6 +185,18 @@ fn client(
         .force_path_style(!bucket.is_some_and(addresses_an_access_point))
         .http_client(callback.http_client())
         .interceptor(observed)
+        // The object a guest's own write stores carries the properties that CALL set and no
+        // others. Left at its default, the SDK computes a checksum of its own choosing for
+        // every upload and declares it, and the object store records THAT algorithm as the
+        // one the object was stored under — so a later read reports a transport decision
+        // rather than what the call asked for. Asking for a checksum only where an operation
+        // requires one leaves the store to apply its own default to a write that named none.
+        .request_checksum_calculation(
+            ::aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
+        )
+        // ... and the same for the object's MEDIA TYPE, which the protocol would otherwise
+        // invent for every write that declared none.
+        .interceptor(::service_common::s3_client::DeclaredMediaTypeOnly)
         .retry_config(::aws_sdk_s3::config::retry::RetryConfig::disabled())
         .timeout_config(::aws_sdk_s3::config::timeout::TimeoutConfig::disabled())
         .identity_cache(::aws_sdk_s3::config::IdentityCache::no_cache())
@@ -166,11 +207,19 @@ fn client(
         Some(identity) => config.credentials_provider(::aws_sdk_s3::config::Credentials::new(
             identity.access_key_id.clone(),
             identity.secret_access_key.clone(),
-            Some(identity.session_token.clone()),
+            identity.token().map(str::to_string),
             None,
             PROVIDER_NAME,
         )),
         None => config.credentials_provider(callback.aws_credentials_provider()),
+    };
+    // A call the handler makes is one HOP of the chain that reached the handler, so it carries
+    // that chain's tracing header where this invocation has one: the service that serves the
+    // call then places it in the same chain, which is what lets AWS Lambda's recursive-loop
+    // guardrail recognise a function being invoked by an event one of its own calls produced.
+    let config = match chain {
+        Some(chain) => config.interceptor(::service_common::xray_trace::ChainHop::carrying(chain)),
+        None => config,
     };
     Client::from_conf(config.build())
 }
@@ -187,59 +236,55 @@ fn addresses_an_access_point(bucket: &str) -> bool {
         .is_some_and(|arn| arn.resource_type() == ACCESS_POINT_RESOURCE_TYPE)
 }
 
+/// The query field a presigned read of ONE VERSION of an object carries that version in
+/// (`GetObject$VersionId`, bound to the `versionId` query parameter).
+const VERSION_ID_FIELD: &str = "versionId";
+
+/// The header a presigned read asks for a RANGE of the object in (`GetObject$Range`, bound to
+/// the `Range` header), which the caller sends with the request the URL names.
+const RANGE_HEADER: &str = "range";
+
+/// The header a presigned WRITE declares the object's media type in (`PutObject$ContentType`,
+/// bound to the `Content-Type` header), sent the same way.
+const CONTENT_TYPE_HEADER: &str = "content-type";
+
 /// The URL a presigned object request carries its own signature in.
 ///
-/// The URL is built AND signed by the S3 client this module holds, with the same identity
-/// and the same endpoint a call made here uses, so what comes back addresses this emulator's
-/// own object endpoint and carries a SigV4 query signature over exactly the request it
-/// names, good for `expires_in`. Nothing is sent: presigning is a signature over a request
-/// that has not been made.
+/// Nothing is sent: presigning is a signature over a request that has not been made, so what
+/// comes back is the ADDRESS that request is sent to and a signature over exactly it. The
+/// address is this emulator's own endpoint with the object's path-style S3 address under it —
+/// the form this emulator routes an object request on — and the signature is the invocation's
+/// own identity's, which is what lets the service serving the later request authorize it as
+/// that identity ([`super::presigned_url`] holds both halves).
 ///
 /// Only the two operations a presigned URL is handed out for are signed — reading an object
-/// and writing one — and any other is reported as a URL that was not signed, naming it.
-pub async fn presigned(
-    callback: &EmbeddedEmulator,
-    identity: Option<&CallerIdentity>,
-    region: &str,
+/// and writing one — and any other is reported as a URL that was not signed, naming it. Each
+/// carries the members that operation's own model binds, where that binding puts them: the
+/// version in the query, the range and the media type as headers the caller sends.
+pub fn presigned(
+    signing: &super::presigned_url::Signing<'_>,
+    signing_name: &str,
     operation: &str,
     body: &str,
     expires_in: ::std::time::Duration,
 ) -> Result<String, Refusal> {
     let input = Input::read(body)?;
-    let client = client(
-        callback,
-        identity,
-        region,
-        Observed::default(),
-        input.text("Bucket")?.as_deref(),
-    );
-    let config = ::aws_sdk_s3::presigning::PresigningConfig::expires_in(expires_in)
-        .map_err(|error| Refusal::NotMade(error.to_string()))?;
-    let signed = match operation {
+    let (method, query, headers) = match operation {
         "GetObject" => {
             input.only(&["Bucket", "Key", "VersionId", "Range"])?;
-            client
-                .get_object()
-                .bucket(input.required_text("Bucket")?)
-                .key(input.required_text("Key")?)
-                .set_version_id(input.text("VersionId")?)
-                .set_range(input.text("Range")?)
-                .presigned(config)
-                .await
-                .map(|presigned| presigned.uri().to_string())
-                .map_err(|error| error.to_string())
+            (
+                ::http::Method::GET,
+                carried(VERSION_ID_FIELD, input.text("VersionId")?),
+                carried(RANGE_HEADER, input.text("Range")?),
+            )
         }
         "PutObject" => {
             input.only(&["Bucket", "Key", "ContentType"])?;
-            client
-                .put_object()
-                .bucket(input.required_text("Bucket")?)
-                .key(input.required_text("Key")?)
-                .set_content_type(input.text("ContentType")?)
-                .presigned(config)
-                .await
-                .map(|presigned| presigned.uri().to_string())
-                .map_err(|error| error.to_string())
+            (
+                ::http::Method::PUT,
+                Vec::new(),
+                carried(CONTENT_TYPE_HEADER, input.text("ContentType")?),
+            )
         }
         other => {
             return Err(Refusal::NotMade(format!(
@@ -248,7 +293,39 @@ pub async fn presigned(
             )))
         }
     };
-    signed.map_err(Refusal::NotMade)
+    let path = format!(
+        "/{}/{}",
+        input.required_text("Bucket")?,
+        input.required_text("Key")?
+    );
+    let (query, headers) = (borrowed(&query), borrowed(&headers));
+    let request = super::presigned_url::Request {
+        method,
+        signing_name,
+        path: &path,
+        query: &query,
+        headers: &headers,
+    };
+    super::presigned_url::signed(signing, &request, expires_in).ok_or_else(|| {
+        Refusal::NotMade(
+            "this Amazon S3 request could not be signed as a URL this emulator answers"
+                .to_string(),
+        )
+    })
+}
+
+/// One field or header a presigned request carries, as a list that is empty where the input
+/// named no value for it: a member the handler left out travels nowhere.
+fn carried(name: &'static str, value: Option<String>) -> Vec<(&'static str, String)> {
+    value.map(|value| (name, value)).into_iter().collect()
+}
+
+/// The same pairs as the slice of borrowed pairs the signer takes.
+fn borrowed<'a>(carried: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+    carried
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect()
 }
 
 /// `GetObject`: the bytes and the metadata of the version the request addresses.
@@ -531,6 +608,137 @@ async fn delete_object(
     }
     insert_text(&mut document, "VersionId", deleted.version_id());
     observed.answer(document, Vec::new())
+}
+
+/// `GetObjectTagging`: the tag set the addressed version of the object carries.
+async fn get_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "Key", "VersionId", "ExpectedBucketOwner"])?;
+    let sent = client
+        .get_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", read.version_id());
+    // `TagSet` is a required output member, so it is reported whether or not the object
+    // carries any tags (`GetObjectTaggingOutput$TagSet`).
+    document.insert("TagSet".to_string(), tag_set_document(read.tag_set()));
+    observed.answer(document, Vec::new())
+}
+
+/// `PutObjectTagging`: the whole tag set, replacing what the object carried before.
+async fn put_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Bucket",
+        "Key",
+        "VersionId",
+        "Tagging",
+        "ExpectedBucketOwner",
+    ])?;
+    let sent = client
+        .put_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .tagging(read_tagging(input)?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let written = match sent {
+        Ok(written) => written,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", written.version_id());
+    observed.answer(document, Vec::new())
+}
+
+/// `DeleteObjectTagging`: the whole tag set removed from the addressed version.
+async fn delete_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "Key", "VersionId", "ExpectedBucketOwner"])?;
+    let sent = client
+        .delete_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let removed = match sent {
+        Ok(removed) => removed,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", removed.version_id());
+    observed.answer(document, Vec::new())
+}
+
+/// The `Tagging` document a tag-set write carries, read off the input the handler passed.
+///
+/// `TagSet` is required on the container (`smithy_query(query="shape",shape="Tagging")`), so
+/// a container carrying none of it stops the call rather than replacing the tag set it writes
+/// with nothing. Shared by the object's tag set and the bucket's, which carry the same
+/// document.
+fn read_tagging(input: &Input) -> Result<::aws_sdk_s3::types::Tagging, Refusal> {
+    let tagging = input.required_structure("Tagging")?;
+    tagging.only(&["TagSet"])?;
+    let mut tags = Vec::new();
+    for tag in tagging.required_structures("TagSet")? {
+        tag.only(&["Key", "Value"])?;
+        tags.push(
+            ::aws_sdk_s3::types::Tag::builder()
+                .key(tag.required_text("Key")?)
+                .value(tag.required_text("Value")?)
+                .build()
+                .map_err(not_made)?,
+        );
+    }
+    ::aws_sdk_s3::types::Tagging::builder()
+        .set_tag_set(Some(tags))
+        .build()
+        .map_err(not_made)
+}
+
+/// A container the handler's document could not be read into is a call that was NOT MADE,
+/// carrying what the client said was missing.
+fn not_made<E: ::std::fmt::Display>(error: E) -> Refusal {
+    Refusal::NotMade(format!(
+        "this Amazon S3 call could not be built from the parameters it was given: {error}"
+    ))
+}
+
+/// One tag set as the answer's `TagSet` member reports it.
+fn tag_set_document(tag_set: &[::aws_sdk_s3::types::Tag]) -> Value {
+    Value::Array(
+        tag_set
+            .iter()
+            .map(|tag| {
+                let mut entry = Map::new();
+                entry.insert("Key".to_string(), Value::String(tag.key().to_string()));
+                entry.insert("Value".to_string(), Value::String(tag.value().to_string()));
+                Value::Object(entry)
+            })
+            .collect(),
+    )
 }
 
 /// `ListObjectsV2`: one page of the bucket's current objects.
@@ -919,11 +1127,17 @@ impl Observed {
             // answer of its carries a legacy query error code.
             query_error_code: None,
             request_id: carried.request_id,
+            // An answer that is not a refusal names no error shape, so it carries none of one's
+            // members.
+            error_members: ::std::collections::BTreeMap::new(),
             streams,
             // Amazon S3's own protocol carries an object's bytes as the body itself rather
             // than as a member of a JSON document, so the bytes of this answer are the ones
             // `streams` names and no value of its document is base64.
             blobs: Vec::new(),
+            // The object bytes an S3 answer carries are a `@streaming` payload, which is what
+            // `streams` names, so no answer of its binds a collected payload blob either.
+            payload_blobs: Vec::new(),
         })
     }
 }
@@ -958,8 +1172,12 @@ fn refused<E: ProvideErrorMetadata>(
         error_type: Some(code.to_string()),
         query_error_code: None,
         request_id: carried.request_id,
+        // The refusal reaches this seam as its code and its sentence alone
+        // (`ProvideErrorMetadata`), so no other member of its shape is here to report.
+        error_members: ::std::collections::BTreeMap::new(),
         streams: Vec::new(),
         blobs: Vec::new(),
+        payload_blobs: Vec::new(),
     })
 }
 
@@ -994,41 +1212,17 @@ fn refused_without_a_document<E: ProvideErrorMetadata>(
         error_type: Some(code),
         query_error_code: None,
         request_id: carried.request_id,
+        // The status itself is all this refusal named, so there is no shape to read members of.
+        error_members: ::std::collections::BTreeMap::new(),
         streams: Vec::new(),
         blobs: Vec::new(),
+        payload_blobs: Vec::new(),
     })
 }
 
 /// The base64 an answer's blob member travels as.
 fn base64_text(bytes: &[u8]) -> String {
     ::base64::Engine::encode(&::base64::engine::general_purpose::STANDARD, bytes)
-}
-
-/// Put a string member on the answer's document, where the answer carried one.
-fn insert_text(document: &mut Map<String, Value>, name: &str, value: Option<&str>) {
-    if let Some(value) = value {
-        document.insert(name.to_string(), Value::String(value.to_string()));
-    }
-}
-
-/// Put a numeric member on it, the same way.
-fn insert_number(document: &mut Map<String, Value>, name: &str, value: Option<i64>) {
-    if let Some(value) = value {
-        document.insert(name.to_string(), Value::Number(value.into()));
-    }
-}
-
-/// Put a timestamp member on it, as the epoch seconds an AWS JSON protocol carries a
-/// timestamp as — which is the form this seam hands every other service's timestamps over
-/// in.
-fn insert_timestamp(
-    document: &mut Map<String, Value>,
-    name: &str,
-    value: Option<&::aws_smithy_types::DateTime>,
-) {
-    if let Some(value) = value {
-        document.insert(name.to_string(), Value::Number(value.secs().into()));
-    }
 }
 
 /// Put how an object is PROTECTED on the answer's document: the algorithm in force on it,

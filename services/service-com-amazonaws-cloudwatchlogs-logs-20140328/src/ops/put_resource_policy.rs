@@ -209,14 +209,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .policy_name
             .as_deref()
             .filter(|name| !name.trim().is_empty());
-        // "This is formatted as a JSON string": a document that is not a JSON object is
-        // not a policy document.
+        // "This is formatted as a JSON string": a document that is not a JSON object is not a
+        // policy document, and what refuses it is the service's IAM policy parser — the same
+        // parser, and the same fixed sentence, that refuses an access policy it will not take
+        // ([`crate::state::ACCESS_POLICY_PARSE_FAILED`]).
         if !::serde_json::from_str::<::serde_json::Value>(policy_document)
             .is_ok_and(|document| document.is_object())
         {
-            return Err(invalid(
-                "policyDocument must be a JSON policy document (a JSON object)",
-            ));
+            return Err(invalid(crate::state::ACCESS_POLICY_PARSE_FAILED));
         }
         let now = crate::state::now_ms();
 
@@ -332,17 +332,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     ));
                 }
                 // "An account can have a maximum of 10 policies without resourceARN."
-                // Replacing a policy that already exists is an update, not a new one.
+                // Replacing a policy that already exists is an update, not a new one. The
+                // refusal is the limit class's own fixed sentence
+                // ([`crate::state::LIMIT_EXCEEDED_MESSAGE`]), which names neither the quota
+                // nor the resource whose slots are full.
                 if !store.account_resource_policies.contains_key(policy_name)
                     && store.account_resource_policies.len()
                         >= crate::state::MAX_ACCOUNT_RESOURCE_POLICIES
                 {
                     return Err(PutResourcePolicyErrorModeled::LimitExceededException(
                         LimitExceededException {
-                            message: Some(format!(
-                                "an account can have a maximum of {} resource policies without a resourceArn",
-                                crate::state::MAX_ACCOUNT_RESOURCE_POLICIES
-                            )),
+                            message: Some(crate::state::LIMIT_EXCEEDED_MESSAGE.to_string()),
                         },
                     )
                     .into());

@@ -28,13 +28,23 @@
 //! the delete carries the sentence the integration table property operations carry — so the
 //! three sentences live beside each other here rather than one being borrowed for all three.
 //!
+//! A MISSING record is worded by the resolved ARN KIND, from a vocabulary of two sentences: the
+//! miss of the stored RECORD, and the miss of the integration's TARGET RESOURCE. Which kinds
+//! earn which is each SURFACE's own, because that is how each of them is recorded — the read of
+//! a resource property gives the record sentence to the connection of the source alone
+//! ([`read_resource_property_miss`]), while its delete and both table-property surfaces give the
+//! target sentence to the Glue database of the target alone
+//! ([`removed_resource_property_miss`], [`table_properties_miss`]). Within one surface nothing
+//! but the kind chooses, which is what makes the read after a delete and the repeat delete of
+//! one ARN agree.
+//!
 //! The file sits with the rest of this service's state; it is DECLARED from `src/service.rs`
 //! (hence its module path), for the reason the declaration of
 //! [`crate::service::partition_indexes`] gives there.
 
 use crate::state::{
-    integration_resource_reference, integration_table_reference, messages, parse_glue_arn,
-    IntegrationTableResource, TaggedResource, TaggedResourceKind,
+    arn_fields, integration_resource_reference, integration_table_reference, messages,
+    parse_glue_arn, IntegrationTableResource, TaggedResource, TaggedResourceKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -81,6 +91,51 @@ pub fn resource_property_target(
     })
 }
 
+/// Why an UPDATE of an integration resource property will not take the `ResourceArn` it was
+/// given.
+///
+/// The two refusals are different ERROR CLASSES, as they are for the create's reading
+/// ([`ResourceArnRefusal`]), but this call draws the line in a different place: it reads the
+/// member as an ARN first, so a value that is no ARN at all is refused before any resource is
+/// named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatedResourceArnRefusal {
+    /// The value is not an ARN at all, so there is nothing to read a resource out of: the
+    /// operation's modelled `InvalidInputException`. RECORDED: that refusal carries the code
+    /// alone and states no sentence, which is why this variant holds none.
+    NotAnArn,
+    /// An ARN that names neither leg of an integration — another service's namespace, or a
+    /// Glue ARN of a resource type this API does not accept. RECORDED: the operation's
+    /// modelled `ValidationException` carrying this service's general reading of that member
+    /// ([`invalid_resource_arn`]), the sentence the delete and the three integration table
+    /// property calls word it with.
+    NamesNoLeg(String),
+}
+
+/// The Glue resource whose processing properties an UPDATE writes, or the refusal its
+/// `ResourceArn` earns.
+///
+/// The same member and the same two legs as the create reads
+/// ([`resource_property_target`]), but read as an ARN FIRST: RECORDED behaviour of this call
+/// is that a value it cannot read as an ARN at all earns one error class and an ARN that
+/// names neither leg earns another ([`UpdatedResourceArnRefusal`]), where the create words
+/// both as the TARGET it is stating — which is why the two are separate functions over one
+/// resolution. Whether this account HOLDS the leg is not asked here at all: this write
+/// addresses the record namespace, and a leg with no catalog record still takes a record.
+///
+/// The ARN form is read through the crate's one split of it ([`arn_fields`]), which says
+/// nothing about which service or resource the value names — that is what tells a client
+/// whose value could never address anything from one whose value addresses the wrong thing.
+pub fn updated_resource_property_target(
+    resource_arn: &str,
+) -> Result<TaggedResource, UpdatedResourceArnRefusal> {
+    if arn_fields(resource_arn).is_none() {
+        return Err(UpdatedResourceArnRefusal::NotAnArn);
+    }
+    integration_resource_reference(resource_arn)
+        .map_err(|_| UpdatedResourceArnRefusal::NamesNoLeg(invalid_resource_arn(resource_arn)))
+}
+
 /// Whether `resource_arn` is an ARN of one of Glue's OWN resources, which is the whole of
 /// what a read or a delete of an integration resource property needs of that member.
 ///
@@ -98,14 +153,19 @@ pub fn names_a_glue_resource(resource_arn: &str) -> bool {
 /// The miss a READ of an integration resource property answers for a `ResourceArn` this
 /// account holds no record for.
 ///
-/// RECORDED behaviour: two sentences, chosen by the LEG the ARN names. The SOURCE of an
+/// RECORDED behaviour: two sentences, chosen by the resolved ARN KIND. The SOURCE of an
 /// integration is addressed by its Glue connection's ARN, and that miss names the RECORD the
-/// lookup did not find ([`resource_property_not_found`]); every other value is read as the
-/// integration's TARGET — the Glue database it writes into — and that miss names the target
-/// RESOURCE ([`messages::target_resource_not_found`], the sentence this service answers
-/// wherever a target does not resolve), whether or not the value could name a target at all.
-/// Each is a template whose one variable part is the ARN the request addressed, taken from
-/// `ResourceArn`.
+/// lookup did not find ([`resource_property_not_found`]); EVERY OTHER kind this read resolves —
+/// the Glue database of the target, and a Data Catalog table's own ARN, which is recorded
+/// answering this sentence too — names the target RESOURCE
+/// ([`messages::target_resource_not_found`], the sentence this service answers wherever a
+/// target does not resolve). Each is a template whose one variable part is the ARN the request
+/// addressed, taken from `ResourceArn`.
+///
+/// The kind SET each sentence covers is this READ's own: the delete of the same record covers a
+/// table ARN with the other sentence ([`removed_resource_property_miss`]), which is what each of
+/// the two is recorded answering, so the split is per surface and deliberate rather than one of
+/// them being wrong.
 pub fn read_resource_property_miss(resource_arn: &str) -> String {
     let addresses_the_source = integration_resource_reference(resource_arn)
         .is_ok_and(|resource| matches!(resource.kind, TaggedResourceKind::Connection));
@@ -119,12 +179,57 @@ pub fn read_resource_property_miss(resource_arn: &str) -> String {
 /// The miss a DELETE of an integration resource property answers for a `ResourceArn` this
 /// account holds no record for.
 ///
-/// RECORDED behaviour: ONE sentence, whatever the ARN names — the delete is asked to remove a
-/// record, so what it reports is the record it did not find, and it resolves no target to
-/// report instead. That is what makes it word the same miss differently from the read above,
-/// which reports the target it resolved.
+/// RECORDED behaviour: the same two sentences the read above chooses between, chosen by the
+/// resolved ARN KIND, over a different kind set. The integration's TARGET is addressed by the
+/// Glue DATABASE ARN it writes into ([`addresses_the_integration_target`]), and that miss names
+/// the target RESOURCE ([`messages::target_resource_not_found`]); every other Glue ARN — the
+/// connection ARN of the source, and a Data Catalog table's own ARN, which this surface is
+/// recorded answering with the record sentence where the read answers with the target one —
+/// earns the miss of the RECORD the delete was asked to remove
+/// ([`resource_property_not_found`]). Each is a template whose one variable part is the ARN the
+/// request addressed, taken from `ResourceArn`.
+///
+/// So WITHIN one surface it is the kind and nothing else that chooses, which is what makes the
+/// read after a delete and the repeat delete of the same ARN agree; WHICH kinds earn which
+/// sentence is each surface's own, as recorded.
 pub fn removed_resource_property_miss(resource_arn: &str) -> String {
-    resource_property_not_found(resource_arn)
+    if addresses_the_integration_target(resource_arn) {
+        messages::target_resource_not_found(resource_arn)
+    } else {
+        resource_property_not_found(resource_arn)
+    }
+}
+
+/// Whether `resource_arn` addresses the integration's TARGET: the Glue database an
+/// integration replicates INTO.
+///
+/// "The connection ARN of the source, or the database ARN of the target"
+/// (`CreateIntegrationResourcePropertyRequest$ResourceArn`) — so of the ARN kinds these
+/// operations resolve, the Glue DATABASE is the target leg, and a refusal that reports the
+/// TARGET RESOURCE rather than the record is the one a request addressing that leg earns.
+fn addresses_the_integration_target(resource_arn: &str) -> bool {
+    integration_resource_reference(resource_arn)
+        .is_ok_and(|resource| matches!(resource.kind, TaggedResourceKind::Database))
+}
+
+/// The miss an operation that addresses ONE integration TABLE PROPERTY record answers for a
+/// `(ResourceArn, TableName)` pair this account holds no record for — the read
+/// (`GetIntegrationTableProperties`) and the delete (`DeleteIntegrationTableProperties`), which
+/// word it identically.
+///
+/// RECORDED behaviour: the same choice by resolved ARN kind
+/// ([`removed_resource_property_miss`]) — a request addressing the integration's TARGET, the
+/// Glue database it replicates into, is answered with the target RESOURCE not being found,
+/// while every other ARN kind earns the miss of the stored record, named by the two members
+/// the request addressed it by ([`messages::integration_table_properties_not_found`]). The ONE
+/// reading of that rule, so the read and the delete of one record cannot disagree about the
+/// miss a request earns.
+pub fn table_properties_miss(resource_arn: &str, table_name: &str) -> String {
+    if addresses_the_integration_target(resource_arn) {
+        messages::target_resource_not_found(resource_arn)
+    } else {
+        messages::integration_table_properties_not_found(resource_arn, table_name)
+    }
 }
 
 /// The sentence a miss of the RECORD carries: the lookup this surface makes in the

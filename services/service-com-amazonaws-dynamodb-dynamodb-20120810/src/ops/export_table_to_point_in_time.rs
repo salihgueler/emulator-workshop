@@ -10,6 +10,22 @@
 //! (`crate::state::Export`) is the export catalogue's, so `DescribeExport` and
 //! `ListExports` report the very export this started.
 //!
+//! An INCREMENTAL export is taken over a PERIOD of that window rather than at one point in
+//! time, and writes what CHANGED over it (`crate::state::resolved_incremental_window`,
+//! `crate::state::PointInTimeRecovery::changes_between`): both of the period's instants
+//! must lie inside the window and the period must span the shortest one this surface
+//! accepts, each of which is that same `InvalidExportTimeException`.
+//!
+//! The members the request STATES are held to the rules this surface keeps for them before
+//! any of that ([`crate::state::check_export_request_members`]): the idempotency token the
+//! export is asked for under must be stated, and a destination prefix it names must take
+//! the length the member is held to.
+//!
+//! The export's own WRITE is the caller's: its objects are written into the destination
+//! bucket with the permissions of the principal that asked for the export
+//! ([`crate::state::export_write_denial`]), so an export whose write the policies in force
+//! refuse ends `FAILED` with that refusal and leaves the destination prefix empty.
+//!
 //! ## Shape of an operation
 //!
 //! Each operation is a struct that owns the shared engine and implements
@@ -121,6 +137,15 @@
 #[allow(unused_imports)]
 use super::types::*;
 
+/// The longest point in time recovery window this service offers, in days: "the number of
+/// preceding days for which continuous backups are taken and maintained"
+/// (`PointInTimeRecoverySpecification$RecoveryPeriodInDays`, @range min 1 max 35 —
+/// `smithy_query(query="shape", shape="PointInTimeRecoverySpecification")`). No table's
+/// window reaches further back than this, whatever its settings say, which is what makes an
+/// instant older than it one no export could be taken at
+/// ([`export_time_beyond_any_window`]).
+const MAX_RECOVERY_PERIOD_IN_DAYS: u64 = 35;
+
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
 // expansion fails with `cannot find macro 'smithy' in this scope` and the
@@ -197,6 +222,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
+        // The members this request STATES, held to the rules this surface keeps for them
+        // before anything is resolved or recorded: the idempotency token it must state, and
+        // the destination prefix it may ([`crate::state::check_export_request_members`]).
+        // First, because these are faults of the REQUEST rather than of the table it
+        // addresses or of the catalogue it would be recorded in.
+        crate::state::check_export_request_members(
+            input.client_token.as_deref(),
+            input.s3_prefix.as_deref(),
+        )
+        .map_err(bad_request)?;
         // "The Amazon Resource Name (ARN) associated with the table to export"
         // (`$TableArn`): an ARN-only member, so it is held to the form and the scope such
         // an ARN takes rather than taken for a table name.
@@ -206,15 +241,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a request that names none ([`requested_members`]).
         let request = requested_members(&input)?;
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
+
         // Everything this call decides about the table is decided under the store's own
         // guard, and the guard is released at the end of this block: the rendering below
         // must run with no lock held.
-        let (description, export_arn, export_status, bucket, rendering, items) = {
+        let (description, export_arn, export_status, bucket, rendering, exported) = {
             let mut store = state.lock();
             store.apply_due_transitions(now);
             let table = store
                 .table(&region, &name)
-                .map_err(|error| lift(&name, error))?;
+                .map_err(|error| lift(&input.table_arn, error))?;
+            // A caller the policies in force do not let export this table is refused
+            // before any export is recorded.
+            if let Some(denial) = crate::state::authorization::control_denial(
+                &caller,
+                table,
+                "dynamodb:ExportTableToPointInTime",
+                now,
+            ) {
+                return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+            }
             // "Providing a ClientToken makes the call to ExportTableToPointInTimeInput
             // idempotent, meaning that multiple identical calls have the same effect as one
             // single call" (`$ClientToken`): a token that still stands for an export
@@ -228,13 +278,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // the export the token stands for however the table has moved on since.
             if let Some(token) = input.client_token.as_deref() {
                 if let Some(started) = store.export_for_client_token(&region, token, now) {
-                    // A RECORDED export carries neither of the two members below: a
-                    // request naming one is refused before anything is recorded
-                    // ([`unsupported_capability`]), so a replay that names either one
-                    // differs from the export the token stands for by construction, and
-                    // the members the record does keep are compared on the record itself.
-                    let names_unrecorded = input.filter_specification.is_some()
-                        || input.incremental_export_specification.is_some();
+                    // No RECORDED export carries the filter criteria below: a request
+                    // naming them is refused before anything is recorded
+                    // ([`unsupported_capability`]), so a replay that names them differs
+                    // from the export the token stands for by construction, and every
+                    // member the record does keep — the incremental period among them — is
+                    // compared on the record itself.
+                    let names_unrecorded = input.filter_specification.is_some();
                     if !names_unrecorded
                         && started.table_name == name
                         && started.request == request
@@ -250,14 +300,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // from any time within the point in time recovery window" (this operation's
             // doc): a table whose recovery is off has no such window, so there is no point
             // in time to export from — "Point in time recovery has not yet been enabled for
-            // this source table" (`PointInTimeRecoveryUnavailableException`).
+            // this source table" (`PointInTimeRecoveryUnavailableException`). What is wrong
+            // with a request that also named an instant NO window could cover — one in the
+            // future, or one further back than the longest recovery period this service
+            // offers — is the time it asked for ([`export_time_beyond_any_window`]) rather
+            // than the table's recovery being off, so that is settled first.
             let Some((earliest, latest)) = table.point_in_time_recovery.restorable_window(now)
             else {
+                if export_time_beyond_any_window(input.export_time.as_ref(), now) {
+                    return Err(invalid_export_time());
+                }
                 return Err(recovery_unavailable(&name));
             };
             // The point in time this export reads the table at: the one the request named,
             // held inside that window, or the newest exportable one where it named none.
-            let export_time = export_point(input.export_time.as_ref(), earliest, latest)?;
+            let export_time = export_point(input.export_time.as_ref(), earliest, latest, now)?;
+            // The PERIOD an incremental export is taken over, resolved from what the
+            // request stated and held to the rules of that surface — the members it cannot
+            // be taken without, the window its two instants must lie inside and the
+            // shortest period it may span ([`crate::state::resolved_incremental_window`]).
+            let incremental = crate::state::resolved_incremental_window(
+                &request.export_type,
+                request.incremental_export_specification.as_ref(),
+                earliest,
+                latest,
+            )
+            .map_err(incremental_refusal)?;
             // A capability this emulator cannot write real exported data for is refused as
             // "not written yet" rather than accepted and answered with a record of the
             // export the caller did not ask for. AFTER the modelled refusals above: what
@@ -284,29 +352,54 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
             // Everything this export reports of the table is read off it HERE, at the
             // instant of the request, so the record stands on its own once the table moves
-            // on. The DATA is the table as it stood at the point in time the export is
-            // taken at, materialised from the versions the table's continuous backups kept
-            // ([`crate::state::PointInTimeRecovery::items_at`]): an item written after that
-            // instant is no part of this export, and the figures the record reports are
-            // this data's own.
-            let exported = table
-                .point_in_time_recovery
-                .items_at(&table.items, export_time);
+            // on. The DATA is the table's own, materialised from the versions its
+            // continuous backups kept: the table as it stood at the point in time a full
+            // export is taken at ([`crate::state::PointInTimeRecovery::items_at`]) — an
+            // item written after that instant is no part of it — and what changed over the
+            // period an incremental one is taken over
+            // ([`crate::state::PointInTimeRecovery::changes_between`]). The figures the
+            // record reports are this data's own.
+            let exported = match &incremental {
+                Some(window) => crate::state::ExportedData::Changes(
+                    table.point_in_time_recovery.changes_between(
+                        &table.items,
+                        window.from,
+                        window.to,
+                        |item| table.key_attributes(item),
+                    ),
+                ),
+                None => crate::state::ExportedData::Snapshot(
+                    table
+                        .point_in_time_recovery
+                        .items_at(&table.items, export_time)
+                        .into_values()
+                        .collect(),
+                ),
+            };
+            // The point in time the data this export wrote reflects: the instant a full
+            // export was taken at, and the exclusive end of the period an incremental one
+            // reports the table "just prior to".
+            let export_time = incremental
+                .as_ref()
+                .map_or(export_time, |window| window.to);
             let export = crate::state::Export::started(
                 table,
                 &exported,
                 request,
+                incremental,
                 export_time,
                 input.client_token.clone(),
                 now,
             );
-            // What ONE export renders is bounded before anything is rendered: the items it
-            // would read and the item data they hold, against this emulator's own
+            // What ONE export renders is bounded before anything is rendered: the records
+            // it would write and the item data they hold, against this emulator's own
             // per-export ceilings ([`crate::state::MAX_EXPORTED_ITEMS`],
-            // [`crate::state::MAX_EXPORTED_BYTES`]). A table larger than that is not
-            // refused by DynamoDB, so the refusal says whose ceiling it is.
+            // [`crate::state::MAX_EXPORTED_BYTES`]). Measured on the data the task would
+            // render, which is not what the record is BILLED for
+            // ([`crate::state::Export::billed_size_bytes`]). A table larger than that is
+            // not refused by DynamoDB, so the refusal says whose ceiling it is.
             if export.item_count > crate::state::MAX_EXPORTED_ITEMS
-                || export.billed_size_bytes > crate::state::MAX_EXPORTED_BYTES
+                || exported.rendered_bytes() > crate::state::MAX_EXPORTED_BYTES
             {
                 return Err(ExportTableToPointInTimeErrorModeled::LimitExceededException(
                     LimitExceededException {
@@ -315,9 +408,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into());
             }
-            // The items this export reads, copied out HERE so the rendering below runs with
-            // no lock held: the table as it stood at the point in time above.
-            let items: Vec<crate::state::Item> = exported.into_values().collect();
             let description = export.describe(now);
             let export_arn = export.arn.clone();
             let export_status = export.status(now).to_string();
@@ -330,7 +420,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 export_status,
                 bucket,
                 rendering,
-                items,
+                // The data this export writes, copied out HERE so the rendering below runs
+                // with no lock held.
+                exported,
             )
         };
 
@@ -339,7 +431,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Rendering and compressing them is CPU-bound and sized by the table, so it runs
         // on a BLOCKING task rather than on a runtime worker a large export would starve.
         let objects = match ::tokio::task::spawn_blocking(move || {
-            crate::state::exported_objects(&rendering, &items)
+            crate::state::exported_objects(&rendering, &exported)
         })
         .await
         {
@@ -356,21 +448,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         };
 
-        // The export RUNS: its objects are recorded in Amazon S3's own store on this same
-        // engine, so what it writes is what that service's `ListObjectsV2` and
-        // `GetObject` then serve. A destination the object store holds no bucket for is a
-        // destination nothing can be written to, which fails the task — the export was
-        // accepted, so the failure is reported on the record rather than answered here.
-        let failure = match crate::state::write_exported_objects(&*self.engine, &bucket, &objects) {
-            Some(written) if written.objects == objects.len() => None,
-            Some(_) => Some(crate::state::ExportFailure {
-                code: crate::state::EXPORT_FAILURE_WRITE_REFUSED.to_string(),
-                message: crate::state::EXPORT_FAILURE_WRITE_REFUSED_MESSAGE.to_string(),
-            }),
-            None => Some(crate::state::ExportFailure {
-                code: crate::state::EXPORT_FAILURE_NO_SUCH_BUCKET.to_string(),
-                message: crate::state::EXPORT_FAILURE_NO_SUCH_BUCKET_MESSAGE.to_string(),
-            }),
+        // The export's write is the CALLER's: an export writes its snapshot with the
+        // permissions of the principal that asked for it, so each object it would write is
+        // authorized exactly as an object write of that principal is — against the policies
+        // in force on it and the destination bucket's own policy
+        // ([`crate::state::export_write_denial`]). A write the policies refuse is a write
+        // the task does not make, so NOTHING is written and the task fails with the refusal.
+        let failure = match crate::state::export_write_denial(
+            &*self.engine,
+            &caller,
+            &bucket,
+            &objects,
+        ) {
+            Some(denied) => Some(denied),
+            // The export RUNS: its objects are recorded in Amazon S3's own store on this
+            // same engine, so what it writes is what that service's `ListObjectsV2` and
+            // `GetObject` then serve. A destination the object store holds no bucket for is
+            // a destination nothing can be written to, which fails the task — the export was
+            // accepted, so the failure is reported on the record rather than answered here.
+            None => match crate::state::write_exported_objects(&*self.engine, &bucket, &objects) {
+                Some(written) if written.objects == objects.len() => None,
+                Some(_) => Some(crate::state::ExportFailure {
+                    code: crate::state::EXPORT_FAILURE_WRITE_REFUSED.to_string(),
+                    message: crate::state::EXPORT_FAILURE_WRITE_REFUSED_MESSAGE.to_string(),
+                }),
+                None => Some(crate::state::ExportFailure {
+                    code: crate::state::EXPORT_FAILURE_NO_SUCH_BUCKET.to_string(),
+                    message: crate::state::EXPORT_FAILURE_NO_SUCH_BUCKET_MESSAGE.to_string(),
+                }),
+            },
         };
         if let Some(failure) = failure {
             let mut store = state.lock();
@@ -445,26 +551,57 @@ fn requested_members(
             S3_SSE_ALGORITHM_VALUES,
         )?,
         s3_sse_kms_key_id: input.s3_sse_kms_key_id.clone(),
+        // The incremental period AS STATED, so two calls that stated the same period ask
+        // for the same export; what it resolves to is settled against the table's recovery
+        // window ([`crate::state::resolved_incremental_window`]).
+        incremental_export_specification: input.incremental_export_specification.as_ref().map(
+            |stated| crate::state::RequestedIncrementalExport {
+                export_from_time: stated
+                    .export_from_time
+                    .as_ref()
+                    .and_then(|time| ::std::time::SystemTime::try_from(*time).ok()),
+                export_to_time: stated
+                    .export_to_time
+                    .as_ref()
+                    .and_then(|time| ::std::time::SystemTime::try_from(*time).ok()),
+                export_view_type: stated.export_view_type.clone(),
+            },
+        ),
     })
+}
+
+/// Lift a refusal of the incremental period into this operation's error channel.
+///
+/// A fault of the request's MEMBERS is the `ValidationException` such an input is, which
+/// this operation models no error for; a fault of the PERIOD those members named is the
+/// modelled `InvalidExportTimeException`, with the sentence that states which rule the
+/// period broke ([`crate::state::resolved_incremental_window`]).
+fn incremental_refusal(
+    refusal: crate::state::IncrementalRefusal,
+) -> ExportTableToPointInTimeError {
+    match refusal {
+        crate::state::IncrementalRefusal::Request(error) => bad_request(error),
+        crate::state::IncrementalRefusal::ExportPeriod(message) => {
+            ExportTableToPointInTimeErrorModeled::InvalidExportTimeException(
+                InvalidExportTimeException {
+                    message: Some(message.to_string()),
+                },
+            )
+            .into()
+        }
+    }
 }
 
 /// The capability this request asks for that no stored export record carries yet, if any.
 ///
-/// An INCREMENTAL export reports what changed between two points in time, and a
-/// `FilterSpecification` reports only the items a condition selects — both of which are
-/// facts about a table's data over time that this store does not keep, so neither can be
-/// reported from it. A request asking for either is refused as unimplemented rather than
-/// answered with a record of the FULL, unfiltered export it did not ask for.
+/// A `FilterSpecification` reports only the items a condition selects, which is a fact
+/// about a table's data this store does not keep and so cannot report from: a request
+/// asking for it is refused as unimplemented rather than answered with a record of the
+/// UNFILTERED export it did not ask for.
 fn unsupported_capability(
     input: &ExportTableToPointInTimeInput,
     request: &crate::state::ExportRequest,
 ) -> Option<&'static str> {
-    if request.export_type == crate::state::EXPORT_TYPE_INCREMENTAL {
-        return Some("ExportType INCREMENTAL_EXPORT");
-    }
-    if input.incremental_export_specification.is_some() {
-        return Some("IncrementalExportSpecification");
-    }
     if input.filter_specification.is_some() {
         return Some("FilterSpecification");
     }
@@ -483,15 +620,22 @@ fn unsupported_capability(
 /// snapshot of the table's state at this point in time" (`$ExportTime`), and "you can
 /// export data from any time within the point in time recovery window" (this operation's
 /// doc) — so a named instant must lie inside that window, which is what
-/// `InvalidExportTimeException` states. A request that names none exports the newest point
-/// the window reaches.
+/// `InvalidExportTimeException` states.
+///
+/// A request that names NONE exports the table as it stands at the instant of the request:
+/// the member is optional and documents the current time as what it defaults to, so the
+/// snapshot holds every item the table holds when the export is taken — including one
+/// written a moment before the call, which is behind the window's own newest RESTORABLE
+/// point ("typically 5 minutes before the current time") and would otherwise be left out of
+/// an export nobody asked to take in the past.
 fn export_point(
     requested: Option<&::aws_smithy_types::DateTime>,
     earliest: ::std::time::SystemTime,
     latest: ::std::time::SystemTime,
+    now: ::std::time::SystemTime,
 ) -> Result<::std::time::SystemTime, ExportTableToPointInTimeError> {
     let Some(requested) = requested else {
-        return Ok(latest);
+        return Ok(now);
     };
     let point = ::std::time::SystemTime::try_from(*requested).map_err(|_| invalid_export_time())?;
     // The window's bounds are reported at the precision a timestamp carries on the wire,
@@ -504,6 +648,39 @@ fn export_point(
         return Err(invalid_export_time());
     }
     Ok(point)
+}
+
+/// Whether the `ExportTime` this request names lies outside EVERY point in time recovery
+/// window a table could have, whatever its recovery settings say.
+///
+/// Two instants are outside every such window: one in the FUTURE (an export is "a snapshot
+/// of the table's state at this point in time" — `$ExportTime` — and no table has been in a
+/// future state yet) and one further back than the longest recovery period the service
+/// offers ([`MAX_RECOVERY_PERIOD_IN_DAYS`],
+/// `PointInTimeRecoverySpecification$RecoveryPeriodInDays` @range max 35 — "the number of
+/// preceding days for which continuous backups are taken and maintained"), since no window
+/// reaches further than that. Each is a fault of the TIME the request asked for rather than
+/// of the table it addressed, which is why a table with NO window at all — one whose
+/// recovery is off — answers for it rather than for its recovery. A table that HAS a window
+/// holds the instant to that window instead ([`export_point`]), which is the narrower
+/// question.
+///
+/// A request naming NO `ExportTime` names no such instant: it exports the table as it
+/// stands ([`export_point`]).
+fn export_time_beyond_any_window(
+    requested: Option<&::aws_smithy_types::DateTime>,
+    now: ::std::time::SystemTime,
+) -> bool {
+    let Some(requested) = requested else {
+        return false;
+    };
+    let Ok(point) = ::std::time::SystemTime::try_from(*requested) else {
+        return true;
+    };
+    let point = crate::state::at_nearest_timestamp_precision(point);
+    let longest = ::std::time::Duration::from_secs(MAX_RECOVERY_PERIOD_IN_DAYS * 24 * 60 * 60);
+    let floor = now.checked_sub(longest).unwrap_or(now);
+    point > now || point < floor
 }
 
 /// The modelled refusal of an export from a table that has no point in time to export
@@ -570,13 +747,17 @@ fn bad_request(error: crate::state::RequestError) -> ExportTableToPointInTimeErr
 /// table with the name TableName does not currently exist within the subscriber's account
 /// or the subscriber is operating in the wrong Amazon Web Services Region" — which is the
 /// miss this operation models, rather than the control plane's
-/// `ResourceNotFoundException`, which it does not. The message is built from the request:
-/// the table it asked for.
-fn lift(table_name: &str, error: crate::state::RequestError) -> ExportTableToPointInTimeError {
+/// `ResourceNotFoundException`, which it does not.
+///
+/// The variable part of the sentence is the table AS THE REQUEST NAMED IT
+/// ([`crate::state::table_not_found_message`]): this operation addresses its source table
+/// by ARN alone (`$TableArn`), so what a caller reads back is the ARN it sent rather than
+/// the name resolved out of it — the value it would have to correct.
+fn lift(addressed: &str, error: crate::state::RequestError) -> ExportTableToPointInTimeError {
     match error {
         crate::state::RequestError::NotFound(_) => {
             ExportTableToPointInTimeErrorModeled::TableNotFoundException(TableNotFoundException {
-                message: Some(crate::state::table_not_found_message(table_name)),
+                message: Some(crate::state::table_not_found_message(addressed)),
             })
             .into()
         }

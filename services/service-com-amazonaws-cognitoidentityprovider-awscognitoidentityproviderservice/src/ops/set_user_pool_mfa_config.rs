@@ -223,14 +223,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(internal_error());
         };
 
-        // A pool sends SMS by assuming the role its `SmsConfiguration` names, so a
-        // role that does not let Amazon Cognito assume it is refused rather than
-        // stored as a delivery path that could never send
-        // ([`crate::state::sms_caller_role_is_unassumable`]). Awaited with no state
-        // guard held, before the pool is read.
-        if crate::state::sms_caller_role_is_unassumable(
+        // A pool sends SMS by assuming the role its `SmsConfiguration` names and
+        // publishing as it, so a role that does not let Amazon Cognito assume it,
+        // or whose permissions do not let it publish, is refused rather than
+        // stored as a delivery path that could never send — each with its own
+        // error ([`crate::state::sms_caller_role_verdict`]). The assume is made
+        // FOR this pool, so it is probed against this pool's own ARN: the pool's
+        // stored one, and the one its id names where this account holds no such
+        // pool (which the lookup below reports). Awaited with no state guard held,
+        // before the pool is read.
+        let region = crate::state::request_region(ctx.parts());
+        let user_pool_arn = state.lock().pool(&input.user_pool_id).map_or_else(
+            || crate::state::user_pool_arn(&region, &input.user_pool_id),
+            |pool| pool.arn.clone(),
+        );
+        match crate::state::sms_caller_role_verdict(
             ctx,
-            &crate::state::request_region(ctx.parts()),
+            &region,
+            &user_pool_arn,
             input
                 .sms_mfa_configuration
                 .as_ref()
@@ -238,7 +248,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .await
         {
-            return Err(invalid_sms_role_trust_relationship());
+            crate::state::SmsCallerRole::Usable => {}
+            crate::state::SmsCallerRole::Unassumable => {
+                return Err(invalid_sms_role_trust_relationship())
+            }
+            crate::state::SmsCallerRole::WithholdsPublish => {
+                return Err(invalid_sms_role_access_policy())
+            }
         }
 
         // The mode this call leaves the pool in. `MfaConfiguration` is optional and
@@ -277,15 +293,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // SMS codes are delivered through the Amazon SNS caller that
         // `SmsConfiguration` names, so a pool that offers SMS as an MFA factor needs
-        // one: configuring `SmsMfaConfiguration` without it while MFA is on or
-        // optional is refused rather than stored as a factor nothing could deliver.
+        // one: configuring `SmsMfaConfiguration` without a caller to send through —
+        // no `SmsConfiguration` at all, or one that names no caller — while MFA is on
+        // or optional is refused rather than stored as a factor nothing could deliver.
         // Asked AFTER the lookup, so a request that names no pool is a 404 whatever
         // else it carries.
         if mfa_configuration != crate::state::MFA_OFF
             && input
                 .sms_mfa_configuration
                 .as_ref()
-                .is_some_and(|sms| sms.sms_configuration.is_none())
+                .is_some_and(|sms| {
+                    !crate::state::names_an_sms_caller(sms.sms_configuration.as_ref())
+                })
         {
             return Err(sms_configuration_required());
         }
@@ -377,9 +396,20 @@ fn enables_an_mfa_factor(
         || software_token.is_some_and(|software_token| software_token.enabled)
 }
 
+/// The message this operation's `InvalidParameterException` carries for an SMS
+/// MFA factor configured with no Amazon SNS caller to send through
+/// ([`crate::state::names_an_sms_caller`], the one reading of that question this
+/// service shares with the pool's own SMS delivery path).
+///
+/// Fixed text for this error class: it names the two values an Amazon SNS
+/// delivery path is made of rather than the pool or the member the request left
+/// out, so every such request is refused with the same sentence.
+const SMS_MFA_CONFIGURATION_INCOMPLETE_MESSAGE: &str =
+    "Invalid SMS MFA configuration given, external id and a valid caller arn are required.";
+
 /// The refusal for an SMS MFA factor with no Amazon SNS caller configuration.
 fn sms_configuration_required() -> SetUserPoolMfaConfigError {
-    invalid_parameter("[SmsConfiguration] is a required member of [SmsMfaConfiguration].".to_string())
+    invalid_parameter(SMS_MFA_CONFIGURATION_INCOMPLETE_MESSAGE.to_string())
 }
 
 /// This operation's `InvalidParameterException`, carrying `message`.
@@ -400,6 +430,19 @@ fn invalid_sms_role_trust_relationship() -> SetUserPoolMfaConfigError {
     SetUserPoolMfaConfigErrorModeled::InvalidSmsRoleTrustRelationshipException(
         InvalidSmsRoleTrustRelationshipException {
             message: Some(crate::state::SMS_ROLE_TRUST_RELATIONSHIP_MESSAGE.to_string()),
+        },
+    )
+    .into()
+}
+
+/// This operation's `InvalidSmsRoleAccessPolicyException` for an
+/// `SmsConfiguration` naming a role Amazon Cognito can assume but whose
+/// permissions do not let it publish the message
+/// ([`crate::state::SMS_ROLE_ACCESS_POLICY_MESSAGE`]).
+fn invalid_sms_role_access_policy() -> SetUserPoolMfaConfigError {
+    SetUserPoolMfaConfigErrorModeled::InvalidSmsRoleAccessPolicyException(
+        InvalidSmsRoleAccessPolicyException {
+            message: Some(crate::state::SMS_ROLE_ACCESS_POLICY_MESSAGE.to_string()),
         },
     )
     .into()

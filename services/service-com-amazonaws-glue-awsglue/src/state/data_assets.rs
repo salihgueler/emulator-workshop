@@ -248,105 +248,6 @@ fn stated_business_metadata_constraint(
     Some(catalog_refusal_document(&stated.message))
 }
 
-/// Which records still USE one form type, and the sentence a delete held up by such a use
-/// is refused with.
-impl ComAmazonawsGlueAwsglueState {
-    /// Every ASSET TYPE that still references the form type `identifier` addresses,
-    /// deduplicated and in the order this namespace holds those records — empty when nothing
-    /// references it, and when `identifier` names no form type this store holds at all.
-    ///
-    /// A form type "cannot be deleted if it is still referenced by an asset type"
-    /// (`DeleteFormType`), so the reference that holds a delete up is an asset type's: one
-    /// that DECLARES the form type among its forms references it for as long as that
-    /// declaration stands, and the delete of the form type is refused until the asset type
-    /// itself is gone. An ASSET that carries a form of the type references it through the
-    /// asset type it is an instance of, so a stored asset is named by that asset type too —
-    /// which keeps the dependency observable where the asset outlives its type's record. The
-    /// delete asks this before removing anything, and the refusal names every dependency that
-    /// holds it up rather than one of them.
-    ///
-    /// An asset type's forms carry the `FormTypeIdentifier` its own put wrote
-    /// ([`AssetTypeEntry::forms`]), an asset's carry the one its put wrote
-    /// ([`AssetEntry::forms`]), and either is resolved the way every reader of a form type
-    /// reference resolves one ([`Self::form_type_by_reference`]), so another spelling of one
-    /// stored form type still counts as the same reference. The asset type an asset is an
-    /// instance of is resolved the same way ([`Self::asset_type_by_reference`]), falling back
-    /// to the identifier the put stored for an asset type that is no longer there. The walk is
-    /// bounded by [`MAX_ASSET_TYPES`] and [`MAX_ASSETS`] records of [`MAX_ASSET_FORMS`] forms.
-    pub fn asset_types_using_form_type(&self, identifier: &str) -> Vec<String> {
-        let Some(form_type) = self.form_type_by_reference(identifier) else {
-            return Vec::new();
-        };
-        let references_it = |reference: &str| {
-            self.form_type_by_reference(reference)
-                .is_some_and(|stored| stored.name == form_type.name)
-        };
-        let mut dependencies: Vec<String> = Vec::new();
-        let mut hold_up = |asset_type: String| {
-            if !dependencies.contains(&asset_type) {
-                dependencies.push(asset_type);
-            }
-        };
-        for asset_type in self.asset_types.values() {
-            if asset_type
-                .forms
-                .values()
-                .any(|reference| references_it(reference))
-            {
-                hold_up(asset_type.name.clone());
-            }
-        }
-        for asset in self.assets.values() {
-            let uses_it = asset
-                .forms
-                .values()
-                .any(|form| form.form_type_id.as_deref().is_some_and(references_it));
-            if !uses_it {
-                continue;
-            }
-            hold_up(
-                self.asset_type_by_reference(&asset.asset_type_id)
-                    .map_or_else(|| asset.asset_type_id.clone(), |stored| stored.name.clone()),
-            );
-        }
-        dependencies
-    }
-}
-
-/// The message the form type surface refuses a DELETE held up by an asset's use of it with:
-/// the value of that refusal's `ConflictException$Message`.
-///
-/// RECORDED template, worded the way this surface words every refusal
-/// ([`form_type_not_found_message`]): the text is itself a JSON document carrying the
-/// sentence under a `Message` key. The sentence states the rule the operation documents
-/// ("A form type cannot be deleted if it is still referenced by an asset type",
-/// `DeleteFormType`) and then LISTS the dependencies that hold the delete up, each named the
-/// way this surface names an asset type as a dependency ([`asset_type_dependency`]). Both
-/// variable parts are read off the store: the form type the delete addressed, and the asset
-/// type of every asset still using it.
-pub fn form_type_referenced_message(form_type: &str, asset_types: &[String]) -> String {
-    let dependencies: Vec<String> = asset_types
-        .iter()
-        .map(|asset_type| asset_type_dependency(asset_type))
-        .collect();
-    catalog_refusal_document(&format!(
-        "Form type {form_type} cannot be deleted because of the following dependencies: {}",
-        dependencies.join(", ")
-    ))
-}
-
-/// How this surface names an ASSET TYPE as a DEPENDENCY of another record: the kind of
-/// dependency it is (`gluetype`, an asset type being a type of the business catalog), then
-/// the asset type's address — the entity kind, the catalog that holds it
-/// ([`CATALOG_QUALIFIER_PREFIX`] and the account, as every catalog-qualified identifier of
-/// this surface spells it) and the asset type's own name, joined by `#`.
-fn asset_type_dependency(asset_type: &str) -> String {
-    format!(
-        "gluetype glueAsset#{CATALOG_QUALIFIER_PREFIX}{}#{asset_type}",
-        ::engine::emulator_account_id()
-    )
-}
-
 /// The prefix a catalog-qualified identifier opens with: the catalog the entity lives in
 /// is this emulator's own Data Catalog, which is named for the service and the account
 /// that holds it.
@@ -749,18 +650,19 @@ impl AssetEntry {
     /// the whole request first — one call cannot spend more comparisons or more memory than
     /// [`MAX_ASSET_GLOSSARY_TERMS`] allows, whatever it sends.
     pub fn associate_glossary_terms(&mut self, identifiers: &[String]) -> Option<Vec<String>> {
-        let mut merged = self.glossary_terms.clone();
-        for identifier in identifiers {
-            if merged.iter().any(|held| held == identifier) {
-                continue;
-            }
-            if merged.len() == MAX_ASSET_GLOSSARY_TERMS {
-                return None;
-            }
-            merged.push(identifier.clone());
-        }
-        self.glossary_terms = merged;
+        self.glossary_terms = merged_glossary_terms(&self.glossary_terms, identifiers)?;
         Some(self.glossary_terms.clone())
+    }
+
+    /// Remove `identifiers` from this asset's glossary term set, reporting the terms it carries
+    /// afterwards.
+    ///
+    /// An id the asset does not carry removes nothing, so a disassociation sent twice leaves
+    /// the same set as sending it once, and the terms it does not name keep their order.
+    pub fn disassociate_glossary_terms(&mut self, identifiers: &[String]) -> Vec<String> {
+        self.glossary_terms
+            .retain(|held| !identifiers.iter().any(|removed| removed == held));
+        self.glossary_terms.clone()
     }
 
     /// This record's forms as the modelled `AssetFormMap`, with every form's content
@@ -1267,5 +1169,226 @@ impl GlossaryTermEntry {
             input.client_token.clone(),
             now,
         )
+    }
+
+    /// Apply an `UpdateGlossaryTerm` request to this record, as served at `now`.
+    ///
+    /// Every updatable member is optional on the request ("The updated name of the glossary
+    /// term", "The updated short description", "The updated long description"), so the ones
+    /// the request NAMES replace what is stored and the ones it omits are left where the last
+    /// write that named them put them — the one way this surface applies an update, exactly
+    /// as a glossary's own does ([`GlossaryEntry::apply_update`]).
+    ///
+    /// [`Self::updated_at`] moves to `now` when the request named a member and stays where it
+    /// is for one that named none: it reports when this term last CHANGED.
+    ///
+    /// [`Self::id`], [`Self::glossary_id`] and [`Self::created_at`] are no members of the
+    /// request and so cannot move — a term keeps the id its create minted and the glossary it
+    /// was created in — and [`Self::client_token`] keeps the CREATE's token, which is what a
+    /// retry of that create is recognised by.
+    pub fn apply_update(&mut self, input: &UpdateGlossaryTermInput, now: SystemTime) {
+        let mut changed = false;
+        if let Some(name) = input.name.clone() {
+            self.name = name;
+            changed = true;
+        }
+        if let Some(short_description) = input.short_description.clone() {
+            self.short_description = Some(short_description);
+            changed = true;
+        }
+        if let Some(long_description) = input.long_description.clone() {
+            self.long_description = Some(long_description);
+            changed = true;
+        }
+        if changed {
+            self.updated_at = now;
+        }
+    }
+}
+
+/// `identifiers` merged into the glossary term set `held`, or `None` when the merge would
+/// take it past [`MAX_ASSET_GLOSSARY_TERMS`].
+///
+/// A union, not a replacement: an id already held keeps its place and is not repeated, and
+/// one that is not held is appended — so the terms an earlier association added survive a
+/// later one, and an association sent twice is the same state as sending it once. The bound
+/// is checked against the UNION, so re-associating terms the entity already holds is served
+/// however full it is.
+///
+/// The ceiling is also what bounds the WORK: a request can only carry as many new ids as the
+/// union admits, so the walk stops at the first one past it rather than merging the whole
+/// request first.
+///
+/// ONE copy of the merge, so an association reaching a stored asset
+/// ([`AssetEntry::associate_glossary_terms`]) and one reaching a Data Catalog entity the
+/// business catalog indexes as an asset
+/// ([`ComAmazonawsGlueAwsglueState::associate_asset_glossary_terms`]) cannot disagree about
+/// what an association does.
+pub(super) fn merged_glossary_terms(
+    held: &[String],
+    identifiers: &[String],
+) -> Option<Vec<String>> {
+    let mut merged = held.to_vec();
+    for identifier in identifiers {
+        if merged.iter().any(|holding| holding == identifier) {
+            continue;
+        }
+        if merged.len() == MAX_ASSET_GLOSSARY_TERMS {
+            return None;
+        }
+        merged.push(identifier.clone());
+    }
+    Some(merged)
+}
+
+/// The `AssetTypeId` the business catalog reports for a Data Catalog TABLE it has indexed as
+/// an asset.
+///
+/// Spelled the way this surface spells the catalog's own entries on an asset — the catalog's
+/// namespace, then the thing inside it, exactly as the catalog's own form name
+/// ([`CATALOG_RESOURCE_FORM_NAME`]) is — with the catalog entity's own kind as the name,
+/// because what such an asset is an instance of is a Data Catalog table. It is not the id of
+/// any asset type a caller registered: no `PutAssetType` wrote it, which is why
+/// [`ComAmazonawsGlueAwsglueState::asset_type_by_reference`] resolves it to nothing and a
+/// read reports the identifier itself as the asset's type.
+pub const CATALOG_TABLE_ASSET_TYPE_ID: &str = "catalog::Table";
+
+/// The database and table the asset identifier `identifier` names, as the Data Catalog of the
+/// account this emulator serves keys them, or `None` when it names no table of THIS account.
+///
+/// The ARN is read the one way this crate reads a Glue resource ARN that may name a table
+/// ([`integration_table_reference`]), so an identifier that is no table ARN — a bare asset id,
+/// a connection or a database ARN — names no catalog entity here.
+///
+/// The ARN's own account field is NOT what the catalog is then keyed by: field 5 of an ARN is
+/// a value the REQUEST carries, and this endpoint serves one account's catalog — the account
+/// the qualified identifiers of this surface are built for
+/// ([`catalog_qualified_id`], [`asset_type_name_from_qualified_id`]) — so an ARN naming any
+/// other account names no entity this store would serve, and the one it names is looked up
+/// under the account this emulator serves. ONE helper, so the read, the probe and both
+/// association mutators cannot disagree about which identifiers resolve.
+fn catalog_table_reference(identifier: &str) -> Option<(String, String)> {
+    let IntegrationTableResource::Table {
+        account_id,
+        database,
+        table,
+    } = integration_table_reference(identifier).ok()?
+    else {
+        return None;
+    };
+    if account_id != ::engine::emulator_account_id() {
+        return None;
+    }
+    Some((database, table))
+}
+
+impl ComAmazonawsGlueAwsglueState {
+    /// The asset the business catalog has indexed for the Data Catalog entity `identifier`
+    /// names, or `None` when the identifier names no such entity this store holds.
+    ///
+    /// A Data Catalog entity carries business context, so the business catalog indexes it as
+    /// an ASSET addressed by the entity's own ARN — which is why an asset read and a glossary
+    /// term association reach a table that no `PutAsset` ever stored. The asset is PROJECTED
+    /// from the entity's own record on each call rather than stored beside it, so it cannot
+    /// drift from the entity: a table renamed, described or dropped moves its asset with it,
+    /// and the terms the projection reports are the ones held against the table itself
+    /// ([`TableEntry::glossary_terms`]).
+    ///
+    /// The identifier is resolved by [`catalog_table_reference`], which is also what keeps an
+    /// ARN naming another account's table from reaching this store.
+    pub fn catalog_entity_asset(&self, identifier: &str) -> Option<AssetEntry> {
+        let (database, table) = catalog_table_reference(identifier)?;
+        let stored = self
+            .database(::engine::emulator_account_id(), &database)?
+            .tables
+            .get(&table)?;
+        let mut projected = AssetEntry::new(
+            identifier.to_string(),
+            CATALOG_TABLE_ASSET_TYPE_ID.to_string(),
+            stored.name.clone(),
+            stored.description.clone(),
+            BTreeMap::new(),
+            None,
+            stored.create_time,
+        );
+        // The entity's own instants and its own associations: the asset IS the table, read
+        // through the business catalog's shape.
+        projected.updated_at = stored.update_time;
+        projected.glossary_terms = stored.glossary_terms.clone();
+        Some(projected)
+    }
+
+    /// The asset `identifier` addresses as a READ of it reports it: the stored asset a put
+    /// wrote, or the projection of the Data Catalog entity the identifier names.
+    ///
+    /// An owned record rather than a borrow, because a projected asset is computed and not
+    /// held. A stored asset wins: an identifier a put stored an asset under is that asset,
+    /// whatever else the identifier could name.
+    pub fn asset_as_read(&self, identifier: &str) -> Option<AssetEntry> {
+        self.asset(identifier)
+            .cloned()
+            .or_else(|| self.catalog_entity_asset(identifier))
+    }
+
+    /// Whether this catalog holds anything the asset identifier `identifier` addresses: a
+    /// stored asset, or a Data Catalog entity the business catalog indexes as one.
+    ///
+    /// The one question every operation that addresses an asset asks before it acts, so a
+    /// read and an association agree about which identifiers resolve.
+    pub fn holds_asset(&self, identifier: &str) -> bool {
+        self.asset(identifier).is_some() || self.catalog_entity_asset(identifier).is_some()
+    }
+
+    /// Merge `identifiers` into the glossary term set of the asset `identifier` addresses,
+    /// answering the terms that asset carries afterwards.
+    ///
+    /// `None` is the ceiling [`merged_glossary_terms`] refuses at — or an identifier that
+    /// addresses nothing, which the caller has already told apart with [`Self::holds_asset`]
+    /// under the same lock, so the refusal it reports is the ceiling.
+    ///
+    /// The write lands in whichever record OWNS the terms: a stored asset's own set, or the
+    /// Data Catalog entity's ([`TableEntry::glossary_terms`]), so a later read of the asset —
+    /// stored or projected — reports what this merged.
+    /// The identifier is resolved by [`catalog_table_reference`] for the reason
+    /// [`Self::catalog_entity_asset`] gives, so an ARN naming another account's table reaches
+    /// no record here either.
+    pub fn associate_asset_glossary_terms(
+        &mut self,
+        identifier: &str,
+        identifiers: &[String],
+    ) -> Option<Vec<String>> {
+        if let Some(asset) = self.assets.get_mut(identifier) {
+            return asset.associate_glossary_terms(identifiers);
+        }
+        let (database, table) = catalog_table_reference(identifier)?;
+        let stored = self.table_mut(::engine::emulator_account_id(), &database, &table)?;
+        stored.glossary_terms = merged_glossary_terms(&stored.glossary_terms, identifiers)?;
+        Some(stored.glossary_terms.clone())
+    }
+
+    /// Remove `identifiers` from the glossary term set of the asset `identifier` addresses,
+    /// answering the terms that asset carries afterwards, and `None` when the identifier
+    /// addresses nothing.
+    ///
+    /// An id the asset does not carry removes nothing, so the same removal sent twice leaves
+    /// the same set. The removal lands in whichever record OWNS the terms: a stored asset's own
+    /// set, or the Data Catalog entity's ([`TableEntry::glossary_terms`]), so a later read of
+    /// the asset — stored or projected — reports what this left.
+    /// The identifier is resolved the one way the association resolves it
+    /// ([`catalog_table_reference`]).
+    pub fn disassociate_asset_glossary_terms(
+        &mut self,
+        identifier: &str,
+        identifiers: &[String],
+    ) -> Option<Vec<String>> {
+        if let Some(asset) = self.assets.get_mut(identifier) {
+            return Some(asset.disassociate_glossary_terms(identifiers));
+        }
+        let (database, table) = catalog_table_reference(identifier)?;
+        let stored = self.table_mut(::engine::emulator_account_id(), &database, &table)?;
+        stored
+            .glossary_terms
+            .retain(|held| !identifiers.iter().any(|removed| removed == held));
+        Some(stored.glossary_terms.clone())
     }
 }

@@ -29,7 +29,7 @@ import {
 import { WorkerEmulator } from "./emulator/client.ts";
 import type { CallRecord } from "./emulator/handler.ts";
 // Content-hashed by Vite, so a new build never collides with a cached old module.
-import moduleUrl from "./generated/emulator_wasm.wasm.gz?url";
+import { canRunFull, MODULE_URLS } from "./emulator/modules.ts";
 import "./App.css";
 
 /** What this page needs from the browser, named so a failure says which one. */
@@ -240,7 +240,9 @@ export default function App() {
         setLoadInfo("This browser cannot run the emulator.");
         throw new Error(`Missing browser support for: ${missing.join(", ")}`);
       }
-      const { emulator, bytes, downloaded, ms } = await WorkerEmulator.load(moduleUrl);
+      // The playground runs every service where the page allows it.
+      const build = canRunFull() ? "full" : "small";
+      const { emulator, bytes, downloaded, ms } = await WorkerEmulator.load(MODULE_URLS[build]);
       if (unmounted.signal.aborted) {
         emulator.terminate();
         return;

@@ -13,18 +13,29 @@
 //! events are put, so `DescribeLogGroups`, `DescribeLogStreams`, `GetLogEvents` and
 //! `FilterLogEvents` report exactly what the run produced.
 //!
-//! Lambda makes those calls ACTING AS the function's execution role, not as the caller, so
-//! each is made only while the policies in force on that role allow it
-//! ([`super::super::role_actions`], over the one reading of those documents this crate
-//! states). A role short of `logs:CreateLogGroup` creates no group,
+//! Lambda makes those calls FOR THE FUNCTION rather than for the caller, and judges them
+//! against the policies in force on the function's EXECUTION ROLE, so each is made only while
+//! that role allows it ([`super::super::role_actions`], over the one reading of those
+//! documents this crate states). A role short of `logs:CreateLogGroup` creates no group,
 //! and one short of `logs:PutLogEvents` writes no events — which is why a function whose
 //! role carries no logs grant leaves nothing behind for a client to read. A withheld call is
 //! not an invocation failure: the answer to `Invoke` is the handler's, whatever became of
 //! the log.
 //!
-//! Nothing here is synthesised. Every event's message is a line the run wrote, and its
-//! instant is the run's own: the opening frame carries the instant the run started, and the
-//! closing frames the instant it finished.
+//! That decision belongs to the RUN: it is read off the role once, when the invocation is
+//! accepted and before the handler runs ([`log_target`], which every invocation surface calls
+//! to build the run's [`LogTarget`]), and the lines a run wrote are its own from then on. So
+//! the delivery itself is this service's write rather than a second, later judgement of the
+//! same role: a role whose policies change — or that is deleted outright — while the run is
+//! in flight cannot erase the log of a run that already happened, which is what a client
+//! reading the group after such a run finds on AWS. The gate above is still the only thing
+//! that decides whether Lambda writes at all, so a role short of a logs grant leaves exactly
+//! as little behind as before.
+//!
+//! Nothing here is synthesised. Every event's message is a record the run WROTE, carried as the
+//! bytes of that write — the line break that closed it included ([`events`]) — and its instant
+//! is the run's own: the opening frame carries the instant the run started, and the closing
+//! frames the instant it finished.
 
 use std::time::{Duration, SystemTime};
 
@@ -83,32 +94,58 @@ pub struct LogGrants {
     pub put_log_events: bool,
 }
 
-/// Where one function's invocations are logged, and what its execution role may do there.
+/// Where one function's invocations are logged, in which form, and what its execution role
+/// may do there.
 #[derive(Debug, Clone)]
 pub struct LogTarget {
     /// The log group the function writes to: the one its `LoggingConfig` names, else the
     /// default one for its name.
     pub log_group: String,
+    /// The `LogFormat` its records are rendered in: the one its `LoggingConfig` names, else
+    /// the documented default. It is what decides whether a record of the run is one JSON
+    /// object or the runtime's plain-text framing ([`super::log_records`]).
+    pub log_format: &'static str,
+    /// The `ApplicationLogLevel` its application records are filtered at before Lambda sends
+    /// them here, or `None` for a function filtered at no level at all.
+    pub application_log_level: Option<String>,
+    /// The `SystemLogLevel` its PLATFORM records are filtered at before Lambda sends them
+    /// here, read and applied independently of the level above, or `None` for a function
+    /// filtered at no level at all.
+    pub system_log_level: Option<String>,
     /// What the function's execution role may do to that group.
     pub grants: LogGrants,
 }
 
-/// Where the function `config` logs, and what its execution role may do there — read off the
-/// SAME shared engine the function's own store lives in, so the decision is made against the
-/// records IAM's handlers wrote.
+/// Where the function `config` logs, in which form, and what its execution role may do there
+/// — read off the SAME shared engine the function's own store lives in, so the decision is
+/// made against the records IAM's handlers wrote.
 #[must_use]
 pub fn log_target<Eng: Send + Sync + 'static>(
     engine: &Eng,
     region: &str,
     config: &crate::state::FunctionConfig,
 ) -> LogTarget {
-    // The ONE reading of where this function's invocations are logged, shared with what a
-    // READ of the function reports for its `LoggingConfig`.
-    let log_group =
-        crate::state::configured_log_group(config.logging_config.as_ref(), &config.name);
+    // The ONE reading of where this function's invocations are logged, in which form and
+    // under which level filter, shared with what a READ of the function reports for its
+    // `LoggingConfig`.
+    let logging = config.logging_config.as_ref();
+    let log_group = crate::state::configured_log_group(logging, &config.name);
     LogTarget {
         grants: grants(engine, region, &config.role, &log_group),
         log_group,
+        log_format: crate::state::configured_log_format(logging),
+        // A level filters records only where there are records to filter BY level: the level
+        // members are a feature of the structured format, so a function on the plain-text
+        // format is delivered under no filter at all whatever is stored for them.
+        application_log_level: crate::state::delivers_json_records(logging)
+            .then(|| crate::state::configured_application_log_level(logging))
+            .flatten(),
+        // The platform records are filtered by the OTHER level, read the same way and applied
+        // on its own: "set this property to filter the system logs for your function that
+        // Lambda sends to CloudWatch".
+        system_log_level: crate::state::delivers_json_records(logging)
+            .then(|| crate::state::configured_system_log_level(logging))
+            .flatten(),
     }
 }
 
@@ -155,38 +192,51 @@ fn grants<Eng: Send + Sync + 'static>(
 }
 
 /// The events of one run's log: the opening frame at the instant the run started, the
-/// closing frames at the instant it finished, and every line the handler wrote in between.
+/// closing frames at the instant it finished, and every record the handler wrote in between.
 ///
-/// `opened` is how many of `lines` belong to the opening frame, and `closed` how many to the
+/// `opened` is how many of `records` belong to the opening frame, and `closed` how many to the
 /// closing one; the rest are the handler's own output, which was written while the run was
 /// going and so carries the instant the run started.
+///
+/// Each event's message is the RECORD as it was written — closed by the line break that ended
+/// the write it was made in, which the capture keeps and the platform's own frames carry
+/// ([`super::run_log`]). A run's log is a stream of records a client reads back as they were
+/// written, so this delivery neither strips a terminator nor adds one: the same bytes the log
+/// tail of that run carries for the record. A report a runtime wrote in ONE write it did not
+/// close carries no terminator, which is what makes it one record rather than one per line.
 #[must_use]
 pub(super) fn events(
-    lines: &[String],
+    records: &[String],
     opened: usize,
     started: SystemTime,
     elapsed: Duration,
 ) -> Vec<LogEvent> {
     let start = epoch_millis(started);
     let end = epoch_millis(started.checked_add(elapsed).unwrap_or(started)).max(start);
-    let closes_at = lines.len().saturating_sub(CLOSING_FRAME_LINES);
-    lines
+    let closes_at = records.len().saturating_sub(CLOSING_FRAME_LINES);
+    records
         .iter()
         .enumerate()
-        .map(|(index, line)| LogEvent {
+        .map(|(index, record)| LogEvent {
             timestamp: if index >= opened && index >= closes_at {
                 end
             } else {
                 start
             },
-            message: line.clone(),
+            message: record.clone(),
         })
         .collect()
 }
 
-/// How many lines close a run's log: the `END` line and the `REPORT` line
+/// How many records close a run's log: the `END` record and the `REPORT` record
 /// ([`super::run_log`]).
 const CLOSING_FRAME_LINES: usize = 2;
+
+/// What closes ONE record of a run's log: the line break the write that produced it ended with,
+/// which is part of the record a client reads back and not a separator this delivery adds
+/// between records. It is the one statement of that terminator: the frames the platform writes
+/// itself carry it for the same reason ([`super::run_log`]).
+pub(super) const RECORD_TERMINATOR: char = '\n';
 
 /// How many events one `PutLogEvents` call carries at most, which is what AWS documents for
 /// one batch ("The maximum number of log events in a batch is 10,000") and what the model's
@@ -199,11 +249,19 @@ const MAX_EVENTS_PER_BATCH: usize = 10_000;
 /// its log budget is delivered in several calls rather than refused as one oversized request.
 const MAX_MESSAGE_BYTES_PER_BATCH: usize = 512 * 1024;
 
-/// Deliver one run's log: open the group and the stream, and put the run's events.
+/// Deliver one run's log: open the group and the stream, and put the records the function's
+/// application log level admits.
 ///
-/// Every call is made only while the role may make it, and a call CloudWatch Logs refuses is
-/// not an invocation failure — there is simply less of the log to read, which is exactly what
-/// a client sees of a function whose role is short of a logs grant.
+/// Every call is made only while the role may make it — the decision the run was accepted
+/// with ([`LogTarget::grants`]) — and a call CloudWatch Logs refuses is not an invocation
+/// failure: there is simply less of the log to read, which is exactly what a client sees of a
+/// function whose role is short of a logs grant.
+///
+/// The three calls are THIS SERVICE's own, signed with the credential the framework hands its
+/// handlers rather than with the session of the execution role
+/// ([`super::aws_api::AwsAccess::signing_as`]): the lines belong to a run that has already
+/// happened, so what the role allows is the reading taken for that run and not a second one
+/// taken after it (see the module docs).
 pub(super) async fn deliver(
     aws: &AwsAccess,
     target: &LogTarget,
@@ -211,9 +269,28 @@ pub(super) async fn deliver(
     log_stream: &str,
     events: &[LogEvent],
 ) {
-    if events.is_empty() {
+    // WHICH of the run's records Lambda sends here: each level is the filter on the logs of
+    // its own kind — `ApplicationLogLevel` on "the application logs for your function that
+    // Lambda sends to CloudWatch" and `SystemLogLevel` on the system ones — so a record
+    // either level withholds is one this delivery never writes, and each judges the records of
+    // its own kind alone ([`super::log_records`]).
+    let sent: Vec<&LogEvent> = events
+        .iter()
+        .filter(|event| {
+            super::log_records::admitted_at(
+                &event.message,
+                target.application_log_level.as_deref(),
+            ) && super::log_records::system_admitted_at(
+                &event.message,
+                target.system_log_level.as_deref(),
+            )
+        })
+        .collect();
+    if sent.is_empty() {
         return;
     }
+    let writer = aws.clone().signing_as(None);
+    let aws = &writer;
     if target.grants.create_log_group {
         let body = ::serde_json::json!({ "logGroupName": target.log_group }).to_string();
         made(aws, region, CREATE_LOG_GROUP, &body).await;
@@ -231,7 +308,7 @@ pub(super) async fn deliver(
     }
     // One call per batch of the bounds above, in order, so the whole log reaches the stream
     // however many lines the run wrote — and no one call is larger than a batch may be.
-    for batch in batched(events) {
+    for batch in batched(&sent) {
         let carried: Vec<::serde_json::Value> = batch
             .iter()
             .map(|event| {
@@ -256,7 +333,7 @@ pub(super) async fn deliver(
 /// before it reaches here, so the last word on how much is delivered is the run's own log
 /// budget rather than this split.
 #[must_use]
-pub(super) fn batched(events: &[LogEvent]) -> Vec<&[LogEvent]> {
+pub(super) fn batched<'a>(events: &'a [&'a LogEvent]) -> Vec<&'a [&'a LogEvent]> {
     let mut batches = Vec::new();
     let mut from = 0;
     while from < events.len() {
@@ -314,35 +391,35 @@ fn already_exists(error_type: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// One row of the framing table: the lines of a run's log, how many of them open it, and
-    /// the instant each event must carry.
+    /// One row of the framing table: the records of a run's log, how many of them open it,
+    /// and the instant each event must carry.
     struct Framed {
         case: &'static str,
-        /// The lines of the log, in order.
-        lines: &'static [&'static str],
+        /// The records of the log, in order and as the run wrote them.
+        records: &'static [&'static str],
         /// How many of them open it.
         opened: usize,
         /// The instant each resulting event must carry.
         expected: &'static [i64],
     }
 
-    /// Every line of a run's log becomes one event, the opening frame carrying the instant
+    /// Every record of a run's log becomes one event, the opening frame carrying the instant
     /// the run started and the closing frames the instant it finished — one row per shape of
     /// log a run can produce.
     #[test]
-    fn a_runs_log_becomes_one_event_per_line_framed_by_the_runs_own_instants() {
+    fn a_runs_log_becomes_one_event_per_record_framed_by_the_runs_own_instants() {
         let started = SystemTime::UNIX_EPOCH + Duration::from_millis(1_793_000_000_000);
         let elapsed = Duration::from_millis(250);
         let cases: &[Framed] = &[
             Framed {
                 case: "a run that wrote nothing of its own",
-                lines: &["START", "END", "REPORT"],
+                records: &["START\n", "END\n", "REPORT\n"],
                 opened: 1,
                 expected: &[1_793_000_000_000, 1_793_000_000_250, 1_793_000_000_250],
             },
             Framed {
                 case: "a run that wrote one line",
-                lines: &["START", "hello", "END", "REPORT"],
+                records: &["START\n", "hello\n", "END\n", "REPORT\n"],
                 opened: 1,
                 expected: &[
                     1_793_000_000_000,
@@ -352,8 +429,16 @@ mod tests {
                 ],
             },
             Framed {
-                case: "a run that wrote several",
-                lines: &["START", "one", "two", "three", "END", "REPORT"],
+                case: "a run that wrote several, one of them a report of several lines the run \
+                       never closed",
+                records: &[
+                    "START\n",
+                    "one\n",
+                    "two\n",
+                    "three\nand more",
+                    "END\n",
+                    "REPORT\n",
+                ],
                 opened: 1,
                 expected: &[
                     1_793_000_000_000,
@@ -367,8 +452,9 @@ mod tests {
         ];
         for row in cases {
             let (case, opened, expected) = (row.case, row.opened, row.expected);
-            let lines: Vec<String> = row.lines.iter().map(|line| (*line).to_string()).collect();
-            let built = events(&lines, opened, started, elapsed);
+            let records: Vec<String> =
+                row.records.iter().map(|record| (*record).to_string()).collect();
+            let built = events(&records, opened, started, elapsed);
             let stamps: Vec<i64> = built.iter().map(|event| event.timestamp).collect();
             assert_eq!(
                 stamps,
@@ -376,10 +462,12 @@ mod tests {
                 "case {case:?}: expected {expected:?}, got {stamps:?}"
             );
             let messages: Vec<&str> = built.iter().map(|event| event.message.as_str()).collect();
+            // Every event's message is a record the run wrote, carried with the line break
+            // that closed the write and no other change to it.
             assert_eq!(
                 messages,
-                lines.iter().map(String::as_str).collect::<Vec<&str>>(),
-                "case {case:?}: every event's message is a line the run wrote"
+                records.iter().map(String::as_str).collect::<Vec<&str>>(),
+                "case {case:?}: expected each record as the run wrote it, got {messages:?}"
             );
             assert!(
                 stamps.windows(2).all(|pair| pair[0] <= pair[1]),
@@ -418,7 +506,8 @@ mod tests {
                     message: "L".repeat(*length),
                 })
                 .collect();
-            let batches = batched(&events);
+            let sent: Vec<&LogEvent> = events.iter().collect();
+            let batches = batched(&sent);
             assert_eq!(
                 batches.len(),
                 *expected,

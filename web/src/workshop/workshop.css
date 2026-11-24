@@ -845,6 +845,280 @@
   color: var(--ink-faint);
 }
 
+/* ---------- how it works ---------- */
+
+.how {
+  margin-top: 36px;
+}
+
+.how h2 {
+  margin: 0;
+  font-size: 1.6rem;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+}
+
+.how-intro {
+  max-width: 62ch;
+  margin: 10px 0 0;
+  font-size: 1.05rem;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+
+.how-figure {
+  margin: 24px 0 0;
+  padding: 24px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.how-flow {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.how-phase {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.how-phase:first-child {
+  flex: 3;
+}
+
+.how-phase:not(:first-child) {
+  flex: 1;
+}
+
+.how-where {
+  padding-bottom: 6px;
+  border-bottom: 2px solid var(--violet-wash);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--violet-deep);
+}
+
+.how-stages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex: 1;
+  gap: 10px;
+}
+
+.how-stage {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.how-card {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  align-self: stretch;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--well);
+}
+
+.how-num {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--violet);
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.how-title {
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.how-detail {
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+
+.how-arrow {
+  display: grid;
+  place-items: center;
+  flex: none;
+  align-self: center;
+  color: var(--ink-faint);
+  font-size: 1.1rem;
+}
+
+.how-flow > .how-arrow {
+  /* Between phases, the arrow sits level with the cards, below the phase labels. */
+  margin-top: 28px;
+}
+
+.how-caption {
+  margin-top: 16px;
+  font-size: 0.8rem;
+  color: var(--ink-faint);
+}
+
+.how-steps {
+  max-width: 70ch;
+  margin: 24px 0 0;
+  padding-left: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+
+.how-steps li::marker {
+  font-weight: 750;
+  color: var(--violet-deep);
+}
+
+.how-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: var(--violet);
+  color: #fff;
+  font-weight: 650;
+  text-decoration: none;
+  transition: background 160ms var(--ease-out);
+}
+
+.how-more:hover,
+.how-more:focus-visible {
+  background: var(--violet-deep);
+}
+
+.how-more svg {
+  transition: transform 220ms var(--ease-out);
+}
+
+.how-more:hover svg {
+  transform: translateX(3px);
+}
+
+.how + .contents-list {
+  margin-top: 48px;
+}
+
+.how-page {
+  max-width: 980px;
+}
+
+.how-back {
+  display: inline-block;
+  margin-bottom: 20px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--violet-deep);
+  text-decoration: none;
+}
+
+.how-back::before {
+  content: "← ";
+}
+
+.how-article {
+  max-width: none;
+  padding: 36px 40px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.how-article h1 {
+  margin: 0 0 14px;
+  font-size: clamp(2rem, 4vw, 2.6rem);
+  font-weight: 750;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+}
+
+.how-article > p,
+.how-article > ul,
+.how-article > ol {
+  max-width: 68ch;
+}
+
+.how-article :not(pre) > code {
+  font-size: 0.86em;
+  padding: 1px 6px;
+  background: #f1ede6;
+  border-radius: 6px;
+  color: #3b2f22;
+}
+
+.how-article a {
+  color: var(--violet-deep);
+}
+
+.how-article .how-figure {
+  margin: 8px 0 24px;
+  padding: 18px;
+  box-shadow: none;
+  border: 1px solid var(--line);
+}
+
+/* The lab text's list styles must not reach the diagram's own lists. */
+.how-article .how-stages {
+  margin: 0;
+  padding: 0;
+}
+
+.how-article .how-stage {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .how-article {
+    padding: 24px 18px;
+  }
+}
+
+@media (max-width: 900px) {
+  .how-flow,
+  .how-stages {
+    flex-direction: column;
+  }
+
+  .how-stage {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .how-arrow {
+    transform: rotate(90deg);
+  }
+
+  .how-flow > .how-arrow {
+    margin-top: 0;
+  }
+}
+
 /* ---------- narrow screens ---------- */
 
 @media (max-width: 1180px) {

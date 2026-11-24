@@ -3,9 +3,10 @@
 //! @op StartImageScan
 //!
 //! Starts a basic vulnerability scan of one stored image: the image the call names is
-//! resolved in the named repository and a scan record is written onto it, which answers
-//! `IN_PROGRESS` until the clock makes its completion due
-//! ([`crate::state::IMAGE_SCAN_DELAY`]) and is then readable through
+//! resolved in the named repository and a scan record is written onto it in the QUEUED
+//! state, so the start reports `PENDING`; the clock then owes that run its move into
+//! `IN_PROGRESS` ([`crate::state::IMAGE_SCAN_QUEUE_DELAY`]) and its completion
+//! ([`crate::state::IMAGE_SCAN_DELAY`]), after which it is readable through
 //! `DescribeImageScanFindings`. One image carries one scan: a start inside
 //! [`crate::state::BASIC_SCAN_INTERVAL`] of that image's last scan is refused with
 //! `LimitExceededException`, as is a start past the registry's
@@ -215,6 +216,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read or written
         // (`crate::state::authorization`).
@@ -227,7 +240,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(denied);
         }
 
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
+        // The Region this scan's completion is published to EventBridge in: the one the
+        // request was signed for, read before the store is locked.
+        let region = crate::state::request_region(ctx.parts());
 
         let now = ::std::time::SystemTime::now();
         let mut store = state.lock();
@@ -238,7 +253,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             store.basic_scans_started_within(crate::state::BASIC_SCAN_INTERVAL, now);
 
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(&region, &input.repository_name)
             .map_err(fault_error)?;
         let registry_id = repo.registry_id.clone();
         let repository_name = repo.name.clone();
@@ -255,6 +270,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The digest reported is the stored image's own, and the tag only where it really
         // points at that image.
         let image_id = image.identifier(input.image_id.image_tag.as_deref());
+        // The stored image's own digest, which addresses the record this call writes its
+        // run onto.
+        let image_id_digest = image.digest.clone();
 
         // An image in Amazon ECR archive — including one whose restore has not completed
         // — is not in standard storage, so there is no image content to scan.
@@ -271,16 +289,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // A basic scan reads the operating system packages in an image's filesystem, so
-        // a manifest that declares no layer is of a type that cannot be scanned.
+        // a manifest that declares no layer is of a type that cannot be scanned. The
+        // sentence ECR words that refusal with ends there: it names the identifier the
+        // request sent, the repository it named and the registry that holds it, and states
+        // nothing about WHY the image is of such a type.
         if !crate::state::is_scannable_image_manifest(&image.manifest) {
             return Err(StartImageScanErrorModeled::UnsupportedImageTypeException(
                 UnsupportedImageTypeException {
                     message: Some(format!(
                         "The image with '{}' in the repository with name \
                          '{repository_name}' in the registry with id '{registry_id}' is \
-                         of a type that cannot be scanned: a basic scan examines the \
-                         operating system packages in an image's filesystem layers, and \
-                         its manifest declares none",
+                         of a type that cannot be scanned",
                         crate::state::identifier_description(&input.image_id)
                     )),
                 },
@@ -335,6 +354,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let image_scan_status = repo
             .start_basic_scan(&input.image_id, now)
             .map_err(fault_error)?;
+        // A scan is reported when it FINISHES, so the publication of this run's completion
+        // is armed for the instant the clock owes it: this call answers while the run is
+        // still `IN_PROGRESS`, and the event is read back out of the record written above.
+        // The run is named from that record rather than from a second computation of it.
+        let started = repo
+            .images
+            .get(&image_id_digest)
+            .and_then(|image| image.scan.as_ref())
+            .map(|scan| crate::state::scan_events::StartedScan {
+                region: region.clone(),
+                repository_name: repository_name.clone(),
+                image_digest: image_id_digest.clone(),
+                started_at: scan.started_at,
+                complete_due_at: scan.complete_due_at,
+            });
+        drop(store);
+        if let Some(started) = started {
+            crate::state::scan_events::publish_when_due(
+                ::std::sync::Arc::clone(&self.engine),
+                ctx.callback(),
+                &region,
+                started,
+            );
+        }
 
         Ok(StartImageScanOutput {
             registry_id: Some(registry_id),

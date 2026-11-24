@@ -346,6 +346,45 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // Every judgement one statement earns from its OWN settings: a statement kind
+        // written where that kind may not appear, an enumerated setting outside the
+        // values it accepts, and a setting applied to a request component it is not
+        // defined for. All of them are made before anything is written, so a refused
+        // create leaves no web ACL behind.
+        if let Some(refusal) = crate::state::statement_settings_refusal(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            crate::state::audit(
+                "CreateWebACL",
+                &input.scope,
+                &input.name,
+                "",
+                &format!(
+                    "WAFInvalidParameterException: {}",
+                    refusal.message.clone().unwrap_or_default()
+                ),
+            );
+            return Err(CreateWebACLErrorModeled::WAFInvalidParameterException(refusal).into());
+        }
+
+        // Every precondition the monetization settings put on the document being
+        // written: the namespace the feature is available in, the rules that may take
+        // its action, and the configuration those payments settle against. Judged
+        // before anything is written, so a refused create leaves no web ACL behind.
+        if let Some(refusal) = crate::state::monetization_save_refusal(
+            &input.scope,
+            input.rules.as_deref().unwrap_or_default(),
+            input.monetization_config.as_ref(),
+            crate::state::MONETIZED_RESOURCE_WEB_ACL,
+        ) {
+            return Err(refusal
+                .refuse(
+                    CreateWebACLErrorModeled::WAFInvalidOperationException,
+                    CreateWebACLErrorModeled::WAFInvalidParameterException,
+                )
+                .into());
+        }
+
         // A `ManagedRuleGroupStatement$Version` is resolved when the rule is saved,
         // so a rule pinning a version the publishing vendor has retired is refused
         // with the modelled `WAFExpiredManagedRuleGroupVersionException` and NOTHING
@@ -400,8 +439,37 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        let region = crate::service::requests::request_region(ctx.parts());
+        // The region whose namespace this web ACL lands in: a REGIONAL web ACL
+        // belongs to the region of the endpoint that created it, while a
+        // CLOUDFRONT-scoped one belongs to the one global namespace whatever endpoint
+        // minted it (`crate::state::namespace_region`). It is what the web ACL is
+        // stored under, and what its ARN carries.
+        let region = crate::service::requests::namespace_region(&input.scope, ctx.parts());
         let mut state = state.lock();
+
+        // A Marketplace seller's managed rule group is PUBLISHED but takes a
+        // subscription to use, and nothing in this API subscribes this account to a
+        // seller, so a rule that runs one is refused with the modelled
+        // `WAFSubscriptionNotFoundException` and nothing is stored — judged before
+        // the reference resolution below, which answers for a pair no vendor
+        // publishes at all.
+        if let Some(unsubscribed) = crate::state::unsubscribed_managed_rule_group(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            crate::state::audit(
+                "CreateWebACL",
+                &input.scope,
+                &input.name,
+                "",
+                &format!(
+                    "WAFSubscriptionNotFoundException: {}",
+                    unsubscribed.message.clone().unwrap_or_default()
+                ),
+            );
+            return Err(
+                CreateWebACLErrorModeled::WAFSubscriptionNotFoundException(unsubscribed).into(),
+            );
+        }
 
         // Every reference the rule tree carries must name an entity this service
         // holds, in this scope: a dangling reference is refused, not stored.
@@ -449,7 +517,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(CreateWebACLErrorModeled::WAFInvalidParameterException(refusal).into());
         }
 
-        let name_key = (input.scope.clone(), input.name.clone());
+        let name_key = crate::state::name_key(&input.scope, &region, &input.name);
         if state.web_acl_names.contains_key(&name_key) {
             crate::state::audit(
                 "CreateWebACL",
@@ -464,7 +532,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        if state.web_acls_in_scope(&input.scope) >= crate::state::MAX_WEB_ACLS_PER_SCOPE {
+        if state.web_acls_in_scope(&input.scope, &region) >= crate::state::MAX_WEB_ACLS_PER_SCOPE
+            || state.region_partitions_exhausted(&input.scope, &region)
+        {
             crate::state::audit(
                 "CreateWebACL",
                 &input.scope,
@@ -543,6 +613,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             (input.scope.clone(), id.clone()),
             crate::state::WebAclEntry {
                 scope: input.scope.clone(),
+                region: region.clone(),
                 web_acl,
                 lock_token,
                 tags: input.tags.unwrap_or_default(),

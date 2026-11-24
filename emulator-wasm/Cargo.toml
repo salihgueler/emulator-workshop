@@ -28,5 +28,18 @@ base64 = "0.22"
 # A current-thread runtime drives each dispatch to completion in `handle`.
 tokio = { version = "1", features = ["rt", "time"] }
 
+# The full build (`--cfg emulator_full`, web/scripts/build-wasm.sh --full): Lambda, and the
+# services the site's services link to, mounted as services too.
+[target.'cfg(emulator_full)'.dependencies]
+service-com-amazonaws-lambda-awsgirapiservice = { workspace = true }
+service-com-amazonaws-kms-trentservice = { workspace = true }
+service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
+service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
+service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { workspace = true }
+service-com-amazonaws-glue-awsglue = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(emulator_full)'] }
+
 [dev-dependencies]
 tokio = { workspace = true }

@@ -161,6 +161,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let now = ::std::time::SystemTime::now();
         let region = crate::state::request_region(ctx.parts());
+        // A firing of a SCHEDULED trigger that the clock has already made due BEGINS a run of
+        // the job its actions name, and it was owed at the instant its schedule named whether
+        // or not anybody called — so it is materialised here, before the runs this job owes
+        // their executions are performed, and the run it began is one of them.
+        state
+            .lock()
+            .settle_due_scheduled_trigger_firings(&region, now);
         // A run of this job that is still owed its script's ONE execution — one a trigger's
         // firing or an event delivery began — is performed here, with no store guard held,
         // before the run is reported: the execution was owed the instant the run began, so
@@ -188,19 +195,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
         // `JobName` and `RunId` are both `@required` with `length 1..255`, so an absent
         // or over-long one is refused at the boundary: reaching here, the only question
-        // is whether THIS Region holds that job and that job holds that run.
+        // is whether THIS Region holds a run under that pair.
+        //
+        // A run is addressed by the PAIR, and the service answers one fixed sentence
+        // whenever the pair resolves to no run
+        // ([`crate::state::messages::JOB_RUN_NOT_FOUND`]) — whether the job holds no such
+        // run or this endpoint holds no such job at all. It carries neither the requested
+        // run id nor the job name, so the refusal a client matches on does not depend on
+        // what was asked, and it never blames the job for a stale run id. Naming the JOB
+        // as the thing that is missing is the refusal of the operations that address a job
+        // definition ([`crate::state::messages::JOB_NOT_FOUND`]), not of this one.
         let Some(job) = store.job_mut(&region, &input.job_name) else {
             return Err(not_found(
-                crate::state::messages::JOB_NOT_FOUND.to_string(),
+                crate::state::messages::JOB_RUN_NOT_FOUND.to_string(),
             ));
         };
         // The only write a read makes: the state changes the clock had already made due.
         job.settle_due_runs(now);
 
-        // A run this job does not hold is refused in the service's own fixed words for
-        // that miss ([`crate::state::messages::JOB_RUN_NOT_FOUND`]), which carry neither
-        // the requested run id nor the job name: the refusal a client matches on does not
-        // depend on what was asked.
         let Some(run) = job.run(&input.run_id) else {
             return Err(not_found(
                 crate::state::messages::JOB_RUN_NOT_FOUND.to_string(),

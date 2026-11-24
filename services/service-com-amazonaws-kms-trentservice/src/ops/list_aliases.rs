@@ -6,11 +6,13 @@
 //!
 //! The page is computed from the alias store, in creation order, so a `Marker` resumes
 //! after the alias the previous page ended on and a newly created alias never
-//! reshuffles an earlier page. `KeyId` narrows the list to the aliases that resolve to
-//! one key.
+//! reshuffles an earlier page. `KeyId` narrows the list to the aliases of one key, named
+//! by its key id or key ARN — the only two forms this member accepts, so an identifier
+//! that names an alias is refused for its kind.
 //!
-//! The emulator mints no AWS managed keys, so it has no `aws/<service>` aliases and no
-//! predefined ones to report: every entry here is an alias a caller created.
+//! Every alias a caller created is reported, and so is a predefined `aws/<service-name>`
+//! alias once a call has associated it with this account's Amazon Web Services managed key
+//! for that service (see `DescribeKey`).
 //!
 //! ## Shape of an operation
 //!
@@ -192,20 +194,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // "If you include a value, it must be between 1 and 100, inclusive"
-        // (`smithy_query(query="doc",shape="ListAliasesRequest",member="Limit")`).
-        // `LimitType`'s modelled range is 1..1000 — it is shared with the other
-        // listings — so the boundary validator passes a value this operation's own
-        // documented bound refuses; the refusal names the member and the constraint.
-        if let Some(limit) = input.limit {
-            if limit > MAX_LIMIT {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
-                     have value less than or equal to {MAX_LIMIT}"
-                )));
-            }
-        }
-
         // `ListAliases` names no KMS key, so no key policy is in force: its permission is
         // the caller's own ("Required permissions: kms:ListAliases (IAM policy)"), and a
         // principal whose identity policies do not allow it is refused before any alias
@@ -217,10 +205,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "To get only the aliases associated with a particular KMS key, use the KeyId
         // parameter"; "if you omit it, ListAliases returns all aliases in the account
-        // and Region." The filter is by the key the identifier RESOLVES to, so a key
-        // id, a key ARN and an alias of that key all narrow to the same list.
+        // and Region." The filter is by the key the identifier names, in the two forms
+        // this member accepts: "Specify the key ID or key ARN of the KMS key"
+        // (`smithy_query(query="doc",shape="ListAliasesRequest",member="KeyId")`), whose
+        // documented examples are a key id and a key ARN. An identifier that names an
+        // ALIAS is therefore not an identifier this operation accepts, however well
+        // formed it is — a judgement on the identifier's own grammar, made BEFORE
+        // anything is resolved, so the refusal reports the KIND of identifier and never
+        // whether this endpoint holds such an alias.
         let filter = match input.key_id.as_deref() {
             None => None,
+            Some(requested) if crate::state::names_an_alias(requested) => {
+                return Err(ListAliasesErrorModeled::InvalidArnException(
+                    crate::state::aliases_not_supported(),
+                )
+                .into());
+            }
             Some(requested) => match state.resolve(&region, requested) {
                 crate::state::KeyRef::Found(key) => Some(key.key_id.clone()),
                 crate::state::KeyRef::UnauthorizedAccount => {
@@ -276,11 +276,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // "If you do not include a value, it defaults to 50." A `Limit` that reached
-        // here is already within 1..=MAX_LIMIT — the modelled `LimitType` range floors
-        // it at 1 and the check above refuses anything larger — so the clamp only
-        // carries that bound into the `usize` the page size needs.
-        let limit =
-            usize::try_from(input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)).unwrap_or(1);
+        // here is already within the modelled `LimitType` range — the boundary validator
+        // floors it at 1 and refuses anything past
+        // [`crate::state::MAX_PAGE_LIMIT`] — so the clamp only carries that bound into
+        // the `usize` the page size needs.
+        let limit = usize::try_from(
+            input
+                .limit
+                .unwrap_or(DEFAULT_LIMIT)
+                .clamp(1, crate::state::MAX_PAGE_LIMIT),
+        )
+        .unwrap_or(1);
         let page: Vec<AliasListEntry> = listed
             .iter()
             .skip(start)
@@ -309,7 +315,3 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// include a value, it defaults to 50."
 /// (`smithy_query(query="doc",shape="ListAliasesRequest",member="Limit")`).
 const DEFAULT_LIMIT: i32 = 50;
-
-/// The largest page this operation accepts: "If you include a value, it must be
-/// between 1 and 100, inclusive." (same member's documentation).
-const MAX_LIMIT: i32 = 100;

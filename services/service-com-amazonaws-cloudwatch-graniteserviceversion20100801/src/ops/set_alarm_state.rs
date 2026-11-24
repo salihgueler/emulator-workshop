@@ -179,6 +179,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         })?;
 
         let now = crate::state::now_secs();
+        // "Data was not syntactically valid JSON." (`InvalidFormatFault`) — `StateReasonData`
+        // is a JSON document the caller hands this service to carry on the alarm and to
+        // publish with the state-change notification, so a value that is no such document is
+        // refused BEFORE the write: a consumer of that notification could not read it, and a
+        // refusal that had already moved the alarm would leave the state it set behind.
+        if let Some(refusal) = state_reason_data_refusal(input.state_reason_data.as_deref()) {
+            return Err(refusal);
+        }
         // ONE evaluation budget for this write stage, so the composite-alarm passes before and
         // after the write cannot each spend a full one.
         let mut budget = crate::state::alarm_evaluation::EvaluationBudget::for_one_request();
@@ -198,6 +206,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         Ok(SetAlarmStateOutput)
     }
+}
+
+/// The refusal `data` earns as this call's `StateReasonData`, or `None` when it carries a
+/// document this service can hold and republish.
+///
+/// `StateReasonData` is "the reason that this alarm is set to this specific state, in JSON
+/// format" (`SetAlarmStateInput$StateReasonData`), and the fault the operation models for it
+/// names the one requirement: "Data was not syntactically valid JSON."
+/// (`InvalidFormatFault`). So the value is PARSED, by the JSON codec this crate already reads
+/// every document with — a value no parse accepts is refused, and so is a parsed value that is
+/// a bare SCALAR, because a JSON document is an object or an array and a number, a string or a
+/// boolean on its own is a value inside one rather than a document a consumer of the
+/// state-change notification could read fields out of.
+///
+/// A member supplied with NO characters carries no document at all, which is what omitting it
+/// does: `StateReasonData` is modelled `length 0..4000`, so the empty value satisfies its own
+/// member and names nothing for a consumer to read.
+///
+/// CloudWatch answers the refusal with its error CODE alone: the fault's documented sentence
+/// describes the class rather than being text the service puts on the wire, and none is sent —
+/// so none is set here, exactly as this operation's not-found refusal carries none.
+fn state_reason_data_refusal(data: Option<&str>) -> Option<SetAlarmStateError> {
+    let data = data.filter(|data| !data.is_empty())?;
+    let reads_as_a_reason_document = serde_json::from_str::<serde_json::Value>(data)
+        .is_ok_and(|document| document.is_object() || document.is_array());
+    (!reads_as_a_reason_document).then(|| {
+        SetAlarmStateErrorModeled::InvalidFormatFault(InvalidFormatFault { message: None }).into()
+    })
 }
 
 /// Force the state of the alarm `input` names, and record the history item for the write.
@@ -313,6 +349,10 @@ fn force_state(
         .into());
     };
 
+    // Whether this write MOVED the alarm: the one question both the span armed below and the
+    // history item recorded further down turn on, so the two cannot read it differently.
+    let moved = previous.state_value.as_deref() != Some(input.state_value.as_str());
+
     // "Temporarily sets the state of an alarm for testing purposes. […] Metric alarms returns
     // to their actual state quickly, often within seconds" — the thing that takes a METRIC
     // alarm back is its next evaluation against the stored metric data, which this arms at the
@@ -321,7 +361,17 @@ fn force_state(
     // into a state the evaluation has since taken the alarm out of is a state change of its own,
     // and invokes that state's actions again. A composite alarm is not armed by a span but by
     // its children's states, which the snapshot above holds.
-    store.arm_forced_state(&input.alarm_name, now);
+    //
+    // A write that moved the alarm NOWHERE arms nothing. It is not a transition — it fires no
+    // action, publishes no state-change event and leaves `StateTransitionedTimestamp` where the
+    // last real transition left it — so it has no span of its own to stand for and cannot
+    // postpone an evaluation already owed. Otherwise a caller that re-forces the state it has
+    // just forced — what a client retrying a transition does — would hold the alarm in that
+    // state for as long as it kept asking, and the evaluation that takes the state back, with
+    // the transition the next force would then be, would never come due.
+    if moved {
+        store.arm_forced_state(&input.alarm_name, now);
+    }
 
     // "A summary of the alarm history, in text format."
     // (`AlarmHistoryItem$HistorySummary`) — which state the alarm moved from and which
@@ -342,7 +392,7 @@ fn force_state(
     // the alarm nowhere, which is also why it fires no action. The state update itself still
     // stamps `StateUpdatedTimestamp` above, while `StateTransitionedTimestamp` stays where the
     // last real transition left it.
-    if previous.state_value.as_deref() != Some(input.state_value.as_str()) {
+    if moved {
         store.record_history(
             &input.alarm_name,
             now,

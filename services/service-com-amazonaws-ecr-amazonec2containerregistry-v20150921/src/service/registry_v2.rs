@@ -6,9 +6,10 @@
 //! # The rule this module implements
 //!
 //! Amazon ECR serves the Docker Registry HTTP API V2 on the registry endpoint it publishes
-//! for a registry (AWS's own `<account>.dkr.ecr.<region>.amazonaws.com`, and here the
-//! endpoint a caller reached this emulator on, which is what `GetAuthorizationToken`
-//! reports as its `proxyEndpoint`): a request to `/v2/<name>/manifests/<reference>`
+//! for a registry — AWS's own `<account>.dkr.ecr.<region>.amazonaws.com`, which is what a
+//! repository's `repositoryUri` names, and here also the endpoint a caller reached this
+//! emulator on, which is what `GetAuthorizationToken` reports as its `proxyEndpoint`: a
+//! request to `/v2/<name>/manifests/<reference>`
 //! carrying the `docker login` credential answers the manifest that repository holds for
 //! the reference, and one to `/v2/<name>/blobs/<digest>` answers the blob's own bytes. That
 //! endpoint is what a pull IS — the control-plane operations (`BatchGetImage`,
@@ -219,6 +220,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             return registry_error(500, "UNKNOWN", "the ecr repository store is unavailable");
         };
         let now = ::std::time::SystemTime::now();
+        // Which registry the client addressed: the Region of the endpoint it DIALLED, and
+        // for an endpoint naming none (this emulator's own socket) the Region the
+        // credential it presents was issued for — a `docker login` credential is obtained
+        // per registry.
+        let dialled = crate::state::dialled_registry_region(request_authority(req));
 
         // The credential this registry minted, or the challenge a client answers by
         // fetching one. The expiries the clock has already made due are written down
@@ -227,11 +233,14 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         let Some(password) = presented_password(req) else {
             return unauthorized(req);
         };
-        let principal_arn = {
+        let (principal_arn, region) = {
             let mut store = state.lock();
             store.reclaim_expired_registry_credentials(now);
             match store.honoured_registry_credential(&password, now) {
-                Some(honoured) => honoured.principal_arn.clone(),
+                Some(honoured) => (
+                    honoured.principal_arn.clone(),
+                    dialled.unwrap_or_else(|| honoured.region.clone()),
+                ),
                 None => return unauthorized(req),
             }
         };
@@ -241,17 +250,35 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             RegistryV2Target::Manifest {
                 repository_name,
                 reference,
-            } => self.serve_manifest(&state, req, repository_name, reference, &principal_arn, now),
+            } => self.serve_manifest(
+                &state,
+                req,
+                &AddressedRepository {
+                    region: &region,
+                    name: repository_name,
+                },
+                reference,
+                &principal_arn,
+                now,
+            ),
             RegistryV2Target::Blob {
                 repository_name,
                 digest,
-            } => serve_blob(&state, req, repository_name, digest),
+            } => serve_blob(
+                &state,
+                req,
+                &AddressedRepository {
+                    region: &region,
+                    name: repository_name,
+                },
+                digest,
+            ),
             RegistryV2Target::Unserved => registry_unsupported(),
         }
     }
 
-    /// Serve the manifest `reference` addresses in `repository_name` — and, for a `GET`,
-    /// record the pull it is.
+    /// Serve the manifest `reference` addresses in `repository` — and, for a `GET`,
+    /// cache what a pull through cache rule covers and record the pull it is.
     ///
     /// The reference is a digest when it is written as content is addressed
     /// (`<algorithm>:<hex>`) and a tag otherwise, which is how a registry reads the one
@@ -259,13 +286,20 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// schema the request's `Accept` list admits — the same negotiation `BatchGetImage`
     /// makes for the same stored image (`crate::state::negotiated_manifest`), so the API
     /// and the registry endpoint cannot answer two different documents for one pull.
+    ///
+    /// A `GET` of a reference under a registered pull through cache rule's prefix is the
+    /// pull that CACHES the upstream image, through the one import this registry makes
+    /// whichever plane the pull arrives on
+    /// (`crate::state::registry_pull::import_covered_image`) — so the first `docker pull`
+    /// of a cached path creates the mirrored repository here exactly as `BatchGetImage`
+    /// does. A `HEAD` is a client checking whether a manifest is there and caches nothing.
     fn serve_manifest(
         &self,
         state: &::engine::ServiceState<
             crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
         >,
         req: &RtRequest,
-        repository_name: &str,
+        repository: &AddressedRepository<'_>,
         reference: &str,
         principal_arn: &str,
         now: ::std::time::SystemTime,
@@ -273,8 +307,30 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         let identifier = addressed_image(reference);
         let accepted = accepted_media_types(req);
         let served = {
-            let store = state.lock();
-            let Ok(repo) = store.repository(repository_name) else {
+            // ONE lock over the import and the read it is for, so the document served is the
+            // one the import stored: a repository another request pushes to or deletes
+            // between the two cannot make this pull answer that it found nothing it had just
+            // cached.
+            let mut store = state.lock();
+            let held = store
+                .repository(repository.region, repository.name)
+                .is_ok_and(|repo| repo.lookup_image(&identifier).is_ok());
+            // A `GET` of a manifest IS the pull, and the first pull of a reference a rule
+            // covers is what caches the upstream image. A reference addressing a digest names
+            // CONTENT an import has none to match against, so only a tag is cached; a rule
+            // that covers nothing here, or one the upstream cannot be reached through, leaves
+            // the refusals below to answer. The copy is cached in the registry this pull
+            // addresses, which is the Region the endpoint dialled names.
+            if !held && req.method() == "GET" {
+                crate::state::registry_pull::import_covered_image(
+                    &mut store,
+                    repository.region,
+                    repository.name,
+                    identifier.image_tag.as_deref(),
+                    now,
+                );
+            }
+            let Ok(repo) = store.repository(repository.region, repository.name) else {
                 return registry_error(404, "NAME_UNKNOWN", NAME_UNKNOWN_MESSAGE);
             };
             let Ok(image) = repo.lookup_image(&identifier) else {
@@ -300,12 +356,16 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         // rest of the image is fetched from, so it is what ECR records a pull time and a
         // pull count for. A `HEAD` reports on the manifest without transferring it.
         if req.method() == "GET" {
-            state
-                .lock()
-                .record_image_pull(repository_name, &image_digest, principal_arn, now);
+            state.lock().record_image_pull(
+                repository.region,
+                repository.name,
+                &image_digest,
+                principal_arn,
+                now,
+            );
             // Published with no store lock held, into the CloudWatch store rather than
             // this one.
-            crate::state::pull_metrics::count_repository_pull(&*self.engine, repository_name);
+            crate::state::pull_metrics::count_repository_pull(&*self.engine, repository.name);
         }
 
         let content_type = media_type
@@ -320,7 +380,17 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     }
 }
 
-/// Serve the blob `digest` addresses in `repository_name`.
+/// The repository a registry request addresses: the name its path names, in the registry of
+/// the Region the request resolved to (the endpoint it dialled, else the Region the
+/// credential it presents was issued for).
+struct AddressedRepository<'a> {
+    /// The Region of the registry holding it.
+    region: &'a str,
+    /// The repository's name, as the path spells it.
+    name: &'a str,
+}
+
+/// Serve the blob `digest` addresses in `repository`.
 ///
 /// A blob is in a repository because a layer upload against it was COMPLETED, which is the
 /// record this reads (`crate::state::Repo::layer_blobs`) and the same record the layer
@@ -331,11 +401,11 @@ fn serve_blob(
         crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
     >,
     req: &RtRequest,
-    repository_name: &str,
+    repository: &AddressedRepository<'_>,
     digest: &str,
 ) -> RtResponse {
     let store = state.lock();
-    let Ok(repo) = store.repository(repository_name) else {
+    let Ok(repo) = store.repository(repository.region, repository.name) else {
         return registry_error(404, "NAME_UNKNOWN", NAME_UNKNOWN_MESSAGE);
     };
     // A digest this repository holds no blob under addresses no content here, whether it

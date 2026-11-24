@@ -299,10 +299,10 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         // The resource an INVOCATION addresses is a function AT a version: `Qualifier`
         // "specif[ies] a version or alias to invoke a published version of the function",
         // and an invocation that names none runs the unpublished version, which is what
-        // the output's `ExecutedVersion` reports as `$LATEST`. So the refusal for a pair
-        // that resolves to nothing names that qualified resource, built from the request by
-        // the one construction every invoking operation shares
-        // (`crate::state::addressed_function_arn`).
+        // the output's `ExecutedVersion` reports as `$LATEST`. This entry point is
+        // SYNCHRONOUS — the caller waits on the version that would have run — so the
+        // refusal for a pair that resolves to nothing names that RESOLVED resource
+        // (`crate::state::resolved_invocation_arn`), as `Invoke`'s synchronous types do.
         let reference =
             crate::state::parse_function_reference(&input.function_name).ok_or_else(|| {
                 invalid_parameter(format!(
@@ -312,12 +312,15 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
                     input.function_name
                 ))
             })?;
-        let addressed_arn =
-            crate::state::addressed_arn_of(&region, &reference, input.qualifier.as_deref());
+        let addressed_arn = crate::state::resolved_invocation_arn(
+            &region,
+            &reference,
+            input.qualifier.as_deref(),
+        );
 
         // The store guard lives in THIS block and no longer: everything the run needs is
         // copied out of the record here, and the run below happens with no guard held.
-        let (mut invocation, function_name, resource, kms_key_arn, stopped, qualifier) = {
+        let (mut invocation, function_name, metered, kms_key_arn, stopped, qualifier) = {
             let mut store = state.lock();
         let (record, version) = crate::state::resolve_function(
             &mut store,
@@ -385,7 +388,14 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             return Err(invalid_request_content(message));
         }
 
-        let function_arn = record.versioned_arn(&version);
+        // The ARN the handler is told it was invoked through: the one the CALL addressed,
+        // carrying exactly the qualifier the call named ($LATEST included) and unqualified
+        // only where the call named none (`crate::state::invoked_function_arn`).
+        let invoked_arn = crate::state::invoked_function_arn(
+            &record.arn,
+            crate::state::named_qualifier(&input.function_name, input.qualifier.as_deref())
+                .as_deref(),
+        );
         // `ExecutedVersion` is the version the qualifier resolves to for THIS invocation,
         // never the alias name the call addressed; an alias that splits its invocations
         // between two versions resolves per invocation (`crate::state::alias_routing`).
@@ -397,6 +407,18 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             .config_of(&executed_version)
             .cloned()
             .unwrap_or_else(|| record.config.clone());
+
+        // "Tenant isolation mode allows for invocation to be sent to a corresponding
+        // execution environment dedicated to a specific tenant ID": a response-streaming
+        // invocation is an invocation of the function, so a function configured that way
+        // requires one to name its tenant here exactly as `Invoke` does (see
+        // [`crate::state::untenanted_invocation_refusal`]).
+        if let Some(message) = crate::state::untenanted_invocation_refusal(
+            resolved_config.tenancy_config.as_ref(),
+            input.tenant_id.as_deref(),
+        ) {
+            return Err(invalid_parameter(message));
+        }
 
         if invocation_type == INVOCATION_TYPE_DRY_RUN {
             // "DryRun – Validate parameter values and verify that the user or role has
@@ -418,26 +440,32 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         let stopped = crate::state::guardrail(record, chain.as_deref(), now)
             == crate::state::Guardrail::Stopped;
         let function_name = record.config.name.clone();
-        let resource = crate::state::invoked_resource(&function_name, &version);
+        let metered =
+            crate::state::InvokedTarget::new(&function_name, &version, &executed_version);
         // Everything the RUN needs is copied out of the record here, because the run
         // happens with no store guard held.
         let invocation = crate::state::Invocation {
             function_name: function_name.clone(),
             executed_version: executed_version.clone(),
-            invoked_function_arn: function_arn.clone(),
+            invoked_function_arn: invoked_arn.clone(),
             region: region.clone(),
             runtime: resolved_config.runtime.clone(),
             handler: resolved_config.handler.clone(),
-            code_revision: resolved_config.revision_id.clone(),
+            code_revision: record
+                .serving_revision_of(&executed_version, &resolved_config.revision_id),
             variables: resolved_config.environment.clone(),
             memory_size: resolved_config.memory_size,
+            ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
             architecture: resolved_config
                 .architectures
                 .first()
                 .cloned()
                 .unwrap_or_default(),
-            zip_bytes: record.code_of(&executed_version).zip_bytes.clone(),
+            zip_bytes: record
+                .serving_code_of(&executed_version)
+                .zip_bytes
+                .clone(),
             layer_zips: crate::state::layer_archives(&resolved_config.layers),
             payload: payload.to_vec(),
             client_context,
@@ -462,12 +490,13 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             // emulator through the callback the framework handed THIS request, signing
             // every call the handler makes as the session of the function's own execution
             // role (`crate::state::execution_role_session`).
-            aws: crate::state::function_sdk_access(
+            aws: crate::state::function_sdk_access_in_vpc(
                 &*self.engine,
                 ctx,
                 &region,
                 &resolved_config.role,
                 &function_name,
+                &record.vpc_network_interface_ids,
             ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`).
@@ -480,15 +509,18 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             // the failure it came to (`crate::state::metrics`).
             metrics: Some(crate::state::InvocationMetrics::new(
                 &*self.engine,
-                &function_name,
-                &resource,
+                &metered,
             )),
+            // This operation IS the response-streaming delivery, so the run answers under
+            // that delivery's own quota rather than the buffered one
+            // (`crate::state::execution::MAX_STREAMED_RESPONSE_BYTES`).
+            streamed: true,
         };
         let kms_key_arn = resolved_config.kms_key_arn.clone();
             (
                 invocation,
                 function_name,
-                resource,
+                metered,
                 kms_key_arn,
                 stopped,
                 version,
@@ -511,7 +543,7 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         {
             Ok(admitted) => admitted,
             Err(refused) => {
-                crate::state::publish_throttle(&*self.engine, &function_name, &resource);
+                crate::state::publish_throttle(&*self.engine, &metered);
                 return Err(throttled(refused));
             }
         };
@@ -526,6 +558,14 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             admitted.concurrent_executions,
             now,
         );
+        // An invocation of a qualifier with provisioned concurrency is metered on the
+        // provisioned-concurrency family for what the admission found, exactly as on `Invoke`
+        // (`crate::state::metrics`).
+        crate::state::publish_provisioned_concurrency(
+            &*self.engine,
+            &metered,
+            &admitted.provisioned,
+        );
         // The invocation this call runs is the one its answer names, exactly as on `Invoke`.
         crate::service::request_id_header::serving_invocation(&invocation.request_id);
         // The invocation is admitted to the function at this point, so it is metered as one
@@ -533,7 +573,7 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         // (`crate::state::metrics`) before the run is attempted: the count is of invocation
         // requests that reached the function, and says nothing about what the execution
         // produced.
-        crate::state::publish_invocation(&*self.engine, &function_name, &resource);
+        crate::state::publish_invocation(&*self.engine, &metered);
 
         // A function whose environment variables are encrypted with a customer managed key
         // is only invoked while that key can decrypt them, exactly as on `Invoke`.
@@ -554,7 +594,10 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         // that "is returned when the stream has ended and all the payload chunks have been
         // returned" — carrying the error of a handler that raised, and the log tail when
         // the caller asked for one.
-        let invoked = crate::state::run_invocation(invocation)
+        // This operation starts no durable execution — it is not the operation that answers
+        // a `DurableExecutionArn` — so the run it makes is no execution's run and reports no
+        // step onto one.
+        let invoked = crate::state::run_invocation(invocation, None)
             .await
             .map_err(unrunnable)?;
         streamed_response(
@@ -735,17 +778,6 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeWithResponseStreamError {
         crate::state::Unrunnable::NoHandler => invalid_parameter(
             "The function configuration names no Handler to run.".to_string(),
         ),
-        crate::state::Unrunnable::PackageNotHeld => {
-            InvokeWithResponseStreamErrorModeled::InvalidZipFileException(InvalidZipFileException {
-                r#type: None,
-                message: Some(
-                    "The deployment package of this function is not held by this emulator, so \
-                     there is nothing to run."
-                        .to_string(),
-                ),
-            })
-            .into()
-        }
         crate::state::Unrunnable::PackageUnreadable(why) => {
             InvokeWithResponseStreamErrorModeled::InvalidZipFileException(InvalidZipFileException {
                 r#type: None,

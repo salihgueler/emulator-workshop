@@ -9,8 +9,9 @@
 //! job arguments associated with this run … that your own job-execution script consumes".
 //! So a run of a job IS one execution of that script with those arguments, and the state
 //! the run comes to rest in is whatever that execution came to: `SUCCEEDED` for a script
-//! that exited cleanly, and the modelled failure state carrying the SCRIPT'S own error for
-//! one that raised.
+//! that exited cleanly — one that ran to its end, and one that ENDED THE PROGRAM with an exit
+//! status of zero ([`SCRIPT_ENTRY_SOURCE`]) — and the modelled failure state carrying the
+//! SCRIPT'S own error for one that raised or exited with any other status.
 //!
 //! That is what this module does, and nothing about it is synthesised:
 //!
@@ -30,27 +31,36 @@
 //!
 //! # Where the script runs from, and when
 //!
-//! The execution is performed where a run is BEGUN — by `StartJobRun`, by a trigger's
-//! actions, or by a trigger whose batch window the clock ran out on — with no store guard
-//! held, exactly as a column statistics task run reads its table's data
-//! ([`super::compute_column_statistics`]). A run whose script has not been performed yet is
-//! marked [`JobRunEntry::awaiting_script`], so an operation that reads a job's runs performs
+//! The execution is HANDED OFF where a run is BEGUN — by `StartJobRun`, by a trigger's
+//! actions, or by a trigger whose batch window the clock ran out on — to a task of this
+//! process, with no store guard held and with no request waiting on it. That is what a job run
+//! IS: `StartJobRun` "starts a job run" and answers the id it minted, while the run itself
+//! goes on in the background, so the call that starts a run is not held for as long as the
+//! script takes and a client polling `GetJobRun` observes the run WHILE its script is running
+//! rather than only before and after it. A run whose script has not been performed yet is
+//! marked [`JobRunEntry::awaiting_script`], so an operation that reads a job's runs hands off
 //! what that run was already owed rather than reporting a run nothing is running: the
 //! execution was owed the instant the run began, whoever began it.
+//!
+//! WHAT the run then REPORTS is the clock's, not this module's: the state the execution came
+//! to is owed one span after the run has been [`JOB_RUN_STATE_RUNNING`], and never before one
+//! span after the execution itself answered ([`JobRunEntry::record_execution`]) — so the run
+//! passes through `RUNNING` for as long as its script takes, and a client polling it observes
+//! every state it goes through.
 //!
 //! # Bounds
 //!
 //! A script is caller-supplied code, so every bound is this emulator's and none of them is
-//! reachable from the script: how many scripts run at once
-//! ([`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], with a bounded wait for a permit), how many one call
-//! performs ([`MAX_JOB_SCRIPT_RUNS_PER_CALL`]) and for how long
-//! ([`JOB_SCRIPT_CALL_CEILING`]), how long one script's own run may last
-//! ([`JOB_SCRIPT_RUN_CEILING`], which also clamps the job's own `Timeout`), how much of THIS
-//! HOST's time one run may take ([`JOB_SCRIPT_HOST_CEILING`], which the engine stops the run
-//! on) and how long the call waits for the thread it runs on ([`JOB_SCRIPT_HOST_WAIT`]), how
-//! large the script may be ([`MAX_JOB_SCRIPT_BYTES`], enforced by the ranged read), and the
-//! step ([`MAX_JOB_SCRIPT_STEPS`]), memory, recursion, log and answer ceilings the interpreter
-//! is given ([`job_script_budget`]).
+//! reachable from the script: how many scripts run at once and how many handed-off executions
+//! can be in flight at a time ([`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], whose permit is taken
+//! before anything is spawned, with no wait), how many executions one call hands off
+//! ([`MAX_JOB_SCRIPT_RUNS_PER_CALL`] over at most [`MAX_JOBS_PER_SCRIPT_CALL`] jobs), how long
+//! one script's own run may last ([`JOB_SCRIPT_RUN_CEILING`], which also clamps the job's own
+//! `Timeout`), how much of THIS HOST's time one run may take ([`JOB_SCRIPT_HOST_CEILING`],
+//! which the engine stops the run on) and how long the task waits for the thread it runs on
+//! ([`JOB_SCRIPT_HOST_WAIT`]), how large the script may be ([`MAX_JOB_SCRIPT_BYTES`], enforced
+//! by the ranged read), and the step ([`MAX_JOB_SCRIPT_STEPS`]), memory, recursion, log and
+//! answer ceilings the interpreter is given ([`job_script_budget`]).
 //!
 //! # What decides the state a run comes to rest in
 //!
@@ -107,20 +117,28 @@ pub const MAX_JOB_SCRIPT_BYTES: usize = 1024 * 1024;
 /// The longest ONE run of a job script may last in the RUN'S OWN time, whatever the job's
 /// `Timeout` says.
 ///
-/// CHOSEN, not an AWS duration: `Timeout` is stated in minutes and may be as long as seven
-/// days, and the execution happens inside the call that begins the run — so this is the span
-/// this emulator gives a script, and the job's own `Timeout` is clamped DOWN to it before it
-/// bounds anything ([`job_script_budget`]). Because the shortest `Timeout` the model admits
-/// is one minute (`Timeout`'s `@range(min: 1)`), this ceiling is what binds every run today,
-/// and a script that runs past it is reported in the state `Job$Timeout` documents for a run
-/// that was terminated for taking too long.
+/// CHOSEN, not an AWS duration: `Timeout` is "the maximum time that a job run can consume
+/// resources before it is terminated and enters TIMEOUT status" and is stated in minutes, as
+/// long as seven days — so this is the span this emulator gives a script, and the job's own
+/// `Timeout` is clamped DOWN to it before it bounds anything ([`job_script_budget`]). Because
+/// the shortest `Timeout` the model admits is one minute (`Timeout`'s `@range(min: 1)`), this
+/// ceiling is what binds every run today, and a script that runs past it is reported in the
+/// state `Job$Timeout` documents for a run that was terminated for taking too long.
 ///
-/// It is a span of the RUN's own time rather than of this host's: it is read against a clock
-/// the run itself drives ([`JOB_SCRIPT_CLOCK_TICK`]) and spent by the waits the script asks
-/// for, so what a run comes to rest in is the same on an idle host and on a loaded one, and
-/// the host's own speed is not what decides whether a script was terminated. What the run may
-/// take of THIS host is bounded beside it ([`JOB_SCRIPT_HOST_CEILING`]).
-pub const JOB_SCRIPT_RUN_CEILING: Duration = Duration::from_secs(5);
+/// It is generous beside the waits a job script asks for while a client polls the run through
+/// its lifecycle — a script that waits for work to settle before it publishes is ordinary Glue
+/// — because a wait a script asks for KEEPS ITS VALUE: the span is read against a clock the run
+/// itself drives whose waits really pass ([`python::Clock::waiting`]), so the run is reported
+/// `RUNNING` for as long as its script waits and the effects it makes afterwards happen
+/// afterwards.
+///
+/// It remains a span of the RUN's own time rather than of this host's: it is spent by the waits
+/// the script asks for and by one tick per traced event it delivers
+/// ([`JOB_SCRIPT_CLOCK_TICK`]), and by nothing of this host's speed — so what a run comes to
+/// rest in is the same on an idle host and on a loaded one, and the host's own speed is not
+/// what decides whether a script was terminated. What the run may take of THIS host is bounded
+/// beside it ([`JOB_SCRIPT_HOST_CEILING`]).
+pub const JOB_SCRIPT_RUN_CEILING: Duration = Duration::from_secs(40);
 
 /// How far ONE reading of a job script run's clock moves it.
 ///
@@ -144,11 +162,12 @@ pub const JOB_SCRIPT_CLOCK_TICK: Duration = Duration::from_nanos(100);
 ///
 /// It is generous beside the span the engine's phases take in the run's own time
 /// ([`INIT_PHASE_LIMIT`] standing the execution environment up, then
-/// [`JOB_SCRIPT_RUN_CEILING`] of script) — this host may need several times as long of its own
-/// for the same work when it is loaded, and a script that FINISHED must be reported on what it
-/// came to rather than on the host's load — and it is many times the host time the whole step
-/// budget spends ([`MAX_JOB_SCRIPT_STEPS`]), so a script that computes without end is still
-/// answered by that budget rather than by this ceiling.
+/// [`JOB_SCRIPT_RUN_CEILING`] of script) — the waits a script asks for really pass, so that
+/// span is host time as well, this host may need several times as long of its own for the same
+/// work when it is loaded, and a script that FINISHED must be reported on what it came to
+/// rather than on the host's load — and it is many times the host time the whole step budget
+/// spends ([`MAX_JOB_SCRIPT_STEPS`]), so a script that computes without end is still answered
+/// by that budget rather than by this ceiling.
 ///
 /// A run this ceiling stops is one this emulator GAVE UP ON: it is reported in the state a run
 /// that ended on a service error reports, carrying [`job_run_script_host_ceiling_reached`],
@@ -161,7 +180,7 @@ pub const JOB_SCRIPT_HOST_CEILING: Duration = INIT_PHASE_LIMIT
 /// ([`JOB_SCRIPT_HOST_CEILING`]).
 const HOST_CEILING_OVER_THE_ENGINE_SPAN: u32 = 3;
 
-/// How long the call that performs ONE execution waits for the thread that execution runs on.
+/// How long the task that performs ONE execution waits for the thread that execution runs on.
 ///
 /// The host ceiling above plus the grace the engine's own stop needs to land: the stop is
 /// latched by the host and RAISED at the next traced event the interpreter delivers, so a
@@ -176,55 +195,51 @@ pub const JOB_SCRIPT_HOST_WAIT: Duration =
 /// How long the engine's own stop is given to land, once the host ceiling has latched it.
 ///
 /// CHOSEN: the stop is raised at the next traced event, which a running script delivers at
-/// once; this is what the call allows for it before it stops waiting.
+/// once; this is what the task allows for it before it stops waiting.
 pub const JOB_SCRIPT_STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How many job scripts run at once in this process.
+/// How many job scripts run at once in this process, which is also how many handed-off
+/// executions can be in flight at a time.
 ///
-/// CHOSEN: a script runs per job run, so without this the bounds above would be multiplied
-/// by the number of runs an account starts. Two scripts run at a time and the rest wait for
-/// a permit.
-pub const MAX_CONCURRENT_JOB_SCRIPT_RUNS: usize = 2;
-
-/// How long a run waits for one of [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], at most.
-///
-/// CHOSEN: the wait is bounded, so the call that began the run answers either way, and it is
-/// narrowed further by what the CALL has left of [`JOB_SCRIPT_CALL_CEILING`] — so waiting for
-/// an interpreter cannot take a request past that span. A run that waited the whole wait has
-/// not been performed at all: it stays [`JobRunEntry::awaiting_script`], so a later call
-/// performs it rather than this one reporting an outcome nothing produced.
-pub const JOB_SCRIPT_PERMIT_WAIT: Duration = Duration::from_secs(5);
+/// CHOSEN: a script runs per job run, and a script that WAITS holds its interpreter for as
+/// long as it waits, so without this the bounds above would be multiplied by the number of
+/// runs an account starts. This many scripts run at a time — enough for the runs a client
+/// starts beside each other (a job and the job its trigger chains, an allowed run beside a
+/// refused one, a workflow's actions) to be in flight together while a run that waits holds
+/// one of them — and a run that finds no free interpreter is handed off by NOBODY: the permit
+/// is taken before anything is spawned ([`hand_off_job_script`]), so the run stays
+/// [`JobRunEntry::awaiting_script`] and a later call hands it off. Nothing waits for a permit,
+/// so neither a task nor a buffered script accumulates behind this bound.
+pub const MAX_CONCURRENT_JOB_SCRIPT_RUNS: usize = 8;
 
 /// The permits [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`] hands out, for the whole process: the
 /// bound is on how many scripts this emulator runs at once, whichever job or caller asked.
 ///
-/// Held as an owned permit MOVED INTO the thread that runs the script, so it is given back
-/// when that thread really ends — including a run the caller has already given up waiting
-/// for, which would otherwise take this bound past its count while its thread was still
-/// going.
+/// Taken with no wait at all, BEFORE an execution is handed off, and held as an owned permit
+/// MOVED INTO the thread that runs the script — so it is given back when that thread really
+/// ends, including for a run the caller has already given up waiting for, which would
+/// otherwise take this bound past its count while its thread was still going.
 static JOB_SCRIPT_RUN_PERMITS: ::std::sync::LazyLock<::std::sync::Arc<::tokio::sync::Semaphore>> =
     ::std::sync::LazyLock::new(|| {
         ::std::sync::Arc::new(::tokio::sync::Semaphore::new(MAX_CONCURRENT_JOB_SCRIPT_RUNS))
     });
 
-/// How many job scripts ONE call performs.
+/// How many job scripts ONE call hands off.
 ///
-/// CHOSEN: a call that finds several runs awaiting their script performs this many and
-/// leaves the rest for the next call, so no single request can be made to run an unbounded
+/// CHOSEN: a call that finds several runs awaiting their script hands off this many and
+/// leaves the rest for the next call, so no single request can be made to start an unbounded
 /// number of scripts.
 pub const MAX_JOB_SCRIPT_RUNS_PER_CALL: usize = 8;
 
-/// How long ONE call spends performing owed scripts before it leaves the rest to the next
+/// How long ONE call spends handing off owed scripts before it leaves the rest to the next
 /// call.
 ///
 /// CHOSEN: the ceiling on what a REQUEST costs, beside the ceiling on what one script's own
-/// run costs ([`JOB_SCRIPT_RUN_CEILING`]). A further script is STARTED only while the call
-/// has not already spent this span, the wait for an interpreter is narrowed to what is left
-/// of it ([`JOB_SCRIPT_PERMIT_WAIT`]), and no script in flight is ever cancelled — so a run
-/// is never left claimed by an execution nobody is waiting for, and the longest a call can be
-/// held is this span plus what the LAST execution it began is waited for
-/// ([`JOB_SCRIPT_HOST_WAIT`]) rather than the product of that wait and
-/// [`MAX_JOB_SCRIPT_RUNS_PER_CALL`].
+/// run costs ([`JOB_SCRIPT_RUN_CEILING`]). A further execution is handed off only while the
+/// call has not already spent this span — handing one off is a claim under the store's guard
+/// and a task, so a call reaches this only when the store itself is contended — and no
+/// execution in flight is ever waited for, so the longest a call can be held is this span and
+/// not the product of a script's own span and [`MAX_JOB_SCRIPT_RUNS_PER_CALL`].
 pub const JOB_SCRIPT_CALL_CEILING: Duration = Duration::from_secs(5);
 
 /// How many jobs ONE call performs owed scripts for, for the same reason.
@@ -233,36 +248,51 @@ pub const MAX_JOBS_PER_SCRIPT_CALL: usize = 8;
 /// The stack a script's thread is given: well above the interpreter's clamped recursion
 /// limit, so deep recursion in a script ends that run with the interpreter's own
 /// `RecursionError` rather than touching the thread's guard page.
-const JOB_SCRIPT_STACK_BYTES: usize = 16 * 1024 * 1024;
+///
+/// Shared with the other runs of caller-supplied Python this crate performs
+/// ([`super::statement_execution`]): the thread one run needs is the same whichever work
+/// asked for it.
+pub(super) const JOB_SCRIPT_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many traced events one script may execute.
 ///
-/// CHOSEN: large enough for any ETL script a client runs here — it is several times the
-/// events the scripts of this crate's own suites deliver, the AWS SDK calls they make
-/// included — and small enough that a loop with no exit ends in a small part of the host time
-/// one run may take ([`JOB_SCRIPT_HOST_CEILING`]), so such a loop is answered by THIS budget
-/// rather than by that ceiling. It is a count of the script's OWN work, so it is the same
-/// count on an idle host and on a loaded one, which is what makes the answer to a script that
-/// computes without end the same on both. The span the run's clock gives it allows for this
-/// whole budget ([`JOB_SCRIPT_CLOCK_TICK`]), so a script that spends the budget is reported on
-/// the budget it ran past rather than on the clock.
-pub const MAX_JOB_SCRIPT_STEPS: u64 = 1_000_000;
+/// CHOSEN: large enough for any ETL script a client runs here — a Glue job script resolves
+/// its imports against the ETL library and the Spark runtime this emulator supplies
+/// ([`crate::state::glue_etl`]), which are themselves Python, so standing those modules up
+/// and then running the script's own work both spend from this budget — and small enough
+/// that a loop with no exit ends in a small part of the host time one run may take
+/// ([`JOB_SCRIPT_HOST_CEILING`]), so such a loop is answered by THIS budget rather than by
+/// that ceiling. It is a count of the script's OWN work, so it is the same count on an idle
+/// host and on a loaded one, which is what makes the answer to a script that computes
+/// without end the same on both. The span the run's clock gives it allows for this whole
+/// budget ([`JOB_SCRIPT_CLOCK_TICK`]), so a script that spends the budget is reported on the
+/// budget it ran past rather than on the clock.
+pub const MAX_JOB_SCRIPT_STEPS: u64 = 2_000_000;
 
-/// How much memory one script may add to this process. CHOSEN, for the same reason.
-const MAX_JOB_SCRIPT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// How much memory one script may add to this process. CHOSEN, for the same reason, and
+/// shared with the other runs of caller-supplied Python this crate performs
+/// ([`super::statement_execution`]).
+pub(super) const MAX_JOB_SCRIPT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// How much a script may write to the `/tmp` of the environment it runs in. CHOSEN, for the
+/// same reason, and shared as above: a worker's scratch directory is a disk on the real
+/// service and is held in this process's memory here, so what one script leaves there is
+/// bounded like everything else one run holds.
+pub(super) const MAX_JOB_SCRIPT_SCRATCH_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How deep one script may recurse. The interpreter's own default is below what the frozen
 /// standard library's import chain needs, so this is the limit a run is given; the call that
-/// would raise it is taken away by the engine before any script code runs.
-const MAX_JOB_SCRIPT_RECURSION: usize = 2_000;
+/// would raise it is taken away by the engine before any script code runs. Shared, as above.
+pub(super) const MAX_JOB_SCRIPT_RECURSION: usize = 2_000;
 
 /// How much of a script's output is kept, and how large a value it may answer with.
 ///
 /// Neither reaches the wire: a Glue job run reports no script output, so these only bound
 /// what one run holds in memory.
 const MAX_JOB_SCRIPT_LOG_BYTES: usize = 64 * 1024;
-/// See [`MAX_JOB_SCRIPT_LOG_BYTES`].
-const MAX_JOB_SCRIPT_ANSWER_BYTES: usize = 64 * 1024;
+/// See [`MAX_JOB_SCRIPT_LOG_BYTES`]. Shared with the other runs of caller-supplied Python
+/// this crate performs ([`super::statement_execution`]).
+pub(super) const MAX_JOB_SCRIPT_ANSWER_BYTES: usize = 64 * 1024;
 
 /// The job argument naming the LANGUAGE a job's script is written in: "`--job-language` …
 /// the script programming language. This value must be either `scala` or `python`. If this
@@ -273,6 +303,13 @@ pub const JOB_LANGUAGE_ARGUMENT: &str = "--job-language";
 /// default when a job names no language. A job whose script is in any other language is one
 /// no engine here runs, and its run says exactly that rather than reporting an outcome.
 pub const PYTHON_JOB_LANGUAGE: &str = "python";
+
+/// The job argument naming the JOB a run belongs to, which the SERVICE supplies on the
+/// script's command line: "`--JOB_NAME` … Internal to Glue. Do not set." (AWS Glue's special
+/// job parameters.) A script resolves it like any other argument, so it is on the line every
+/// run's script reads ([`JobScriptPlan::command_line_arguments`]) — and only there: it is not
+/// one of the run's own `Arguments`, which are what the caller and the job definition stated.
+pub const JOB_NAME_ARGUMENT: &str = "JOB_NAME";
 
 /// `JobRun$ErrorMessage` of a run whose job names no script to run.
 ///
@@ -322,6 +359,15 @@ pub fn job_run_script_not_accessible(location: &str) -> String {
 /// that question the way it answers it for every other signed request — against the role's
 /// own policies and the bucket's.
 const JOB_RUN_CREDENTIAL_SOURCE: &str = "glue-job-run-execution-role";
+
+/// The ROLE-SESSION NAME a job run's session of the job's `Role` is opened under.
+///
+/// RECORDED: the principal a service names when it refuses one of a job run's own calls is
+/// `arn:aws:sts::<account>:assumed-role/<the job's role>/GlueJobRunnerSession` — Glue opens a
+/// job runner's session under this ONE name, whichever job is running and whichever run it is,
+/// so the session name is not a value of one run and never the job's own name. The role and the
+/// account in that principal are the job's and this account's; this is the whole of the rest.
+pub const JOB_RUN_ROLE_SESSION_NAME: &str = "GlueJobRunnerSession";
 
 /// `JobRun$ErrorMessage` of a run whose script is in a language no engine of this emulator
 /// runs.
@@ -390,6 +436,42 @@ pub fn job_run_script_bound_reached(bound: &str) -> String {
     format!("The job script was stopped because it ran past {bound}.")
 }
 
+/// What ONE execution of a job's script came to, with the bookmark it committed.
+///
+/// The outcome is what the state the clock owes the run reports
+/// ([`JobRunEntry::record_execution`]); the bookmark is what the script's own `job.commit()`
+/// asked the service to store for the next run of the job, and `None` for a run that
+/// committed none — a script that did not commit, one the bookmark was not enabled for, and
+/// every execution no script answered for.
+#[derive(Debug, Clone)]
+pub struct JobScriptExecution {
+    /// What the execution came to.
+    pub outcome: JobRunOutcome,
+    /// The position the run's own reads reached, as its commit left it.
+    pub committed_bookmark: Option<String>,
+    /// Whether an EXECUTOR was provisioned for the run and ran its script: true once the
+    /// script was handed to the interpreter, and false for a run the service could not
+    /// dispatch at all — one whose execution role it cannot assume, whose script it cannot
+    /// read or whose language it cannot run, each of which fails BEFORE any executor exists.
+    ///
+    /// It is what the run's `ExecutionTime` is read off
+    /// ([`JobRunEntry::execution_time_seconds`]), so a run nothing ran for reports no
+    /// consumed resources.
+    pub executor_ran: bool,
+}
+
+impl From<JobRunOutcome> for JobScriptExecution {
+    /// An outcome reached without any script answering, which commits no bookmark and for
+    /// which no executor was provisioned.
+    fn from(outcome: JobRunOutcome) -> Self {
+        Self {
+            outcome,
+            committed_bookmark: None,
+            executor_ran: false,
+        }
+    }
+}
+
 /// What ONE execution of a job's script came to, which is what the state the clock owes the
 /// run reports ([`JobRunEntry::record_execution`]).
 #[derive(Debug, Clone)]
@@ -444,8 +526,9 @@ pub struct JobScriptPlan {
     pub run_id: String,
     /// `JobCommand$ScriptLocation`: the Amazon S3 path of the script to run.
     pub script_location: Option<String>,
-    /// The run's own arguments — the job's `DefaultArguments` with the start's `Arguments`
-    /// over them — which the script reads off its command line.
+    /// The arguments one execution of the run's script is given — the job's
+    /// `DefaultArguments` with the start's own `Arguments` over them, then the job's
+    /// `NonOverridableArguments` — which the script reads off its command line.
     pub arguments: BTreeMap<String, String>,
     /// `JobRun$Timeout`, in minutes, as the run carries it.
     pub timeout_minutes: i32,
@@ -453,6 +536,19 @@ pub struct JobScriptPlan {
     /// Name (ARN) of the IAM role associated with this job" (`Job$Role`), resolved by the
     /// crate's one reading of that member ([`glue_role_reference`]).
     pub role_arn: String,
+    /// `Job$GlueVersion`, as the run carries it: "Glue version determines the versions of
+    /// Apache Spark and Python that Glue supports", so it is what decides the Spark the
+    /// script is run against ([`crate::state::glue_etl`]).
+    pub glue_version: String,
+    /// The JOB BOOKMARK this job's last committed run left — "a point that a job can resume
+    /// processing" (`JobBookmarkEntry`) — and `None` for a job whose bookmark holds no
+    /// position: one no committed run has written and one a reset has cleared.
+    ///
+    /// It is handed to the run so a script whose `--job-bookmark-option` enables the
+    /// bookmark reads only what is new to each of its transformation contexts, and what that
+    /// run's own `job.commit()` reaches is stored back against the job
+    /// ([`crate::state::JobBookmarkState::record_commit`]).
+    pub bookmark: Option<String>,
 }
 
 impl JobScriptPlan {
@@ -465,12 +561,17 @@ impl JobScriptPlan {
             run_id: run.id.clone(),
             script_location: job.command.script_location.clone(),
             arguments: run
-                .arguments
+                .effective_arguments
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
             timeout_minutes: run.timeout,
             role_arn: glue_role_reference(&job.role).arn,
+            glue_version: run.glue_version.clone(),
+            bookmark: job
+                .bookmark
+                .as_ref()
+                .and_then(|bookmark| bookmark.job_bookmark.clone()),
         })
     }
 
@@ -491,9 +592,22 @@ impl JobScriptPlan {
     /// the script's own path followed by each argument as `--name value` — in name order, so
     /// one run's line does not depend on a map's iteration order. A stored name that does
     /// not already carry the marker is given it, because that is the form a script resolves.
+    ///
+    /// The line also carries [`JOB_NAME_ARGUMENT`], which the SERVICE supplies rather than
+    /// the caller — so a script that resolves it reads the name of the job being run — and
+    /// never twice: an argument the run itself carries under that name is the one on the
+    /// line.
     #[must_use]
     pub fn command_line_arguments(&self) -> Vec<String> {
-        let mut line = Vec::with_capacity(self.arguments.len() * 2);
+        let mut line = Vec::with_capacity(self.arguments.len() * 2 + 2);
+        if !self
+            .arguments
+            .keys()
+            .any(|name| name.trim_start_matches('-') == JOB_NAME_ARGUMENT)
+        {
+            line.push(format!("--{JOB_NAME_ARGUMENT}"));
+            line.push(self.job_name.clone());
+        }
         for (name, value) in &self.arguments {
             let flagged = if name.starts_with("--") {
                 name.clone()
@@ -522,6 +636,7 @@ pub fn job_script_budget(timeout_minutes: i32) -> python::Budget {
         wall_clock: configured_timeout(timeout_minutes).min(JOB_SCRIPT_RUN_CEILING),
         steps: MAX_JOB_SCRIPT_STEPS,
         memory_bytes: MAX_JOB_SCRIPT_MEMORY_BYTES,
+        ephemeral_bytes: MAX_JOB_SCRIPT_SCRATCH_BYTES,
         log_bytes: MAX_JOB_SCRIPT_LOG_BYTES,
         response_bytes: MAX_JOB_SCRIPT_ANSWER_BYTES,
         recursion_limit: MAX_JOB_SCRIPT_RECURSION,
@@ -537,22 +652,28 @@ fn configured_timeout(timeout_minutes: i32) -> Duration {
     timeout_minutes_as_duration(timeout_minutes, MAX_TIMEOUT_MINUTES)
 }
 
-/// Perform the script of every run of `job_names` that is still awaiting one, and record
-/// what each execution came to.
+/// Hand off the script of every run of `job_names` that is still awaiting one, so each of
+/// those runs executes and records what its execution came to.
 ///
 /// This is the ONE place a job run's script is run from, so a run begun by `StartJobRun`, by
 /// a trigger's actions and by a trigger whose batch window ran out are all executed the same
-/// way. Awaited with NO store guard held: the plan is copied out under the guard, the script
-/// runs without it, and the outcome is recorded under it again.
+/// way. Nothing of it happens under the store's guard: the plan is copied out under the
+/// guard, the script runs without it, and the outcome is recorded under it again.
 ///
-/// NOTHING IS SPAWNED: each script is compiled and executed inside this process by the
+/// The execution is the RUN's work and not the request's, so this call does not wait for it:
+/// each claimed execution is handed to a task of this process ([`hand_off_job_script`]) and
+/// the call answers. That is what makes a job run observable while it is in flight — the run
+/// is `STARTING`, then [`JOB_RUN_STATE_RUNNING`] for as long as its script runs, and only one
+/// span after that execution answered the state it came to
+/// ([`JobRunEntry::record_execution`]) — and what keeps the call that starts a run from being
+/// held for as long as the script takes.
+///
+/// NO PROCESS IS SPAWNED: each script is compiled and executed inside this process by the
 /// embedded interpreter, contained and bounded as the module docs set out. What ONE call
-/// costs is bounded twice over — at most [`MAX_JOB_SCRIPT_RUNS_PER_CALL`] scripts, and a
-/// further one started only while the call has not already spent
-/// [`JOB_SCRIPT_CALL_CEILING`] — so a slow or looping script cannot hold the request that
-/// called this open beyond that span and what the last execution it began is waited for
-/// ([`JOB_SCRIPT_HOST_WAIT`]), and the runs it did not reach stay owed rather than being
-/// reported as anything.
+/// costs is bounded all the same — at most [`MAX_JOB_SCRIPT_RUNS_PER_CALL`] executions handed
+/// off over at most [`MAX_JOBS_PER_SCRIPT_CALL`] jobs, and a further one handed off only while
+/// the call has not already spent [`JOB_SCRIPT_CALL_CEILING`] — and the runs it did not reach
+/// stay owed rather than being reported as anything.
 ///
 /// A run that FAILED and still has retry budget owes the service a further attempt
 /// (`Job$MaxRetries`), which is recorded once that run has come to rest and performed by
@@ -569,9 +690,9 @@ pub async fn perform_owed_job_runs<Eng: ::std::marker::Send + ::std::marker::Syn
         return;
     };
     let began = ::std::time::Instant::now();
-    let mut performed = 0usize;
+    let mut handed_off = 0usize;
     for job_name in job_names.iter().take(MAX_JOBS_PER_SCRIPT_CALL) {
-        while performed < MAX_JOB_SCRIPT_RUNS_PER_CALL
+        while handed_off < MAX_JOB_SCRIPT_RUNS_PER_CALL
             && began.elapsed() < JOB_SCRIPT_CALL_CEILING
         {
             // What the next owed execution is, resolved under the guard; the guard is
@@ -594,49 +715,44 @@ pub async fn perform_owed_job_runs<Eng: ::std::marker::Send + ::std::marker::Syn
                 };
                 match JobScriptPlan::of(job, &run_id) {
                     Some(plan) => plan,
-                    None => break,
+                    // Nothing can be run without a plan, so the claim goes straight back:
+                    // a run left claimed by an execution nobody performs would report the
+                    // state it is in while its script runs for ever.
+                    None => {
+                        job.release_script_claim(&run_id);
+                        break;
+                    }
                 }
             };
 
-            let Some(outcome) = perform_job_script(
+            // The credential the run's own calls are made with is minted HERE, where the
+            // request's own context is: it is the session of the job's execution role
+            // ([`execution_role_identity`], the one mint this workspace has for one), opened
+            // under the name Glue opens a job runner's session under
+            // ([`JOB_RUN_ROLE_SESSION_NAME`]) — so the principal that session speaks for is the
+            // one a service names when it refuses one of the run's calls — and the execution
+            // the run is handed is given it rather than reaching for a credential of its own.
+            let identity = execution_role_identity(
+                engine,
+                ctx.credential_store(),
+                &plan.role_arn,
+                JOB_RUN_ROLE_SESSION_NAME,
+                SystemTime::now(),
+            );
+            let access = function_sdk_access(
                 engine,
                 ctx,
                 region,
-                &plan,
-                JOB_SCRIPT_CALL_CEILING.saturating_sub(began.elapsed()),
-            )
-            .await
-            else {
-                // Nothing ran: the claim goes back, so a later call performs the run rather
-                // than this one reporting an outcome no execution produced.
-                let mut store = state.lock();
-                if let Some(job) = store.job_mut(region, job_name) {
-                    job.release_script_claim(&plan.run_id);
-                }
-                break;
-            };
-            performed += 1;
-
-            let mut store = state.lock();
-            let Some(job) = store.job_mut(region, job_name) else {
-                break;
-            };
-            if let Some(run) = job.run_mut(&plan.run_id) {
-                run.record_execution(&outcome, SystemTime::now());
-            }
-            ::tracing::info!(
-                job = %plan.job_name,
-                run = %plan.run_id,
-                state = %outcome.job_run_state(),
-                "ran a Glue job run's script"
+                &plan.role_arn,
+                JOB_RUN_ROLE_SESSION_NAME,
             );
+            if !hand_off_job_script(&state, ctx.callback(), region, plan, identity, access) {
+                break;
+            }
+            handed_off += 1;
         }
     }
 
-    // A run that has COME TO REST is an event this service publishes: the state changes the
-    // clock materialised above are recorded and put on the account's default EventBridge bus
-    // here, with the store's guard released, so the call that brings a run to rest is the
-    // call that publishes it ([`super::job_run_events`]).
     // A run that has COME TO REST is an event this service publishes: the state changes the
     // clock materialised above are recorded here, with the store's guard released, and the
     // publication — and every state the clock still owes these runs — is handed to the clock
@@ -645,51 +761,202 @@ pub async fn perform_owed_job_runs<Eng: ::std::marker::Send + ::std::marker::Syn
         ctx.callback(),
         &state,
         region,
-        // The jobs this call performed owed work for, bounded the same way that work is.
+        // The jobs this call handed owed work off for, bounded the same way that work is.
         &job_names[..job_names.len().min(MAX_JOBS_PER_SCRIPT_CALL)],
     );
 }
 
-/// Run ONE job script and answer what it came to, or `None` when nothing ran it.
+/// Hand ONE claimed execution to a task of this process, and answer whether it was taken on.
+///
+/// The run's script is the RUN's work: it is performed past the life of the request that
+/// claimed it, so the caller is not held for as long as the script takes and the run is
+/// observable while its script runs. Everything the execution needs is OWNED — the plan copied
+/// out of the store, the Region, the store handle, the callback this emulator's services reach
+/// each other through, and the credential the run's own calls are signed with — so the task
+/// holds nothing of the request.
+///
+/// What bounds the hand-off is the INTERPRETER PERMIT, taken HERE and before anything is
+/// spawned: at most [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`] executions exist at a time for the whole
+/// process, whichever job or caller asked, so neither the tasks in flight nor the script bytes
+/// they buffer grow with the number of runs an account starts. The permit is OWNED and travels
+/// with the execution into the thread its script runs on, so it is given back when that thread
+/// ends. The task's handle is kept on the store
+/// ([`ComAmazonawsGlueAwsglueState::record_handed_off_execution`]), so an execution this
+/// service began stays reachable rather than detached.
+///
+/// `false` where the execution was NOT handed off — no async runtime to run it on, or no free
+/// interpreter — in which case the claim goes straight back, so the run stays owed its script
+/// and a later call hands it off rather than this one reporting an outcome no execution
+/// produced.
+fn hand_off_job_script(
+    state: &::engine::ServiceState<ComAmazonawsGlueAwsglueState>,
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    plan: JobScriptPlan,
+    identity: Option<CallerIdentity>,
+    access: Option<AwsAccess>,
+) -> bool {
+    let Ok(runtime) = ::tokio::runtime::Handle::try_current() else {
+        release_script_claim(state, region, &plan);
+        return false;
+    };
+    let Ok(permit) = ::std::sync::Arc::clone(&JOB_SCRIPT_RUN_PERMITS).try_acquire_owned() else {
+        ::tracing::debug!(
+            job = %plan.job_name,
+            run = %plan.run_id,
+            "a Glue job run found no free interpreter for its script, so it stays owed one"
+        );
+        release_script_claim(state, region, &plan);
+        return false;
+    };
+    let performed = ::engine::ServiceState::clone(state);
+    let callback = callback.clone();
+    let region = region.to_string();
+    let handle = runtime.spawn(async move {
+        perform_handed_off_job_script(
+            &performed, &callback, &region, &plan, identity, access, permit,
+        )
+        .await;
+    });
+    state.lock().record_handed_off_execution(handle);
+    true
+}
+
+/// Perform ONE handed-off execution and record what it came to on the run it belongs to.
+///
+/// The outcome is recorded under the store's guard, taken only once the execution has
+/// answered: the state the run comes to REST in is what that execution came to, due one span
+/// after the run has been [`JOB_RUN_STATE_RUNNING`] and never before one span after the
+/// execution answered ([`JobRunEntry::record_execution`]). An execution nothing ran gives the
+/// claim back instead, so a later call performs it.
+async fn perform_handed_off_job_script(
+    state: &::engine::ServiceState<ComAmazonawsGlueAwsglueState>,
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    plan: &JobScriptPlan,
+    identity: Option<CallerIdentity>,
+    access: Option<AwsAccess>,
+    permit: ::tokio::sync::OwnedSemaphorePermit,
+) {
+    let Some(execution) =
+        perform_job_script(callback, region, plan, identity, access, permit).await
+    else {
+        // Nothing ran: the claim goes back, so a later call performs the run rather than
+        // anything reporting an outcome no execution produced.
+        release_script_claim(state, region, plan);
+        return;
+    };
+    {
+        let mut store = state.lock();
+        let Some(job) = store.job_mut(region, &plan.job_name) else {
+            return;
+        };
+        if let Some(run) = job.run_mut(&plan.run_id) {
+            run.record_execution(&execution.outcome, execution.executor_ran, SystemTime::now());
+        }
+        // "job.commit() … updates the state of the job bookmark": the position the script's
+        // own commit reached is stored against the job, so the NEXT run of it resumes from
+        // there. A run that committed none leaves the bookmark where it is, and a reset is
+        // what drops it.
+        if let Some(position) = execution.committed_bookmark {
+            job.bookmark
+                .get_or_insert_with(JobBookmarkState::default)
+                .record_commit(position);
+        }
+    }
+    ::tracing::info!(
+        job = %plan.job_name,
+        run = %plan.run_id,
+        state = %execution.outcome.job_run_state(),
+        "ran a Glue job run's script"
+    );
+    // The state this execution decided is still OWED to the run: the clock pump waits for it,
+    // materialises it and publishes the event it produces, so a client that reacts to the run
+    // through EventBridge observes it without calling Glue again
+    // ([`super::job_run_events`]).
+    record_and_publish_job_run_state_changes(
+        callback,
+        state,
+        region,
+        ::std::slice::from_ref(&plan.job_name),
+    );
+}
+
+/// Give the claim on `plan`'s execution back, for an execution nothing performed.
+fn release_script_claim(
+    state: &::engine::ServiceState<ComAmazonawsGlueAwsglueState>,
+    region: &str,
+    plan: &JobScriptPlan,
+) {
+    let mut store = state.lock();
+    if let Some(job) = store.job_mut(region, &plan.job_name) {
+        job.release_script_claim(&plan.run_id);
+    }
+}
+
+impl ComAmazonawsGlueAwsglueState {
+    /// Keep the task a handed-off execution is running on, and drop the handles of the ones
+    /// that have ENDED.
+    ///
+    /// An execution this service began stays reachable while it runs — so it can be abandoned
+    /// deliberately rather than merely forgotten — and what is kept is bounded by the permits
+    /// a hand-off has to take first ([`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], and the statement
+    /// path's own): the handles of finished executions are dropped on every record, so the
+    /// list holds the ones in flight and nothing else.
+    pub fn record_handed_off_execution(&mut self, handle: ::tokio::task::JoinHandle<()>) {
+        self.handed_off_executions
+            .retain(|running| !running.is_finished());
+        self.handed_off_executions.push(handle);
+    }
+}
+
+/// Run ONE job script and answer what it came to, with the bookmark it committed, or `None`
+/// when nothing ran it.
 ///
 /// Every answer is grounded in what really happened: the object store's own refusal for a
 /// script it does not serve, the exception the script raised, or the bound the interpreter
 /// stopped it at.
 ///
-/// `left_of_the_call` is what the CALL still has of [`JOB_SCRIPT_CALL_CEILING`], which caps
-/// the wait for a permit: waiting for an interpreter cannot then take the call past its own
-/// span, so the longest a request is held is that span plus what the execution it began is
-/// waited for ([`JOB_SCRIPT_HOST_WAIT`]).
-async fn perform_job_script<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
-    engine: &Eng,
-    ctx: &smithy_server_runtime::OperationContext<'_>,
+/// `identity` is the session of the job's execution role the script is fetched and run as,
+/// `access` the seam its own AWS calls travel this emulator over — both built by the call that
+/// claimed this execution, where the request's own context is ([`perform_owed_job_runs`]) — and
+/// `permit` this execution's share of [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], taken before it was
+/// handed off, which travels into the thread the script runs on.
+async fn perform_job_script(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
     region: &str,
     plan: &JobScriptPlan,
-    left_of_the_call: Duration,
-) -> Option<JobRunOutcome> {
+    identity: Option<CallerIdentity>,
+    access: Option<AwsAccess>,
+    permit: ::tokio::sync::OwnedSemaphorePermit,
+) -> Option<JobScriptExecution> {
     // A job run is performed BY Glue acting as the job's `Role` ("the name or Amazon
     // Resource Name (ARN) of the IAM role associated with this job", `Job$Role`), so the
     // run is admitted only once this emulator's own IAM has been asked whether Glue can
     // assume that role at all: a role whose trust policy does not admit the Glue service
     // principal backs no run, and the run fails before anything of the job is fetched or
     // executed. Only what IAM ANSWERED fails the run (see
-    // [`super::glue_role_is_unassumable`]), so a role nothing can be shown about — including
-    // an emulator with no IAM to ask — is admitted. Awaited with no store guard held.
-    if glue_role_is_unassumable(ctx, region, &plan.role_arn).await {
+    // [`super::glue_role_is_unassumable_through`]), so a role nothing can be shown about —
+    // including an emulator with no IAM to ask — is admitted. Awaited with no store guard
+    // held.
+    if glue_role_is_unassumable_through(callback, region, &plan.role_arn).await {
         ::tracing::debug!(
             job = %plan.job_name,
             run = %plan.run_id,
             "a Glue job run's execution role cannot be assumed by Glue, so nothing was run"
         );
-        return Some(JobRunOutcome::Failed(messages::job_run_role_not_assumable(
-            &plan.role_arn,
-        )));
+        return Some(
+            JobRunOutcome::Failed(messages::job_run_role_not_assumable(
+                &plan.job_name,
+                &plan.run_id,
+                &plan.role_arn,
+            ))
+            .into(),
+        );
     }
     let language = plan.job_language();
     if language != PYTHON_JOB_LANGUAGE {
-        return Some(JobRunOutcome::Failed(job_run_language_not_runnable(
-            &language,
-        )));
+        return Some(JobRunOutcome::Failed(job_run_language_not_runnable(&language)).into());
     }
     let Some(location) = plan
         .script_location
@@ -697,21 +964,25 @@ async fn perform_job_script<Eng: ::std::marker::Send + ::std::marker::Sync + 'st
         .map(str::trim)
         .filter(|location| !location.is_empty())
     else {
-        return Some(JobRunOutcome::Failed(
-            JOB_RUN_NO_SCRIPT_LOCATION.to_string(),
-        ));
+        return Some(JobRunOutcome::Failed(JOB_RUN_NO_SCRIPT_LOCATION.to_string()).into());
     };
     let Some((bucket, key)) = split_s3_location(location) else {
-        return Some(JobRunOutcome::Failed(job_run_script_unreadable(
-            location,
-            "the location does not name an Amazon S3 object",
-        )));
+        return Some(
+            JobRunOutcome::Failed(job_run_script_unreadable(
+                location,
+                "the location does not name an Amazon S3 object",
+            ))
+            .into(),
+        );
     };
     if key.is_empty() || key.ends_with('/') {
-        return Some(JobRunOutcome::Failed(job_run_script_unreadable(
-            location,
-            "the location does not name an Amazon S3 object",
-        )));
+        return Some(
+            JobRunOutcome::Failed(job_run_script_unreadable(
+                location,
+                "the location does not name an Amazon S3 object",
+            ))
+            .into(),
+        );
     }
     // The script is FETCHED by Glue acting as that same role, so the read is made with a
     // SESSION of it ([`execution_role_identity`], the one mint this workspace has for an
@@ -723,14 +994,7 @@ async fn perform_job_script<Eng: ::std::marker::Send + ::std::marker::Sync + 'st
     // `None` where no session could be minted — nothing is known about the role — in which
     // case the read is made with the credential the framework hands this emulator's handlers,
     // as every other in-process read between two emulated services is.
-    let identity = execution_role_identity(
-        engine,
-        ctx.credential_store(),
-        &plan.role_arn,
-        &plan.job_name,
-        SystemTime::now(),
-    );
-    let source = match read_script(ctx.callback(), region, &bucket, &key, identity.clone()).await {
+    let source = match read_script(callback, region, &bucket, &key, identity).await {
         Ok(source) => source,
         Err(ScriptNotRead::Denied) => {
             ::tracing::debug!(
@@ -740,9 +1004,7 @@ async fn perform_job_script<Eng: ::std::marker::Send + ::std::marker::Sync + 'st
                 "the object store refused a Glue job run's script to the role the job runs \
                  as, so nothing was run"
             );
-            return Some(JobRunOutcome::Failed(job_run_script_not_accessible(
-                location,
-            )));
+            return Some(JobRunOutcome::Failed(job_run_script_not_accessible(location)).into());
         }
         Err(ScriptNotRead::Unreadable(detail)) => {
             ::tracing::debug!(
@@ -752,40 +1014,19 @@ async fn perform_job_script<Eng: ::std::marker::Send + ::std::marker::Sync + 'st
                 detail = %detail,
                 "a Glue job run's script could not be read"
             );
-            return Some(JobRunOutcome::Failed(job_run_script_unreadable(
-                location, &detail,
-            )));
+            return Some(
+                JobRunOutcome::Failed(job_run_script_unreadable(location, &detail)).into(),
+            );
         }
     };
 
-    // How many scripts run at once is bounded, and the wait for a permit is bounded twice:
-    // by its own span and by what the CALL has left — so a request is never held past
-    // [`JOB_SCRIPT_CALL_CEILING`] waiting for an interpreter. A run that waited the whole
-    // wait has not been performed.
-    // The permit is OWNED and travels with the script's own thread, so it is given back when
-    // that thread ends rather than when this caller stops waiting for it.
-    let permit_wait = JOB_SCRIPT_PERMIT_WAIT.min(left_of_the_call);
-    let permit = match ::tokio::time::timeout(
-        permit_wait,
-        ::std::sync::Arc::clone(&JOB_SCRIPT_RUN_PERMITS).acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(permit)) => permit,
-        _ => {
-            ::tracing::debug!(
-                job = %plan.job_name,
-                run = %plan.run_id,
-                "a Glue job run found no free interpreter for its script, so it stays owed one"
-            );
-            return None;
-        }
-    };
+    // The permit this execution holds was taken BEFORE it was handed off, so it is here
+    // already: the script is read and run under it, and it is given back when the thread it
+    // travels into ends.
     // The calls the script itself makes are made as the role the job runs as, over the same
     // in-process callback, and the script never sees the credential. It is the SAME session
     // the script was fetched with: the mint holds one per role and run environment, so the
     // fetch and the run speak for one identity.
-    let access = function_sdk_access(engine, ctx, region, &plan.role_arn, &plan.job_name);
     Some(run_script(plan, &source, &key, access, permit).await)
 }
 
@@ -866,10 +1107,11 @@ async fn read_script(
         .map_err(|_| ScriptNotRead::Unreadable("the script is not text".to_string()))
 }
 
-/// Run `source` as the job's script, on a thread of its own, and answer what it came to.
+/// Run `source` as the job's script, on a thread of its own, and answer what it came to
+/// together with the bookmark its own commit left.
 ///
 /// The interpreter is synchronous and CPU-bound, so it runs on a thread with a stack of its
-/// own rather than on the async runtime, and the caller's wait for it is the host backstop
+/// own rather than on the async runtime, and the wait for it is the host backstop
 /// ([`JOB_SCRIPT_HOST_WAIT`]).
 ///
 /// The span the engine bounds the run itself by is read against a clock the RUN drives
@@ -889,7 +1131,7 @@ async fn run_script(
     key: &str,
     access: Option<AwsAccess>,
     permit: ::tokio::sync::OwnedSemaphorePermit,
-) -> JobRunOutcome {
+) -> JobScriptExecution {
     let budget = job_script_budget(plan.timeout_minutes);
     // Where the script is reported to run from: the path a job script is placed at on the
     // worker that runs it, which is what its own traceback frames name.
@@ -898,22 +1140,19 @@ async fn run_script(
         "path": path,
         "source": source,
         "arguments": plan.command_line_arguments(),
+        // The point this job's last committed run left, which a run the bookmark is enabled
+        // for resumes its source reads from ([`crate::state::glue_etl`]).
+        "bookmark": plan.bookmark,
     })
     .to_string();
-    let modules = vec![
-        PackageModule {
-            path: format!("{SCRIPT_ENTRY_MODULE}.py"),
-            source: SCRIPT_ENTRY_SOURCE.to_string(),
-        },
-        PackageModule {
-            path: "awsglue/__init__.py".to_string(),
-            source: AWSGLUE_SOURCE.to_string(),
-        },
-        PackageModule {
-            path: "awsglue/utils.py".to_string(),
-            source: AWSGLUE_UTILS_SOURCE.to_string(),
-        },
-    ];
+    let modules = ::std::iter::once(PackageModule {
+        path: format!("{SCRIPT_ENTRY_MODULE}.py"),
+        source: SCRIPT_ENTRY_SOURCE.to_string(),
+    })
+    // The AWS Glue ETL library and the Spark runtime under it, which is what a job script
+    // resolves its own imports against ([`crate::state::glue_etl`]).
+    .chain(crate::state::glue_etl_modules(&plan.glue_version))
+    .collect::<Vec<_>>();
     let run_id = plan.run_id.clone();
     let handler = format!("{SCRIPT_ENTRY_MODULE}.{SCRIPT_ENTRY_FUNCTION}");
     let (sender, receiver) = ::tokio::sync::oneshot::channel();
@@ -930,40 +1169,95 @@ async fn run_script(
                     // A Glue job script reads its parameters off its command line, so the run
                     // is given no environment of its own.
                     environment: &::std::collections::BTreeMap::new(),
+                    // The instruction set the environment the script runs in has, which the
+                    // run reports as its own machine. A job run names none, so it is the one
+                    // the engine's own runtime reports when none is named.
+                    architecture:
+                        ::service_com_amazonaws_lambda_awsgirapiservice::state::DEFAULT_ARCHITECTURE,
                     event: Some(&event),
                     request_id: &run_id,
                     invoked_function_arn: "",
                     client_context: None,
+                    // The tenant context an AWS Lambda INVOCATION carries, which that
+                    // runtime reports to its handler as `context.tenant_id`: a Glue job run
+                    // carries no such value — neither `StartJobRun` nor the modelled
+                    // `JobRun` has a tenant member — so there is none to report, and nothing
+                    // of this run's scope rests on it. What scopes the run is
+                    // request-derived and passed beside it: the role session its own AWS
+                    // calls are made as, built from the job's `Role`
+                    // ([`JobScriptPlan::role_arn`]), and the Region of the endpoint the
+                    // start arrived at, both of which reach the guest through `aws`.
                     tenant_id: None,
                     budget,
                     aws: access.as_ref(),
+                    // A job script is no Lambda durable execution's run, so it takes no step
+                    // of one and checkpoints nothing onto one.
+                    durable: None,
                 },
                 // The clock the run's own span is read against: one the RUN drives, a tick
                 // per traced event it delivers and the waits it asks for, so the state the
                 // run comes to rest in is what the script came to rather than what this
                 // host's load made of it — stating what the run may take of THIS host
                 // besides, which is the bound the engine stops it on whatever its own clock
-                // reads.
-                &python::Clock::driven(JOB_SCRIPT_CLOCK_TICK).within(JOB_SCRIPT_HOST_CEILING),
+                // reads. The waits it asks for really PASS ([`python::Clock::waiting`]): a
+                // job run is observed by a client while it is in flight, so a script that
+                // waits keeps its run `RUNNING` for that span and the effects it makes after
+                // waiting are made after it.
+                &python::Clock::driven(JOB_SCRIPT_CLOCK_TICK)
+                    .waiting()
+                    .within(JOB_SCRIPT_HOST_CEILING),
             );
             let _ = sender.send(finished);
         });
+    // A thread that could not be started ran nothing: no executor exists for the run, so it
+    // consumed no resources.
     if let Err(error) = spawned {
         return JobRunOutcome::EndedInError(format!(
             "the thread the job script runs on could not be started: {error}"
-        ));
+        ))
+        .into();
     }
+    // Past here the script IS being run: an executor exists for this run, whatever the
+    // execution goes on to come to, so the run consumed resources and reports the span it
+    // took.
+    let ran = |outcome: JobRunOutcome, committed_bookmark: Option<String>| JobScriptExecution {
+        outcome,
+        committed_bookmark,
+        executor_ran: true,
+    };
     match ::tokio::time::timeout(JOB_SCRIPT_HOST_WAIT, receiver).await {
-        Ok(Ok(finished)) => read_outcome(&finished.completion),
-        Ok(Err(_)) => JobRunOutcome::EndedInError(
-            "the thread the job script ran on ended without reporting".to_string(),
+        Ok(Ok(finished)) => ran(
+            read_outcome(&finished.completion),
+            committed_bookmark(&finished.completion),
+        ),
+        Ok(Err(_)) => ran(
+            JobRunOutcome::EndedInError(
+                "the thread the job script ran on ended without reporting".to_string(),
+            ),
+            None,
         ),
         // The thread has still not answered a grace period past the host time one run may
         // take — which the engine has by then stopped the run on — so it is given up on and
         // the run reports that this emulator has no outcome for it. Nothing of the script's
         // own span ran out, so it is not reported as terminated for taking too long.
-        Err(_elapsed) => JobRunOutcome::EndedInError(job_run_script_unanswered()),
+        Err(_elapsed) => ran(JobRunOutcome::EndedInError(job_run_script_unanswered()), None),
     }
+}
+
+/// The bookmark the script's own `job.commit()` left for the service to store, read off what
+/// the execution ANSWERED — and `None` for a run that committed none and for every completion
+/// no script answered for.
+///
+/// The answer is the entry module's ([`SCRIPT_ENTRY_SOURCE`]), and its size is bounded by
+/// what one run may answer with ([`MAX_JOB_SCRIPT_ANSWER_BYTES`]), so what is stored against
+/// a job is bounded by that same ceiling.
+fn committed_bookmark(completion: &python::Completion) -> Option<String> {
+    let python::Completion::Returned(answer) = completion else {
+        return None;
+    };
+    let answered: ::serde_json::Value = ::serde_json::from_str(answer).ok()?;
+    let committed = answered.get("bookmark")?.as_str()?;
+    (!committed.is_empty()).then(|| committed.to_string())
 }
 
 /// What the run reports for a script the interpreter answered for.
@@ -1031,6 +1325,19 @@ const SCRIPT_ENTRY_FUNCTION: &str = "run";
 /// run — as the `__main__` module, with the job's arguments on `sys.argv` — and lets
 /// whatever the script raises travel out to the engine, which is what reports it.
 ///
+/// A script is a PROGRAM, so the way it ENDS is its exit status: `sys.exit()` raises
+/// `SystemExit`, whose `code` is `None` for a plain `sys.exit()` and the status for
+/// `sys.exit(status)` — and Python's own rule is that `None` is equivalent to zero and any
+/// other object means a failure. So a script that exits with a status of zero (or with none at
+/// all) ran to its end and the run SUCCEEDS, while one that exits with any other status failed
+/// and that status travels on as the program's own, exactly as a non-zero exit of a job script
+/// on a Glue worker fails its run.
+///
+/// It is also the two ends of the JOB BOOKMARK: the point the job's last committed run left
+/// is taken up before the script runs, and what the script's own `job.commit()` reached is
+/// what the module ANSWERS with, for the service to store against the job — including for a
+/// script that committed and then exited, because that script did commit.
+///
 /// Nothing here is a bound or a containment: both are the engine's, in host code no script
 /// can reach.
 const SCRIPT_ENTRY_SOURCE: &str = r#"
@@ -1038,73 +1345,36 @@ const SCRIPT_ENTRY_SOURCE: &str = r#"
 
 import sys
 
+from awsglue import _bookmark
+
 
 def run(event, context):
     # The command line a job script resolves its arguments off: the script's own path
     # followed by the job's arguments, which is what AWS Glue hands the script.
     sys.argv = [event["path"]] + list(event["arguments"])
+    # The job bookmark this job's last committed run left: a run whose
+    # `--job-bookmark-option` enables it reads only what is new to each of its
+    # transformation contexts, from this point.
+    _bookmark.begin(event.get("bookmark"))
     # A script is run as a program, so its globals are those of the main module and its
     # `if __name__ == "__main__":` guard holds, exactly as on a Glue worker.
     script_globals = {"__name__": "__main__", "__file__": event["path"]}
-    exec(compile(event["source"], event["path"], "exec"), script_globals)
-    return None
+    try:
+        exec(compile(event["source"], event["path"], "exec"), script_globals)
+    except SystemExit as exiting:
+        # How a program ENDS: `sys.exit()` with no status, or with zero, is a script that ran
+        # to its end, so the run comes to rest on what the script did rather than on the
+        # exception that ended it. Any other status is the script failing, and it travels on
+        # to the engine as the program's own exit status.
+        if exiting.code is not None and exiting.code != 0:
+            raise
+    # What the run answers with is the bookmark the script's own commit left, which the
+    # service stores for the next run of this job; a script that committed none answers none.
+    return {"bookmark": _bookmark.committed()}
 "#;
 
-/// `awsglue`: the package AWS Glue ships on a job script's import path. Only the part this
-/// emulator can serve is here ([`AWSGLUE_UTILS_SOURCE`]); importing anything else of it
-/// raises, as it does in an environment that does not have it.
-const AWSGLUE_SOURCE: &str = r#"
-"""The `awsglue` package, as this emulator supplies it on a job script's import path."""
-"#;
-
-/// `awsglue.utils`: the argument resolution a Glue job script reads its parameters through.
-///
-/// "`getResolvedOptions(args, options)`" takes `sys.argv` and the names the script wants,
-/// and answers a dictionary of them — AWS documents it as the way "to retrieve the arguments
-/// that were passed", and a job argument is named on the command line as `--name value`. A
-/// name the line does not carry raises `GlueArgumentError`, because the script asked for a
-/// parameter the run was not given.
-const AWSGLUE_UTILS_SOURCE: &str = r#"
-"""Resolving a Glue job's own arguments off the command line it was run with."""
-
-
-class GlueArgumentError(Exception):
-    """A requested job argument the run was not given."""
-
-
-def _named_arguments(args):
-    """Every `--name value` (or `--name=value`) pair of a command line, by name."""
-    named = {}
-    index = 0
-    while index < len(args):
-        token = args[index]
-        index += 1
-        if not token.startswith("--"):
-            continue
-        name = token[2:]
-        if "=" in name:
-            name, value = name.split("=", 1)
-            named[name] = value
-            continue
-        if index < len(args) and not args[index].startswith("--"):
-            named[name] = args[index]
-            index += 1
-        else:
-            named[name] = ""
-    return named
-
-
-def getResolvedOptions(args, options):
-    """The job arguments `options` names, read off the command line `args`."""
-    named = _named_arguments(list(args))
-    resolved = {}
-    for option in options or []:
-        name = option[2:] if option.startswith("--") else option
-        if name not in named:
-            raise GlueArgumentError("argument --%s is required" % name)
-        resolved[name] = named[name]
-    return resolved
-"#;
+// `awsglue` and the Spark runtime under it live in [`crate::state::glue_etl`], which is
+// what a script's own imports resolve against.
 
 #[cfg(test)]
 mod tests {
@@ -1133,6 +1403,9 @@ mod tests {
                     error_type: "ValueError".to_string(),
                     error_message: "the input partition is malformed".to_string(),
                     stack_trace: Vec::new(),
+                    // The script's own code raised, which is not the phase that stands an
+                    // interpreter up for it.
+                    initialization: false,
                 },
                 JOB_RUN_STATE_FAILED,
                 Some("ValueError: the input partition is malformed".to_string()),

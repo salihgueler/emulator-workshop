@@ -294,6 +294,39 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // Every judgement one statement earns from its OWN settings: a statement kind
+        // written where that kind may not appear, an enumerated setting outside the
+        // values it accepts, and a setting applied to a request component it is not
+        // defined for. The same judgements `CreateRuleGroup` makes, because a save is a
+        // save however the rules got there — and all of them are made before anything
+        // is written, so a refused update leaves the stored rules and the lock token
+        // exactly as they were.
+        if let Some(refusal) = crate::state::statement_settings_refusal(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            return Err(UpdateRuleGroupErrorModeled::WAFInvalidParameterException(refusal).into());
+        }
+
+        // Every precondition the monetization settings put on the document being
+        // written: the namespace the feature is available in, the rules that may take
+        // its action, and the configuration those payments settle against. The same
+        // judgements the create path makes, because a save is a save however the rules
+        // got there — and all of them are made before anything is written, so a
+        // refused update leaves the stored rule group and its lock token as they were.
+        if let Some(refusal) = crate::state::monetization_save_refusal(
+            &input.scope,
+            input.rules.as_deref().unwrap_or_default(),
+            input.monetization_config.as_ref(),
+            crate::state::MONETIZED_RESOURCE_RULE_GROUP,
+        ) {
+            return Err(refusal
+                .refuse(
+                    UpdateRuleGroupErrorModeled::WAFInvalidOperationException,
+                    UpdateRuleGroupErrorModeled::WAFInvalidParameterException,
+                )
+                .into());
+        }
+
         // A `ChallengeConfig` is "available at the web ACL level and in each rule",
         // and for the Challenge action the immunity time has a floor of its own,
         // above the modelled one that applies to a CAPTCHA immunity: a save carrying
@@ -322,8 +355,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
         let mut state = state.lock();
+        // The namespace this request addresses: a REGIONAL rule group is resolved in
+        // the region of the endpoint the call reached
+        // (`crate::state::namespace_region`).
+        let region = crate::service::requests::namespace_region(&input.scope, ctx.parts());
 
-        let Some(entry) = state.rule_group(&input.scope, &input.name, &input.id) else {
+        let Some(entry) = state.rule_group(&input.scope, &region, &input.name, &input.id) else {
             crate::state::audit(
                 "UpdateRuleGroup",
                 &input.scope,
@@ -433,7 +470,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The checks above hold an immutable borrow, so the entry is resolved again —
         // by the same triple, under the same lock — to write through.
-        let Some(entry) = state.rule_group_mut(&input.scope, &input.name, &input.id) else {
+        let Some(entry) = state.rule_group_mut(&input.scope, &region, &input.name, &input.id)
+        else {
             return Err(UpdateRuleGroupErrorModeled::WAFInternalErrorException(
                 WAFInternalErrorException {
                     message: Some("the wafv2 store is unavailable".to_string()),

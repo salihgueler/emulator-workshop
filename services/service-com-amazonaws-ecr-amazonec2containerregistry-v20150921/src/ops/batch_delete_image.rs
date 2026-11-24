@@ -174,6 +174,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read or written
         // (`crate::state::authorization`).
@@ -191,13 +203,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
 
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
-
         // `imageIds` is modelled `@length(1..100)`, so a batch naming nothing, or more
         // than the batch maximum, was already refused at the boundary. The store is written
         // under its lock, which the helper below holds for its own body alone: the guard is
         // not `Send`, and the publication that follows is awaited.
-        let (output, removals) = Self::delete_images(&state, &input, now)?;
+        let (output, removals) = Self::delete_images(&state, &input, &region, now)?;
         // One image action per delete this batch really performed, published with the
         // store's lock released, for the reason `PutImage` gives: a rule's target may call
         // back into this service.
@@ -218,6 +228,7 @@ impl<Eng> BatchDeleteImage<Eng> {
             crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
         >,
         input: &BatchDeleteImageInput,
+        region: &str,
         now: ::std::time::SystemTime,
     ) -> Result<
         (
@@ -228,7 +239,7 @@ impl<Eng> BatchDeleteImage<Eng> {
     > {
         let mut store = state.lock();
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(region, &input.repository_name)
             .map_err(fault_error)?;
 
         let mut deleted = Vec::new();

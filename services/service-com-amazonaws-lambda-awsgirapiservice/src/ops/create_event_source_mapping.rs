@@ -10,13 +10,49 @@
 //! (see [`crate::state::created_event_source_mapping_state`]).
 //!
 //! The event source has to be one `EventSourceArn` names: a resource of one of the
-//! vendors and resource types that member enumerates, in this account (see
-//! [`crate::state::names_event_source`] and
-//! [`crate::state::event_source_is_mappable_by_this_account`]). Anything else is refused
+//! vendors and resource types that member enumerates (see
+//! [`crate::state::names_event_source`]). Anything else is refused
 //! with the modelled `InvalidParameterValueException` rather than stored as a mapping of
 //! a source nothing could poll — stating the ARN format the source service the value names
 //! is polled through where it names one at all, and otherwise that the source ARN sent is
-//! unsupported (see [`unrecognized_event_source`]).
+//! unsupported (see [`crate::state::unrecognized_event_source`]).
+//!
+//! A source the mapping could not READ is refused with that same modelled 400: a mapping on
+//! an Amazon SQS queue consumes it by receiving from the address the ARN resolves to, so a
+//! value addressing a queue of an account this endpoint does not answer for is refused with
+//! the failure the queue service answers that address with, reported as the read it came from
+//! (see [`crate::state::queue_event_source_read_refusal`]). Every other source a mapping
+//! polls is one of this account's own resources, the one documented cross-account form
+//! aside (see [`crate::state::event_source_is_mappable_by_this_account`]).
+//!
+//! A source that IS one of those resources has to exist, too: an Amazon MQ broker is
+//! consumed by connecting to the endpoints of the named broker, so a value naming a broker
+//! the service that owns brokers does not hold is refused with the modelled
+//! `ResourceNotFoundException` — the absence of the resource the request named, settled
+//! before the conflict below (see [`crate::state::absent_event_source_message`]). A QUEUE's
+//! own existence is settled by the service that owns queues as well, but by READING it: this
+//! create asks that service about the queue the ARN names and refuses with the failure it
+//! answers, reported as the read it came from, so a mapping is never wired to a queue nothing
+//! could receive from (see [`crate::state::absent_queue_event_source_refusal`]).
+//!
+//! The FUNCTION the mapping invokes is resolved too, and it is a PARAMETER of the mapping
+//! being created rather than the resource this call addresses — the mapping it would address
+//! does not exist yet — so a `FunctionName` naming no function, version or alias of this
+//! endpoint is refused with that same modelled `InvalidParameterValueException` rather than
+//! with a not-found, whichever documented form the reference was written in (see
+//! [`crate::state::absent_mapping_function_message`]).
+//!
+//! What the mapping may POLL that source in is held to the source as well: `BatchSize`'s own
+//! related setting — "When you set BatchSize to a value greater than 10, you must set
+//! MaximumBatchingWindowInSeconds to at least 1" — binds the one source whose default
+//! batching window is zero seconds, so a mapping on a queue asking for a larger batch
+//! without a window is refused with that same modelled 400; and a FIFO queue, whose messages
+//! are handed to one consumer in order, has no batching window at all, so asking to gather
+//! one is refused with its own sentence (see
+//! [`crate::state::queue_batch_window_refusal`]). And `FilterCriteria` have to be able to
+//! decide something: text that is not a filter pattern is refused with that same modelled
+//! 400 rather than stored as criteria no record could be matched against (see
+//! [`crate::state::filter_criteria_refusal`]).
 //!
 //! The two settings the model leaves optional because only SOME of those sources need them
 //! — the position a stream is read from, and the instant a position stated as a timestamp
@@ -39,7 +75,18 @@
 //! `OnFailure$Destination` enumerates are the ones it writes to, so a destination naming a
 //! resource of any other service is refused with that same modelled 400 and no mapping is
 //! created (see [`crate::state::unsupported_mapping_destination`]) rather than stored as a
-//! dead-letter path nothing could ever write to.
+//! dead-letter path nothing could ever write to. It is held to the invoked function's
+//! EXECUTION ROLE too, since that is the identity the record is written under: a destination
+//! whose write the policies in force on that role withhold is refused with that same modelled
+//! 400 (see [`crate::state::unwritable_mapping_destination`]). The one kind of that
+//! enumeration that is no ARN carries rules of its own: a `kafka://<topic>` destination is a
+//! topic of the mapping's own cluster, produced to by the mapping's own pollers, so it is
+//! admitted only for a mapping this request puts in PROVISIONED MODE and naming a topic the
+//! mapping does not consume, and refused with that same modelled 400 otherwise (see
+//! [`crate::state::unsupported_kafka_topic_destination`]). The same mode is what a KAFKA
+//! SCHEMA REGISTRY takes, since the records are validated against it by those same pollers:
+//! a `SchemaRegistryConfig` stated outside provisioned mode is refused with that same
+//! modelled 400 (see [`crate::state::schema_registry_config_refusal`]).
 //!
 //! A mapping on a QUEUE is also held to the queue's own configuration: a queue hands a
 //! message to one consumer for the length of its `VisibilityTimeout` and makes it visible
@@ -63,11 +110,14 @@
 //! per topic or per queue (see [`crate::state::polled_event_source`]).
 //!
 //! An accepted mapping on a queue also STARTS POLLING it: "Lambda reads items from the
-//! event source and invokes the function", so this call arms the poll loop
+//! event source and invokes the function", so this call arms the mapping's OWN poller
 //! ([`crate::state::drive_sqs_pollers`]) that takes each batch out of the queue and hands
-//! it to the mapping's function. Nothing waits for a poll here — the loop runs on its own
-//! clock — and what one poll does, including why an unprocessed batch is left on the queue,
-//! is documented in [`crate::state::sqs_poller`].
+//! it to the mapping's function. A mapping on an Amazon MQ broker is armed the same way
+//! ([`crate::state::drive_mq_pollers`]), consuming the one `Queues` entry it names on that
+//! broker. Nothing waits for a poll here — each mapping's poller runs
+//! on its own clock, so a mapping's deliveries wait on no other mapping — and what one poll
+//! does, including why an unprocessed batch is left on the queue, is documented in
+//! [`crate::state::sqs_poller`] and [`crate::state::mq_poller`].
 //!
 //! ## Shape of an operation
 //!
@@ -437,6 +487,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the member carrying this model's "an
+        // ARN, or nothing at all" expression is judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before anything is
+        // created.
+        if let Some(message) =
+            crate::state::arn_or_empty_refusal(&[(&["KMSKeyArn"], input.kms_key_arn.as_deref())])
+        {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
         // "Creates a mapping between an event source and an Lambda Event Function." The
         // event source is either a resource ARN (`EventSourceArn`) or a self-managed
         // Apache Kafka cluster (`SelfManagedEventSource`: "The self-managed Apache Kafka
@@ -458,21 +520,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // Each entry of that enumeration is a resource of ONE vendor namespace and ONE
         // resource type, in the account doing the mapping, so an ARN naming anything else
-        // names nothing this mapping could poll however well formed it is.
+        // names nothing this mapping could poll however well formed it is. Which value
+        // names an event source at all is the one reading every operation that takes an
+        // `EventSourceArn` shares (see [`crate::state::event_source_arn_refusal`]).
         if let Some(event_source) = event_source_arn.as_deref() {
+            if let Some(message) = crate::state::event_source_arn_refusal(event_source, &region) {
+                return Err(invalid_parameter(message));
+            }
             let Some(parsed) = ::service_common::arn::parse(event_source) else {
                 return Err(invalid_parameter(format!(
                     "Value '{event_source}' at 'eventSourceArn' failed to satisfy constraint: \
                      Member must be the Amazon Resource Name of an event source"
                 )));
             };
-            if !crate::state::names_event_source(&parsed) {
-                return Err(invalid_parameter(unrecognized_event_source(
-                    parsed.vendor,
-                    event_source,
-                    &region,
-                )));
+            // A mapping onto a QUEUE is wired up by RECEIVING from the queue the ARN
+            // addresses, so the value is resolved to that queue's address rather than
+            // compared field by field: an address nothing here answers for is refused with
+            // the failure the queue service answers that address with, reported as the read
+            // it came from, which is the only refusal that names the address to go look at
+            // (see [`crate::state::queue_event_source_read_refusal`]).
+            if let Some(message) = crate::state::queue_event_source_read_refusal(&parsed) {
+                return Err(invalid_parameter(message));
             }
+            // Every OTHER source a mapping polls is one of the caller's own resources: the
+            // one cross-account form `EventSourceArn` documents is the Amazon MSK VPC
+            // connection, so an ARN of any other source carrying another account's id names
+            // a resource this account cannot map at all.
             if !crate::state::event_source_is_mappable_by_this_account(&parsed) {
                 return Err(invalid_parameter(format!(
                     "The event source '{event_source}' belongs to account '{}' rather than to \
@@ -517,6 +590,59 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::unsupported_mapping_destination(input.destination_config.as_ref())
         {
             return Err(invalid_parameter(message));
+        }
+
+        // The one kind of that enumeration that is no ARN is a topic of the mapping's own
+        // cluster, produced to by the mapping's own pollers: that delivery takes the pollers
+        // PROVISIONED MODE provides, and it may not be a topic this mapping consumes (see
+        // [`crate::state::unsupported_kafka_topic_destination`]) — both judged against the
+        // mapping this request asks for.
+        if let Some(message) = crate::state::unsupported_kafka_topic_destination(
+            input.destination_config.as_ref(),
+            input.provisioned_poller_config.as_ref(),
+            input.topics.as_deref(),
+        ) {
+            return Err(invalid_parameter(message));
+        }
+
+        // A `SchemaRegistryConfig` the request states is validated against by the mapping's
+        // own pollers, so it takes the pollers PROVISIONED MODE provides, exactly as a Kafka
+        // topic destination does, and has to say WHAT to validate (see
+        // [`crate::state::schema_registry_config_refusal`]).
+        if let Some(message) = crate::state::schema_registry_config_refusal(
+            input.self_managed_kafka_event_source_config.as_ref(),
+            input.amazon_managed_kafka_event_source_config.as_ref(),
+            input.provisioned_poller_config.as_ref(),
+        ) {
+            return Err(invalid_parameter(message));
+        }
+
+        // `FilterCriteria` "determine whether Lambda should process an event", and each
+        // `Filter$Pattern` inside them is "a filter pattern": text that is not one decides
+        // nothing, so a mapping stored with it would consume its source through criteria no
+        // record could ever be matched against. It is refused here instead (see
+        // [`crate::state::filter_criteria_refusal`]).
+        if let Some(message) = crate::state::filter_criteria_refusal(input.filter_criteria.as_ref())
+        {
+            return Err(invalid_parameter(message.to_string()));
+        }
+
+        // `BatchSize`'s own related setting, and the one source whose batching window the
+        // request may not state at all: a batch past ten takes a window to gather it in, and
+        // a FIFO queue takes no window (see
+        // [`crate::state::queue_batch_window_refusal`]). Both halves are the values in force
+        // AFTER this call — what the request stated, or the default for this source —
+        // because that pair is what the mapping would poll with.
+        if let Some(message) = crate::state::queue_batch_window_refusal(
+            event_source_arn.as_deref(),
+            input
+                .batch_size
+                .unwrap_or_else(|| crate::state::default_batch_size(vendor)),
+            input
+                .maximum_batching_window_in_seconds
+                .or_else(|| crate::state::default_batching_window_seconds(vendor)),
+        ) {
+            return Err(invalid_parameter(message.to_string()));
         }
 
         // `StartingPosition` is "Required for Amazon Kinesis and Amazon DynamoDB Stream
@@ -570,64 +696,90 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         }
 
-        let mut store = state.lock();
-        // Every mapping this store reports is first brought up to whatever the clock has
-        // already made due, so a mapping whose deletion is due is gone before this call
-        // looks for a conflict with it.
-        store.materialize_all(now);
+        // The function is resolved against this service's own store, which is locked for
+        // that read ALONE: the source is then asked about of the service that owns it, which
+        // is an await, so the lock is taken again further down for the conflict this create
+        // may be in and for the write itself.
+        let (function_name, function_arn, function_timeout, function_role, function_qualifier) = {
+            let mut store = state.lock();
+            // Every mapping this store reports is first brought up to whatever the clock has
+            // already made due, so a mapping whose deletion is due is gone before this call
+            // looks for a conflict with it.
+            store.materialize_all(now);
 
-        // The mapping invokes one function, so the `FunctionName` it names — in any of
-        // its documented forms, qualified or not — has to resolve to a record this store
-        // holds.
-        let (function, version) = match crate::state::resolve_function(
-            &mut store,
-            &input.function_name,
-            None,
-            &region,
-            now,
-        ) {
-            Ok(resolved) => resolved,
-            Err(crate::state::ResolveFailure::Malformed(message)) => {
-                return Err(invalid_parameter(message))
-            }
-            Err(crate::state::ResolveFailure::NotFound(message)) => {
-                return Err(
-                    CreateEventSourceMappingErrorModeled::ResourceNotFoundException(
-                        ResourceNotFoundException {
-                            r#type: None,
-                            message: Some(message),
-                        },
-                    )
-                    .into(),
+            // The mapping invokes one function, so the `FunctionName` it names — in any of
+            // its documented forms, qualified or not — has to resolve to a record this store
+            // holds. That member is a PARAMETER of the mapping being created rather than the
+            // resource this call addresses (no mapping exists yet to be found), so a
+            // reference that resolves to no function, version or alias is the modelled 400
+            // over that parameter rather than the not-found of an addressed resource —
+            // worded in one place for every way it resolves to nothing (see
+            // [`crate::state::absent_mapping_function_message`]).
+            let (function, version) = match crate::state::resolve_function(
+                &mut store,
+                &input.function_name,
+                None,
+                &region,
+                now,
+            ) {
+                Ok(resolved) => resolved,
+                Err(crate::state::ResolveFailure::Malformed(message)) => {
+                    return Err(invalid_parameter(message))
+                }
+                Err(crate::state::ResolveFailure::NotFound(_)) => {
+                    return Err(invalid_parameter(
+                        crate::state::absent_mapping_function_message(&input.function_name, &region),
+                    ))
+                }
+            };
+            let function_name = function.config.name.clone();
+            let function_arn = function.versioned_arn(&version);
+            // The `Timeout` of the version this mapping invokes: "The amount of time in
+            // seconds that Lambda allows a function to run before stopping it." The
+            // resolution above refuses a version this store holds no configuration for, so a
+            // version with no timeout to compare is a failure of the store rather than of
+            // the request. The same configuration carries the EXECUTION ROLE the mapping's
+            // poller would read the event source as.
+            let Some((function_timeout, function_role)) = function
+                .config_of(&version)
+                .map(|config| (config.timeout, config.role.clone()))
+            else {
+                return Err(CreateEventSourceMappingErrorModeled::ServiceException(
+                    ServiceException {
+                        r#type: None,
+                        message: Some(format!(
+                            "Lambda resolved {function_arn} without a configuration to read \
+                             its timeout from"
+                        )),
+                    },
                 )
-            }
-        };
-        let function_name = function.config.name.clone();
-        let function_arn = function.versioned_arn(&version);
-        // The `Timeout` of the version this mapping invokes: "The amount of time in
-        // seconds that Lambda allows a function to run before stopping it." The resolution
-        // above refuses a version this store holds no configuration for, so a version with
-        // no timeout to compare is a failure of the store rather than of the request. The
-        // same configuration carries the EXECUTION ROLE the mapping's poller would read the
-        // event source as.
-        let Some((function_timeout, function_role)) = function
-            .config_of(&version)
-            .map(|config| (config.timeout, config.role.clone()))
-        else {
-            return Err(CreateEventSourceMappingErrorModeled::ServiceException(
-                ServiceException {
-                    r#type: None,
-                    message: Some(format!(
-                        "Lambda resolved {function_arn} without a configuration to read its \
-                         timeout from"
-                    )),
-                },
+                .into());
+            };
+            // `$LATEST` is the function itself rather than one version or alias of it, so a
+            // reference to it is an unqualified reference.
+            let function_qualifier =
+                (version != crate::state::VERSION_LATEST).then(|| version.clone());
+            (
+                function_name,
+                function_arn,
+                function_timeout,
+                function_role,
+                function_qualifier,
             )
-            .into());
         };
-        // `$LATEST` is the function itself rather than one version or alias of it, so a
-        // reference to it is an unqualified reference.
-        let function_qualifier = (version != crate::state::VERSION_LATEST).then(|| version.clone());
+
+        // A mapping onto a QUEUE is wired up by RECEIVING from the queue the ARN addresses,
+        // so that queue has to be one the queue service answers for: this create asks that
+        // service about it and refuses with the failure it answers, reported as the read it
+        // came from (see [`crate::state::absent_queue_event_source_refusal`]). That is the
+        // ABSENCE of the named source, settled BEFORE what the invoked function's execution
+        // role may read on it: a read of a queue that is not there is refused by the queue
+        // itself rather than by any policy over it.
+        if let Some(message) =
+            crate::state::absent_queue_event_source_refusal(ctx, event_source_arn.as_deref()).await
+        {
+            return Err(invalid_parameter(message));
+        }
 
         // An Amazon SQS queue hands a message to one consumer for the length of its
         // visibility timeout, so the timeout of the queue this mapping would poll is what
@@ -660,6 +812,43 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(message));
         }
 
+        // Lambda also WRITES the record of a batch this mapping gives up on as that same
+        // role, so a `DestinationConfig` naming a destination the policies in force on it
+        // withhold the write to is a dead-letter path no record could reach: it is refused
+        // here, before anything is persisted, on the same evidence as the read above (see
+        // [`crate::state::unwritable_mapping_destination`]).
+        if let Some(message) = crate::state::unwritable_mapping_destination(
+            &*self.engine,
+            &function_role,
+            input.destination_config.as_ref(),
+        ) {
+            return Err(invalid_parameter(message));
+        }
+
+        // The event source itself has to EXIST: an Amazon MQ broker is consumed by
+        // connecting to the endpoints of the named broker, so a mapping onto a broker that
+        // does not exist could never be reached (see
+        // [`crate::state::absent_event_source_message`]). That is the ABSENCE of the
+        // resource the request named, so it is the modelled not-found rather than the
+        // conflict below, and it is settled BEFORE that conflict: a caller whose source does
+        // not exist has to create it, not delete another mapping.
+        if let Some(message) = event_source_arn
+            .as_deref()
+            .and_then(|event_source| {
+                crate::state::absent_event_source_message(&*self.engine, event_source)
+            })
+        {
+            return Err(
+                CreateEventSourceMappingErrorModeled::ResourceNotFoundException(
+                    ResourceNotFoundException {
+                        r#type: None,
+                        message: Some(message.to_string()),
+                    },
+                )
+                .into(),
+            );
+        }
+
         // "The resource already exists, or another operation is in progress": the records
         // a mapping reads are polled for one function by at most one mapping, so a second
         // create that would read the SAME records for the same function conflicts rather
@@ -668,6 +857,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // servers for a self-managed Apache Kafka source, which carries no ARN at all, and
         // the topic or the queue for a source that is read per topic or per queue (see
         // [`crate::state::polled_event_source`]).
+        //
+        // The store is taken again here — the reads above released it — and brought up to
+        // the clock once more, so the mappings this conflict is decided against are the ones
+        // held at the instant the decision is taken.
+        let mut store = state.lock();
+        store.materialize_all(now);
         let polled = crate::state::polled_event_source(
             event_source_arn.as_deref(),
             input.self_managed_event_source.as_ref(),
@@ -738,7 +933,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             function_arn,
             function_name,
             function_qualifier,
-            event_source_arn,
+            event_source_arn: event_source_arn.clone(),
             enabled,
             batch_size: input
                 .batch_size
@@ -753,11 +948,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .or_else(|| shard_source.then_some(crate::state::DEFAULT_PARALLELIZATION_FACTOR)),
             starting_position: input.starting_position.clone(),
             starting_position_timestamp: input.starting_position_timestamp,
-            filter_criteria: input.filter_criteria.clone(),
+            // `FilterCriteria` carrying no filter at all are no criteria: there is nothing
+            // for them to determine, and they are the same value a later update DELETES a
+            // mapping's criteria with (see [`crate::state::criteria_carry_no_filter`]), so a
+            // mapping asked for with them is stored with none and reports the member not at
+            // all.
+            filter_criteria: input
+                .filter_criteria
+                .clone()
+                .filter(|stated| !crate::state::criteria_carry_no_filter(stated)),
             kms_key_arn: input.kms_key_arn.clone(),
             metrics_config: input.metrics_config.clone(),
             logging_config: input.logging_config.clone(),
-            scaling_config: input.scaling_config.clone(),
+            // A `ScalingConfig` that limits nothing is no scaling configuration, for the
+            // same reason as the criteria above: it is the value a later update REMOVES the
+            // configuration with (see [`crate::state::scaling_config_sets_no_limit`]), so a
+            // mapping asked for with it is stored with none and reports the member not at
+            // all.
+            scaling_config: input
+                .scaling_config
+                .clone()
+                .filter(|stated| !crate::state::scaling_config_sets_no_limit(stated)),
             destination_config: input.destination_config.clone(),
             // The error-handling options the model scopes to stream sources, each with
             // the default its own member documents: "The default value is -1, which sets
@@ -810,7 +1021,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // created already `Disabled` (see
             // [`crate::state::created_event_source_mapping_state`]).
             state: crate::state::created_event_source_mapping_state(enabled).to_string(),
-            state_transition_reason: crate::state::EVENT_SOURCE_MAPPING_USER_INITIATED.to_string(),
+            state_transition_reason: crate::state::event_source_mapping_transition_reason(
+                event_source_arn.as_deref(),
+            )
+            .to_string(),
             settled_due: now + crate::state::EVENT_SOURCE_MAPPING_SETTLE_DELAY,
             // Nobody has deleted this mapping, so no removal is owed.
             removal_due: None,
@@ -847,12 +1061,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // Standing the mapping's poller up is what this call started: "Lambda reads items
         // from the event source and invokes the function", and the reading is the poller's.
-        // Which poller depends on the kind of source — the queue loop, or this mapping's own
-        // reader of a shard source's shards — and each decides for itself whether it
-        // has anything to do. The store's lock is released first (each poller takes it
-        // itself) and nothing here waits for a poll: they run on their own clock.
+        // Which poller depends on the kind of source — the queue loop, the reader of a
+        // broker's queue, or this mapping's own reader of a shard source's shards — and each
+        // decides for itself whether it has anything to do. The store's lock is released
+        // first (each poller takes it itself) and nothing here waits for a poll: they run on
+        // their own clock.
         drop(store);
         crate::state::drive_sqs_pollers(ctx, &self.engine);
+        crate::state::drive_mq_pollers(ctx, &self.engine);
         crate::state::event_source_poller::drive_mapping(ctx, &self.engine, &uuid);
 
         Ok(reported)
@@ -876,13 +1092,6 @@ const STARTING_POSITION_TIMESTAMP_MEMBER: &str = "StartingPositionTimestamp";
 const DOCUMENT_DB_EVENT_SOURCE_CONFIG_MEMBER: &str = "DocumentDBEventSourceConfig";
 /// See [`DOCUMENT_DB_EVENT_SOURCE_CONFIG_MEMBER`].
 const DATABASE_NAME_MEMBER: &str = "DatabaseName";
-
-/// The account field of an ARN FORMAT: the twelve-digit example id an ARN written as a
-/// SHAPE carries, beside the placeholder names of its resource half, in every format AWS
-/// spells out. It is the account half of an example rather than an account anything lives
-/// in — which is why it is stated here instead of the account whose resources this emulator
-/// holds ([`::engine::emulator_account_id`], the id every ARN this service MINTS carries).
-const EXAMPLE_ACCOUNT_ID: &str = "123456789012";
 
 /// How this operation refuses a request that left out a member it requires for the event
 /// source or the starting position that request names.
@@ -917,65 +1126,6 @@ fn absent_required_nested_member(structure: &str, member: &str) -> String {
         "{}.",
         ::aws_smithy_schema_server::missing_member_message(&path)
     )
-}
-
-/// How a request whose `EventSourceArn` names nothing an event source mapping can poll is
-/// refused.
-///
-/// Both refusals open with the same sentence — the source was not recognized — and then
-/// state the ONE thing that distinguishes the two cases, which is what tooling matches on.
-///
-/// An ARN whose VENDOR is one of the source services that member enumerates DOES name a
-/// service a mapping polls, so what the value got wrong is the SHAPE of the resource: the
-/// refusal states the ARN format that service's pollable resource is addressed by
-/// ([`expected_event_source_resource`]), because the missing or extra segment is the only
-/// thing that tells the caller what to send instead. An ARN of any other vendor names no
-/// source service at all, so there is no format to expect and nothing about the resource
-/// half to state: the refusal says the source ARN itself is unsupported and quotes it, which
-/// is the only variable part of that sentence.
-///
-/// What that format states is the SHAPE of the ARN rather than any one resource: the
-/// resource half is written with the placeholder names the format uses
-/// ([`expected_event_source_resource`]) and the account half with the example account id
-/// ([`EXAMPLE_ACCOUNT_ID`]), because neither names a resource of anybody's. The ONE field of
-/// it that is the caller's own is the Region, which the resources of a mapping's event source
-/// live in, so the example is written for the Region this request was made in.
-fn unrecognized_event_source(vendor: &str, event_source: &str, region: &str) -> String {
-    match expected_event_source_resource(vendor) {
-        Some(resource) => format!(
-            "Unrecognized event source. Expected arn of format \
-             arn:aws:{vendor}:{region}:{EXAMPLE_ACCOUNT_ID}:{resource}"
-        ),
-        None => format!("Unrecognized event source. Unsupported source arn : {event_source}"),
-    }
-}
-
-/// The RESOURCE field of the ARN that addresses the resource one source service is polled
-/// through, for each vendor namespace `EventSourceArn` enumerates — and `None` for a vendor
-/// that enumeration does not name.
-///
-/// One row per entry of that member's list, each written as that service writes the ARN of
-/// the resource the entry names: "Amazon Kinesis – The ARN of the data stream or a stream
-/// consumer", "Amazon DynamoDB Streams – The ARN of the stream" (the stream OF a table,
-/// hence the table's own resource field plus the stream segment), "Amazon Simple Queue
-/// Service – The ARN of the queue" (whose resource field is the queue's name), "Amazon
-/// Managed Streaming for Apache Kafka – The ARN of the cluster" (the VPC connection the
-/// same entry documents is its cross-account form rather than the shape a same-account
-/// mapping names), "Amazon MQ – The ARN of the broker" and "Amazon DocumentDB – The ARN of
-/// the DocumentDB change stream", which is an Amazon RDS cluster.
-///
-/// The placeholder names are the ones the format states for a shape rather than values of
-/// any resource, so the sentence reads the same whatever the caller sent.
-fn expected_event_source_resource(vendor: &str) -> Option<&'static str> {
-    Some(match vendor {
-        crate::state::EVENT_SOURCE_VENDOR_KINESIS => "stream/StreamName",
-        crate::state::EVENT_SOURCE_VENDOR_DYNAMODB => "table/TableName/stream/StreamId",
-        crate::state::EVENT_SOURCE_VENDOR_QUEUE => "QueueName",
-        crate::state::EVENT_SOURCE_VENDOR_KAFKA => "cluster/ClusterName/ClusterId",
-        crate::state::EVENT_SOURCE_VENDOR_MQ => "broker:BrokerName:BrokerId",
-        crate::state::EVENT_SOURCE_VENDOR_DOCUMENT_DB => "cluster:ClusterName",
-        _ => return None,
-    })
 }
 
 /// The modelled 400 this operation refuses a request it cannot satisfy with.

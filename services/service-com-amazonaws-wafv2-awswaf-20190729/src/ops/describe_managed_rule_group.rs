@@ -307,14 +307,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             rules: Some(group.rule_summaries()),
             // A VENDOR publishes the labels of its own group FULLY QUALIFIED — each
             // entry is the whole label a matching request carries, which is the text
-            // a `LabelMatchStatement` composing against the group is written with —
-            // so the namespace is the prefix those labels already carry and is not
-            // reported a second time on its own. `AvailableLabels` and
-            // `ConsumedLabels` report what the catalogue publishes for the group,
-            // and a list the vendor publishes nothing for is left OFF rather than
-            // answered empty: an empty list states the group adds or matches no
-            // label at all, which is not what a group whose label texts nobody
-            // published has said.
+            // a `LabelMatchStatement` composing against the group is written with.
+            // `AvailableLabels` and `ConsumedLabels` report what the catalogue
+            // publishes for the group, and a list the vendor publishes nothing for is
+            // left OFF rather than answered empty: an empty list states the group adds
+            // or matches no label at all, which is not what a group whose label texts
+            // nobody published has said.
+            //
+            // `LabelNamespace` is the OPTIONAL member a group states its own prefix
+            // in, and a vendor-published group states none: its prefix is already
+            // carried by every one of the fully qualified labels above, which is
+            // where a caller needing the group's namespace reads it from. So the
+            // member is left unset and the key is omitted from the response, and the
+            // absent-field path a client takes against the published catalogue is the
+            // one it takes here. (An entity this ACCOUNT owns — a web ACL, a rule
+            // group, a managed rule set it publishes — does state its own namespace,
+            // because its labels are reported as its rules specify them, unqualified;
+            // see `crate::state::label_namespace`.)
             label_namespace: None,
             available_labels: published(group.available_labels()),
             consumed_labels: published(group.consumed_labels()),

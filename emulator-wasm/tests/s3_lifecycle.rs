@@ -1,7 +1,6 @@
-//! S3 lifecycle rules the Amazon S3 Workshop's versioning lab sets: a
-//! noncurrent-version transition with `NoncurrentDays` 0 is accepted (its
-//! documentation, unlike `NoncurrentVersionExpiration`'s, does not require a
-//! non-zero value), while a negative one is still refused.
+//! S3 lifecycle rules: a noncurrent-version transition with `NoncurrentDays` 0
+//! is accepted (its documentation, unlike `NoncurrentVersionExpiration`'s, does
+//! not require a non-zero value), while a negative one is still refused.
 
 use emulator_wasm::Emulator;
 

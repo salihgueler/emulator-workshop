@@ -49,6 +49,26 @@ pub const DEFAULT_EXPORT_FORMAT: &str = "DYNAMODB_JSON";
 /// The other `ExportFormat` that member declares: Amazon Ion.
 pub const EXPORT_FORMAT_ION: &str = "ION";
 
+/// The `S3SseAlgorithm` in force on the destination of an export that pointed at no KMS
+/// key: "AES256 - server-side encryption with Amazon S3 managed keys"
+/// (`ExportDescription$S3SseAlgorithm`). An export's destination is server-side encrypted
+/// whatever the request asked for, so this is the encryption such an export landed under
+/// and therefore what its readers report ([`Export::s3_sse_algorithm`]).
+pub const DEFAULT_S3_SSE_ALGORITHM: &str = "AES256";
+
+/// The other value that member declares: "KMS - server-side encryption with KMS managed
+/// keys" (`ExportDescription$S3SseAlgorithm`), which is the encryption an export that
+/// pointed at a KMS key landed under.
+pub const S3_SSE_ALGORITHM_KMS: &str = "KMS";
+
+/// The kind of destination a recorded export was written to, which the export READERS
+/// report beside the destination itself ([`Export::destination_type`]).
+///
+/// `ExportTableToPointInTime` takes one destination, "the name of the Amazon S3 bucket to
+/// export the snapshot to" (`$S3Bucket`, required), so every export this catalogue holds
+/// landed in Amazon S3.
+pub const EXPORT_DESTINATION_S3: &str = "S3";
+
 /// How long a `ClientToken` stands for the export it first started: "A client token is
 /// valid for 8 hours after the first request that uses it is completed. After 8 hours,
 /// any request with the same client token is treated as a new request"
@@ -146,6 +166,11 @@ pub struct ExportRequest {
     /// "The ID of the KMS managed key used to encrypt the S3 bucket where export data
     /// will be stored" (`$S3SseKmsKeyId`).
     pub s3_sse_kms_key_id: Option<String>,
+    /// "Optional object containing the parameters specific to an incremental export"
+    /// (`$IncrementalExportSpecification`), as the request stated it
+    /// ([`RequestedIncrementalExport`]) — so two calls that state the same period ask for
+    /// the same export, and one that states a different period asks for another.
+    pub incremental_export_specification: Option<RequestedIncrementalExport>,
 }
 
 /// Why an export task did not write its data: "Status code for the result of the failed
@@ -199,30 +224,43 @@ pub struct Export {
     /// `EndTime` a finished export reports.
     pub completes_at: SystemTime,
     /// "The number of items exported" (`ExportDescription$ItemCount`): the items the
-    /// table held at the instant the export read it.
+    /// table held at the instant the export read it, counted exactly — the export wrote
+    /// them, so it knows how many there were.
     pub item_count: i64,
     /// "The billable size of the table export" (`ExportDescription$BilledSizeBytes`): the
-    /// bytes of item data the table held at that same instant.
+    /// source table's METERED size when the export was taken — the figure that table
+    /// reports as `TableSizeBytes`, which "DynamoDB updates approximately every six
+    /// hours" ([`MeteredCounters`]) — rather than a byte sum of the items the task wrote.
+    /// So an export of a table whose metering has not run since its data was written
+    /// carries nothing billable, while the items it wrote are still counted above.
     pub billed_size_bytes: i64,
     /// Why this export's task did not write its data, where it did not: an export whose
     /// objects did not land reports `FAILED` and this reason once its span has elapsed,
     /// rather than a completion it did not achieve.
     pub failure: Option<ExportFailure>,
+    /// The period an INCREMENTAL export was taken over, as the request RESOLVED to
+    /// ([`IncrementalExportWindow`]), and `None` for a full export — which is taken at one
+    /// point in time instead. It is what the export readers report as this export's
+    /// `IncrementalExportSpecification`, and what its data was read between.
+    pub incremental: Option<IncrementalExportWindow>,
 }
 
 impl Export {
     /// The export an `ExportTableToPointInTime` at `now` starts from `table`, over
-    /// `exported` — the items that table held AT `export_time`
-    /// ([`PointInTimeRecovery::items_at`]), which are the items this export writes.
+    /// `exported` — the data the task writes: the items that table held AT `export_time`
+    /// ([`PointInTimeRecovery::items_at`]) for a full export, and what changed over the
+    /// period `incremental` names ([`PointInTimeRecovery::changes_between`]) for an
+    /// incremental one.
     ///
     /// Everything the record reports of the TABLE is read off it here, at the instant of
-    /// the request — its own id, and the items and item data of the point in time it is
-    /// taken at — so the record stands on its own once the table moves on, and the figures
-    /// it reports are the figures of the data it wrote.
+    /// the request — its own id, the items and item data of the point in time it is taken
+    /// at, and the metered size it is billed against — so the record stands on its own
+    /// once the table moves on.
     pub fn started(
         table: &Table,
-        exported: &BTreeMap<ItemKey, Item>,
+        exported: &ExportedData,
         request: ExportRequest,
+        incremental: Option<IncrementalExportWindow>,
         export_time: SystemTime,
         client_token: Option<String>,
         now: SystemTime,
@@ -241,13 +279,12 @@ impl Export {
             export_time,
             started_at,
             completes_at: started_at + STATUS_TRANSITION,
-            item_count: i64::try_from(exported.len()).unwrap_or(i64::MAX),
-            billed_size_bytes: exported
-                .values()
-                .fold(0_i64, |total, item| total.saturating_add(item_size(item))),
+            item_count: i64::try_from(exported.item_count()).unwrap_or(i64::MAX),
+            billed_size_bytes: table.reported_counters.size_bytes,
             // Nothing has been written yet, so nothing has failed yet: the caller records
             // the reason here if the write does not land.
             failure: None,
+            incremental,
         }
     }
 
@@ -269,6 +306,32 @@ impl Export {
     /// has not finished.
     pub fn ended_at(&self, now: SystemTime) -> Option<SystemTime> {
         (now >= self.completes_at).then_some(self.completes_at)
+    }
+
+    /// The kind of destination this export's data was written to, which the catalogue's
+    /// READERS report beside the destination itself ([`EXPORT_DESTINATION_S3`]).
+    pub fn destination_type(&self) -> &'static str {
+        EXPORT_DESTINATION_S3
+    }
+
+    /// The encryption IN FORCE on the destination this export was written to, which is
+    /// what `ExportDescription$S3SseAlgorithm` reports.
+    ///
+    /// Resolved from what the request asked for rather than echoed from it: the algorithm
+    /// it named, else the KMS-managed encryption where it pointed at a KMS key
+    /// ([`S3_SSE_ALGORITHM_KMS`]) and otherwise the S3-managed encryption such a
+    /// destination carries by default ([`DEFAULT_S3_SSE_ALGORITHM`]) — so every reader
+    /// reports the encryption the data really landed under, for a request that named none
+    /// too.
+    pub fn s3_sse_algorithm(&self) -> &str {
+        match (
+            self.request.s3_sse_algorithm.as_deref(),
+            self.request.s3_sse_kms_key_id.as_deref(),
+        ) {
+            (Some(named), _) => named,
+            (None, Some(_)) => S3_SSE_ALGORITHM_KMS,
+            (None, None) => DEFAULT_S3_SSE_ALGORITHM,
+        }
     }
 
     /// The export's own id: the last segment of its ARN, which is what names the folder
@@ -295,16 +358,30 @@ impl Export {
     }
 
     /// This export as `ListExports` reports it, as it stands at `now`: every member read
-    /// from the record.
+    /// from the record, the kind of destination it was written to included — a listing is
+    /// one of the catalogue's READERS ([`Self::described`]).
     pub fn summary(&self, now: SystemTime) -> ExportSummary {
         ExportSummary {
+            destination_type: Some(self.destination_type().to_string()),
             export_arn: Some(self.arn.clone()),
             export_status: Some(self.status(now).to_string()),
             export_type: Some(self.request.export_type.clone()),
         }
     }
 
-    /// This export as the two single-export operations report it, as it stands at `now`.
+    /// This export as the CATALOGUE's single-export reader reports it, as it stands at
+    /// `now`: the description the call that started it answered ([`Self::describe`]) plus
+    /// the kind of destination the recorded export was written to, which `DescribeExport`
+    /// and `ListExports` carry beside the destination itself and the response to the
+    /// starting call does not.
+    pub fn described(&self, now: SystemTime) -> ExportDescription {
+        ExportDescription {
+            destination_type: Some(self.destination_type().to_string()),
+            ..self.describe(now)
+        }
+    }
+
+    /// This export as the call that STARTED it reports it, as it stands at `now`.
     ///
     /// The figures a FINISHED export reports — its item count, its billable size and its
     /// manifest — are reported only once the task has finished writing them; while it
@@ -327,7 +404,9 @@ impl Export {
             s3_bucket: Some(self.request.s3_bucket.clone()),
             s3_bucket_owner: self.request.s3_bucket_owner.clone(),
             s3_prefix: self.request.s3_prefix.clone(),
-            s3_sse_algorithm: self.request.s3_sse_algorithm.clone(),
+            // The encryption the data landed under, which is not always the one the
+            // request named ([`Self::s3_sse_algorithm`]).
+            s3_sse_algorithm: Some(self.s3_sse_algorithm().to_string()),
             s3_sse_kms_key_id: self.request.s3_sse_kms_key_id.clone(),
             // "Status code for the result of the failed export"
             // (`ExportDescription$FailureCode`): reported for an export whose task did
@@ -337,11 +416,16 @@ impl Export {
             export_format: Some(self.request.export_format.clone()),
             billed_size_bytes: wrote.then_some(self.billed_size_bytes),
             item_count: wrote.then_some(self.item_count),
+            // Reported by the catalogue's readers only ([`Self::described`]).
+            destination_type: None,
             export_type: Some(self.request.export_type.clone()),
-            // An incremental export is the only kind that carries one, and no stored
-            // record is of that kind yet (the operation refuses it as unimplemented), so
-            // there is none to report; the same holds for an export's filter criteria.
-            incremental_export_specification: None,
+            // The period an incremental export was taken over, which is the only kind of
+            // export that carries one ([`IncrementalExportWindow`]); an export's filter
+            // criteria are not written yet, so no record carries any.
+            incremental_export_specification: self
+                .incremental
+                .as_ref()
+                .map(IncrementalExportWindow::describe),
             filter_specification: None,
         }
     }
@@ -372,8 +456,85 @@ impl Export {
 /// The `ExportNotFoundException` message an export-addressed operation answers an ARN it
 /// holds no export for with: built from the request — the ARN the caller addressed — and
 /// nothing about what the catalogue does hold.
+///
+/// The sentence states the miss TWICE over the ARN
+/// ([`EXPORT_NOT_FOUND_PREFIX`]), which is how DynamoDB words this refusal: the
+/// exception carries its own leading sentence over the one the lookup states, and the
+/// whole text is what a client matching the refusal reads. Only the ARN varies.
 pub fn export_not_found(export_arn: &str) -> RequestError {
-    RequestError::NotFound(format!("Export not found: {export_arn}"))
+    RequestError::NotFound(format!(
+        "{EXPORT_NOT_FOUND_PREFIX}{EXPORT_NOT_FOUND_PREFIX}{export_arn}"
+    ))
+}
+
+/// The leading sentence of the `ExportNotFoundException` message, which that refusal
+/// carries once for the lookup that could not resolve the ARN and once for the exception
+/// that reports it ([`export_not_found`]).
+pub const EXPORT_NOT_FOUND_PREFIX: &str = "Export not found: ";
+
+/// The fewest characters an `S3Prefix` an export is taken with may have.
+///
+/// The published `S3Prefix` shape carries only `@length min 0 max 1024`, and the service
+/// holds a prefix it is GIVEN to a floor of three characters on top of that — the same
+/// floor a resource name of this service carries — so a shorter prefix is refused as a
+/// length violation of that member rather than accepted at coordinates the service would
+/// never write to.
+pub const MIN_EXPORT_S3_PREFIX_LENGTH: usize = 3;
+
+/// How a refusal names the `S3Prefix` member: the path the request validator reports a
+/// violation of it against, as the model spells the member on the wire (lowerCamel).
+pub const EXPORT_S3_PREFIX_MEMBER_PATH: &str = "s3Prefix";
+
+/// How the same refusal names the member an export's idempotency token arrives in, in that
+/// same spelling.
+pub const EXPORT_CLIENT_TOKEN_MEMBER_PATH: &str = "clientToken";
+
+/// Hold the members an export is ASKED FOR to the rules this surface keeps for them, over
+/// the request as it stated them.
+///
+/// Two rules, both about the request alone and neither declared by the published model, so
+/// both are settled here before any export is recorded:
+///
+/// * the export's idempotency TOKEN must be stated. "Providing a ClientToken makes the call
+///   to ExportTableToPointInTimeInput idempotent" (`$ClientToken`) is what the token is
+///   FOR, and this surface requires it: the token is what tells one attempt from a retry of
+///   it, so an export asked for without one cannot be placed against the attempts that came
+///   before it at all. A request that states no value for the member — and one that states
+///   it as an explicit `null`, which is the same absence — earns the clause the validating
+///   walk states for a member that must carry a value ([`absent_member_clause`]);
+/// * the `S3Prefix` it is written under, where the request states one, must have at least
+///   [`MIN_EXPORT_S3_PREFIX_LENGTH`] characters, which is the length clause over the value
+///   the request sent. A request stating NO prefix asks for none, which is no violation:
+///   such an export is written under the destination's root ([`export_object_prefix`]).
+///
+/// Several violated members are ONE refusal, in the order the input declares the two
+/// members (`smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#ExportTableToPointInTimeInput")` declares `ClientToken`
+/// before `S3Prefix`), inside the envelope that counts them and under the sentence this
+/// surface states its own request refusals with ([`INVALID_REQUEST_PREFIX`]).
+pub fn check_export_request_members(
+    client_token: Option<&str>,
+    s3_prefix: Option<&str>,
+) -> Result<(), RequestError> {
+    let mut clauses: Vec<String> = Vec::new();
+    if client_token.is_none() {
+        clauses.push(absent_member_clause(EXPORT_CLIENT_TOKEN_MEMBER_PATH));
+    }
+    if let Some(prefix) = s3_prefix {
+        if prefix.chars().count() < MIN_EXPORT_S3_PREFIX_LENGTH {
+            clauses.push(constraint_clause(
+                EXPORT_S3_PREFIX_MEMBER_PATH,
+                Some(&echoed_clause_value(prefix)),
+                &min_length_requirement(MIN_EXPORT_S3_PREFIX_LENGTH),
+            ));
+        }
+    }
+    match validation_message(clauses) {
+        Some(envelope) => Err(RequestError::Validation(format!(
+            "{INVALID_REQUEST_PREFIX}{envelope}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Hold an ARN-addressed EXPORT operation's `ExportArn` to the form such an ARN takes in

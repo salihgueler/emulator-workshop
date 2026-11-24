@@ -1,0 +1,171 @@
+[package]
+name = "service-com-amazonaws-cloudfront-cloudfront2020-05-31"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+bytes = { workspace = true }
+http = { workspace = true }
+# Speaks HTTP/1.1 on the raw connection the core hands a distribution's EDGE listener, which
+# is what makes the published `DomainName` an address a viewer dials with its own client
+# (`src/state/edge_endpoint.rs`). `hyper-util` carries the tokio IO and timer adapters for
+# it, `http-body-util` the bounded body reader and the one-shot body.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Reads the HTTP-date an `If-Modified-Since` carries, so a conditional viewer request is judged
+# by the crate that owns the three formats HTTP defines for that field rather than by scanning
+# text (`service::edge::conditional`).
+httpdate = "1"
+# `iam_authorization`: the ONE evaluation of the resource policy an origin states its grant
+# to the CloudFront service principal in; `in_process_sigv4`: the ONE signature an
+# in-process call to another emulated service carries; `s3_bucket_name`: whether a host
+# label names a bucket; `arn`: the account an ARN belongs to;
+# `service_principal_calls`: the directory of the calls this service makes AS the CloudFront
+# service principal, which the service serving one reads; `in_band_tls` and
+# `data_plane_addressing`: the ONE reading of a data-plane connection whose encryption is
+# negotiated in band and of the `host:port` a published endpoint carries, which a
+# distribution's edge listener is announced and served through.
+service-common = { path = "../common" }
+# The account's own Service Quotas: how many Anycast static IP lists this account is entitled
+# to hold is an ADJUSTABLE quota whose AWS default is zero, so `CreateAnycastIpList` reads the
+# value in force out of the store `GetServiceQuota` answers from and
+# `RequestServiceQuotaIncrease` writes an approved increase into
+# (`state::anycast_entitlement`).
+service-com-amazonaws-servicequotas-servicequotasv20190624 = { workspace = true }
+# WHO a request speaks for and WHAT that principal may do: the authorization step in front
+# of this service's operations (`service::authorization`) resolves the caller through STS's
+# own `resolve_caller` — the same place `sts:GetCallerIdentity` answers from — and reads the
+# identity-based documents in force on it through IAM's own `principal_policies` accessor,
+# so a policy a client wrote with `iam:PutRolePolicy` decides this service's calls.
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+# WHICH certificate a distribution presents to its viewers on an alternate domain name: the
+# `ViewerCertificate` names one kept in Certificate Manager or in Identity and Access
+# Management, and whether that certificate can serve the name at all — how it was come by, and
+# which hosts it covers — is the record of the service that HOLDS it, read over the shared
+# engine (`state::viewer_certificate`).
+service-com-amazonaws-acm-certificatemanager = { workspace = true }
+# The CloudWatch store the EDGE publishes the per-distribution metrics of the viewer
+# requests it serves to (the `AWS/CloudFront` namespace, `service::edge_metrics`).
+# CloudWatch refuses a `PutMetricData` into a reserved `AWS/` namespace, so a service's own
+# metrics never travel over that API; this writes the very store `ListMetrics`,
+# `GetMetricStatistics` and the alarm evaluation read.
+service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# The vended-log DELIVERY pipeline standard logging v2 is configured through: a delivery
+# source for the distribution, a delivery destination naming a log group and the delivery
+# pairing them are all CloudWatch Logs' own resources, so which log group a served viewer
+# request's access-log record goes to is read from that service's store over the shared engine
+# (`service::edge::access_logs`). The record itself is written through the one vended-logs
+# write (`service_common::cloudwatch_logs`), so what is delivered is what `FilterLogEvents`
+# reads back.
+service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
+# The WAFv2 web ACL a distribution's configuration puts in front of it, and the ONE
+# evaluation of its rule tree (`service::web_acl`): a viewer request the web ACL does not
+# let through is answered 403 at the edge, with no origin request made. It also holds the one
+# reading of the ADDRESS a viewer request came from, which a real-time log record reports.
+service-com-amazonaws-wafv2-awswaf-20190729 = { workspace = true }
+# WHETHER a flat-rate pricing plan is bought over a distribution: such a plan is sold over a
+# distribution and the web ACL in front of it, so the protection has to stay in place while
+# the subscription does, and a write that would take the web ACL off is refused. Which
+# resources a subscription covers is the selling service's own record, read over the shared
+# engine (`state::pricing_plan_subscription`).
+service-com-amazonaws-pricingplanmanager-awspricingplanmanager = { workspace = true }
+# The Kinesis data stream a cache behaviour's real-time log configuration delivers each served
+# viewer request's log record to (`service::edge::realtime_logs`), written over the emulator's
+# own in-process transport. Only the generated client is needed — the emulator supplies the
+# transport.
+aws-sdk-kinesis = { version = "1", default-features = false }
+# Percent-encodes the three characters a tab-delimited, single-line real-time log record's
+# framing owns, so no field value can carry one.
+percent-encoding = "2"
+# Reads and writes the `application/x-www-form-urlencoded` body a field-level encryption
+# content type-profile designates fields of, so which field of a request body is encrypted —
+# and how the ciphertext is written back into it — is decided by the crate that owns that
+# format rather than by splitting text (`service::edge::field_level_encryption`).
+form_urlencoded = "1"
+
+# `rquickjs` is the QuickJS JavaScript engine, embedded in this process, which is what RUNS a
+# CloudFront function: `TestFunction` answers with "the function's result (the modified event
+# object)", the lines the function logged and the error it raised, and all three are produced by
+# the caller's OWN code, so that code is executed rather than interpreted by hand
+# (`state::function_runtime`).
+# It is an EXECUTION SUBSTRATE, so the confinement and the bounds of one run are stated and
+# enforced in that module: a fresh engine per run with the engine's own memory and stack
+# ceilings, a wall-clock and a step budget spent by its interrupt handler, a latch the running
+# code cannot reach, caps on what one run may report, a concurrency permit and a caller-wait
+# ceiling, the run on a blocking thread, and ONE host function reachable from the engine (the
+# console's writer). The `loader` feature is left OUT, so no module resolver is built at all
+# and an `import` reaches nothing; `dyn-load` is left out too, so no host library can be
+# loaded. QuickJS itself registers no filesystem, process, environment, network or thread API.
+# It is also a NATIVE component: `rquickjs-sys` compiles the QuickJS C sources with `cc` inside
+# this build, so nothing is fetched or started outside this process, and the C it compiles is
+# the engine's own. 0.14 is the version this workspace's other services already run it at, and
+# it carries no advisory.
+rquickjs = "0.14"
+# The account's S3 OBJECT a trust store's CA certificates bundle is: `CreateTrustStore`
+# reads the bundle in the one object store this emulator holds, over the in-process
+# callback, so the certificate count it reports comes from those bytes
+# (`state::ca_certificates_bundle`). Only the generated client is needed — the emulator
+# supplies the transport.
+aws-sdk-s3 = { version = "1", default-features = false }
+# The function version a Lambda@Edge association names: `GetFunctionConfiguration` reports the
+# EXECUTION ROLE the edge would have to assume to invoke it, read over the in-process callback
+# from the Lambda this emulator mounts (`state::lambda_edge_execution_role`). Only the
+# generated client is needed — the emulator supplies the transport.
+aws-sdk-lambda = { version = "1", default-features = false }
+# Splits a CA certificates bundle into its PEM blocks, so the bundle's structure is read by
+# the crate that owns the format rather than by scanning text.
+pem = "3"
+# Decodes the DER inside one `CERTIFICATE` PEM block as an X.509 certificate, so a trust
+# store's `NumberOfCaCertificates` counts certificates a real parser accepted. It also owns
+# the `SubjectPublicKeyInfo` a public key's `EncodedKey` is enveloped in
+# (`state::public_key_material`).
+x509-cert = "0.2"
+# Decodes the RSA public key inside that `SubjectPublicKeyInfo`, so the material
+# `CreatePublicKey` admits is a key the crate that owns PKCS#1 accepted rather than text that
+# merely looks like one (`state::public_key_material`).
+pkcs1 = "0.7"
+# The two content codings a cache behaviour's automatic compression serves an answer under
+# (`service::edge::compression`): `brotli` produces the `br` bytes a viewer that negotiated
+# Brotli receives, `flate2` the `gzip` ones. The bytes the edge serves are the encoders' own,
+# so what a viewer decodes is what the origin sent.
+brotli = "9"
+flate2 = "1"
+# VERIFIES the RSA PKCS#1 v1.5 signature over a signed URL's or signed cookie's policy
+# statement, which CloudFront's signing procedure makes over the statement's SHA-1 digest
+# (`service::edge::signed_access`). The cryptography provider this workspace already builds.
+aws-lc-rs = "1"
+# DECODES the base64 a signed URL carries its `Policy` and `Signature` in, in the alphabet the
+# signing procedure substitutes for a URL (`service::edge::signed_access`).
+base64 = "0.22"
+# Reads the `AWS:SourceIp` CIDR of a signed URL's policy condition and asks whether the
+# viewer's address lies in it, rather than comparing the text by hand
+# (`service::edge::signed_access`).
+ipnet = "2"
+# The published `ISO 3166-1-alpha-2` table a `GeoRestriction` `Location` is read against
+# ("CloudFront and `MaxMind` both use `ISO 3166` country codes"), so the set of country codes a
+# geographic restriction may name is the standard's rather than a list restated in this crate
+# (`state::config_members`).
+rust_iso3166 = "0.2"
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

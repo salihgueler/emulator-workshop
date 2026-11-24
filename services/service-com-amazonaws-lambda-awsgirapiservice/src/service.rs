@@ -108,8 +108,13 @@ use smithy_server_runtime::{
 use std::sync::Arc;
 
 /// WHY a read of a function's code-signing association that finds none still answers a
-/// body, and what that answer is; see the module's own header.
+/// 200, and why that answer carries no member at all; see the module's own header.
 mod absent_association;
+
+/// The DATA leg of this front door: which of this service's calls CloudTrail records as data
+/// events of the function they run, and how one such record reaches the account's trails; see
+/// the module's own header.
+pub mod data_events;
 
 /// The class of fault every error body of this service names in its `Type` member, which
 /// no raise site carries because it is a property of the failure rather than of the call.
@@ -124,6 +129,11 @@ pub mod function_url;
 /// How a request to a function URL that the emulator's authentication layer turned away is
 /// worded; see the module's own header.
 mod function_url_refusal;
+
+/// The MANAGEMENT leg of this front door: every control-plane call it serves is a management
+/// event of the account, recorded in the event history CloudTrail's `LookupEvents` reads; see
+/// the module's own header.
+pub mod management_events;
 
 /// The media type an INVOCATION's response announces, which is the media type of the
 /// document the function produced rather than of the binding it travels in; see the
@@ -151,6 +161,11 @@ mod request_quota;
 /// an SDK reads its response metadata's `RequestId` from; see the module's own header.
 pub mod request_id_header;
 
+/// How a value bound into the request URI that the protocol cannot CONVERT to its member's
+/// modelled type is refused, which is not the class of failure a broken constraint is; see
+/// the module's own header.
+mod uri_value_coercion;
+
 /// WHERE a constraint broken by a COLLECTION's elements is stated, and what that clause says
 /// an element has to satisfy; see the module's own header.
 mod validation;
@@ -171,18 +186,29 @@ mod validation;
 /// until.
 pub(crate) const LARGEST_QUOTED_VALUE_BYTES: usize = 2 * 20_480;
 
-/// Wire one `crate::ops::<module>::<Operation>` per line into `table`, each wrapped in
-/// [`StatedPerOperation`] and keyed by its operation shape name — the routing key
-/// `ServerHttpProtocol::routing_key` resolves and the generated table is keyed by.
+/// Serve one `crate::ops::<module>::<Operation>` per line through `table`: AUDITED, as a
+/// call of the read/write class the management-event catalog states for it
+/// ([`management_events::recorded_class`]), and still wrapped in [`StatedPerOperation`] —
+/// inside the recorder, so a record reports the operation's own typed input and outcome
+/// while the refusal wording stays this service's. Each row is keyed by its operation shape
+/// name, the routing key `ServerHttpProtocol::routing_key` resolves and the generated table
+/// is keyed by.
+///
+/// A row the catalog holds no class for is skipped rather than guessed at: those are the
+/// INVOCATIONS, which [`data_events`] files as data events of the function they run. So the
+/// list below and that catalog cannot disagree about which calls are management events.
 macro_rules! wrap_operations {
     ($table:expr, $engine:expr, $($module:ident :: $operation:ident),+ $(,)?) => {
         $(
-            $table.add_operation(
-                stringify!($operation),
-                ::std::boxed::Box::new(StatedPerOperation::new(
+            if let Some(kind) = management_events::recorded_class(
+                <crate::ops::$module::$operation<Eng> as Operation>::NAME,
+            ) {
+                $table.serve_behind(
                     crate::ops::$module::$operation::new(::std::sync::Arc::clone(&$engine)),
-                )) as ::std::boxed::Box<dyn ErasedOperation>,
-            );
+                    kind,
+                    |audited, _envelope| StatedPerOperation::new(audited),
+                );
+            }
         )+
     };
 }
@@ -212,6 +238,23 @@ const REPORTED_ENUM_ORDERS: &[&[&str]] = &[
     // `lambda-function-invocation-paths` and `lambda-lsrno-traj-invoke-reproduces-timeout`
     // carry for an `InvocationType` outside its value set.
     &["DryRun", "RequestResponse", "Event"],
+    // com.amazonaws.lambda#EventSourcePosition (`TRIM_HORIZON | LATEST | AT_TIMESTAMP` in
+    // the model), reported by AWS as below. Source: the answers the corpus units
+    // `lambda.msk-esm-invalid-starting-position-rejected` and
+    // `lambda.msk-esm-topics-list-too-long-rejected` carry for a `StartingPosition`
+    // outside its value set.
+    &["LATEST", "AT_TIMESTAMP", "TRIM_HORIZON"],
+    // com.amazonaws.lambda#KafkaSchemaRegistryAuthType (`BASIC_AUTH |
+    // CLIENT_CERTIFICATE_TLS_AUTH | SERVER_ROOT_CA_CERTIFICATE | OAUTHBEARER_AUTH` in the
+    // model), reported by AWS as below. Source: the answer the corpus unit
+    // `lambda__secretsmanager.kafka-esm-schema-registry-config-invalid-shape-rejected`
+    // carries for a schema registry access configuration's `Type` outside its value set.
+    &[
+        "CLIENT_CERTIFICATE_TLS_AUTH",
+        "OAUTHBEARER_AUTH",
+        "SERVER_ROOT_CA_CERTIFICATE",
+        "BASIC_AUTH",
+    ],
 ];
 
 /// `allowed` in the order this service reports that enum in, or in the order the model
@@ -305,10 +348,15 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     >,
     /// Serves the FUNCTION URL endpoints `CreateFunctionUrlConfig` hands out, from the same
     /// shared engine, for the same reason as [`Downloads`]: a request to one names no
-    /// modelled operation at all. Mounted once per `AuthType`, because which callers a URL
-    /// admits is carried by the auth schemes the serving operation declares (see
-    /// [`function_url`]).
+    /// modelled operation at all. Mounted once per KIND OF CALLER, because which callers a
+    /// request is admitted as is carried by the auth schemes the serving operation declares
+    /// (see [`function_url`]): this one serves a `NONE` URL to a request presenting no
+    /// credential, which the emulator therefore authenticates nobody of.
     function_urls_anonymous: function_url::FunctionUrlPlane<Eng>,
+    /// See [`Self::function_urls_anonymous`]: the mounting that serves a `NONE` URL to a
+    /// request that PRESENTS a credential, which the emulator verifies because this mounting
+    /// declares the SigV4 scheme.
+    function_urls_signed_public: function_url::FunctionUrlPlane<Eng>,
     /// See [`Self::function_urls_anonymous`]: the mounting that serves the URLs whose
     /// `AuthType` is `AWS_IAM`.
     function_urls_aws_iam: function_url::FunctionUrlPlane<Eng>,
@@ -325,18 +373,23 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// generated [`ServiceDefinition`], which constructs each operation from it; the
     /// operation's behaviour lives in that operation's own `impl Operation`.
     pub fn new(engine: Arc<Eng>) -> Self {
-        let mut stated = OperationRoutingTable::new();
+        // The table every modelled operation of this service is served through: the AUDIT
+        // table, so each control-plane call it serves is recorded in the account's event
+        // history where CloudTrail's `LookupEvents` reads it (see [`management_events`]) —
+        // one code path for all of them, rather than a recorder per handler.
+        let mut table = management_events::recording_table(&engine);
         // EVERY operation the generated table holds, because the rule is the SERVICE's and
         // not one operation's: an operation whose input declares no constraint simply never
         // has a violation to state, which the wrapper reads off that operation's own input
         // schema. An operation added later is added here too, or its refusal quotes the
-        // shortened value again; `every_modelled_operation_is_wrapped` below fails when one
-        // is missing. `InvokeWithResponseStream` is the one exception, and not an omission:
+        // shortened value again and its calls are served unrecorded;
+        // `every_modelled_operation_is_wrapped` below fails when one is missing.
+        // `InvokeWithResponseStream` is the one exception, and not an omission:
         // its output binds a `@streaming` union, so it implements no
         // `smithy_server_runtime::Operation` at all and is served by `response_stream`
         // below, which reads and checks its own input against the model.
         wrap_operations!(
-            stated,
+            table,
             engine,
             add_layer_version_permission::AddLayerVersionPermission,
             add_permission::AddPermission,
@@ -382,8 +435,6 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             get_provisioned_concurrency_config::GetProvisionedConcurrencyConfig,
             get_resource_policy::GetResourcePolicy,
             get_runtime_management_config::GetRuntimeManagementConfig,
-            invoke::Invoke,
-            invoke_async::InvokeAsync,
             list_aliases::ListAliases,
             list_capacity_providers::ListCapacityProviders,
             list_code_signing_configs::ListCodeSigningConfigs,
@@ -426,6 +477,15 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             update_function_event_invoke_config::UpdateFunctionEventInvokeConfig,
             update_function_url_config::UpdateFunctionUrlConfig,
         );
+        let mut stated = table.finish();
+        // The INVOCATIONS, which are the two rows above that are NOT management events of the
+        // account: a call that runs a function acts on that function's contents, which
+        // CloudTrail records as a DATA event and delivers only into the bucket of a trail
+        // whose event selectors admit it (see [`data_events`]). Each one is served behind the
+        // same `StatedPerOperation` wrapper every other row carries — the record is built
+        // inside it, from the operation's own typed input and outcome, and the delivery is
+        // made outside it, once the response that names the request exists.
+        data_events::serve_invocation_data_events(&mut stated, &engine);
         Self {
             entry: function_url_refusal::FunctionUrlRefusals::new(Arc::clone(&engine)),
             response_stream: NamingItsRequest(EventStreamRoute(
@@ -437,6 +497,9 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 engine: Arc::clone(&engine),
             },
             function_urls_anonymous: function_url::FunctionUrlPlane::anonymous(Arc::clone(&engine)),
+            function_urls_signed_public: function_url::FunctionUrlPlane::signed_public(
+                Arc::clone(&engine),
+            ),
             function_urls_aws_iam: function_url::FunctionUrlPlane::aws_iam(Arc::clone(&engine)),
             stated,
         }
@@ -510,18 +573,22 @@ impl<O> StatedPerOperation<O> {
 ///
 /// The same ONE read also yields the request's own LISTS, which a clause stated at a list
 /// member quotes and no violation carries (see [`validation`]): both halves come out of the
-/// walk that already built the input, so the request is not read a third time for them.
+/// walk that already built the input, so the request is not read a third time for them. The
+/// MAP a clause stated at a map member quotes is read beside them
+/// ([`validation::submitted_maps`]), out of the request itself, because the shared walk reads
+/// a map back only for a map of strings and this model declares one of doubles.
 fn stated_refusal<O: Operation>(
     protocol: &dyn ServerHttpProtocol,
     req: &RtRequest,
 ) -> Option<(Vec<Violation>, Refused)> {
-    let (violations, lists) =
+    let (violations, mut collections) =
         service_common::validation::refusing_violations_with_lists_quoting_up_to::<O>(
             protocol,
             req,
             LARGEST_QUOTED_VALUE_BYTES,
         );
-    let stated = stated_violations(&violations, &lists)?;
+    collections.extend(validation::submitted_maps(req, &violations));
+    let stated = stated_violations(&violations, &collections)?;
     Some((violations, stated))
 }
 
@@ -540,13 +607,17 @@ fn stated_refusal<O: Operation>(
 ///
 /// A constraint one of a COLLECTION's elements broke is stated at the COLLECTION member,
 /// over the whole set of requirements an element of it has ([`validation`]) and quoting what
-/// that member held — which is `lists`, keyed by the member path the clause is stated at.
-/// The refusal path that is handed the violations ALONE passes no lists, so such a clause
+/// that member held — which is `collections`, keyed by the member path the clause is stated
+/// at. The refusal path that is handed the violations ALONE passes none, so such a clause
 /// states the member and the set with no value, exactly as it does for a collection whose
 /// own `@length` was broken.
+///
+/// A constraint one of a MAP's VALUES broke is the same clause about the other collection, so
+/// it is stated through the same grouping ([`grouped_onto_its_collection`]) rather than beside
+/// it: one member, one value, one nested set, deduped however many entries broke it.
 fn stated_violations(
     violations: &[Violation],
-    lists: &std::collections::HashMap<String, String>,
+    collections: &std::collections::HashMap<String, String>,
 ) -> Option<Refused> {
     if violations.is_empty() {
         return None;
@@ -556,22 +627,51 @@ fn stated_violations(
     }
     let restated: Vec<Violation> = violations
         .iter()
-        .map(|violation| match &violation.kind {
+        .enumerate()
+        .map(|(position, violation)| match &violation.kind {
             ViolationKind::EnumValue(allowed) => Violation {
-                path: violation.path.clone(),
+                path: grouped_onto_its_collection(&violation.path, position),
                 kind: ViolationKind::EnumValue(reported_enum_order(allowed)),
                 value: violation.value.clone(),
                 sensitive: violation.sensitive,
             },
-            _ => violation.clone(),
+            _ => Violation {
+                path: grouped_onto_its_collection(&violation.path, position),
+                ..violation.clone()
+            },
         })
         .collect();
     service_common::validation_message::aws_validation_refusal_over_elements_stating(
         &Refusal::Invalid(restated),
         service_common::validation::unanchored,
-        |collection| lists.get(collection).cloned(),
+        |collection| collections.get(collection).cloned(),
         validation::element_set,
     )
+}
+
+/// `path` as the grouping above reads a violation inside a COLLECTION: unchanged for every
+/// violation but one of a MAP's values, which is re-stated as the collection step that
+/// grouping names a collection's child by.
+///
+/// A map entry's value is reported at `<map member>.<key>` and a list element's at
+/// `<collection>.<position>.member`, and AWS states the two in the same clause — the
+/// collection member, the collection as the value, the element shape's whole set — so the one
+/// grouping states both, and the path a map's violation arrives under is the only difference
+/// between them. `position` is this violation's own place among the refusal's violations,
+/// which keeps two values of one map on two paths: the clause each produces is identical, and
+/// the grouping states an identical clause once.
+fn grouped_onto_its_collection(path: &str, position: usize) -> String {
+    match validation::map_of_entry(path) {
+        // The step a collection's child is named by is the framework's own spelling
+        // (`aws_smithy_schema_server::constraints::path::element`), over a position that is
+        // this violation's place among the refusal's own violations rather than the entry's
+        // place in the map, which the walk does not report.
+        Some(map) => format!(
+            "{map}.{}",
+            ::aws_smithy_schema_server::constraints::path::element(position + 1)
+        ),
+        None => path.to_string(),
+    }
 }
 
 impl<O> ErasedOperation for StatedPerOperation<O>
@@ -595,6 +695,16 @@ where
             // the request would have stored (see [`request_quota`]).
             if let Some(refusal) = request_quota::refusing_body(O::NAME, req) {
                 return fault_class::with_fault_class(O::NAME, refusal);
+            }
+            // A value bound into the request URI that cannot be CONVERTED to the modelled
+            // type of its member never becomes a value at all, so it fails in the protocol's
+            // deserializer rather than against a constraint this model declares: it is
+            // answered in the framework's own error envelope, ahead of the constraint walk
+            // below, because a request that never became an input has no constraint
+            // violations for that walk to state (see [`uri_value_coercion`]).
+            if let Some(unconvertible) = uri_value_coercion::refusal_for(O::INPUT_SCHEMA, req.uri())
+            {
+                return uri_value_coercion::serialization_exception(&unconvertible);
             }
             // The definition is read, used and dropped inside this statement:
             // `&dyn ErasedServiceDefinition` is not `Sync`, so holding it across the await
@@ -847,23 +957,37 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         }
         // And a request to a FUNCTION URL this service holds, which names no modelled
         // operation either: the url id is read off the request's address and the serving
-        // mounting is the one the stored `AuthType` names, so a URL restricted to
-        // authenticated callers is served only to a request the emulator verified a
-        // signature for (see [`function_url`]).
+        // mounting is the one the stored `AuthType` and the request's own credential name, so
+        // a URL restricted to authenticated callers is served only to a request the emulator
+        // verified a signature for — and so is a request that PRESENTS a credential to a
+        // public URL, because the caller offered an identity and the emulator holds it to it
+        // (see [`function_url`]).
         //
         // Every such request is NAMED, including a CORS preflight the addressed URL's own
         // configuration answers: naming it is what keeps the front door's own checks in
         // front of this plane — the refusal of a request whose browser-set headers say a
-        // browser sent it from another site, and the signature verification of an `AWS_IAM`
-        // URL — so nothing this service serves steps around them.
+        // browser sent it from another site, and the signature verification of every mounting
+        // that declares a scheme — so nothing this service serves steps around them.
         if let Some(target) = self.function_urls_anonymous.target(req) {
-            return Some(
-                if self.function_urls_aws_iam.serves_auth_type(&target.auth_type) {
-                    &self.function_urls_aws_iam as &dyn ErasedOperation
-                } else {
-                    &self.function_urls_anonymous as &dyn ErasedOperation
-                },
+            let credential = crate::state::invoke_authorization::presented_credential(
+                req.headers().get(http::header::AUTHORIZATION.as_str()),
             );
+            for mounting in [
+                &self.function_urls_aws_iam,
+                &self.function_urls_signed_public,
+                &self.function_urls_anonymous,
+            ] {
+                if mounting.serves(&target.auth_type, credential.as_deref()) {
+                    return Some(mounting as &dyn ErasedOperation);
+                }
+            }
+        }
+        // An address of that plane no configuration sits behind is served by it too, by the
+        // mounting that admits every caller: with no stored `AuthType` there is no
+        // restriction to enforce, and the plane answers the one thing there is to say about
+        // such an address (see [`function_url`]).
+        if self.function_urls_anonymous.addressed(req) {
+            return Some(&self.function_urls_anonymous as &dyn ErasedOperation);
         }
         // And `InvokeWithResponseStream`: its output binds a `@streaming` union, which
         // the generated routing-table entry declines (that entry is still what the router

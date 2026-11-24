@@ -119,6 +119,10 @@
 //!   message describes the limit exceeded.
 //! * `MalformedPolicyDocumentException` (HTTP 400) — The request was rejected because the
 //!   policy document was malformed. The error message describes the specific error.
+//! * `NoSuchEntityException` (HTTP 404) — widened in through `extra_errors` (see below):
+//!   the SERVICE models it ("the request was rejected because it referenced a resource
+//!   entity that does not exist"), and recorded behaviour refuses a `PermissionsBoundary`
+//!   naming no managed policy of the account under this code.
 //! * `ServiceFailureException` (HTTP 500) — The request processing has failed because of an
 //!   unknown error, exception or failure.
 
@@ -136,7 +140,18 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-iam-awsidentitymanageme
 // here — hence the `CreateRoleError` alias below. An operation that models no errors
 // generates an UNINHABITED enum here, which is correct and expected: there is nothing
 // to construct until the model says otherwise.
-#[smithy_macros::operation_error("com.amazonaws.iam#CreateRole")]
+//
+// ONE shape the SERVICE models is widened in through `extra_errors`:
+// `NoSuchEntityException`. This operation's error list does not carry it
+// (`smithy_query(query="operation", operation="CreateRole")`), yet a `PermissionsBoundary`
+// is a REFERENCE to a managed policy and recorded behaviour refuses one that names no
+// policy of the account as the entity that does not exist — the same code `CreateUser`,
+// which does declare the shape, answers for the same value. The alternative would be to
+// answer one refusal under two codes depending on which identity was being created.
+#[smithy_macros::operation_error(
+    "com.amazonaws.iam#CreateRole",
+    extra_errors = ["NoSuchEntityException"]
+)]
 #[derive(Debug)]
 pub enum CreateRoleErrorModeled {
     ConcurrentModificationException(ConcurrentModificationException),
@@ -144,6 +159,7 @@ pub enum CreateRoleErrorModeled {
     InvalidInputException(InvalidInputException),
     LimitExceededException(LimitExceededException),
     MalformedPolicyDocumentException(MalformedPolicyDocumentException),
+    NoSuchEntityException(NoSuchEntityException),
     ServiceFailureException(ServiceFailureException),
 }
 
@@ -212,14 +228,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The request was rejected because the policy document was malformed" — a
         // trust policy must be an IAM JSON policy, not merely a non-empty string, which
-        // is all `policyDocumentType`'s own pattern asks for. The rule is the shared one
-        // every operation taking a policy document applies
-        // (`crate::state::policy_document_defect`); the SENTENCE is the trust-policy one
-        // IAM's own trust-policy validator answers, shared with `UpdateAssumeRolePolicy`,
-        // the other writer of this member. The refusal names neither this member nor
-        // anything a reader of the document observed.
+        // is all `policyDocumentType`'s own pattern asks for, and a role's trust policy is
+        // a RESOURCE-based policy, so every statement of it names the principal the role
+        // trusts. The rule is the shared one both writers of this member apply
+        // (`crate::state::trust_policy_document_defect`); the SENTENCE is the trust-policy
+        // one IAM's own trust-policy validator answers. The refusal names neither this
+        // member nor anything a reader of the document observed.
         if let Some(defect) =
-            crate::state::policy_document_defect(&input.assume_role_policy_document)
+            crate::state::trust_policy_document_defect(&input.assume_role_policy_document)
         {
             return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
                 MalformedPolicyDocumentException {
@@ -229,13 +245,55 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter".
+        // A trust policy's statements name the parties the role trusts, and the policy language
+        // keys each of them by the TYPE of party it is — so a value outside the forms its type
+        // admits names nobody at all and the document states a trust nothing could exercise.
+        // The rule is the shared one every writer of this member applies
+        // (`crate::state::unreadable_trust_policy_principal`, over the tree's one reading of a
+        // resource-based policy's principal forms), the sentence is IAM's own naming the TYPE
+        // and the value as the request wrote it, and nothing is stored.
+        if let Some((principal_type, principal)) =
+            crate::state::unreadable_trust_policy_principal(&input.assume_role_policy_document)
+        {
+            return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
+                MalformedPolicyDocumentException {
+                    message: Some(crate::state::invalid_policy_principal(
+                        principal_type,
+                        &principal,
+                    )),
+                },
+            )
+            .into());
+        }
+
+        // A trust policy does not merely CARRY principals, it names the ones the role trusts,
+        // so IAM resolves each SERVICE it names: a service that assumes its roles under
+        // another service's principal has none to resolve here, and the document states a
+        // trust nothing could exercise. The rule is the shared one every writer of this
+        // member applies (`crate::state::unassumable_service_principal`) and the sentence is
+        // IAM's own, naming the rejected value as the request wrote it; nothing is stored.
+        if let Some(principal) =
+            crate::state::unassumable_service_principal(&input.assume_role_policy_document)
+        {
+            return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
+                MalformedPolicyDocumentException {
+                    message: Some(crate::state::invalid_trust_policy_principal(&principal)),
+                },
+            )
+            .into());
+        }
+
+        // "If any one of the tags is invalid … then the entire request fails": the whole
+        // supplied list is judged before anything is created, through the one validation of
+        // a tag list this crate holds (`crate::state::supplied_tags`), which every `Tag*`
+        // and `Create*` call in this crate shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if crate::state::has_reserved_tag_key(tags.iter().flatten().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
+        {
             return Err(CreateRoleErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -257,19 +315,74 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
         // IAM authorizes its own API: the caller's identity-based policies are evaluated
         // before the role is created and before the store is consulted, on the ARN the
-        // role WOULD carry, with the tags this request attaches handed to the gate — the
-        // same decision `CreateUser` makes for the same reasons. Nothing is created when
-        // it refuses.
+        // role WOULD carry — which the refusal names too, because the role does not exist
+        // yet — with the tags this request attaches handed to the gate: the same decision
+        // `CreateUser` makes for the same reasons. Nothing is created when it refuses.
+        let created_arn = crate::state::role_arn(&path, &input.role_name);
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::CREATE_ROLE,
-            &crate::state::role_arn(&path, &input.role_name),
-            &format!("role {}", input.role_name),
+            &created_arn,
+            &created_arn,
             crate::state::authorization::WrittenTags::Pairs(
                 tags.as_deref().unwrap_or_default(),
             ),
         )?;
+
+        // The IDENTITIES of this account the trust document names are RESOLVED against the
+        // account before anything is minted: an `AWS` principal naming an IAM user or role
+        // this account holds no record of names nobody, so the document would state a trust
+        // nothing could exercise. The rule is the shared one every writer of this member
+        // applies (`crate::state::unresolvable_identity_principal`), the sentence is IAM's
+        // own naming the rejected value as the request wrote it, and nothing is created.
+        if let Some(principal) = crate::state::unresolvable_identity_principal(
+            &store,
+            &input.assume_role_policy_document,
+        ) {
+            return Err(CreateRoleErrorModeled::MalformedPolicyDocumentException(
+                MalformedPolicyDocumentException {
+                    message: Some(crate::state::invalid_identity_principal(&principal)),
+                },
+            )
+            .into());
+        }
+
+        // A `PermissionsBoundary` is "the ARN of the managed policy that is used to set the
+        // permissions boundary for the role", so it is a REFERENCE the account RESOLVES
+        // rather than a string the role carries: the boundary "defines the maximum
+        // permissions that identity-based policies can grant to an entity", which is a
+        // question asked of that policy's document, so a value naming no policy of the
+        // account bounds nothing and the role is not created. The resolution and the
+        // refusal are the shared ones every operation setting a boundary applies
+        // (`crate::state::permissions_boundary_defect`), so a dangling boundary is refused
+        // in the same words whether a create carried it or a put set it.
+        if let Some(boundary) = input.permissions_boundary.as_deref() {
+            if let Some(defect) = crate::state::permissions_boundary_defect(&store, boundary) {
+                let message = defect.message(boundary);
+                return Err(match defect {
+                    crate::state::PermissionsBoundaryDefect::NotAnArn => {
+                        crate::scaffolded::Scaffolded::validation_error(message)
+                    }
+                    // A boundary that resolves to no policy of the account "referenced a
+                    // resource entity that does not exist": the code `CreateUser` answers
+                    // for the same value, widened into this operation's channel above
+                    // because its own error list does not carry the shape.
+                    crate::state::PermissionsBoundaryDefect::NoSuchPolicy => {
+                        CreateRoleErrorModeled::NoSuchEntityException(NoSuchEntityException {
+                            message: Some(message),
+                        })
+                        .into()
+                    }
+                    crate::state::PermissionsBoundaryDefect::NotAPolicyArn => {
+                        CreateRoleErrorModeled::InvalidInputException(InvalidInputException {
+                            message: Some(message),
+                        })
+                        .into()
+                    }
+                });
+            }
+        }
 
         // IAM entity names are unique within the account and "are not distinguished
         // by case", so the case-folded name is the identity: a second create under
@@ -313,7 +426,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             assume_role_policy_document: Some(crate::state::stored_trust_policy(
                 &input.assume_role_policy_document,
             )),
-            description: input.description,
+            // A `Description` carrying no text is no description, so it is held as none —
+            // the one spelling a record keeps for its absence
+            // (`crate::state::held_description`) — and no reader of the role then reports
+            // the member at all.
+            description: crate::state::held_description(input.description),
             // "If you do not specify a value for this setting, the default value of
             // one hour is applied."
             max_session_duration: Some(
@@ -329,11 +446,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     permissions_boundary_arn: Some(arn),
                 }
             }),
-            // An empty `Tags` list is the same as none: report the member only when
-            // the role actually carries tags.
+            // An empty `Tags` list is HELD as none, the one spelling a record keeps for
+            // an empty tag set; every reader of the role reports the member either way
+            // (`crate::state::reported_tags`).
             tags,
             // `Role$RoleLastUsed` reports role USAGE, which this emulator does not
-            // record, so the member is absent rather than carrying an invented date.
+            // record, so the RECORD holds none; the report of a role carries the empty
+            // detail for it rather than an invented date
+            // (`crate::state::reported_role_last_used`).
             role_last_used: None,
             // "This member is present only for roles created with AcquireRole"
             // (`Role$SourceRoleTemplate`), which is not this path.

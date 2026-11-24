@@ -268,8 +268,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // account's shape. Several of them can block one delete, and IAM names exactly
         // one: the order is the fixed precedence the constants' own documentation
         // states — the instance profile that holds the role (a binding kept by a separate
-        // resource) first, then the managed policies attached to the role, then the
-        // policies embedded in it.
+        // resource) first, then the policies EMBEDDED in the role, then the managed
+        // policies ATTACHED to it, which is the order this operation's own documentation
+        // lists the items to remove in.
         let attached = store
             .role_attached_policies
             .get(&key)
@@ -281,10 +282,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let profiles = store.instance_profiles_holding_role(&key);
         let blocker = if !profiles.is_empty() {
             Some(crate::state::DELETE_CONFLICT_REMOVE_ROLES_FROM_INSTANCE_PROFILE)
-        } else if attached > 0 {
-            Some(crate::state::DELETE_CONFLICT_DETACH_POLICIES)
         } else if embedded > 0 {
             Some(crate::state::DELETE_CONFLICT_DELETE_POLICIES)
+        } else if attached > 0 {
+            Some(crate::state::DELETE_CONFLICT_DETACH_POLICIES)
         } else {
             None
         };
@@ -303,6 +304,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // like it inherited the deleted one's policies.
         store.role_attached_policies.remove(&key);
         store.role_inline_policies.remove(&key);
+        // "Deleting a role … will immediately invalidate any existing temporary credentials
+        // issued for that role" (IAM User Guide, *Deleting roles or instance profiles*): the
+        // role is the principal those credentials speak for, so once it is gone they speak
+        // for nobody. The account's records of them go with the role, and the ids are
+        // recorded as withdrawn (`withdraw_role_credentials`), which is what makes a call
+        // that has to resolve a principal for one refuse it at credential resolution.
+        //
+        // The credential MATERIAL is deliberately left in the emulator's credential store:
+        // what the delete takes away is the principal, not the authenticity of the key pair
+        // the mint vended, so a request one of them signs stays a genuinely signed request
+        // and is never answered as a signature failure — and `sts:GetCallerIdentity`, which
+        // reports what the credential itself carries and for which "no permissions are
+        // required", still answers for it. Each credential stops being accepted anywhere at
+        // its own expiry, which is when the mint promised it would.
+        // Recreating a role under the same name does not restore the sessions either way.
+        let withdrawn = store.withdraw_role_credentials(&resource);
+        drop(store);
+        // A credential-revoking call leaves a record of itself: how many of the role's
+        // credentials were withdrawn and under which call, never any secret material.
+        if !withdrawn.is_empty() {
+            ::tracing::info!(
+                audit = true,
+                operation = "DeleteRole",
+                outcome = "credentials_withdrawn",
+                withdrawn = withdrawn.len(),
+                "the temporary credentials issued for the deleted role were withdrawn"
+            );
+        }
 
         Ok(DeleteRoleOutput)
     }

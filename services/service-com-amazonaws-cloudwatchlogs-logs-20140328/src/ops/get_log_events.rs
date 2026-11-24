@@ -3,7 +3,12 @@
 //! @op GetLogEvents
 //! Implemented: reads the events persisted for the named stream, filters them to the
 //! requested time window, pages through them in either direction and hands back the
-//! tokens that resume the scan. This is the ONLY file to touch for this operation.
+//! tokens that resume the scan. Each event is reported with the id the store holds it
+//! under, and each token is a direction-prefixed envelope around a FIXED-WIDTH opaque
+//! body. An event CloudWatch Logs can no longer decrypt — one
+//! ingested under a customer managed key KMS no longer lets it use
+//! ([`crate::state::event_key_access`]) — is withheld from the page rather than refusing
+//! the read. This is the ONLY file to touch for this operation.
 //!
 //! A 501 from this operation means "nobody has written it yet", never "the emulator is
 //! broken". Replace the `Err(..)` in [`GetLogEvents::handle`] with real behaviour and
@@ -121,6 +126,9 @@
 //! * `ValidationException` (HTTP 400) — widened in through `extra_errors` (see below): the
 //!   code this service answers when the `logGroupName` / `logGroupIdentifier` pair names
 //!   both selectors or neither (`crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`).
+//! * `AccessDeniedException` (HTTP 400) — widened in through `extra_errors` (see below): the
+//!   code this service answers a read that asked to `unmask` without the `logs:Unmask`
+//!   permission the member documents (`crate::state::unmask_authorization`).
 
 #[allow(unused_imports)]
 use super::types::*;
@@ -138,7 +146,7 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-cloudwatchlogs-logs-201
 // to construct until the model says otherwise.
 #[smithy_macros::operation_error(
     "com.amazonaws.cloudwatchlogs#GetLogEvents",
-    extra_errors = ["ValidationException"]
+    extra_errors = ["ValidationException", "AccessDeniedException"]
 )]
 #[derive(Debug)]
 pub enum GetLogEventsErrorModeled {
@@ -149,6 +157,11 @@ pub enum GetLogEventsErrorModeled {
     // answers it for the cross-member log-group-selector check, which this operation's own
     // `errors` list omits. See `crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`.
     ValidationException(ValidationException),
+    // Widened in the same way: the SERVICE models `AccessDeniedException` ("You don't have
+    // sufficient permissions to perform this action"), which is what this operation answers a
+    // read that asked to `unmask` without the `logs:Unmask` permission its own documentation
+    // requires. See `crate::state::unmask_authorization`.
+    AccessDeniedException(AccessDeniedException),
 }
 
 /// This operation's error channel, as the generated `impl Operation` names it
@@ -166,10 +179,6 @@ impl From<GetLogEventsErrorModeled> for GetLogEventsError {
     }
 }
 
-/// The kind tag this operation's pagination cursors carry, so a token minted by
-/// another paginated operation is refused rather than misread.
-const CURSOR_KIND: &str = "GetLogEvents";
-
 /// The envelope prefix of a cursor that scans towards newer events.
 const FORWARD_DIRECTION: &str = "f";
 /// The envelope prefix of a cursor that scans towards older events.
@@ -180,6 +189,81 @@ const END_OF_STREAM_SENTINEL: &str = "/s";
 /// The cursor body the service answers with when a page has no position to resume
 /// from: the zero of a cursor body's width.
 const NO_POSITION_BODY: &str = "00000000000000000000000000000000000000000000000000000000";
+
+/// How many characters a cursor BODY carries. CloudWatch Logs renders a continuation token
+/// as a direction prefix and a FIXED-WIDTH decimal body, the width every token-shaped value
+/// of this service is minted at ([`crate::state::mint_sequence_token`]) — so a client can
+/// size-bound and persist a token, and no name this store holds rides in one.
+const CURSOR_BODY_DIGITS: usize = 56;
+
+/// The body of no position is one body's width of zeros.
+const _: () = assert!(NO_POSITION_BODY.len() == CURSOR_BODY_DIGITS);
+
+/// The digits each field of a body occupies, in the order the body renders them: which KIND
+/// of position it names, which of the scan's two time bounds are set, the two bounds
+/// themselves, the position's own instant, the position's ingestion sequence within that
+/// instant, and the fingerprint of the scan the cursor belongs to.
+const POSITION_KIND_DIGITS: usize = 1;
+const WINDOW_FLAGS_DIGITS: usize = 1;
+const INSTANT_DIGITS: usize = 13;
+const SEQ_DIGITS: usize = 8;
+const SCAN_DIGITS: usize = 7;
+
+/// The fields fill the body exactly: the two bounds and the position's instant are one
+/// [`INSTANT_DIGITS`] field each.
+const _: () = assert!(
+    POSITION_KIND_DIGITS + WINDOW_FLAGS_DIGITS + 3 * INSTANT_DIGITS + SEQ_DIGITS + SCAN_DIGITS
+        == CURSOR_BODY_DIGITS
+);
+
+/// What a body's position field names: the head of the scan (before every event), one stored
+/// event, or its tail (after every event). `0` is no kind at all, which is what keeps
+/// [`NO_POSITION_BODY`] — and any other all-zero body — unplaceable.
+const POSITION_AT_HEAD: u64 = 1;
+const POSITION_AT_EVENT: u64 = 2;
+const POSITION_AT_TAIL: u64 = 3;
+
+/// The widest epoch-milliseconds instant an [`INSTANT_DIGITS`] field holds. Every timestamp
+/// this store keeps is far inside it — `PutLogEvents` admits an event only within a
+/// clock-relative ingestion window — so a time bound a request states beyond this ceiling
+/// selects exactly the events the ceiling selects.
+const MAX_INSTANT_MS: i64 = 9_999_999_999_999;
+
+/// The widest ingestion sequence a [`SEQ_DIGITS`] field holds. One stream holds at most
+/// [`crate::state::MAX_STREAM_EVENTS`] events, and the sequence counts what one store has
+/// ingested, so this ceiling is far above what a cursor ever has to carry.
+const MAX_SEQ: u64 = 99_999_999;
+
+/// How many fingerprints a [`SCAN_DIGITS`] field distinguishes, counted from one: the zero
+/// fingerprint is reserved, so no all-zero body is a cursor of any scan. The field is wide
+/// enough that two different streams sharing a fingerprint — which would let one stream's
+/// cursor be placed in the other instead of being refused — is negligible.
+const SCAN_FINGERPRINTS: u64 = 9_999_999;
+
+/// An instant as a body's [`INSTANT_DIGITS`] field holds it ([`MAX_INSTANT_MS`]).
+fn instant(value: i64) -> i64 {
+    value.clamp(0, MAX_INSTANT_MS)
+}
+
+/// One field of a body: `value` rendered right-aligned in `width` decimal digits.
+fn field(value: u64, width: usize) -> String {
+    format!("{value:0>width$}")
+}
+
+/// The fingerprint of the scan a cursor belongs to: the log group and the log stream it
+/// walks, in [`SCAN_FINGERPRINTS`] buckets counted from one. It is what lets the service tell
+/// a cursor of THIS scan from one minted for another stream without carrying either name in
+/// the token, which is the caller's business in neither direction.
+///
+/// The hasher's output is this process's own — it is not a value any client is handed in
+/// another form, and a token outlives neither this store nor the events it names.
+fn scan_fingerprint(log_group_name: &str, log_stream_name: &str) -> u64 {
+    use ::std::hash::{Hash, Hasher};
+    let mut hasher = ::std::hash::DefaultHasher::new();
+    log_group_name.hash(&mut hasher);
+    log_stream_name.hash(&mut hasher);
+    1 + hasher.finish() % SCAN_FINGERPRINTS
+}
 
 /// One `nextForwardToken` / `nextBackwardToken`: the direction the cursor scans in, the
 /// opaque body carrying its position, and whether that scan has reached the end of the
@@ -254,49 +338,85 @@ impl Token {
     }
 }
 
-/// Where a page resumes from: a position in the stream's event order, plus the scan the
-/// cursor belongs to (the stream, and the time window the scan was started with). The
-/// direction travels in the token's envelope rather than in this body, so the forward
-/// and the backward cursor of one page differ in both their envelope and their position.
-#[derive(Debug, Clone)]
+/// Where a page resumes from: a position in the stream's event order, plus the time window
+/// the scan it belongs to was started with. The direction travels in the token's envelope
+/// rather than in this body, so the forward and the backward cursor of one page differ in
+/// both their envelope and their position; which STREAM the scan walks travels as a
+/// fingerprint ([`scan_fingerprint`]) rather than by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cursor {
-    log_group_name: String,
-    log_stream_name: String,
     at: crate::state::EventKey,
     start_time: Option<i64>,
     end_time: Option<i64>,
 }
 
 impl Cursor {
-    /// Render this cursor as the opaque body of a token.
-    fn encode(&self) -> String {
-        crate::state::encode_token(&::serde_json::json!({
-            "kind": CURSOR_KIND,
-            "logGroupName": self.log_group_name,
-            "logStreamName": self.log_stream_name,
-            "timestamp": self.at.timestamp,
-            "seq": self.at.seq,
-            "startTime": self.start_time,
-            "endTime": self.end_time,
-        }))
+    /// Render this cursor as the opaque body of a token of the scan `scan` fingerprints:
+    /// [`CURSOR_BODY_DIGITS`] decimal digits, whatever the cursor carries.
+    fn encode(&self, scan: u64) -> String {
+        let (kind, at, seq) = match self.at {
+            crate::state::EventKey::BEFORE_ALL => (POSITION_AT_HEAD, 0, 0),
+            crate::state::EventKey::AFTER_ALL => (POSITION_AT_TAIL, 0, 0),
+            position => (
+                POSITION_AT_EVENT,
+                instant(position.timestamp),
+                position.seq.min(MAX_SEQ),
+            ),
+        };
+        let flags = u64::from(self.start_time.is_some()) + 2 * u64::from(self.end_time.is_some());
+        let bound = |value: Option<i64>| {
+            u64::try_from(instant(value.unwrap_or(0))).unwrap_or(0)
+        };
+        let mut body = String::with_capacity(CURSOR_BODY_DIGITS);
+        body.push_str(&field(kind, POSITION_KIND_DIGITS));
+        body.push_str(&field(flags, WINDOW_FLAGS_DIGITS));
+        body.push_str(&field(bound(self.start_time), INSTANT_DIGITS));
+        body.push_str(&field(bound(self.end_time), INSTANT_DIGITS));
+        body.push_str(&field(u64::try_from(at).unwrap_or(0), INSTANT_DIGITS));
+        body.push_str(&field(seq, SEQ_DIGITS));
+        body.push_str(&field(scan, SCAN_DIGITS));
+        body
     }
 
-    /// Read back a cursor body this operation minted. `None` for anything else.
-    fn decode(body: &str) -> Option<Self> {
-        let value = crate::state::decode_token(body)?;
-        if value.get("kind")?.as_str()? != CURSOR_KIND {
+    /// Read back a cursor body this operation minted, with the fingerprint of the scan it
+    /// was minted for. `None` for a body in no form this operation renders — another
+    /// width, a character that is not a digit, or a position kind it never writes — which
+    /// is a body this store cannot place.
+    fn decode(body: &str) -> Option<(Self, u64)> {
+        if body.len() != CURSOR_BODY_DIGITS || !body.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        Some(Self {
-            log_group_name: value.get("logGroupName")?.as_str()?.to_string(),
-            log_stream_name: value.get("logStreamName")?.as_str()?.to_string(),
-            at: crate::state::EventKey {
-                timestamp: value.get("timestamp")?.as_i64()?,
-                seq: value.get("seq")?.as_u64()?,
+        let mut read_at = 0usize;
+        let mut take = |width: usize| -> Option<u64> {
+            let slice = body.get(read_at..read_at.saturating_add(width))?;
+            read_at = read_at.saturating_add(width);
+            slice.parse::<u64>().ok()
+        };
+        let kind = take(POSITION_KIND_DIGITS)?;
+        let flags = take(WINDOW_FLAGS_DIGITS)?;
+        let start = take(INSTANT_DIGITS)?;
+        let end = take(INSTANT_DIGITS)?;
+        let at = take(INSTANT_DIGITS)?;
+        let seq = take(SEQ_DIGITS)?;
+        let scan = take(SCAN_DIGITS)?;
+        let bound = |set: bool, value: u64| set.then(|| instant(i64::try_from(value).unwrap_or(0)));
+        let position = match kind {
+            POSITION_AT_HEAD => crate::state::EventKey::BEFORE_ALL,
+            POSITION_AT_TAIL => crate::state::EventKey::AFTER_ALL,
+            POSITION_AT_EVENT => crate::state::EventKey {
+                timestamp: instant(i64::try_from(at).unwrap_or(0)),
+                seq,
             },
-            start_time: value.get("startTime").and_then(::serde_json::Value::as_i64),
-            end_time: value.get("endTime").and_then(::serde_json::Value::as_i64),
-        })
+            _ => return None,
+        };
+        Some((
+            Self {
+                at: position,
+                start_time: bound(flags & 1 == 1, start),
+                end_time: bound(flags & 2 == 2, end),
+            },
+            scan,
+        ))
     }
 }
 
@@ -336,22 +456,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // `ctx` carries only request metadata. `unmask` selects WHICH version of a masked
-        // event's message is reported, which is applied where the page is rendered below.
-        let _ = ctx;
-
-        let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
-            GetLogEventsError::from(GetLogEventsErrorModeled::ServiceUnavailableException(
-                ServiceUnavailableException {
-                    message: Some("the log store is unavailable".to_string()),
-                },
-            ))
-        })?;
-        let store = state.lock();
+        // `ctx` carries the Region the credential scope names, which is where the resource
+        // the `unmask` decision below is taken against lives. `unmask` also selects WHICH
+        // version of a masked event's message is reported, which is applied where the page is
+        // rendered.
+        let region = crate::state::request_region(ctx.parts());
 
         // Naming both log-group selectors, or neither, is the cross-member check the
         // service answers with `ValidationException` rather than with this operation's
         // `InvalidParameterException` (see `crate::state::LOG_GROUP_SELECTORS_EXCLUSIVE`).
+        // Resolved before anything is looked up, because the group it names is what the
+        // authorization decision below is about.
         let log_group_name = crate::state::resolve_log_group_target(
             input.log_group_name.as_deref(),
             input.log_group_identifier.as_deref(),
@@ -364,6 +479,66 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ))
         })?;
 
+        // A read that asks to reveal what a data protection policy masked performs
+        // `logs:Unmask` as well as this operation's own action — "to use this operation with
+        // this parameter, you must be signed into an account with the logs:Unmask permission"
+        // — so it is decided against the caller's identity-based policies BEFORE the store is
+        // read, and a caller holding no such grant is served no event at all. This read names
+        // one log stream, so the resource is the stream-qualified log group
+        // (`crate::state::unmask_authorization`). A read that did not ask to unmask is not
+        // touched.
+        if let Some(message) = crate::state::unmask_authorization::refusal(
+            &*self.engine,
+            ctx,
+            input.unmask,
+            &crate::state::unmask_authorization::stream_scoped_resource(&region, &log_group_name),
+        ) {
+            return Err(GetLogEventsErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
+
+        let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
+            GetLogEventsError::from(GetLogEventsErrorModeled::ServiceUnavailableException(
+                ServiceUnavailableException {
+                    message: Some("the log store is unavailable".to_string()),
+                },
+            ))
+        })?;
+
+        // Which of this group's events can still be DECRYPTED, decided before the page is
+        // read: an event is held under the customer managed key its group was associated with
+        // when it arrived, and serving it means using that key, so a key KMS no longer lets
+        // CloudWatch Logs use withholds exactly the events ingested under it
+        // ([`crate::state::event_key_access`]). KMS is asked with no guard of this store
+        // held, so the keys are read under a guard of their own first and the guard the page
+        // is read through is taken afterwards.
+        let encrypted_under = {
+            let store = state.lock();
+            store
+                .log_groups
+                .get(&log_group_name)
+                .map(|group| {
+                    (
+                        group.log_group_arn.clone(),
+                        crate::state::event_key_access::ingest_keys(group),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let (group_arn, ingest_keys) = encrypted_under;
+        let unusable_keys = if ingest_keys.is_empty() {
+            ::std::collections::BTreeSet::new()
+        } else {
+            crate::state::event_key_access::unusable_keys(ctx, &region, &group_arn, &ingest_keys)
+                .await
+        };
+
+        let store = state.lock();
+
         let Some(group) = store.log_groups.get(&log_group_name) else {
             return Err(GetLogEventsErrorModeled::ResourceNotFoundException(
                 ResourceNotFoundException {
@@ -372,6 +547,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
+        // A log group's CLASS decides which features it supports, and reading its stored
+        // events back one stream at a time is outside the subset the classes other than
+        // Standard support ("Log classes", `CreateLogGroup$logGroupClass`): such a group takes
+        // events in and is queried through CloudWatch Logs Insights rather than read here, so
+        // the read is refused with this service's one sentence for a feature the class does
+        // not support ([`crate::state::LOG_CLASS_UNSUPPORTED_OPERATION_MESSAGE`]).
+        if group.log_group_class != crate::state::EVENT_SEARCH_LOG_GROUP_CLASS {
+            return Err(GetLogEventsError::validation(
+                crate::state::LOG_CLASS_UNSUPPORTED_OPERATION_MESSAGE,
+            ));
+        }
         let Some(stream) = group.streams.get(&input.log_stream_name) else {
             return Err(GetLogEventsErrorModeled::ResourceNotFoundException(
                 ResourceNotFoundException {
@@ -401,9 +587,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
             None => None,
         };
+        // The scan this read walks, as a cursor of it fingerprints the stream
+        // ([`scan_fingerprint`]): a cursor whose fingerprint is another scan's is refused
+        // rather than answered over a different set of events.
+        let scan = scan_fingerprint(&log_group_name, &input.log_stream_name);
         let cursor = match &inbound {
             Some(token) => {
-                let Some(cursor) = Cursor::decode(&token.body) else {
+                let Some((cursor, cursor_scan)) = Cursor::decode(&token.body) else {
                     // A cursor in the service's envelope whose body this store cannot
                     // place carries no position to resume from, so the scan it names has
                     // nothing left to walk: an exhausted cursor is a successful empty
@@ -418,9 +608,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         next_backward_token: Some(next_backward_token),
                     });
                 };
-                if cursor.log_group_name != log_group_name
-                    || cursor.log_stream_name != input.log_stream_name
-                {
+                if cursor_scan != scan {
                     return Err(GetLogEventsErrorModeled::InvalidParameterException(
                         InvalidParameterException {
                             message: Some(
@@ -434,8 +622,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // present must agree with it.
                 if input
                     .start_time
-                    .is_some_and(|start| Some(start) != cursor.start_time)
-                    || input.end_time.is_some_and(|end| Some(end) != cursor.end_time)
+                    .is_some_and(|start| Some(instant(start)) != cursor.start_time)
+                    || input
+                        .end_time
+                        .is_some_and(|end| Some(instant(end)) != cursor.end_time)
                 {
                     return Err(GetLogEventsErrorModeled::InvalidParameterException(
                         InvalidParameterException {
@@ -452,23 +642,40 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         let (start_time, end_time) = match &cursor {
             Some(cursor) => (cursor.start_time, cursor.end_time),
-            None => (input.start_time, input.end_time),
+            // Held to what a cursor body carries ([`instant`]), so the first page of a scan
+            // and every continuation of it select over exactly the same window.
+            None => (
+                input.start_time.map(instant),
+                input.end_time.map(instant),
+            ),
         };
 
-        // `startTime` is inclusive and `endTime` exclusive. The stored events are kept
-        // in timestamp order, so the window is one contiguous run: it is found by two
+        // The events this read can serve: the stream's, less the ones whose ingest key
+        // CloudWatch Logs can no longer use. Decided over the whole stream before the window
+        // is taken, so a withheld event is not in the window, not in the page, and not in
+        // the position a cursor resumes from — the read answers exactly as if the stream held
+        // only what it can serve, and nothing of the store changes. ONE representation
+        // whether or not anything is withheld, so the window and the cursor arithmetic below
+        // are the same code for both; the pass is bounded by the stream's storage ceiling
+        // ([`crate::state::MAX_STREAM_EVENTS`]).
+        let readable: Vec<&crate::state::StoredEvent> = stream
+            .events
+            .iter()
+            .filter(|event| event.is_readable(&unusable_keys))
+            .collect();
+
+        // `startTime` is inclusive and `endTime` exclusive. The events a read can serve are
+        // kept in timestamp order, so the window is one contiguous run: it is found by two
         // binary searches rather than by walking everything the stream accumulated.
         let lo = match start_time {
-            Some(start) => stream
-                .events
-                .partition_point(|event| event.timestamp < start),
+            Some(start) => readable.partition_point(|event| event.timestamp < start),
             None => 0,
         };
         let hi = match end_time {
-            Some(end) => stream.events.partition_point(|event| event.timestamp < end),
-            None => stream.events.len(),
+            Some(end) => readable.partition_point(|event| event.timestamp < end),
+            None => readable.len(),
         };
-        let matching = &stream.events[lo..hi.max(lo)];
+        let matching = &readable[lo..hi.max(lo)];
         let total = matching.len();
         // `limit` is modelled `range 1..10000`, so the boundary validator has already
         // refused a value outside it; `max(1)` only keeps the page bounds sane.
@@ -518,13 +725,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         let body_at = |at: crate::state::EventKey| {
             Cursor {
-                log_group_name: log_group_name.clone(),
-                log_stream_name: input.log_stream_name.clone(),
                 at,
                 start_time,
                 end_time,
             }
-            .encode()
+            .encode(scan)
         };
         let forward_exhausted =
             matching.partition_point(|event| event.key() <= forward_at) == total;
@@ -550,6 +755,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         // asked to unmask them.
                         message: Some(event.message_as_read(input.unmask).to_string()),
                         ingestion_time: Some(event.ingestion_time),
+                        // "The ID of the event" (`FilteredLogEvent$eventId`, the member the
+                        // model declares for the same value on the neighbouring shape):
+                        // minted from the store's own ingestion ordering, so one event keeps
+                        // one id however it is read and no two events share one.
+                        event_id: Some(crate::state::subscription_delivery::event_id(event)),
                     })
                     .collect(),
             ),

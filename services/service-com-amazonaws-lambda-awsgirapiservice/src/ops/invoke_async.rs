@@ -378,7 +378,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .cloned()
             .unwrap_or_else(|| record.config.clone());
         let function_name = record.config.name.clone();
-        let resource = crate::state::invoked_resource(&function_name, &version);
+        let metered =
+            crate::state::InvokedTarget::new(&function_name, &version, &executed_version);
         // The invocation this call accepts is the one its answer names: the id the run
         // reports as `context.aws_request_id` and logs its own lines under (see
         // `crate::service::request_id_header`).
@@ -399,16 +400,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 region: region.clone(),
                 runtime: resolved_config.runtime.clone(),
                 handler: resolved_config.handler.clone(),
-                code_revision: resolved_config.revision_id.clone(),
+                code_revision: record
+                    .serving_revision_of(&executed_version, &resolved_config.revision_id),
                 variables: resolved_config.environment.clone(),
                 memory_size: resolved_config.memory_size,
+                ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
                 timeout: resolved_config.timeout,
                 architecture: resolved_config
                     .architectures
                     .first()
                     .cloned()
                     .unwrap_or_default(),
-                zip_bytes: record.code_of(&executed_version).zip_bytes.clone(),
+                zip_bytes: record
+                    .serving_code_of(&executed_version)
+                    .zip_bytes
+                    .clone(),
                 layer_zips: crate::state::layer_archives(&resolved_config.layers),
                 payload: input.invoke_args.clone(),
                 // This operation carries neither member, so the run is given neither: a
@@ -432,12 +438,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // emulator through, built from the callback the framework handed THIS
                 // request and signing as the session of the function's own execution role
                 // — the same seam a synchronous invocation's run gets.
-                aws: crate::state::function_sdk_access(
+                aws: crate::state::function_sdk_access_in_vpc(
                     &*self.engine,
                     ctx,
                     &region,
                     &resolved_config.role,
                     &function_name,
+                    &record.vpc_network_interface_ids,
                 ),
                 // Where the run's log is delivered, and what the function's execution role
                 // may do there (`crate::state::execution::log_delivery`).
@@ -451,9 +458,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // (`crate::state::metrics`).
                 metrics: Some(crate::state::InvocationMetrics::new(
                     &*self.engine,
-                    &function_name,
-                    &resource,
+                    &metered,
                 )),
+                // An event delivery is the BUFFERED delivery: nothing streams a queued
+                // event's answer anywhere, so the run answers under that quota.
+                streamed: false,
             };
             record.queue_async_invocation(&version, &request_id, input.invoke_args, now);
             Some(invocation)
@@ -463,11 +472,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // An invocation nothing stopped is one Lambda ADMITTED to the function, which is
             // metered as one `Invocations` datapoint of the function and of the resource this
             // call addressed (`crate::state::metrics`), exactly as `Invoke` meters its own.
-            crate::state::publish_invocation(&*self.engine, &function_name, &resource);
+            crate::state::publish_invocation(&*self.engine, &metered);
             // It is also one asynchronous event ACCEPTED onto the invocation queue, which is
             // the other thing this call does and is metered as one `AsyncEventsReceived`
             // datapoint (`crate::state::metrics`).
-            crate::state::publish_async_event_received(&*self.engine, &function_name, &resource);
+            crate::state::publish_async_event_received(&*self.engine, &metered);
             // `InvokeAsync` is the deprecated invocation API and carries no
             // `DurableExecutionName` member at all, so it starts no durable execution and
             // its delivery settles none.

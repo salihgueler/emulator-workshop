@@ -190,6 +190,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let name = crate::state::layer_name_in(&input.layer_name, &region)
             .map_err(invalid_parameter)?;
 
+        // Whose layer the request named is decided before anything is published: a layer of
+        // another account is reachable only through ITS OWN permissions policy, which this
+        // endpoint does not hold (see `crate::state::layer_authorization`). The call
+        // addresses the layer rather than one of its versions, which is the resource the
+        // refusal names.
+        crate::state::authorize_layer_access(&*self.engine, ctx, Self::NAME, &input.layer_name, None)?;
+
         let now = ::std::time::SystemTime::now();
 
         let mut archive = layer_archive(&input.content)?;
@@ -197,9 +204,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "A ZIP archive that contains the contents of an Lambda layer" named as "an Amazon
         // S3 location" is a reference Lambda FOLLOWS when the archive is stored, exactly as
         // a function's .zip package is (see [`crate::state::s3_source`]): an object Amazon
-        // S3 answers that it will not hand over is refused and no version is published, and
-        // the bytes it does hand over ARE the archive. A bucket this emulator's Amazon S3
-        // holds no record of shows nothing about the object and refuses nothing.
+        // S3 answers that it will not hand over — the bucket it holds no record of included
+        // — is refused and no version is published, and the bytes it does hand over ARE the
+        // archive. An answer that identified no Amazon S3 refusal at all shows nothing about
+        // the object and refuses nothing.
         if let (Some(bucket), Some(key)) = (archive.s3_bucket.clone(), archive.s3_key.clone()) {
             let version = archive.s3_object_version.clone();
             match crate::state::s3_package_bytes(ctx, &region, &bucket, &key, version.as_deref())
@@ -222,6 +230,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // compute.
             None => (0, None),
         };
+
+        // WHO signed this archive: the signature the archive itself carries, verified
+        // against the signing service that made it (see
+        // [`crate::state::verified_package_signature`]). Read HERE, before the store is
+        // reached, for the two reasons the Amazon S3 read above is read here: it is a call
+        // back into the engine, across which no store guard may be held, and it is work this
+        // emulator does off the thread serving the request. It is settled once because "each
+        // time you call PublishLayerVersion with the same layer name, a new version is
+        // created" — a published version's archive never changes, so neither does what signed
+        // it, and every later mount of this version compares that value instead of verifying
+        // the signature again.
+        let signing_profile_version_arn =
+            crate::state::verified_package_signature(&*self.engine, archive.zip_bytes.as_deref())
+                .await
+                .map(|signature| signature.profile_version_arn);
 
         let mut store = state.lock();
 
@@ -296,6 +319,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 archive,
                 code_size,
                 code_sha256,
+                signing_profile_version_arn,
                 created: crate::state::iso8601(now),
                 // A freshly published version has had no permission granted on it yet,
                 // so it holds no resource-based policy at all.
@@ -355,9 +379,14 @@ fn layer_archive(
         || content.s3_key.is_some()
         || content.s3_object_version.is_some();
     match (&content.zip_file, names_s3) {
+        // Both forms at once names no single archive. The sentence is AWS's fixed text for
+        // it, which names the member that WAS honoured and calls the rest "other
+        // FunctionCode parameters" — the wording the deployment-package member of a
+        // function carries, reused verbatim for a layer's content (recorded behaviour:
+        // corpus `simparity-wire-aws-v1`, fixture
+        // `lambda-lls-s3-source-publish-mistakes-then-valid-publish`, step `task#7`).
         (Some(_), true) => Err(invalid_parameter(
-            "Content must name either an Amazon S3 location or an inline ZipFile, not both"
-                .to_string(),
+            crate::state::ZIP_FILE_WITH_OTHER_MEMBERS_MESSAGE.to_string(),
         )),
         (None, false) => Err(invalid_parameter(
             "Content must name an Amazon S3 location (S3Bucket and S3Key) or an inline ZipFile"

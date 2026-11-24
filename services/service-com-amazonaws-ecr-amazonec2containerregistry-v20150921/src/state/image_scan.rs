@@ -19,6 +19,13 @@ pub struct LayerFilesystem {
     /// The package manager whose installed-package database the layer carries (see
     /// [`PACKAGE_DATABASE_PATHS`]), or `None` where it carries none.
     pub package_manager: Option<String>,
+    /// Whether the layer's bytes READ as a filesystem archive, so that a scan of them saw
+    /// the image's filesystem at all — an archive carrying none of the two above included.
+    ///
+    /// It is what tells the two unsupported outcomes apart: a run that read the filesystem
+    /// and found nothing to enumerate packages from is a different answer from one whose
+    /// image is not a filesystem basic scanning can read ([`basic_scan_outcome`]).
+    pub read_as_archive: bool,
 }
 
 impl LayerFilesystem {
@@ -30,7 +37,8 @@ impl LayerFilesystem {
 
     /// Take over whatever `other` identified that this one has not: an image's
     /// filesystem is the union of its layers', so a release file in one layer and a
-    /// package database in another identify the same image between them.
+    /// package database in another identify the same image between them — and an image one
+    /// of whose layers read as an archive is one whose filesystem a scan read.
     pub(super) fn absorb(&mut self, other: &Self) {
         if self.operating_system.is_none() {
             self.operating_system = other.operating_system.clone();
@@ -38,6 +46,7 @@ impl LayerFilesystem {
         if self.package_manager.is_none() {
             self.package_manager = other.package_manager.clone();
         }
+        self.read_as_archive |= other.read_as_archive;
     }
 }
 
@@ -104,7 +113,9 @@ pub(super) const MAX_RELEASE_FILE_BYTES: u64 = 64 * 1024;
 /// they carry the gzip magic and then walked as a tar: a release file in them names the
 /// operating system, and a package manager's database in them is the installed-package
 /// set the scan would report on. Bytes that are not a readable archive identify nothing,
-/// which is the answer for anything that is not a filesystem layer at all.
+/// which is the answer for anything that is not a filesystem layer at all — and that is
+/// recorded as such ([`LayerFilesystem::read_as_archive`]), because an archive carrying
+/// neither of the two is a filesystem the scan DID read.
 ///
 /// Entry names are compared after their leading `./` or `/` is dropped, because a layer
 /// built by one tool lists `etc/os-release` and one built by another lists
@@ -124,12 +135,20 @@ pub fn scan_layer_filesystem(blob: &[u8]) -> LayerFilesystem {
     let Ok(entries) = archive.entries() else {
         return found;
     };
+    // The bytes read as a filesystem archive until a member says otherwise: an archive that
+    // ENDS at its first header is one carrying no members, while bytes whose first header
+    // cannot be read are no archive at all.
+    found.read_as_archive = true;
+    let mut read_a_member = false;
     for entry in entries.take(MAX_SCANNED_LAYER_ENTRIES) {
         // A member this archive cannot read is where the archive ends: what was read
-        // before it still stands, and nothing past it is guessed at.
+        // before it still stands, and bytes whose FIRST member is unreadable are not a
+        // filesystem at all.
         let Ok(entry) = entry else {
+            found.read_as_archive = read_a_member;
             break;
         };
+        read_a_member = true;
         let Ok(path) = entry.path() else {
             continue;
         };
@@ -211,16 +230,21 @@ pub(super) fn os_release_id(content: &str) -> Option<String> {
 ///
 /// A scan is the record of a RUN, not a projection of the image: it exists because a
 /// start call created it, and reading it back computes nothing new. Its status follows
-/// from the instant the clock owes it its completion, so every reader derives the same
-/// answer from the same record and no read has to write.
+/// from the instants the clock owes it its run and its completion, so every reader
+/// derives the same answer from the same record and no read has to write.
 #[derive(Debug, Clone)]
 pub struct ImageScan {
-    /// When the call that started this scan was made. It is what the once-per-image
+    /// When the call that admitted this scan was made. It is what the once-per-image
     /// [`BASIC_SCAN_INTERVAL`] is measured from, and what counts this scan towards the
     /// registry's [`MAX_BASIC_SCANS_PER_INTERVAL`].
     pub started_at: SystemTime,
-    /// When the clock owes this scan its `IN_PROGRESS` -> `COMPLETE` transition:
-    /// `started_at` + [`IMAGE_SCAN_DELAY`]. The transition is owed whether or not
+    /// When the clock owes this scan its `PENDING` -> `IN_PROGRESS` transition:
+    /// `started_at` + [`IMAGE_SCAN_QUEUE_DELAY`]. A start call ADMITS a scan — it does
+    /// not run it — so until this instant the run is queued, and the transition out of
+    /// the queue belongs to the clock rather than to any caller.
+    pub running_due_at: SystemTime,
+    /// When the clock owes this scan its `IN_PROGRESS` -> terminal transition:
+    /// `running_due_at` + [`IMAGE_SCAN_DELAY`]. The transition is owed whether or not
     /// anybody calls again, so the instant is stored and never slept for, and a
     /// completed scan reports it as `imageScanCompletedAt` — the same instant on every
     /// read.
@@ -244,6 +268,12 @@ impl ImageScan {
     /// Whether the clock has already made this scan's completion due at `now`.
     pub fn is_complete(&self, now: SystemTime) -> bool {
         self.complete_due_at <= now
+    }
+
+    /// Whether the clock has already taken this scan out of the queue at `now`, i.e.
+    /// whether the run has begun. A completed run has begun too.
+    pub fn is_running(&self, now: SystemTime) -> bool {
+        self.running_due_at <= now
     }
 
     /// When this scan completed, or `None` while it is still running. The instant is the
@@ -285,16 +315,27 @@ impl ImageScan {
             .collect()
     }
 
-    /// The `ImageScanStatus` every operation that reports this scan answers with: the
-    /// run's own terminal status once the clock has made its completion due, and
-    /// `IN_PROGRESS` until then.
+    /// The `ImageScanStatus` every operation that reports this scan answers with — the
+    /// start call included: how far the clock has carried this run through the lifecycle
+    /// `ScanStatus` models for it. A run is `PENDING` while it is queued, `IN_PROGRESS`
+    /// once the clock has made its run due, and its own terminal status once the clock
+    /// has made its completion due.
+    ///
+    /// A queued run carries no description: the only wording ECR has for a scan is about
+    /// a run that has begun or has ended, so nothing is authored for the state in which
+    /// nothing has happened yet.
     pub fn to_status(&self, now: SystemTime) -> ImageScanStatus {
         if self.is_complete(now) {
             self.terminal.clone()
-        } else {
+        } else if self.is_running(now) {
             ImageScanStatus {
                 status: Some(SCAN_STATUS_IN_PROGRESS.to_string()),
-                description: Some("The scan is in progress.".to_string()),
+                description: Some(SCAN_IN_PROGRESS_DESCRIPTION.to_string()),
+            }
+        } else {
+            ImageScanStatus {
+                status: Some(SCAN_STATUS_PENDING.to_string()),
+                description: None,
             }
         }
     }
@@ -379,23 +420,31 @@ pub fn basic_scan_findings(
 /// statement about the image, exactly where the scan identified in the image's filesystem
 /// both the operating system and the package manager whose installed packages it reports
 /// on ([`scanned_filesystem`]); an image missing either is one basic scanning does not
-/// support, and the run ends `FAILED` with [`UNSUPPORTED_IMAGE_SCAN_DESCRIPTION`] — the
-/// outcome that names the operating system and the package manager as what was not
-/// supported. Neither outcome is the default: each follows from what the layers carry.
+/// support, and the run ends `FAILED` with the description of WHY it could not be examined
+/// — [`UNSUPPORTED_FILESYSTEM_SCAN_DESCRIPTION`] where the scan read the image's filesystem
+/// and found nothing there to enumerate packages from, and
+/// [`UNSUPPORTED_IMAGE_SCAN_DESCRIPTION`] where the image's layers are no filesystem it can
+/// read at all. None of the three outcomes is the default: each follows from what the layers
+/// carry.
 pub fn basic_scan_outcome(
     image: &ImageRecord,
     layers: &BTreeMap<String, LayerBlob>,
 ) -> ImageScanStatus {
-    if scanned_filesystem(image, layers).is_complete() {
-        ImageScanStatus {
+    let identified = scanned_filesystem(image, layers);
+    if identified.is_complete() {
+        return ImageScanStatus {
             status: Some(SCAN_STATUS_COMPLETE.to_string()),
             description: Some(SCAN_COMPLETE_DESCRIPTION.to_string()),
-        }
+        };
+    }
+    let description = if identified.read_as_archive {
+        UNSUPPORTED_FILESYSTEM_SCAN_DESCRIPTION
     } else {
-        ImageScanStatus {
-            status: Some(SCAN_STATUS_FAILED.to_string()),
-            description: Some(UNSUPPORTED_IMAGE_SCAN_DESCRIPTION.to_string()),
-        }
+        UNSUPPORTED_IMAGE_SCAN_DESCRIPTION
+    };
+    ImageScanStatus {
+        status: Some(SCAN_STATUS_FAILED.to_string()),
+        description: Some(description.to_string()),
     }
 }
 
@@ -426,6 +475,58 @@ pub(super) fn scanned_filesystem(
         }
     }
     identified
+}
+
+/// The root filesystem the layer of a CACHED image carries, as the `(path, content)`
+/// members of the archive that layer is: what a basic scan reads an image's filesystem
+/// for, and nothing besides.
+///
+/// The first member is the `os-release` file of the os-release specification, at the first
+/// of the paths [`OS_RELEASE_PATHS`] reads, naming `linux` — the `ID` that specification
+/// gives a Linux system whose distribution is not identified further, which is all a copy
+/// held without the upstream bytes states about it. The second is one of the
+/// installed-package databases [`PACKAGE_DATABASE_PATHS`] reads, and it lists no package:
+/// no package list was read into it, so a scan of this filesystem enumerates none and
+/// reports no finding — as every basic scan here does ([`basic_scan_findings`]).
+const CACHED_IMAGE_FILESYSTEM: [(&str, &str); 2] = [
+    ("etc/os-release", "NAME=\"Linux\"\nID=linux\n"),
+    ("var/lib/dpkg/status", ""),
+];
+
+/// The mode the members of [`CACHED_IMAGE_FILESYSTEM`] are archived with: a regular file
+/// readable by everyone, which is how an image's release file and package database sit in
+/// its filesystem.
+const CACHED_IMAGE_FILE_MODE: u32 = 0o644;
+
+/// The bytes of ONE filesystem layer carrying [`CACHED_IMAGE_FILESYSTEM`]: a gzip
+/// compressed tar, the form both image formats' `...tar+gzip` layer media types carry.
+///
+/// What a pull through cache import stores as the filesystem layer of the image it caches
+/// ([`registry_pull::import_covered_image`]). A layer IS its bytes, so a registry that
+/// declares one in a manifest holds the archive itself: a scan of a cached image reads its
+/// filesystem out of these bytes ([`scan_layer_filesystem`]) exactly as it does for a layer
+/// a client uploaded, and a download of that layer serves them.
+pub(super) fn cached_image_filesystem_layer() -> Vec<u8> {
+    use ::std::io::Write;
+
+    let mut archive = ::tar::Builder::new(Vec::new());
+    for (path, content) in CACHED_IMAGE_FILESYSTEM {
+        let mut header = ::tar::Header::new_gnu();
+        header.set_size(u64::try_from(content.len()).unwrap_or_default());
+        header.set_mode(CACHED_IMAGE_FILE_MODE);
+        // The archive is assembled in memory, so appending a member writes to a `Vec` and
+        // cannot fail; a member that somehow could not be appended is left out rather than
+        // ending this process, and what the archive does carry still reads as a filesystem.
+        let _ = archive.append_data(&mut header, path, content.as_bytes());
+    }
+    let uncompressed = archive.into_inner().unwrap_or_default();
+    let mut encoder =
+        ::flate2::write::GzEncoder::new(Vec::new(), ::flate2::Compression::default());
+    let _ = encoder.write_all(&uncompressed);
+    // For the same reason: the compressor writes into a `Vec`. The plain archive is what is
+    // left if it ever reported otherwise, and a layer's bytes are read compressed or plain
+    // ([`scan_layer_filesystem`]).
+    encoder.finish().unwrap_or(uncompressed)
 }
 
 /// Whether `manifest` describes something a basic scan can examine: a container image

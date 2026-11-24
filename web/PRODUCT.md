@@ -24,7 +24,7 @@ Three routes: the workshop list (`/`), a workshop page (`/workshops/<id>`, and `
 
 ## Capabilities and Constraints
 
-- Six workshops: Explore DynamoDB with the CLI; Advanced Design Patterns for DynamoDB; Getting started with Amazon S3 using the AWS CLI; Amazon S3 Workshop: S3 Versioning; Route events to a queue with EventBridge and SQS (written for this site); Create a CloudWatch dashboard with a variable.
+- Five workshops: Explore DynamoDB with the CLI; Advanced Design Patterns for DynamoDB; Getting started with Amazon S3 using the AWS CLI; Route events to a queue with EventBridge and SQS (written for this site); Create a CloudWatch dashboard with a variable.
 - Lab text is shown as written, with credit and source links; notes marked "In this browser workshop" are ours.
 - Static site, relative URLs, no network access from the app beyond its own files; no remote fonts.
 - Services in the build: DynamoDB, DynamoDB Streams, S3, SQS, EventBridge, CloudWatch, IAM, STS. Lambda is not implemented.

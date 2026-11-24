@@ -721,12 +721,23 @@ fn stored_metadata(
         partition_specs: vec![partition_spec],
         sort_orders,
         default_sort_order_id,
-        properties: iceberg
-            .properties
+        // The properties S3 Tables settles on a table it creates, with the
+        // create's own document applied OVER them, so a request that states a
+        // property of its own keeps it.
+        properties: crate::state::CREATED_TABLE_PROPERTIES
             .iter()
-            .flatten()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .chain(
+                iceberg
+                    .properties
+                    .iter()
+                    .flatten()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            )
             .collect(),
+        // The file this document is written to is the table's first, so the
+        // table was described by no metadata file before it.
+        metadata_log: Vec::new(),
         // The file this document is written to is the table's first.
         metadata_version: 0,
     })
@@ -802,7 +813,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The table-level overrides of what the bucket configures, stored as the
         // caller asked for them.
-        let encryption = match input.encryption_configuration {
+        let encryption_requested = match input.encryption_configuration {
             None => None,
             Some(configuration) => Some(
                 crate::state::stored_encryption(
@@ -822,6 +833,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let tags: ::std::collections::BTreeMap<String, String> =
             input.tags.into_iter().flatten().collect();
 
+        // A tag applied by a create is the same tag `TagResource` applies — the
+        // operation documents that it needs the `s3tables:TagResource`
+        // permission for it — so the keys are judged by the service's own
+        // well-formedness rule here too, before the table is created: a table
+        // never ends up carrying a key no tagging call would accept. The
+        // RESERVED namespace is not judged here, for the reason
+        // `CreateTableBucket` records: the tag set a create carries is read back
+        // whole (`tests/all/list_tags_for_resource.rs`).
+        if let Some(message) = crate::state::tag_keys_refusal(
+            tags.keys().map(String::as_str),
+            crate::state::TagKeyOrigin::Service,
+        ) {
+            return Err(bad_request(message.to_string()));
+        }
+        // The table this create mints carries no tags yet, so the keys it would
+        // end up holding are the request's own.
+        if let Some(message) =
+            crate::state::tag_count_refusal(&::std::collections::BTreeMap::new(), &tags)
+        {
+            return Err(bad_request(message));
+        }
+
         let mut store = state.lock();
 
         let bucket = store
@@ -838,6 +871,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // already exists.
         let storage_class = Some(storage_class_requested.unwrap_or_else(|| {
             crate::state::effective_bucket_storage_class(bucket.storage_class)
+        }));
+        // A table is created ENCRYPTED, the same way: with the configuration
+        // this request names, else the bucket's own default — "the default
+        // encryption settings that will be applied to all tables created in this
+        // bucket unless overridden at the table level"
+        // (`smithy_query(query="doc", shape="CreateTableBucketRequest",
+        // member="encryptionConfiguration")`) — else the service default. It is
+        // settled here and persisted, so a later change to the bucket's default
+        // is the default for the tables created after it and re-encrypts no table
+        // that already exists.
+        let encryption = Some(encryption_requested.unwrap_or_else(|| {
+            crate::state::effective_bucket_encryption(bucket.encryption.as_ref())
         }));
         let namespace = bucket
             .namespaces
@@ -907,6 +952,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // modeled type is for the tables Amazon Web Services creates on an
             // account's behalf.
             table_type: TableType::Customer,
+            // No Amazon Web Services service manages a table a caller created through this
+            // API: a managing service is what provisions a table of its own in the bucket
+            // (`ComAmazonawsS3tablesS3tablebucketsState::create_service_managed_table`).
+            managed_by_service: None,
             namespace: namespace_names,
             namespace_id,
             table_bucket_id: bucket_id,
@@ -918,9 +967,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             created_at: now,
             created_by: account.clone(),
             // A table that has not been changed since it was created was last
-            // modified when it was created.
+            // modified when it was created, and no account has modified it: the
+            // member that names the modifying account is written by the first
+            // change made to the table.
             modified_at: now,
-            modified_by: account.clone(),
+            modified_by: None,
             owner_account_id: account,
             encryption,
             storage_class,
@@ -929,12 +980,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // record expiration belongs to the tables Amazon Web Services
             // manages on an account's behalf.
             record_expiration: None,
+            // Nor any replication configuration: a table is replicated by one of
+            // its own only once `PutTableReplication` sets one on it.
+            replication: None,
             // Maintenance is on for every S3 Tables table from the moment it
             // is created, under the service's own settings, so a freshly
             // created table carries no configuration of its own: the defaults
             // belong to the operation that reports them,
             // `GetTableMaintenanceConfiguration`.
             maintenance: ::std::collections::BTreeMap::new(),
+            // Nor any schedule of its own: every task has been eligible to run
+            // on the table since it was created, under its default status.
+            maintenance_schedules: ::std::collections::BTreeMap::new(),
             tags,
         };
 

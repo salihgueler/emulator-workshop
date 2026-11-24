@@ -225,13 +225,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the device ARN" (`$SerialNumber`), so the account's virtual devices are where a
         // serial is resolved; a serial naming none of them references an entity that does not
         // exist, which is what the refusal reports — naming the serial the request supplied
-        // and the user it named.
+        // and nothing else, because the entity the account holds nothing under is the DEVICE
+        // ([`crate::state::mfa_device_not_found_message`]).
         let Some(device) = store.virtual_mfa_device(&input.serial_number).cloned() else {
             return Err(EnableMFADeviceErrorModeled::NoSuchEntityException(
                 NoSuchEntityException {
-                    message: Some(format!(
-                        "MFA Device {} cannot be found for user {}.",
-                        input.serial_number, input.user_name
+                    message: Some(crate::state::mfa_device_not_found_message(
+                        &input.serial_number,
                     )),
                 },
             )
@@ -241,23 +241,42 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // A device is ONE user's: "enables the specified MFA device and associates it with
         // the specified IAM user", so a device another user already holds cannot be enabled
         // for a second one, and re-enabling the device its holder already has is the same
-        // conflict — a resource that already exists.
+        // conflict — a resource that already exists, reported in IAM's own wording for that
+        // class ([`crate::state::mfa_device_already_enabled_message`]), which names the user
+        // the enrolment the account already holds belongs to.
         if let Some(holder) = &device.user_key {
+            let holder_name = store
+                .users
+                .get(holder)
+                .map_or_else(|| holder.clone(), |user| user.user_name.clone());
             return Err(
                 EnableMFADeviceErrorModeled::EntityAlreadyExistsException(
                     EntityAlreadyExistsException {
-                        message: Some(format!(
-                            "Device {} is already enabled for user {}.",
-                            input.serial_number,
-                            store
-                                .users
-                                .get(holder)
-                                .map_or_else(|| holder.clone(), |user| user.user_name.clone())
+                        message: Some(crate::state::mfa_device_already_enabled_message(
+                            &holder_name,
                         )),
                     },
                 )
                 .into(),
             );
+        }
+
+        // ONE user holds a bounded number of MFA devices, so a caller cannot enrol without
+        // limit; past the per-user quota IAM refuses the enrolment and the device stays
+        // unassigned. Taken against the devices of every kind the user already holds
+        // (`crate::state::mfa_devices_held_by`) and decided BEFORE the codes below are
+        // authenticated, because no pair of codes could make room for the enrolment. The
+        // refusal names the quota that fired, which is what tells it apart from this
+        // operation's other `LimitExceeded` causes.
+        if store.mfa_devices_held_by(&user_key) >= crate::state::MAX_MFA_DEVICES_PER_USER {
+            return Err(EnableMFADeviceErrorModeled::LimitExceededException(
+                LimitExceededException {
+                    message: Some(
+                        crate::state::MFA_DEVICES_PER_USER_QUOTA_EXCEEDED.to_string(),
+                    ),
+                },
+            )
+            .into());
         }
 
         // The codes are AUTHENTICATED against the device's own seed (see the module docs):
@@ -272,7 +291,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(
                 EnableMFADeviceErrorModeled::InvalidAuthenticationCodeException(
                     InvalidAuthenticationCodeException {
-                        message: Some(INVALID_AUTHENTICATION_CODE.to_string()),
+                        message: Some(crate::state::INVALID_AUTHENTICATION_CODE.to_string()),
                     },
                 )
                 .into(),
@@ -291,10 +310,3 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     }
 }
 
-/// The sentence IAM refuses a pair of codes the device's seed does not answer with.
-///
-/// Fixed text: it quotes neither code back, because what it reports is that the codes were not
-/// recognized rather than what either of them was.
-const INVALID_AUTHENTICATION_CODE: &str =
-    "The authentication code was not recognized or has expired. Please try again with a new \
-     code.";

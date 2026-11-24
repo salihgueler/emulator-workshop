@@ -41,6 +41,25 @@ pub mod web_identity;
 /// only thing in this service that reads an XML signature.
 pub mod saml;
 
+/// The JWT this service vends against the account's own outbound web identity issuer:
+/// `GetWebIdentityToken`'s claim set, its window and its signature. One concern, one file —
+/// it is the only thing in this service that SIGNS a token rather than reading one.
+pub mod outbound_web_identity;
+
+/// The MFA CHALLENGE a mint presents and what decides it: the device the account holds under
+/// the serial a request names, the codes it answers, and the refusal a code it does not
+/// answer earns. One concern, one file — it is what every MFA-gated mint of this service
+/// asks, so the sentence AWS refuses such a challenge with is stated once.
+mod mfa_challenge;
+pub use mfa_challenge::*;
+
+/// What a PRIVILEGED ROOT session is decided from: which value names the member account
+/// `AssumeRoot` launches one on, which AWS-managed task policy may scope it, and whether the
+/// caller's organization grants it at all. One concern, one file — it is the only thing in
+/// this service that reads the account's centralized root access facts.
+mod root_session;
+pub use root_session::*;
+
 /// `AssumeRole`'s default session length: "By default, the value is set to `3600`
 /// seconds." (`AssumeRoleRequest$DurationSeconds`, this service's model).
 pub const ASSUME_ROLE_DEFAULT_DURATION_SECONDS: i32 = 3600;
@@ -115,6 +134,28 @@ pub const ASSUME_ROLE_WITH_SAML_ACTION: &str = "sts:AssumeRoleWithSAML";
 /// The condition key a trust policy tests a request's `ExternalId` through.
 pub const EXTERNAL_ID_CONDITION_KEY: &str = "sts:ExternalId";
 
+/// The condition key a trust policy tests the SOURCE IDENTITY a mint would set on the new
+/// session through: "you can use the `sts:SourceIdentity` condition key in a role trust
+/// policy" (`AssumeRoleRequest$SourceIdentity`, this service's model).
+///
+/// A clause over it gates the source-identity SET and not the assume, which is what a refusal
+/// decided by one names as the action
+/// ([`ResolvedRole::trust_policy_grant_turns_on`], [`SET_SOURCE_IDENTITY_ACTION`]).
+pub const SOURCE_IDENTITY_CONDITION_KEY: &str = "sts:SourceIdentity";
+
+/// The global condition key a policy tests whether MULTI-FACTOR AUTHENTICATION backed the
+/// request's credential through: "whether multi-factor authentication (MFA) was used to
+/// validate the temporary security credentials that made the request" (AWS General Reference,
+/// *Global condition context keys*).
+///
+/// A role trust policy conditions its grant on it to require MFA of whoever assumes the role,
+/// and an `AssumeRole` request answers it two ways: "specify this value if the trust policy of
+/// the role being assumed includes a condition that requires MFA authentication"
+/// (`AssumeRoleRequest$SerialNumber`, this service's model) — the challenge the request itself
+/// presents — and a credential whose own mint satisfied one
+/// ([`Caller::multi_factor_auth_present`]).
+pub const MULTI_FACTOR_AUTH_PRESENT_CONDITION_KEY: &str = "aws:MultiFactorAuthPresent";
+
 /// The `Principal` spelling that names a whole account: the account's root user.
 fn account_root_arn(account: &str) -> String {
     format!("arn:aws:iam::{account}:root")
@@ -138,6 +179,29 @@ pub enum SessionKind {
     FederationToken,
 }
 
+impl SessionKind {
+    /// Which CLASS of temporary credential a session of this kind is, as every service that
+    /// decides a request signed with one names it
+    /// ([`::service_common::temporary_credential_classes`]).
+    ///
+    /// One mapping, so what `aws:PrincipalType` answers for such a request and which calls
+    /// the credential may make are read from the same classification wherever they are
+    /// asked.
+    #[must_use]
+    pub fn credential_class(self) -> CredentialClass {
+        match self {
+            Self::AssumedRole => CredentialClass::AssumedRole,
+            Self::SessionToken => CredentialClass::SessionToken,
+            Self::FederationToken => CredentialClass::FederatedUser,
+        }
+    }
+}
+
+/// The class of credential a session's kind makes it: the workspace's one classification of
+/// a temporary credential, re-exported here because the mint that classifies one is this
+/// service's.
+pub use ::service_common::temporary_credential_classes::TemporaryCredentialClass as CredentialClass;
+
 /// The session policies ONE mint passed, which scope the session's permissions down, and
 /// the resolution of what they SAY at the instant of a request.
 ///
@@ -155,7 +219,7 @@ pub enum SessionKind {
 /// because a session is this service's: [`Session::policies`] is what a mint records, and
 /// [`Caller::session_policies`] is what the credential presented by a later request carries.
 pub use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::{
-    session_scoping_documents, ScopingPolicies, SessionPolicies,
+    session_scoping_documents, PreparedScopingPolicies, ScopingPolicies, SessionPolicies,
 };
 
 /// One minted session, keyed in [`ComAmazonawsStsAwssecuritytokenservicev20110615State::sessions`]
@@ -184,6 +248,15 @@ pub struct Session {
     /// it — the spelling a trust policy names when this session chains into another
     /// role. `None` for every other kind of session.
     pub role_arn: Option<String>,
+    /// `Role$RoleId` of that role as it read at the mint: the id that IDENTIFIES the
+    /// principal this session speaks for, beside the ARN that merely addresses it.
+    ///
+    /// A role is identified by its id and not by its name — "the stable and unique string
+    /// identifying the role" (`Role$RoleId`) — so a role deleted and created again under
+    /// the same name is a different principal behind the same ARN, and a session minted
+    /// from the first one speaks for nobody once that role is gone
+    /// ([`session_principal_is_withdrawn`]). `None` for a session that is not a role's.
+    pub role_id: Option<String>,
     /// The ARN of the IAM user whose LONG-TERM credentials minted a `GetFederationToken`
     /// session: the identity whose own policies the session's permissions are the
     /// intersection with ("the session permissions are the intersection of the IAM user
@@ -236,6 +309,8 @@ pub struct NewSession {
     pub external_id: Option<String>,
     /// See [`Session::role_arn`].
     pub role_arn: Option<String>,
+    /// See [`Session::role_id`].
+    pub role_id: Option<String>,
     /// See [`Session::federating_user_arn`].
     pub federating_user_arn: Option<String>,
     /// See [`Session::mfa_authenticated`].
@@ -259,6 +334,7 @@ impl NewSession {
             policies: SessionPolicies::default(),
             external_id: None,
             role_arn: None,
+            role_id: None,
             federating_user_arn: None,
             mfa_authenticated: false,
             federated_claims: Vec::new(),
@@ -298,6 +374,7 @@ impl NewSession {
             policies: self.policies,
             external_id: self.external_id,
             role_arn: self.role_arn,
+            role_id: self.role_id,
             federating_user_arn: self.federating_user_arn,
             mfa_authenticated: self.mfa_authenticated,
             federated_claims: self.federated_claims,
@@ -521,15 +598,42 @@ pub struct AuthorizationDecision {
     /// The principal that made the request: its unique id and its ARN.
     pub principal_id: String,
     pub principal_arn: String,
-    /// The requested action and resource.
+    /// The requested action, as the service that took the decision names the operation
+    /// asked for — the operation's own name rather than IAM's service-qualified spelling,
+    /// which is what a POLICY STATEMENT names and what [`MatchedStatement::actions`]
+    /// carries. Both spellings therefore sit in one document, each where it belongs.
     pub action: String,
+    /// The resource the decision was taken on.
     pub resource: String,
     /// The condition keys in the context of the request, each with its values.
     pub conditions: Vec<(String, Vec<String>)>,
-    /// The policy statements the decision matched, each by its statement id and its
-    /// effect. Empty when the request matched none, which is what an implicit deny
-    /// looks like.
-    pub matched_statements: Vec<(String, String)>,
+    /// The policy statements the decision matched, as the decoded message reports each
+    /// one. Empty when the request matched none, which is what an implicit deny looks
+    /// like.
+    pub matched_statements: Vec<MatchedStatement>,
+}
+
+/// One policy statement an authorization decision matched, as the decoded message
+/// reports it: its id and effect, and the elements that made it apply — the principals
+/// it is about, the actions and the resources it names, and its condition keys.
+///
+/// A statement of a document attached to an identity names no `Principal` of its own, so
+/// the principal reported for one is the id of the principal that made the request: the
+/// statement applied to THAT principal and to no other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchedStatement {
+    /// `Sid`, or the empty string for a statement that states none.
+    pub statement_id: String,
+    /// `Effect`, as the decoded message words it.
+    pub effect: String,
+    /// The principals the statement is about.
+    pub principals: Vec<String>,
+    /// The actions it names.
+    pub actions: Vec<String>,
+    /// The resources it names.
+    pub resources: Vec<String>,
+    /// Its condition keys, each with the values the clause tests for.
+    pub conditions: Vec<(String, Vec<String>)>,
 }
 
 /// One encoded authorization message the account has issued, keyed in
@@ -597,21 +701,19 @@ pub fn authorization_decision_document(decision: &AuthorizationDecision) -> Stri
     let matched: Vec<serde_json::Value> = decision
         .matched_statements
         .iter()
-        .map(|(statement_id, effect)| {
-            serde_json::json!({ "statementId": statement_id, "effect": effect })
+        .map(|statement| {
+            serde_json::json!({
+                "statementId": statement.statement_id,
+                "effect": statement.effect,
+                "principals": { "items": valued_items(&statement.principals) },
+                "principalGroups": { "items": [] },
+                "actions": { "items": valued_items(&statement.actions) },
+                "resources": { "items": valued_items(&statement.resources) },
+                "conditions": { "items": keyed_items(&statement.conditions) },
+            })
         })
         .collect();
-    let conditions: Vec<serde_json::Value> = decision
-        .conditions
-        .iter()
-        .map(|(key, values)| {
-            let values: Vec<serde_json::Value> = values
-                .iter()
-                .map(|value| serde_json::json!({ "value": value }))
-                .collect();
-            serde_json::json!({ "key": key, "values": { "items": values } })
-        })
-        .collect();
+    let conditions = keyed_items(&decision.conditions);
     serde_json::json!({
         "allowed": decision.allowed,
         "explicitDeny": decision.explicit_deny,
@@ -627,6 +729,43 @@ pub fn authorization_decision_document(decision: &AuthorizationDecision) -> Stri
         },
     })
     .to_string()
+}
+
+/// A list of values as the decoded message carries one: each value under its own `value`
+/// member, which is the shape every list in that document takes.
+fn valued_items(values: &[String]) -> Vec<serde_json::Value> {
+    values
+        .iter()
+        .map(|value| serde_json::json!({ "value": value }))
+        .collect()
+}
+
+/// A list of condition keys as the decoded message carries one: each key beside the
+/// values it was decided against ([`valued_items`]).
+fn keyed_items(keyed: &[(String, Vec<String>)]) -> Vec<serde_json::Value> {
+    keyed
+        .iter()
+        .map(|(key, values)| {
+            serde_json::json!({ "key": key, "values": { "items": valued_items(values) } })
+        })
+        .collect()
+}
+
+/// The text an authorization failure hands the caller its encoded message with: "some
+/// Amazon Web Services operations additionally return an encoded message that can provide
+/// details about this authorization failure" (`DecodeAuthorizationMessage`, this service's
+/// model), and this is the marker the caller reads the blob off after.
+///
+/// Stated here, beside the registry that issues and decodes such a message, so the service
+/// that HANDS one to a caller and the operation that decodes it cannot word the marker
+/// differently.
+pub const ENCODED_AUTHORIZATION_MESSAGE_MARKER: &str = "Encoded authorization failure message: ";
+
+/// `message`, closed by the encoded authorization message `encoded`: the refusal's own
+/// sentence, then [`ENCODED_AUTHORIZATION_MESSAGE_MARKER`] and the blob.
+#[must_use]
+pub fn message_with_encoded_authorization_message(message: &str, encoded: &str) -> String {
+    format!("{message} {ENCODED_AUTHORIZATION_MESSAGE_MARKER}{encoded}")
 }
 
 /// Issue an encoded authorization message for an authorization decision: record the
@@ -1037,6 +1176,18 @@ pub struct Caller {
     pub transitive_tag_keys: Vec<String>,
     /// The role ARN of an assumed-role credential; see [`Session::role_arn`].
     pub role_arn: Option<String>,
+    /// The id of that role as the mint read it; see [`Session::role_id`].
+    pub role_id: Option<String>,
+    /// The instant the SESSION this credential belongs to was issued, which is what the
+    /// global condition key `aws:TokenIssueTime` answers for a request it signs — and
+    /// `None` for a long-term access key, which belongs to no session: "this key is present
+    /// in the request context only when the principal uses temporary credentials" (AWS
+    /// General Reference, *Global condition context keys*).
+    ///
+    /// ONE reading, so every service that authorizes a request signed with a credential this
+    /// registry minted decides a clause over that instant alike — which is what the policy
+    /// shape that revokes every session issued before a cut-off is written over.
+    pub issued_at: Option<SystemTime>,
     /// The ARN of the IAM user whose long-term credentials minted a federated-user
     /// credential; see [`Session::federating_user_arn`].
     pub federating_user_arn: Option<String>,
@@ -1053,6 +1204,23 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// What the global condition key `aws:PrincipalType` answers for a request this
+    /// credential signs: the CLASS of the credential presented
+    /// ([`::service_common::temporary_credential_classes::principal_type`]) — `AssumedRole`
+    /// for a role session, `FederatedUser` for a federated-user session, and `User` for an
+    /// IAM user's own credential, which is what both a `GetSessionToken` session and a
+    /// long-term access key are.
+    ///
+    /// ONE reading beside the one rendering, so every service that resolves a credential
+    /// here answers the key alike and a statement conditioned on it selects the same class
+    /// wherever it is decided.
+    #[must_use]
+    pub fn principal_type(&self) -> &'static str {
+        ::service_common::temporary_credential_classes::principal_type(
+            self.kind.map(SessionKind::credential_class),
+        )
+    }
+
     /// A caller presenting no session credential: the long-term identity `identity`.
     fn long_term(identity: Identity) -> Self {
         Self {
@@ -1062,6 +1230,8 @@ impl Caller {
             tags: Vec::new(),
             transitive_tag_keys: Vec::new(),
             role_arn: None,
+            role_id: None,
+            issued_at: None,
             federating_user_arn: None,
             federated_claims: Vec::new(),
             session_policies: SessionPolicies::default(),
@@ -1128,6 +1298,183 @@ impl Caller {
             .or(self.federating_user_arn.as_deref())
             .unwrap_or(self.identity.arn.as_str())
     }
+
+    /// Whether the identity whose identity-based policies are IN FORCE for a request this
+    /// credential signs ([`Caller::identity_policies_arn`]) is the account's own published
+    /// credential, which no identity-based policy bounds
+    /// ([`identity_is_account_credential`]).
+    #[must_use]
+    pub fn identity_is_account_credential(&self) -> bool {
+        identity_is_account_credential(self.identity_policies_arn())
+    }
+
+    /// What the global condition key `aws:TokenIssueTime` answers for a request this
+    /// credential signs: the instant its session was issued, as the timestamp a `Date…`
+    /// condition operator compares — and `None` for a credential that belongs to no session,
+    /// which carries no value for the key at all (see [`Caller::issued_at`]).
+    ///
+    /// ONE rendering beside the ONE reading, so a clause over that instant is decided from
+    /// the same text in every service that resolves a credential here.
+    #[must_use]
+    pub fn token_issue_time(&self) -> Option<String> {
+        let issued_at = self.issued_at?;
+        ::aws_smithy_types::DateTime::from_secs(unix_seconds(issued_at))
+            .fmt(::aws_smithy_types::date_time::Format::DateTime)
+            .ok()
+    }
+
+    /// Whether this credential's principal is GONE, so the access key id it presents resolves
+    /// to nobody at all.
+    ///
+    /// A role session's principal is the role it was minted from, and a role is identified by
+    /// its id rather than by its name: "the stable and unique string identifying the role"
+    /// (`Role$RoleId`). So deleting the role withdraws every session of it, and creating a
+    /// role again under the same name — a new id behind the same ARN — does not revive one:
+    /// the session names a principal the account no longer holds. `iam` is the account's IAM
+    /// records, or `None` where there are none to read, which withdraws nothing: an engine
+    /// carrying no IAM store holds no evidence that a role is gone.
+    ///
+    /// Every other credential is left alone. A long-term access key's own principal is the
+    /// identity it resolved to, and a federated-user or `GetSessionToken` session stands on
+    /// the IAM user that minted it, whose own deletion takes its access keys with it.
+    ///
+    /// ONE answer, so the service that RESOLVES a credential refuses the same dead sessions
+    /// whichever service it is; what a service then ANSWERS such a request with is its own
+    /// published refusal for an access key id that resolves to nothing.
+    #[must_use]
+    pub fn principal_is_withdrawn(&self, iam: Option<&IamState>) -> bool {
+        match self.role_arn.as_deref() {
+            Some(role_arn) => {
+                role_principal_is_withdrawn(iam, role_arn, self.role_id.as_deref())
+            }
+            None => false,
+        }
+    }
+}
+
+/// WHICH role the session `access_key_id` names was minted from: its ARN, and the id the mint
+/// read for it ([`Session::role_id`], `None` for a record made before this registry carried
+/// one).
+///
+/// `None` for a key this registry holds no session for, and for a session that is not a
+/// role's. A READ, so a service may ask it while holding nothing else, and the two facts are
+/// copied out — which is what lets the caller give up this store's guard before it takes the
+/// IAM store's to decide [`role_principal_is_withdrawn`].
+#[must_use]
+pub fn session_minted_from_role(
+    state: &StsState,
+    access_key_id: &str,
+) -> Option<(String, Option<String>)> {
+    let session = state.session(access_key_id)?;
+    let role_arn = session.role_arn.clone()?;
+    Some((role_arn, session.role_id.clone()))
+}
+
+/// The identity-based policy documents in force on `caller` for a request it signs, as the
+/// IAM store holds them: the documents of the identity whose policies such a credential
+/// carries ([`Caller::identity_policies_arn`]).
+///
+/// Collected through the identity service's OWN collection of them
+/// (`IamState::principal_policies`), so a document `iam:PutRolePolicy` or
+/// `iam:AttachRolePolicy` wrote is read exactly as that service's own gate reads it. Empty
+/// where there is nothing to read — a router with no IAM store, and a credential whose
+/// identity this account holds no record of, which is the position the emulator's own
+/// published credential is in.
+///
+/// A READ, and the documents are COPIED OUT: the caller gives the IAM guard up again before
+/// it takes this service's session registry, so no handler holds the two at once.
+#[must_use]
+pub fn caller_identity_documents(
+    iam: Option<&::engine::ServiceState<IamState>>,
+    caller: &Caller,
+) -> Vec<String> {
+    let Some(iam) = iam else {
+        return Vec::new();
+    };
+    iam.lock()
+        .principal_policies(caller.identity_policies_arn())
+        .map(|policies| policies.documents)
+        .unwrap_or_default()
+}
+
+/// Whether the identity-based documents in force on the caller EXPLICITLY DENY `action` on
+/// `resource` — the one verdict of those documents that refuses a mint whatever the target
+/// role's trust policy says.
+///
+/// A role session is judged on the documents of the role it is a session of ("the temporary
+/// security credentials … have the permissions of the role", `AssumeRole`), so a statement an
+/// administrator embedded in that role is in force on every call the session makes, this one
+/// included: an `AssumeRole` made FROM a session (role chaining) is an action of the calling
+/// role, and a `Deny` naming it refuses the chain. An explicit deny "overrides any allow"
+/// (AWS, *Policy evaluation logic*), which is why this verdict alone is decided here while an
+/// ABSENT grant is not: a role trust policy is a resource-based policy, and within one
+/// account such a policy can admit a principal that no identity-based document names.
+///
+/// `context` and `published` are the condition keys the mint ANSWERS for
+/// ([`assume_role_condition_context`], [`assume_role_published_condition_keys`]) — among them
+/// the `aws:PrincipalTag/<key>` of every tag the calling session carries — so a `Deny`
+/// conditioned on the calling session's own tags decides rather than staying undecided.
+///
+/// The DECISION is [`::service_common::iam_authorization`], the tree's one evaluation of
+/// policy documents against a request, read as the IDENTITY-based documents they are.
+#[must_use]
+pub fn caller_identity_denies(
+    documents: &[String],
+    caller: &Caller,
+    action: &str,
+    resource: &str,
+    context: &[(String, String)],
+    published: &[&str],
+) -> bool {
+    if documents.is_empty() {
+        return false;
+    }
+    // Which principal the request is decided FOR, which is what a policy variable naming the
+    // caller is substituted from: the principal the credential speaks for, and — for a role
+    // session — the role whose documents these are.
+    let mut principals = vec![caller.identity.arn.clone()];
+    if let Some(role_arn) = &caller.role_arn {
+        principals.push(role_arn.clone());
+    }
+    let request = ::service_common::iam_authorization::Request::new(action, resource, &principals)
+        .with_context(context)
+        .with_published_keys(published);
+    ::service_common::iam_authorization::identity_decision(documents, &request)
+        == ::service_common::iam_authorization::Decision::Denied
+}
+
+/// Whether the account no longer holds the role a session was minted from, so that session's
+/// credential speaks for nobody.
+///
+/// A role is identified by its id and not by its name — "the stable and unique string
+/// identifying the role" (`Role$RoleId`) — so the role at `role_arn` is the principal a
+/// session was minted from only while the id the account holds it under is still the one the
+/// mint read (`minted_from`). A role deleted and created again under the same name is another
+/// principal behind the same ARN.
+///
+/// `iam` is the account's IAM records, or `None` where there are none to read, which
+/// withdraws nothing: an engine carrying no IAM store holds no evidence that a role is gone.
+/// A session whose record carries no id (`minted_from` `None`) is withdrawn only by the
+/// role's absence: nothing says the role behind it is another.
+///
+/// ONE answer, so the service that RESOLVES such a credential refuses the same dead sessions
+/// whichever service it is; what a service then ANSWERS such a request with is its own
+/// published refusal for an access key id that resolves to nothing.
+#[must_use]
+pub fn role_principal_is_withdrawn(
+    iam: Option<&IamState>,
+    role_arn: &str,
+    minted_from: Option<&str>,
+) -> bool {
+    let Some(iam) = iam else {
+        return false;
+    };
+    match resolve_role(iam, role_arn) {
+        // The account holds no role at that ARN at all.
+        None => true,
+        // It holds one, but not the one this session was minted from.
+        Some(held) => minted_from.is_some_and(|minted_from| minted_from != held.role_id),
+    }
 }
 
 /// The caller a request's access key id names, with everything its credential carries.
@@ -1155,6 +1502,8 @@ pub fn resolve_request_caller(
             tags: session.tags.clone(),
             transitive_tag_keys: session.transitive_tag_keys.clone(),
             role_arn: session.role_arn.clone(),
+            role_id: session.role_id.clone(),
+            issued_at: Some(session.created_at),
             federating_user_arn: session.federating_user_arn.clone(),
             federated_claims: session.federated_claims.clone(),
             session_policies: session.policies.clone(),
@@ -1180,8 +1529,10 @@ pub fn iam_state<Eng: Send + Sync + 'static>(
     ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::service_state(engine)
 }
 
-/// Record, in the IAM store of the same engine, the role session the credential `minted`
-/// was vended for, so a request signed with it is judged on that role's policies.
+/// Record, in the IAM store of the same engine, the facts about the credential `minted`
+/// that a service deciding a request signed with it reads: the CLASS of credential it is,
+/// and — for a session of a role — the role session it was vended for, so the request is
+/// judged on that role's policies.
 ///
 /// Which principal an access key id speaks for is a question about the account's
 /// identities, and IAM answers it: its own authorizer resolves a long-term key through the
@@ -1189,34 +1540,61 @@ pub fn iam_state<Eng: Send + Sync + 'static>(
 /// through this record ([`IamState::record_role_session`]) — the permissions in force on
 /// such a session are the role's ("the temporary security credentials … have the
 /// permissions of the role", `AssumeRole`), capped by the session policies the mint passed.
-/// The session itself stays this service's, which is why only the three facts an IAM
-/// decision needs travel: the principal the session is, the role it is of, and the scope it
-/// was minted with.
+/// The session itself stays this service's, which is why only the facts an IAM
+/// decision needs travel: the principal the session is, the role it is of, the scope it
+/// was minted with and the tags it carries.
 ///
-/// Nothing is recorded for a session that is not a role's — `GetSessionToken` and
-/// `GetFederationToken` vend no `role_arn` — and nothing at all when the engine carries no
-/// IAM store. Call it with the session registry's lock already GIVEN UP, so no handler
-/// holds the IAM lock and the session lock at once.
-pub fn publish_role_session(
+/// The CLASS travels for every mint, including the two kinds that are no role's session
+/// ([`IamState::record_temporary_credential`]): which kind of credential was presented is
+/// what `aws:PrincipalType` answers and what the bans AWS states per class are decided
+/// from, and neither is a document, so neither can travel with the scope.
+///
+/// Nothing is recorded at all when the engine carries no IAM store. Call it with the session
+/// registry's lock already GIVEN UP, so no handler holds the IAM lock and the session lock
+/// at once.
+pub fn publish_minted_credential(
     iam: Option<&::engine::ServiceState<IamState>>,
     minted: &MintedSession,
     now: SystemTime,
 ) {
-    let (Some(iam), Some(role_arn)) = (iam, minted.session.role_arn.as_ref()) else {
+    let Some(iam) = iam else {
         return;
     };
-    iam.lock().record_role_session(
+    let now_stamp = ::aws_smithy_types::DateTime::from_secs(unix_seconds(now));
+    let expires =
+        ::aws_smithy_types::DateTime::from_secs(unix_seconds(minted.session.expires_at));
+    let mut store = iam.lock();
+    store.record_temporary_credential(
+        &minted.session.access_key_id,
+        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::TemporaryCredentialRecord {
+            class: minted.session.kind.credential_class(),
+            principal_arn: minted.session.identity.arn.clone(),
+            mfa_authenticated: minted.session.mfa_authenticated,
+            expires,
+        },
+        now_stamp,
+    );
+    let Some(role_arn) = minted.session.role_arn.as_ref() else {
+        return;
+    };
+    store.record_role_session(
         &minted.session.access_key_id,
         ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::RoleSessionRecord {
             session_arn: minted.session.identity.arn.clone(),
             role_arn: role_arn.clone(),
-            expires: ::aws_smithy_types::DateTime::from_secs(unix_seconds(minted.session.expires_at)),
+            expires,
             // The scope the mint passed travels with the session, because a session policy
             // caps what the role's own policies grant and the gate that reads those
             // policies is the one that has to read this too (see [`SessionPolicies`]).
             scope: minted.session.policies.clone(),
+            // The tags travel for the same reason: they are the values
+            // `aws:PrincipalTag/<key>` holds for a request this credential signs, and the
+            // gate that reads the role's policies is the one that decides a statement
+            // conditioned on one. They are copied exactly as the mint stored them, which is
+            // as the request submitted them.
+            tags: minted.session.tags.clone(),
         },
-        ::aws_smithy_types::DateTime::from_secs(unix_seconds(now)),
+        now_stamp,
     );
 }
 
@@ -1322,6 +1700,32 @@ impl ResolvedRole {
         ::service_common::iam_authorization::resource_decision(document, &request)
             == ::service_common::iam_authorization::Decision::Allowed
     }
+
+    /// Whether this role's trust policy narrows its grant of `action` to `principals` with a
+    /// `Condition` over `key` — so that a refusal of such a request is one the key decided.
+    ///
+    /// The question a refusal's WORDING asks: AWS attributes a refused assume to the
+    /// permission the deciding statement gates, and a trust policy that admits an assume only
+    /// `when` a condition key holds a value has made that key the thing the refusal is about.
+    /// The clause's own verdict is [`Self::trust_policy_admits`]'s to give; this is asked only
+    /// once that verdict refused, which is why no condition context is passed.
+    ///
+    /// A role carrying no trust policy, or one this cannot read as a policy, narrows nothing.
+    #[must_use]
+    pub fn trust_policy_grant_turns_on(
+        &self,
+        action: &str,
+        principals: &[String],
+        key: &str,
+    ) -> bool {
+        self.trust_policy.as_deref().is_some_and(|document| {
+            let request =
+                ::service_common::iam_authorization::Request::new(action, &self.arn, principals);
+            ::service_common::iam_authorization::grant_turns_on_condition_key(
+                document, &request, key,
+            )
+        })
+    }
 }
 
 /// How AWS words an authorization refusal: the principal, the action and the resource.
@@ -1369,24 +1773,41 @@ pub fn caller_may_call(kind: Option<SessionKind>, operation: &str) -> bool {
 /// undecided and withholds the grant.
 pub const ASSUME_ROLE_PUBLISHED_CONDITION_KEYS: &[&str] = &[
     "sts:RoleSessionName",
-    "sts:ExternalId",
-    "sts:SourceIdentity",
+    EXTERNAL_ID_CONDITION_KEY,
+    SOURCE_IDENTITY_CONDITION_KEY,
     "sts:TransitiveTagKeys",
     "aws:PrincipalArn",
     "aws:PrincipalAccount",
     "aws:PrincipalType",
     "aws:userid",
     "aws:TagKeys",
+    // The MFA key is answered for EVERY request this operation decides — `true` or `false`
+    // for a credential that carries a value for it, and ABSENT for a long-term access key,
+    // which carries none (`Caller::multi_factor_auth_present`) — so publishing it is what
+    // lets a clause over it, including the `…IfExists` and `Null` spellings a "require MFA"
+    // trust policy is written in, decide rather than stay undecided.
+    MULTI_FACTOR_AUTH_PRESENT_CONDITION_KEY,
 ];
 
 /// The `aws:RequestTag/` family: every session tag THIS mint sets, which is exactly the
 /// set the request named plus the ones the calling session carries forward. A mint knows
 /// all of them, so the family is published and a clause over a tag key the mint does not
-/// set is decided — as absent — rather than left undecided.
-const REQUEST_TAG_CONDITION_KEY_FAMILY: &str = "aws:RequestTag/";
+/// set is decided — as absent — rather than left undecided. The workspace's one spelling of
+/// it ([`::service_common::attached_session_tags`]).
+const REQUEST_TAG_CONDITION_KEY_FAMILY: &str =
+    ::service_common::attached_session_tags::REQUEST_TAG_CONDITION_KEY_FAMILY;
 
 /// The `aws:PrincipalTag/` family: the session tags the CALLING principal carries.
 const PRINCIPAL_TAG_CONDITION_KEY_FAMILY: &str = "aws:PrincipalTag/";
+
+/// The condition keys the session tags ONE mint attaches publish about that mint, and the
+/// key families such a mint publishes: the workspace's one rendering of them
+/// ([`::service_common::attached_session_tags`], which every service that mints a tagged
+/// session shares), re-exported under this module's own names because its callers reach
+/// every other condition-key rule through here.
+pub use ::service_common::attached_session_tags::{
+    attached_tag_conditions as attached_tag_condition_context, ATTACHED_TAG_PUBLISHED_CONDITION_KEYS,
+};
 
 /// The condition keys an `AssumeRole` mint by `caller` publishes
 /// ([`ASSUME_ROLE_PUBLISHED_CONDITION_KEYS`]), plus the tag key FAMILIES whose values are
@@ -1447,6 +1868,10 @@ pub fn federated_claim_keys(claims: &[(String, String)]) -> Vec<&str> {
 /// [`::service_common::iam_authorization`] reads a multi-valued key. Nothing is invented:
 /// a key the request does not determine is left out, so a clause over it stays undecided
 /// and withholds the grant.
+///
+/// `mfa_challenge_satisfied` says whether THIS request presented an MFA challenge the
+/// caller's own device answered, which is what the global MFA key is answered from beside
+/// the calling credential's own value ([`assume_role_multi_factor_auth_present`]).
 pub fn assume_role_condition_context(
     caller: &Caller,
     role_session_name: &str,
@@ -1454,6 +1879,7 @@ pub fn assume_role_condition_context(
     source_identity: Option<&str>,
     tags: &[(String, String)],
     transitive_tag_keys: &[String],
+    mfa_challenge_satisfied: bool,
 ) -> Vec<(String, String)> {
     let mut context = vec![
         (
@@ -1496,23 +1922,59 @@ pub fn assume_role_condition_context(
     for (key, value) in &caller.tags {
         context.push((format!("aws:PrincipalTag/{key}"), value.clone()));
     }
-    for (key, value) in tags {
-        context.push((format!("aws:RequestTag/{key}"), value.clone()));
-        context.push(("aws:TagKeys".to_string(), key.clone()));
-    }
+    context.extend(attached_tag_condition_context(tags));
     for key in transitive_tag_keys {
         context.push(("sts:TransitiveTagKeys".to_string(), key.clone()));
+    }
+    // Whether MULTI-FACTOR AUTHENTICATION backs this request, which is what a trust policy
+    // requiring MFA of whoever assumes the role tests. A credential carrying no value for
+    // the key leaves it out, so the key is ABSENT rather than `false` there — the difference
+    // an `…IfExists` clause over it is written about.
+    if let Some(present) = assume_role_multi_factor_auth_present(caller, mfa_challenge_satisfied) {
+        context.push((
+            MULTI_FACTOR_AUTH_PRESENT_CONDITION_KEY.to_string(),
+            present.to_string(),
+        ));
     }
     context
 }
 
-/// How `aws:PrincipalType` names the calling principal's kind.
-fn caller_principal_type(kind: Option<SessionKind>) -> &'static str {
-    match kind {
-        Some(SessionKind::AssumedRole) => "AssumedRole",
-        Some(SessionKind::FederationToken) => "FederatedUser",
-        Some(SessionKind::SessionToken) | None => "User",
+/// What the global MFA condition key ([`MULTI_FACTOR_AUTH_PRESENT_CONDITION_KEY`]) answers
+/// for an `AssumeRole` request, and what the role session it mints carries forward.
+///
+/// The key says "whether multi-factor authentication (MFA) was used to validate the temporary
+/// security credentials that made the request" (AWS General Reference, *Global condition
+/// context keys*), and such a request is validated with MFA in either of the two ways this
+/// operation documents:
+///
+/// * the request itself presents a challenge the caller's device answers — "specify this value
+///   if the trust policy of the role being assumed includes a condition that requires MFA
+///   authentication" (`AssumeRoleRequest$SerialNumber`, this service's model), which is
+///   `mfa_challenge_satisfied`: the challenge is decided before anything is minted, so a
+///   request still being decided here is one whose challenge was satisfied; or
+/// * the credential it is signed with was itself minted against a satisfied challenge
+///   ([`Caller::multi_factor_auth_present`]) — the `GetSessionToken`-with-MFA path.
+///
+/// `None` — the key ABSENT from the request context — only for a caller that carries no value
+/// for it and presents no challenge of its own: a long-term access key, for which "this key is
+/// present in the request context only when the principal uses temporary credentials".
+#[must_use]
+pub fn assume_role_multi_factor_auth_present(
+    caller: &Caller,
+    mfa_challenge_satisfied: bool,
+) -> Option<bool> {
+    if mfa_challenge_satisfied {
+        return Some(true);
     }
+    caller.multi_factor_auth_present()
+}
+
+/// How `aws:PrincipalType` names the calling principal's kind — the workspace's one
+/// rendering of it ([`Caller::principal_type`]).
+fn caller_principal_type(kind: Option<SessionKind>) -> &'static str {
+    ::service_common::temporary_credential_classes::principal_type(
+        kind.map(SessionKind::credential_class),
+    )
 }
 
 /// The registry of web identity tokens THIS emulator issued, in the same shared engine:
@@ -1683,6 +2145,43 @@ pub fn ambient_identity() -> Identity {
     }
 }
 
+/// Whether `identity_arn` names the account's OWN published credential — the long-term key
+/// this emulator publishes at start ([`ambient_identity`]) — rather than an IAM identity of
+/// the account.
+///
+/// It is the question a gate asks to learn that NOTHING identity-based bounds a request: the
+/// IAM store holds no document for that identity and no policy is attached to it, which is
+/// the position AWS account root credentials are in, so a request judged on its documents is
+/// refused only by a document that DENIES the action.
+///
+/// For the identity-based standing, ask it of the identity whose documents are in force for
+/// the credential presented ([`Caller::identity_policies_arn`]) rather than of the principal
+/// that credential speaks for: the two are not the same identity for every credential. A
+/// federated-user session is
+/// judged on the documents of the IAM user whose long-term credentials minted it — "the
+/// session permissions are the intersection of the IAM user policies and the session policies
+/// that you pass" (`GetFederationToken`) — so a session the account's own credential minted is
+/// judged on an identity no document bounds, exactly as that credential itself is, while the
+/// principal it speaks for is the federated user. [`Caller::identity_is_account_credential`]
+/// is this question asked of a resolved caller.
+///
+/// ONE answer, so every service that decides a request signed with a credential this registry
+/// resolves reads the same standing out of it; a gate that still spells the comparison itself
+/// is to be migrated onto this one rather than copied again.
+///
+/// It says what nothing identity-based WITHHOLDS, never what the credential may do: a gate that
+/// reads it has to cap the request by the scope the mint passed as well
+/// ([`ScopingPolicies::decision`]), since a session minted with no session policy at all has no
+/// permissions however unbounded the identity behind it is.
+///
+/// Where a rule is instead about the credential that SIGNED — AWS's account root user, which a
+/// session minted with that credential is not — ask it of the principal's own ARN
+/// ([`Caller::identity`]'s `arn`), and never of the identity in force.
+#[must_use]
+pub fn identity_is_account_credential(identity_arn: &str) -> bool {
+    identity_arn == ambient_identity().arn
+}
+
 /// An AWS unique id: `prefix` plus 17 characters derived from `seed`.
 ///
 /// The derivation is [`::service_common::caller_principal::aws_unique_id`], the tree's one
@@ -1821,184 +2320,6 @@ pub fn is_access_key_id(value: &str) -> bool {
 /// nothing of the request in it — the rejected value is never echoed.
 pub const INVALID_ACCESS_KEY_ID_MESSAGE: &str = "Access key ID is not valid.";
 
-/// An MFA device the account holds, reduced to what an MFA challenge is decided by.
-///
-/// Read from the IAM store in the same engine ([`held_mfa_device`]), so a challenge is
-/// decided against the devices the account actually holds rather than against anything
-/// the request asserts.
-#[derive(Debug, Clone)]
-pub struct HeldMfaDevice {
-    /// The serial number the device is addressed by — the value a request's
-    /// `SerialNumber` names it as.
-    pub serial_number: String,
-    /// [`::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::name_key`] of
-    /// the IAM user the device is enabled for: the challenge is the CALLER's, so a device
-    /// enabled for another user answers none of the caller's codes.
-    pub user_key: String,
-    /// What one-time pass codes this device answers, which is what a presented `TokenCode`
-    /// is authenticated against.
-    pub pass_codes: PassCodes,
-}
-
-impl HeldMfaDevice {
-    /// Whether this device emits `token_code` at `now` — the proof a request presenting an
-    /// MFA challenge has to carry.
-    #[must_use]
-    pub fn answers(&self, token_code: &str, now: SystemTime) -> bool {
-        match &self.pass_codes {
-            PassCodes::None => false,
-            PassCodes::TimeBased(base32_string_seed) => {
-                ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::virtual_mfa_device_answers(
-                    base32_string_seed,
-                    token_code,
-                    now,
-                )
-            }
-        }
-    }
-}
-
-/// Whether an MFA device answers a one-time pass code at all, and what the codes it answers
-/// are computed from.
-///
-/// `Debug` is written out rather than derived, so no formatter of a resolved device can print
-/// the seed — the same treatment the IAM store's own device record gives it.
-#[derive(Clone)]
-pub enum PassCodes {
-    /// A device that answers no one-time pass code: a FIDO security key authenticates by
-    /// challenge and response, so no six-digit code presented against one is a code it emits.
-    None,
-    /// A virtual MFA device, which emits the time-based pass codes of the seed it was
-    /// provisioned with ("the base32 seed", `VirtualMFADevice$Base32StringSeed`).
-    TimeBased(String),
-}
-
-impl ::std::fmt::Debug for PassCodes {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::None => f.write_str("None"),
-            Self::TimeBased(_) => f.write_str("TimeBased(..)"),
-        }
-    }
-}
-
-/// The MFA device the account holds under `serial_number`, or `None` when it holds none.
-///
-/// A READ of the IAM store, which holds the two kinds of device a serial number can name: a
-/// FIDO security key of its own device registry, and a VIRTUAL MFA device `iam:EnableMFADevice`
-/// enabled for a user — addressed, as the model says, by the device's ARN
-/// (`VirtualMFADevice$SerialNumber`). A virtual device no user holds is enabled for nobody, so
-/// it answers no caller's challenge.
-pub fn held_mfa_device(iam: &IamState, serial_number: &str) -> Option<HeldMfaDevice> {
-    if let Some(device) = iam.fido_security_key(serial_number) {
-        return Some(HeldMfaDevice {
-            serial_number: device.serial_number.clone(),
-            user_key: device.user_key.clone(),
-            pass_codes: PassCodes::None,
-        });
-    }
-    let device = iam.virtual_mfa_device(serial_number)?;
-    Some(HeldMfaDevice {
-        serial_number: serial_number.to_string(),
-        user_key: device.user_key.clone()?,
-        pass_codes: PassCodes::TimeBased(device.base32_string_seed.clone()),
-    })
-}
-
-/// The key the IAM store holds the user named by `arn` under, or `None` when `arn` is not
-/// an IAM user's ARN — which an assumed-role or federated-user ARN is not, and no MFA
-/// device is enabled for one.
-pub fn iam_user_key(arn: &str) -> Option<String> {
-    let named = ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::parse_entity_arn(
-        arn,
-    )?;
-    matches!(
-        named.kind,
-        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::EntityKind::User
-    )
-    .then(|| {
-        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::name_key(&named.name)
-    })
-}
-
-/// Why an MFA challenge failed, and how AWS words each case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MfaChallengeFailure {
-    /// The request named no device the code could be validated against: no serial number,
-    /// or a serial number naming no MFA device enabled for the calling identity.
-    SerialNotAssociated,
-    /// A device of the calling identity answers that serial number, but not the code the
-    /// request presented.
-    InvalidPassCode,
-}
-
-impl MfaChallengeFailure {
-    /// The sentence AWS refuses this case with — fixed text, carrying neither the serial
-    /// number nor the code the request presented.
-    #[must_use]
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::SerialNotAssociated => {
-                "MultiFactorAuthentication failed, unable to validate MFA code.  Please verify \
-                 your MFA serial number is valid and associated with this user."
-            }
-            Self::InvalidPassCode => {
-                "MultiFactorAuthentication failed with invalid MFA one time pass code."
-            }
-        }
-    }
-}
-
-/// Decide the MFA challenge a request presents, against the device the account holds.
-///
-/// "MFA-enabled IAM users must call `GetSessionToken` and submit an MFA code that is
-/// associated with their MFA device … an incorrect MFA code causes the API to return an
-/// access denied error" (`GetSessionToken`, this service's model), and "if the role being
-/// assumed requires MFA and if the `TokenCode` value is missing or expired, the
-/// `AssumeRole` call returns an 'access denied' error"
-/// (`AssumeRoleRequest$TokenCode`) — so a request that presents an MFA challenge is
-/// authenticated against the device enabled for the CALLING identity, and `Some(..)` is
-/// the refusal the caller gets instead of a credential.
-///
-/// `None` when the request presents no challenge at all (neither member), which is every
-/// request of an identity no policy requires MFA of, and when it presents one the device
-/// ANSWERS — the case a session is MFA-authenticated by. `device` is the record
-/// [`held_mfa_device`] read for the serial the request named, and `now` the instant the
-/// presented code is checked at.
-///
-/// Which codes a device answers is the device's own property ([`HeldMfaDevice::answers`]): a
-/// virtual MFA device emits the time-based pass codes of the seed it was provisioned with,
-/// while a FIDO security key authenticates by challenge and response and emits none, so no
-/// code presented against one is a code it would answer.
-pub fn mfa_challenge_failure(
-    device: Option<&HeldMfaDevice>,
-    identity: &Identity,
-    serial_number: Option<&str>,
-    token_code: Option<&str>,
-    now: SystemTime,
-) -> Option<MfaChallengeFailure> {
-    let (serial_number, token_code) = match (serial_number, token_code) {
-        // No challenge: nothing to validate, and nothing MFA-gated is claimed either.
-        (None, None) => return None,
-        (Some(serial_number), Some(presented)) => (serial_number, presented),
-        // Half a challenge cannot be validated: a code with no device named to validate it
-        // against, or a device named with no code to validate.
-        _ => return Some(MfaChallengeFailure::SerialNotAssociated),
-    };
-    let enabled = device.filter(|device| {
-        device.serial_number == serial_number
-            && iam_user_key(&identity.arn).is_some_and(|user| user == device.user_key)
-    });
-    match enabled {
-        // The account holds no device of this identity under that serial, which is what
-        // the refusal tells the caller to check.
-        None => Some(MfaChallengeFailure::SerialNotAssociated),
-        // The serial IS this identity's, so what is validated is the CODE: the challenge is
-        // satisfied exactly when the device emits the one presented.
-        Some(device) => (!device.answers(token_code, now)).then_some(MfaChallengeFailure::InvalidPassCode),
-    }
-}
-
 /// The PACKED SESSION TOKEN one mint's session policies and session tags serialize into:
 /// the artifact whose length the token budget applies to.
 ///
@@ -2006,53 +2327,124 @@ pub fn mfa_challenge_failure(
 /// policy ARNs, and session tags into a packed binary format that has a separate limit"
 /// (`PackedPolicyTooLargeException`, this service's model), so the packed state is exactly
 /// those three — the inline policy document, the managed policy ARNs the request names, and
-/// each session tag's key and value — serialized as the members that carry them, and then
-/// encoded the way a token is carried, which is the form whose length is measured.
+/// each session tag's key and value.
+///
+/// The conversion is a BINARY record stream rather than a text document: each packed element
+/// is carried as a record of its own — the element's kind, the record's length and the
+/// element's own bytes, with a session tag's key and value each framed as a field inside
+/// that tag's record — behind a fixed header stating the format version, the length of the
+/// records and how many elements of each of the three kinds they carry
+/// ([`PACKED_TOKEN_HEADER_BYTES`], [`PACKED_RECORD_HEADER_BYTES`],
+/// [`PACKED_FIELD_HEADER_BYTES`]). A token is carried as text, so the stream is coded four
+/// characters per three bytes, and the length of THAT is the size the budget is applied to
+/// and the refusal reports.
+///
+/// Framing each element in a record is what makes the measured size the size the packed
+/// binary format takes: a JSON document of the request's members would carry its member
+/// names, its quotes and its escapes into the measurement and inflate it by a margin of
+/// their own per element — and that margin lands in the figure a caller trimming its session
+/// tags computes against, and in the boundary at which a session state is refused at all.
+/// AWS documents the conversion but not the format, so what the framing widths below are
+/// fixed by is the one thing a client can observe of it: the size AWS reports for a given
+/// inline policy, policy ARN list and session tag set, which this measurement reproduces
+/// (`tests/all/packed_token_measurement.rs` states the figure per session state).
 ///
 /// Measuring the TOKEN rather than adding up the field contents is what makes the figure
-/// track the request: a serialization carries its own framing per element, so ten tags and
-/// one tag of the same total content do not pack into the same token, and a byte added to a
-/// tag value moves the measured size. The emulator compresses nothing, so no caller's
-/// session state is ever admitted because it happened to compress well.
+/// track the request: every element carries its own framing, so ten tags and one tag of the
+/// same total content do not pack into the same token, and bytes added to a tag value move
+/// the measured size. The emulator compresses nothing, so no caller's session state is ever
+/// admitted because it happened to compress well.
 ///
-/// A request that carries no policy, no policy ARN and no session tag packs NO token at all
-/// — there is no session state to serialize — so its size is zero rather than the length of
-/// an empty document.
+/// A mint ALWAYS packs a token: the header frames the session state the mint writes, so a
+/// request that carries no policy, no policy ARN and no session tag still packs that header
+/// — with every count at zero — and its size is the header's rather than nothing. That is
+/// what makes the percentage [`packed_policy_size`] reports a measurement of every mint.
 #[must_use]
 pub fn packed_session_token(policy: Option<&str>, policy_arns: &[String], tags: &[Tag]) -> String {
-    let mut packed = serde_json::Map::new();
+    let mut records: Vec<u8> = Vec::new();
     if let Some(policy) = policy {
-        packed.insert(
-            "Policy".to_string(),
-            serde_json::Value::String(policy.to_string()),
-        );
+        push_packed_record(&mut records, PACKED_POLICY_KIND, policy.as_bytes());
     }
-    if !policy_arns.is_empty() {
-        packed.insert(
-            "PolicyArns".to_string(),
-            serde_json::Value::Array(
-                policy_arns
-                    .iter()
-                    .map(|arn| serde_json::json!({ "arn": arn }))
-                    .collect(),
-            ),
-        );
+    for arn in policy_arns {
+        push_packed_record(&mut records, PACKED_POLICY_ARN_KIND, arn.as_bytes());
     }
-    if !tags.is_empty() {
-        packed.insert(
-            "Tags".to_string(),
-            serde_json::Value::Array(
-                tags.iter()
-                    .map(|tag| serde_json::json!({ "Key": tag.key, "Value": tag.value }))
-                    .collect(),
-            ),
-        );
+    for tag in tags {
+        let mut body: Vec<u8> = Vec::new();
+        push_packed_field(&mut body, PACKED_TAG_KEY_FIELD, tag.key.as_bytes());
+        push_packed_field(&mut body, PACKED_TAG_VALUE_FIELD, tag.value.as_bytes());
+        push_packed_record(&mut records, PACKED_TAG_KIND, &body);
     }
-    if packed.is_empty() {
-        return String::new();
-    }
-    let serialized = serde_json::Value::Object(packed).to_string();
-    ::base64::Engine::encode(&PACKED_TOKEN_CODEC, serialized)
+    let mut token: Vec<u8> = Vec::with_capacity(PACKED_TOKEN_HEADER_BYTES + records.len());
+    token.push(PACKED_TOKEN_FORMAT_VERSION);
+    token.extend_from_slice(&packed_length(records.len()).to_be_bytes());
+    token.extend_from_slice(&packed_length(usize::from(policy.is_some())).to_be_bytes());
+    token.extend_from_slice(&packed_length(policy_arns.len()).to_be_bytes());
+    token.extend_from_slice(&packed_length(tags.len()).to_be_bytes());
+    token.extend_from_slice(&records);
+    ::base64::Engine::encode(&PACKED_TOKEN_CODEC, token)
+}
+
+/// The version the packed binary format opens with, so a reader of a packed token knows
+/// which framing the records behind it carry.
+const PACKED_TOKEN_FORMAT_VERSION: u8 = 1;
+
+/// The fixed head of a packed session token: the format version
+/// ([`PACKED_TOKEN_FORMAT_VERSION`], one byte) and four counts of
+/// [`PACKED_LENGTH_BYTES`] each — the length of the records that follow, and how many
+/// inline policies, managed policy ARNs and session tags they carry.
+pub const PACKED_TOKEN_HEADER_BYTES: usize = 1 + 4 * PACKED_LENGTH_BYTES;
+
+/// The head of ONE packed record: the element kind it carries (one byte) and the length of
+/// its body ([`PACKED_LENGTH_BYTES`]).
+pub const PACKED_RECORD_HEADER_BYTES: usize = 1 + PACKED_LENGTH_BYTES;
+
+/// The head of one FIELD inside a packed record — a session tag's key and its value: the
+/// field kind (one byte) and the length of its bytes ([`PACKED_FIELD_LENGTH_BYTES`]).
+pub const PACKED_FIELD_HEADER_BYTES: usize = 1 + PACKED_FIELD_LENGTH_BYTES;
+
+/// How a length is written in a packed token's header and in a record's head: a 32-bit
+/// big-endian count, which spans every token this service packs.
+const PACKED_LENGTH_BYTES: usize = 4;
+
+/// How the length of a FIELD inside a record is written: a 16-bit big-endian count, which
+/// spans a session tag's key and value (at most 128 and 256 characters, `AssumeRole$Tags`).
+const PACKED_FIELD_LENGTH_BYTES: usize = 2;
+
+/// The element kinds a packed session token frames: the inline session policy document, one
+/// managed session policy ARN, and one session tag.
+const PACKED_POLICY_KIND: u8 = 1;
+const PACKED_POLICY_ARN_KIND: u8 = 2;
+const PACKED_TAG_KIND: u8 = 3;
+
+/// The fields a session tag's record carries: its key and its value.
+const PACKED_TAG_KEY_FIELD: u8 = 1;
+const PACKED_TAG_VALUE_FIELD: u8 = 2;
+
+/// Append one record for `body`, headed by its kind and its length.
+fn push_packed_record(records: &mut Vec<u8>, kind: u8, body: &[u8]) {
+    records.push(kind);
+    records.extend_from_slice(&packed_length(body.len()).to_be_bytes());
+    records.extend_from_slice(body);
+}
+
+/// Append one field of a record's body, headed by its kind and its length.
+fn push_packed_field(body: &mut Vec<u8>, kind: u8, bytes: &[u8]) {
+    body.push(kind);
+    body.extend_from_slice(&packed_field_length(bytes.len()).to_be_bytes());
+    body.extend_from_slice(bytes);
+}
+
+/// `length` as the count a packed token's header and a record's head carry. A length past
+/// what the count spans is written at its ceiling: the record still carries every byte of
+/// the element, so the measured size stays the size of what was packed.
+fn packed_length(length: usize) -> u32 {
+    u32::try_from(length).unwrap_or(u32::MAX)
+}
+
+/// `length` as the count one FIELD of a record carries, written at its ceiling for the same
+/// reason as [`packed_length`].
+fn packed_field_length(length: usize) -> u16 {
+    u16::try_from(length).unwrap_or(u16::MAX)
 }
 
 /// The coder a packed session token is carried in: base64 as RFC 4648 §4 defines it,
@@ -2073,15 +2465,16 @@ pub fn packed_policy_bytes(policy: Option<&str>, policy_arns: &[String], tags: &
 /// session policies and session tags combined passed in the request" (`PackedPolicySize`,
 /// this service's model).
 ///
-/// It is a measurement of the mint, so EVERY mint has one: a request that carries no
-/// session policy and no session tag packs nothing, which is zero percent of the budget
-/// and inside the member's modelled `0..` range — not an absent measurement. Every
-/// operation whose response models the member therefore reports it, so two mints AWS
-/// answers alike cannot differ in the shape of their response.
+/// It is a measurement of the mint, so EVERY mint has one and it is never zero: the packed
+/// session token a mint writes always carries its own header ([`packed_session_token`]), so
+/// there is always something packed, and the percentage is rounded UP — which is why a mint
+/// that passed no session policy and no session tag at all still reports at least one
+/// percent. Every operation whose response models the member therefore reports a percentage
+/// inside the 1..100 band, so two mints AWS answers alike cannot differ in the shape of their
+/// response.
 ///
-/// The percentage is rounded up, so anything packed at all reports at least one percent,
-/// and it passes 100 exactly when the packed size passes the byte limit — the one
-/// condition `PackedPolicyTooLargeException` is answered for.
+/// It passes 100 exactly when the packed size passes the byte limit — the one condition
+/// `PackedPolicyTooLargeException` is answered for.
 pub fn packed_policy_size(policy: Option<&str>, policy_arns: &[String], tags: &[Tag]) -> i32 {
     let packed = packed_policy_bytes(policy, policy_arns, tags);
     let percent = packed.saturating_mul(100).div_ceil(SESSION_TOKEN_SIZE_LIMIT);
@@ -2399,7 +2792,7 @@ pub fn mint_session<Eng: Send + Sync + 'static>(
 /// A credential that is a session of a role is judged on the policies in force on THAT role
 /// — "the temporary security credentials … have the permissions of the role"
 /// (`AssumeRole`) — whichever operation vended it, so the record a service resolves a
-/// temporary credential's principal through ([`publish_role_session`]) belongs to every
+/// temporary credential's principal through ([`publish_minted_credential`]) belongs to every
 /// mint, not only to this service's own operations. Those operations publish it themselves
 /// because each holds the registry lock across its own later checks; everything else mints
 /// through here, so a session minted outside this service speaks for its role exactly as an
@@ -2418,7 +2811,7 @@ pub fn mint_role_session<Eng: Send + Sync + 'static>(
         let mut held = registry.lock();
         mint_session(engine, store, &mut held, now, request)?
     };
-    publish_role_session(iam_state(engine).as_ref(), &minted, now);
+    publish_minted_credential(iam_state(engine).as_ref(), &minted, now);
     Ok(minted)
 }
 
@@ -2462,8 +2855,9 @@ pub fn remember_audited_session<Eng: Send + Sync + 'static>(
         .remember(session.access_key_id.clone(), audited_session(session), now);
 }
 
-/// Forget a session the account's session directory holds — for a mint this service gave
-/// up again, so the directory never names a credential no caller was handed.
+/// Forget a session the account's SHARED directories hold — its audit view — for a mint
+/// this service gave up again, so the directory never names a credential no caller was
+/// handed.
 pub fn forget_audited_session<Eng: Send + Sync + 'static>(engine: &Eng, access_key_id: &str) {
     if let Some(directory) = session_audit_directory(engine) {
         directory.lock().forget(access_key_id);
@@ -2550,40 +2944,19 @@ fn entity_name_of(arn: &str) -> &str {
     arn.rsplit('/').next().unwrap_or(arn)
 }
 
-/// Honour a request's `MinimumSessionTokenSize`, or say why it cannot be.
-///
-/// "STS increases the session token to at least this size, regardless of its actual
-/// content" (`MinimumSessionTokenSize`, this service's model). The emulator's
-/// session token is minted by the credential store and cannot be padded without
-/// invalidating it, so a request asking for a token larger than the store mints is
-/// refused — with the session it already minted dropped again — rather than answered
-/// with a token smaller than it asked for.
-pub fn honour_minimum_token_size<Eng: Send + Sync + 'static>(
-    engine: &Eng,
-    state: &mut StsState,
-    store: &CredentialStore,
-    minted: &MintedSession,
-    minimum: Option<i32>,
-) -> Result<(), String> {
-    let size = minted.credentials.session_token.len();
-    let minimum = minimum.unwrap_or(0).max(0);
-    if usize::try_from(minimum).unwrap_or(0) <= size {
-        return Ok(());
-    }
-    state.discard(&minted.credentials.access_key_id, store);
-    // The session was given up, so the account's audit view gives it up too: no caller was
-    // handed this credential, so no record may name it.
-    forget_audited_session(engine, &minted.credentials.access_key_id);
-    Err(format!(
-        "MinimumSessionTokenSize {minimum} is larger than the {size}-byte session token this \
-         emulator mints, and a minted session token cannot be padded (the limit is \
-         {SESSION_TOKEN_SIZE_LIMIT} bytes)"
-    ))
-}
-
 /// The percentage of the session-token size limit a minted token takes up, and its
 /// size in bytes: `SessionTokenUtilization` and `SessionTokenSize`, both measured on
 /// the token actually returned.
+///
+/// A request may ask for a session token of at least a given size
+/// (`MinimumSessionTokenSize`, whose modelled range is `0..4096`): every value inside that
+/// range is a value the mint ACCEPTS, so no mint of this service refuses one and the two
+/// members reported here are measured on the token the response carries rather than on the
+/// size that was asked for. The emulator's session token is minted by the emulator's
+/// credential store, which is the only thing that creates credential material and mints it
+/// at one length; a token padded after the fact is not the token a later signed request is
+/// verified against, so the minimum cannot raise the size of the token this emulator vends
+/// and the response states the size it really has.
 pub fn session_token_metrics(credentials: &Credentials) -> (i32, i32) {
     let size = credentials.session_token.len();
     let utilization = size.saturating_mul(100) / SESSION_TOKEN_SIZE_LIMIT;

@@ -38,8 +38,7 @@ const USER_ID_PREFIX: &str = "AIDA";
 const UNIQUE_ID_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// An AWS unique id is a four-character type prefix plus 17 more characters, 21 in total
-/// (a user id is `AIDA` followed by 17 characters of [`UNIQUE_ID_ALPHABET`]) — inside the
-/// modelled `idType` (length 16..128, pattern
+/// (`AIDAJ4XQZ7X5YQ2R3TZ4A`) — inside the modelled `idType` (length 16..128, pattern
 /// `^[\w]+$`).
 const UNIQUE_ID_SUFFIX_LEN: usize = 17;
 

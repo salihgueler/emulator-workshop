@@ -198,16 +198,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid or if you exceed the allowed maximum number of tags, then the entire
-        // request fails and the resource is not created" (`$Tags`), which is why this is
-        // checked before anything is written.
+        // "If any one of the tags is invalid or if you exceed the allowed maximum number of
+        // tags, then the entire request fails and the resource is not created" (`$Tags`), so
+        // the whole supplied list is judged before anything is written, through the one
+        // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
+        // every `Tag*` and `Create*` call shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if crate::state::has_reserved_tag_key(tags.iter().flatten().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
+        {
             return Err(CreateVirtualMFADeviceErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -235,29 +237,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // IAM authorizes its own API: the caller's identity-based policies are evaluated
         // before the device is created and before the store is consulted, on the ARN the
-        // device WOULD carry, with the tags this request attaches handed to the gate — the
-        // same decision the other creates in this crate make. Nothing is created when it
+        // device WOULD carry — which the refusal names too, because the device does not
+        // exist yet — with the tags this request attaches handed to the gate: the same
+        // decision the other creates in this crate make. Nothing is created when it
         // refuses.
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::CREATE_VIRTUAL_MFA_DEVICE,
             &serial_number,
-            &format!("mfa device {}", input.virtual_mfa_device_name),
+            &serial_number,
             crate::state::authorization::WrittenTags::Pairs(tags.as_deref().unwrap_or_default()),
         )?;
 
         // The path and the name together identify the device, so a create for a pair the
         // account already holds a device under is a conflict rather than a second device.
-        // Every word of the refusal is fixed: what it reports is that the account already
-        // holds a device at that path and name, which the request itself names.
+        // The refusal is IAM's own sentence for that class
+        // ([`crate::state::VIRTUAL_MFA_DEVICE_ALREADY_EXISTS`]): entirely fixed text, which
+        // interpolates neither the name nor the path the request named.
         if store.virtual_mfa_devices.contains_key(&serial_number) {
             return Err(
                 CreateVirtualMFADeviceErrorModeled::EntityAlreadyExistsException(
                     EntityAlreadyExistsException {
                         message: Some(
-                            "MFADevice entity at the same path and name already exists."
-                                .to_string(),
+                            crate::state::VIRTUAL_MFA_DEVICE_ALREADY_EXISTS.to_string(),
                         ),
                     },
                 )
@@ -318,6 +321,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             user_key: None,
             enable_date: None,
             tags: tags.clone(),
+            // No resynchronisation has been made for a device this call just provisioned,
+            // so the account knows no step its clock was synchronised at.
+            synchronized_step: None,
         };
 
         // The response is the record that was stored, plus the two secrets this response
@@ -330,7 +336,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             qr_code_png: Some(qr_code_png),
             user: None,
             enable_date: None,
-            tags,
+            // The tag set the device carries, reported whether or not it carries any
+            // (`crate::state::reported_tags`).
+            tags: crate::state::reported_tags(tags),
         };
         store.virtual_mfa_devices.insert(serial_number, record);
         Ok(CreateVirtualMFADeviceOutput { virtual_mfa_device })

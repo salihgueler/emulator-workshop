@@ -97,6 +97,9 @@ pub enum ListAlarmMuteRulesErrorModeled {
     // other operations declare it, so an unreachable store has a modelled server failure to
     // answer with rather than the scaffold's 501.
     InternalServiceFault(InternalServiceFault),
+    // Declared because the model declares it, and not answered by the handler below: a
+    // `NextToken` this listing cannot resume from marks a walk already carried past the rules it
+    // holds, so the exhausted page is served rather than the request refused ([`ResumedAt`]).
     InvalidNextToken(InvalidNextToken),
     ResourceNotFoundException(ResourceNotFoundException),
 }
@@ -176,17 +179,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE),
         };
 
-        // "The token returned from a previous call to indicate where to continue retrieving
-        // results." (`ListAlarmMuteRulesInput$NextToken`) — a token this service did not issue
-        // names no page, which is the `InvalidNextToken` this operation models.
-        let start_at = match input.next_token.as_deref() {
-            None => None,
-            Some(token) => Some(crate::state::decode_page_token(token).ok_or_else(|| {
-                ListAlarmMuteRulesErrorModeled::InvalidNextToken(InvalidNextToken {
-                    message: Some(INVALID_NEXT_TOKEN_MESSAGE.to_string()),
-                })
-            })?),
-        };
+        // Where this page resumes from, read off the token the request offered
+        // ([`crate::state::ResumedAt`], the one rule every listing of this service that SERVES an
+        // unreadable token shares): a value this listing can read a cursor out of names the rule
+        // the page starts at, and one it cannot marks a walk this listing cannot resume — the
+        // position past its last rule, which is the exhausted page.
+        let resume = crate::state::ResumedAt::of(input.next_token.as_deref());
 
         let now = crate::state::now_secs();
         let store = state.lock();
@@ -216,6 +214,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Ordered by rule name so repeated calls report the same order, and so a token can simply
         // name the rule the next page starts at: a page boundary keeps naming the same rule even
         // when rules are created or deleted between two calls.
+        //
+        // Every rule of the Region is selected before the page is cut out of it, so the end of
+        // the selection is a position this listing can resume AT: that is the empty page an
+        // exhausted walk asks for.
         let mut selected: Vec<(&String, &crate::state::StoredAlarmMuteRule)> = store
             .alarm_mute_rules
             .iter()
@@ -230,21 +232,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map(|(key, stored)| (&key.name, stored))
             .collect();
         selected.sort_unstable_by_key(|(name, _)| *name);
-        let from = match start_at.as_deref() {
-            None => 0,
-            Some(cursor) => selected.partition_point(|(name, _)| name.as_str() < cursor),
-        };
-        let page = selected.get(from..).unwrap_or_default();
-        // "The token to use when requesting the next set of results. If this field is absent,
-        // there are no more results to retrieve." (`ListAlarmMuteRulesOutput$NextToken`) — present
-        // only when a rule is left over, so the last page terminates the walk.
-        let next_token = page
-            .get(page_size)
-            .map(|(name, _)| crate::state::encode_page_token(name));
+        // The page the request asked for, by the one rule every page of this service's alarm
+        // listings follows ([`crate::state::ResumedAt::page_of`]): cut at the size asked for and
+        // resumed at the position the inbound token names. "The token to use when requesting the
+        // next set of results. If this field is absent, there are no more results to retrieve."
+        // (`ListAlarmMuteRulesOutput$NextToken`) — so a token is owed only while a rule is left
+        // over beyond this page, and a walk already carried past the selection is served an
+        // empty `AlarmMuteRuleSummaries` with no token, which terminates it.
+        let crate::state::ListingPage { items, next_token } =
+            resume.page_of(&selected, page_size, |(name, _)| name.as_str());
 
-        let summaries: Vec<AlarmMuteRuleSummary> = page
+        let summaries: Vec<AlarmMuteRuleSummary> = items
             .iter()
-            .take(page_size)
             .map(|(_, stored)| summary_of(&stored.reported(now)))
             .collect();
 
@@ -264,11 +263,6 @@ const MIN_PAGE_SIZE: usize = 1;
 
 /// The widest page that member can ask for (its modelled range is 1..100).
 const MAX_PAGE_SIZE: usize = 100;
-
-/// How CloudWatch words a refusal of a `NextToken` it did not issue: one fixed sentence naming
-/// the member and carrying nothing of the request, the same wording the other paginating listing
-/// of this service answers with (`crate::ops::list_metric_streams`).
-const INVALID_NEXT_TOKEN_MESSAGE: &str = "Invalid NextToken";
 
 /// Whether `stored` targets the alarm the request filtered by, which a rule with no filter asked
 /// for is trivially true of.

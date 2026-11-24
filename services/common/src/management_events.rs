@@ -30,11 +30,11 @@
 //! later lookup sees.
 //!
 //! The log is also where the account's OTHER reader of a management event is served from.
-//! While a trail of the Region is logging, CloudTrail publishes each call it logs onto the
-//! account's default EventBridge bus, so the log carries the one fact that decision needs —
-//! which trails are logging, projected here by CloudTrail ([`DeliveringTrail`]) — and
-//! [`ManagementEventLog::record_delivered`] answers the event to publish beside the record
-//! it just wrote. The channel itself is [`crate::api_call_events`].
+//! While a trail of the Region is logging, CloudTrail publishes each MUTATING call it logs
+//! onto the account's default EventBridge bus, so the log carries the one fact that decision
+//! needs — which trails are logging, projected here by CloudTrail ([`DeliveringTrail`]) —
+//! and [`ManagementEventLog::record_delivered`] answers the event to publish beside the
+//! record it just wrote. The channel itself is [`crate::api_call_events`].
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -234,8 +234,36 @@ const MAX_RECORDED_DEPTH: usize = 16;
 /// what the caller sent.
 const MAX_RECORDED_VALUES: usize = 1_024;
 
+/// How a recorded document NAMES the members of a shape and holds its lists.
+///
+/// CloudTrail records the parameters and the response of a call in the SERVING API's own
+/// document form, and that form is the serving protocol's: an API whose protocol names a
+/// member by the model's name has its members recorded under that name, while one whose
+/// protocol renames them (a query/XML dialect, where every member carries an `@xmlName`)
+/// has them recorded under the name the wire gives them. So the form is the recording
+/// service's to choose, stated once here rather than per operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordedDocumentForm {
+    /// Each member as [`recorded_member_name`] spells it — the modelled name with a
+    /// lower-case first letter — and each list as a JSON array.
+    #[default]
+    ModelledMembers,
+    /// Each member under the name its service's WIRE protocol gives it (the model's
+    /// `@xmlName`, falling back to [`recorded_member_name`] for a member the model gives
+    /// none), and each list as an object holding its elements under
+    /// [`WIRE_LIST_ELEMENTS_MEMBER`] — a list with no elements being the empty document,
+    /// which is how such a document reports a repeated element that occurs no times.
+    WireMembers,
+}
+
+/// The member a [`RecordedDocumentForm::WireMembers`] document holds a list's elements
+/// under: a wire document of that form carries a list as repeated elements, and a reader
+/// projecting those elements onto JSON names them together here.
+pub const WIRE_LIST_ELEMENTS_MEMBER: &str = "items";
+
 /// One built shape — a request's input or a response's output — as the JSON document a
-/// record carries it in (`requestParameters` / `responseElements`).
+/// record carries it in (`requestParameters` / `responseElements`), with the members named
+/// as [`RecordedDocumentForm::ModelledMembers`] names them.
 ///
 /// SCHEMA-DRIVEN, so it holds for every modelled shape rather than per operation: the walk
 /// is the framework's own [`SerializableStruct`] walk, each member named as
@@ -253,17 +281,46 @@ pub fn recorded_shape(
     schema: &::aws_smithy_schema::Schema,
     withheld: WithheldFromRecord<'_>,
 ) -> serde_json::Value {
+    recorded_shape_in(value, schema, withheld, RecordedDocumentForm::ModelledMembers)
+}
+
+/// [`recorded_shape`], in the document `form` the recording service's own API uses.
+#[must_use]
+pub fn recorded_shape_in(
+    value: &dyn ::aws_smithy_schema::serde::SerializableStruct,
+    schema: &::aws_smithy_schema::Schema,
+    withheld: WithheldFromRecord<'_>,
+    form: RecordedDocumentForm,
+) -> serde_json::Value {
     let mut walk = RecordedShape {
         stack: Vec::new(),
         root: serde_json::Value::Null,
         withheld,
         written: 0,
+        form,
     };
     // The root of a request or a response is a structure; drive it the way a codec does.
     // A walk that cannot finish leaves the document built so far: a record reports a call
     // that was already served, so failing to render one is never a failure of the call.
     let _ = ::aws_smithy_schema::serde::ShapeSerializer::write_struct(&mut walk, schema, value);
     walk.root
+}
+
+/// `elements` as a [`RecordedDocumentForm::WireMembers`] document holds a list: the
+/// elements together under [`WIRE_LIST_ELEMENTS_MEMBER`], and the EMPTY document for a list
+/// with none — a repeated element that occurs no times is an element the document does not
+/// carry, so there is nothing for such a reader to project onto a JSON array.
+fn wire_list(elements: Vec<serde_json::Value>) -> serde_json::Value {
+    if elements.is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        let mut holder = serde_json::Map::new();
+        holder.insert(
+            WIRE_LIST_ELEMENTS_MEMBER.to_string(),
+            serde_json::Value::Array(elements),
+        );
+        serde_json::Value::Object(holder)
+    }
 }
 
 /// An in-progress container of the document [`recorded_shape`] builds.
@@ -292,6 +349,8 @@ struct RecordedShape<'a> {
     withheld: WithheldFromRecord<'a>,
     /// How many values have been written, against [`MAX_RECORDED_VALUES`].
     written: usize,
+    /// How the finished document names its members and holds its lists.
+    form: RecordedDocumentForm,
 }
 
 impl RecordedShape<'_> {
@@ -344,14 +403,12 @@ impl RecordedShape<'_> {
     /// container is open.
     fn place(&mut self, schema: &::aws_smithy_schema::Schema, value: serde_json::Value) {
         self.written += 1;
+        // The name before the container is borrowed: naming a member reads the walk's own
+        // form, which the borrow of the open frame below holds exclusively.
+        let name = self.recorded_name(schema);
         match self.stack.last_mut() {
             None => self.root = value,
             Some(RecordedFrame::Structure(members)) => {
-                let name = schema
-                    .member_name()
-                    .map_or_else(|| schema.shape_id().shape_name().to_string(), |name| {
-                        recorded_member_name(name)
-                    });
                 members.insert(name, value);
             }
             Some(RecordedFrame::List(elements)) => elements.push(value),
@@ -373,6 +430,24 @@ impl RecordedShape<'_> {
                 *expecting_key = !*expecting_key;
             }
         }
+    }
+
+    /// The name this document holds the member `schema` names under: the wire name for a
+    /// document of the serving protocol's own form, else the modelled name with a
+    /// lower-case first letter (see [`RecordedDocumentForm`]).
+    ///
+    /// A schema that names no member at all is a shape written as the whole document; it is
+    /// named by its own shape name, which is what a reader of such a position reports.
+    fn recorded_name(&self, schema: &::aws_smithy_schema::Schema) -> String {
+        if self.form == RecordedDocumentForm::WireMembers {
+            if let Some(wire) = schema.xml_name().map(|name| name.value().to_string()) {
+                return wire;
+            }
+        }
+        schema.member_name().map_or_else(
+            || schema.shape_id().shape_name().to_string(),
+            recorded_member_name,
+        )
     }
 
     /// Open `frame`, write the composite's children into it, then close it and place the
@@ -402,7 +477,10 @@ impl RecordedShape<'_> {
         let out = write_children(self);
         let closed = match self.stack.pop() {
             Some(RecordedFrame::Structure(members)) => serde_json::Value::Object(members),
-            Some(RecordedFrame::List(elements)) => serde_json::Value::Array(elements),
+            Some(RecordedFrame::List(elements)) => match self.form {
+                RecordedDocumentForm::ModelledMembers => serde_json::Value::Array(elements),
+                RecordedDocumentForm::WireMembers => wire_list(elements),
+            },
             Some(RecordedFrame::Map { entries, .. }) => serde_json::Value::Object(entries),
             // Unreachable: the frame just pushed is the one popped here.
             None => serde_json::Value::Null,
@@ -714,9 +792,12 @@ fn within_record_limit(document: serde_json::Value) -> serde_json::Value {
 /// Read off the operation's own error channel, so the code a record carries is the FAULT
 /// SHAPE's own name — which is what CloudTrail records, and not always the code the
 /// caller saw: a query-protocol error renders its `awsQueryError` code on the wire
-/// (`DBInstanceNotFound`) while the record names the shape (`DBInstanceNotFoundFault`).
-/// The modelled error's `Display` prefixes that same shape name, which the record already
-/// carries as its `errorCode`, so the message is recorded alone.
+/// (`DBInstanceNotFound`) while the record names the shape (`DBInstanceNotFoundFault`),
+/// and a service whose wire code is the API-version-qualified shape id
+/// (`com.amazonaws.<service>.v<version>#ResourceNotFoundException`, which an `awsJson`
+/// body's `__type` may carry whole) is recorded by the SHAPE that id names. The modelled
+/// error's `Display` prefixes that same name, which the record already carries as its
+/// `errorCode`, so the message is recorded alone.
 pub fn recorded_failure<T, E>(outcome: &Result<T, E>) -> (Option<String>, Option<String>)
 where
     E: ::smithy_server_runtime::OperationError + std::fmt::Display,
@@ -724,12 +805,17 @@ where
     match outcome {
         Ok(_) => (None, None),
         Err(error) => {
+            let stated = error.shape_name();
+            // The shape's own name is the last segment of a shape id, and the whole value
+            // for a channel that names the shape bare.
+            let code = stated.rsplit('#').next().unwrap_or(stated);
             let rendered = error.to_string();
             let message = rendered
-                .strip_prefix(&format!("{}: ", error.shape_name()))
+                .strip_prefix(&format!("{code}: "))
+                .or_else(|| rendered.strip_prefix(&format!("{stated}: ")))
                 .unwrap_or(&rendered)
                 .to_string();
-            (Some(error.shape_name().to_string()), Some(message))
+            (Some(code.to_string()), Some(message))
         }
     }
 }
@@ -967,6 +1053,13 @@ pub struct ServedApiCall {
     /// ("the principal name of the external identity provider"). `None` for a caller this
     /// account authenticated itself, which is every call signed with an AWS credential.
     pub identity_provider: Option<String>,
+    /// The SERVICE that made this call on the caller's behalf, for a call an AWS service
+    /// made while serving a call of its own: CloudTrail reports it as
+    /// `userIdentity.invokedBy`, which is how an auditor tells a call a service made FOR a
+    /// principal from one that principal made itself. `None` for a call the client made
+    /// directly, which leaves the field out of the record altogether. The one place that
+    /// builds such a record is [`crate::on_behalf_of_calls`].
+    pub invoked_by: Option<String>,
     /// The SESSION the call's temporary credential belongs to, for a call made with one:
     /// what the record carries as `userIdentity.sessionContext` (and as the session's own
     /// `userIdentity.arn`). `None` for a call made with a long-term credential or with none
@@ -987,6 +1080,15 @@ pub struct ServedApiCall {
     /// The response's values, as the event's `responseElements`; `None` for a call that
     /// failed or that returns nothing.
     pub response_elements: Option<serde_json::Value>,
+    /// The facts the SERVING service reports about the call beside its parameters, as the
+    /// event's `additionalEventData` — what CloudTrail carries there for the services that
+    /// report one, and `None` for a call whose service reports none, which leaves the member
+    /// out of the record altogether.
+    ///
+    /// It is the serving API's own, not this crate's: a service whose records name the
+    /// resource a call addressed by an identifier the call itself did not carry reports it
+    /// here ([`crate::audited_operation::report_additional_event_data`]).
+    pub additional_event_data: Option<serde_json::Value>,
     /// The wire error code the call answered with, for a call that failed.
     pub error_code: Option<String>,
     /// The message that went with [`ServedApiCall::error_code`].
@@ -1107,6 +1209,15 @@ impl ManagementEvent {
                 serde_json::Value::String(identity_provider.clone()),
             );
         }
+        // The service that made this call for the principal above. A call the client made
+        // itself carries no such field, so it is written only when a service made the call:
+        // what distinguishes the two in event history is the presence of the member.
+        if let Some(invoked_by) = &call.invoked_by {
+            identity.insert(
+                "invokedBy".to_string(),
+                serde_json::Value::String(invoked_by.clone()),
+            );
+        }
         if let Some(session) = &call.session {
             // The session's own ARN, and the block CloudTrail reports a temporary
             // credential's session in: the entity that issued it, when the emulator holds
@@ -1212,6 +1323,15 @@ impl ManagementEvent {
                 .clone()
                 .unwrap_or(serde_json::Value::Null),
         );
+        // What the serving service reports about the call beside its parameters. Written
+        // only when there is some: a record of a call whose service reports none carries no
+        // such member at all, which is how CloudTrail reports one.
+        if let Some(additional_event_data) = &call.additional_event_data {
+            event.insert(
+                "additionalEventData".to_string(),
+                additional_event_data.clone(),
+            );
+        }
         event.insert(
             "requestID".to_string(),
             serde_json::Value::String(self.request_id.clone()),
@@ -1460,7 +1580,7 @@ impl ManagementEventLog {
     /// account's CloudTrail DELIVERS for it — or `None` when no trail of the account logs a
     /// call of this kind in this Region.
     ///
-    /// Two deliveries, one decision. The event a rule on the default bus matches and the
+    /// Two deliveries, one record. The event a rule on the default bus matches and the
     /// log file an audit pipeline reads are both the CloudTrail record of the call, so the
     /// document published and the documents written are the very document `LookupEvents`
     /// reports and none of them can disagree. What decides whether anything is delivered at
@@ -1469,9 +1589,16 @@ impl ManagementEventLog {
     /// management events of the call's read/write class and not otherwise — one log file per
     /// such trail, into the bucket that trail was created with.
     ///
+    /// Both legs carry every call the trail logs, the reads included: a read-only management
+    /// event is published on the `AWS API Call via CloudTrail` channel exactly as a write is,
+    /// and which RULES it then reaches is decided by each rule's own state in EventBridge
+    /// rather than by withholding the publication ([`crate::api_call_events`]).
+    ///
     /// Delivering is the CALLER's: a store holds no transport, and neither the publication
     /// nor the object write must happen under this lock
-    /// ([`crate::api_call_events::DeliveredApiCall::deliver`]).
+    /// ([`crate::api_call_events::DeliveredApiCall::deliver`]) — which is also where the
+    /// call's read/write class decides whether the EVENT leg of that delivery is made at
+    /// all ([`crate::api_call_events`]).
     pub fn record_delivered(
         &mut self,
         call: ServedApiCall,
@@ -1479,6 +1606,9 @@ impl ManagementEventLog {
         request_id: String,
     ) -> Option<crate::api_call_events::DeliveredApiCall> {
         let read_only = call.read_only;
+        // The read/write kind decides what a TRAIL logs (its selectors' class, below); the
+        // record itself carries it as `readOnly`, which is what a consumer of the published
+        // event reads.
         let region = call.aws_region.clone();
         let account_id = call.account_id.clone();
         let source = crate::api_call_events::event_source_of(&call.event_source);
@@ -1519,6 +1649,10 @@ impl ManagementEventLog {
             time_millis: event.event_time_millis(),
             detail: record,
             log_files,
+            // The record's own kind, which decides whether the BUS leg is made for a call
+            // this emulator's own plumbing made
+            // ([`crate::api_call_events::is_plumbing_read`]).
+            read_only,
         })
     }
 
@@ -1595,8 +1729,10 @@ impl ManagementEventLog {
         &self.delivering_trails
     }
 
-    /// Whether the account's CloudTrail delivers a management call served in `region`, of
-    /// the given read/write kind, onto the default event bus.
+    /// Whether the account's CloudTrail LOGS a management call served in `region`, of the
+    /// given read/write kind — the condition a delivery of any kind hangs off. A call a
+    /// trail logs is delivered on every leg, the default event bus included
+    /// ([`crate::api_call_events`]).
     #[must_use]
     pub fn delivers(&self, region: &str, read_only: bool) -> bool {
         self.delivering_trails
@@ -1678,12 +1814,14 @@ mod tests {
             principal_type: PRINCIPAL_TYPE_IAM_USER.to_string(),
             principal_id: None,
             identity_provider: None,
+            invoked_by: None,
             session: None,
             account_id: "000000000000".to_string(),
             user_agent: None,
             resources: vec![AuditedResource::new("AWS::CloudTrail::Trail", "demo")],
             request_parameters: serde_json::json!({"name": "demo"}),
             response_elements: None,
+            additional_event_data: None,
             error_code: None,
             error_message: None,
         }
@@ -1713,6 +1851,61 @@ mod tests {
             vec!["CreateTrail", "DeleteTrail"],
             "case two records: expected the served order, got {names:?}"
         );
+    }
+
+    /// One trail of the account, logging every management call of every Region into
+    /// `demo-trail`.
+    fn logging_trail() -> DeliveringTrail {
+        DeliveringTrail {
+            trail_arn: "arn:aws:cloudtrail:us-east-1:000000000000:trail/demo".to_string(),
+            home_region: "us-east-1".to_string(),
+            s3_bucket_name: "demo-trail".to_string(),
+            s3_key_prefix: None,
+            multi_region: true,
+            global_service_events: true,
+            management_events: true,
+            event_class: ManagementEventClass::All,
+            data_event_selectors: Vec::new(),
+        }
+    }
+
+    /// A logged call's read/write kind changes none of the three deliveries: whatever a
+    /// trail logs is recorded in event history, written into that trail's bucket and
+    /// published onto the default event bus, and the record says which kind it was.
+    #[test]
+    fn every_logged_call_is_published_onto_the_default_bus_carrying_its_kind() {
+        // The rows differ along the read/write kind, the one fact that used to part the
+        // legs and now only travels in the record.
+        for (case, read_only) in [("a mutating call", false), ("a reporting call", true)] {
+            let mut log = ManagementEventLog::default();
+            log.trails_delivering(vec![logging_trail()]);
+            let mut served = call("DescribeTrails");
+            served.read_only = read_only;
+            let delivered = log
+                .record_delivered(served, SystemTime::now(), "request-1".to_string())
+                .unwrap_or_else(|| {
+                    panic!("case {case:?}: a logging trail delivers the call, got nothing")
+                });
+            assert_eq!(
+                delivered.detail.pointer("/readOnly"),
+                Some(&serde_json::json!(read_only)),
+                "case {case:?}: expected the published record to carry readOnly {read_only}, \
+                 got {:?}",
+                delivered.detail
+            );
+            assert_eq!(
+                delivered.log_files.len(),
+                1,
+                "case {case:?}: expected the trail's own log file either way, got {:?}",
+                delivered.log_files
+            );
+            assert_eq!(
+                log.len(),
+                1,
+                "case {case:?}: expected the call recorded in event history either way, got {}",
+                log.len()
+            );
+        }
     }
 
     /// A minted id has the canonical UUID form: 8-4-4-4-12 lowercase hex, version 4,
@@ -2045,6 +2238,7 @@ mod tests {
             root: serde_json::Value::Null,
             withheld: WithheldFromRecord::default(),
             written: 0,
+            form: RecordedDocumentForm::default(),
         };
         let recorded = walk.recorded_document(&document, 0);
 
@@ -2088,6 +2282,7 @@ mod tests {
             root: serde_json::Value::Null,
             withheld: WithheldFromRecord::default(),
             written: 0,
+            form: RecordedDocumentForm::default(),
         };
         let recorded = walk.recorded_document(&wide, 0);
         let elements = recorded

@@ -6,9 +6,9 @@
 // Run: npm run workshop:e2e   (add --verbose to print every output)
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
-import { instantiateCore, readModuleBytes } from "../src/emulator/core.ts";
 import { CallLog, EmulatorHandler } from "../src/emulator/handler.ts";
 import { Shell } from "../src/workshop/cli/shell.ts";
+import { setEmulatorBuild } from "../src/workshop/cli/services.ts";
 import { LAB } from "../src/workshop/lab.ts";
 import { prepare, runnableCommands } from "../src/workshop/model.ts";
 import { parseOutput } from "../src/workshop/output.ts";
@@ -16,10 +16,17 @@ import { runCommand } from "../src/workshop/runBlock.ts";
 import { WORKSHOPS } from "../src/workshop/workshops/index.ts";
 import { EXPLORE_CLI } from "../src/workshop/workshops/explore-cli.ts";
 import { nodeAwsCli } from "./node-aws-cli.mjs";
+import { loadCore } from "./node-core.mjs";
 
-const gz = await readFile(new URL("../src/generated/emulator_wasm.wasm.gz", import.meta.url));
-const { bytes } = await readModuleBytes(new Response(gz));
-const core = await instantiateCore(bytes);
+// Both builds, and one core that forwards to the build the current workshop runs on.
+const small = (await loadCore()).core;
+const full = (await loadCore(new URL("../src/generated/emulator_wasm_full.wasm.gz", import.meta.url))).core;
+let active = small;
+const core = { dispatch: (r) => active.dispatch(r), reset: () => active.reset() };
+const selectBuild = (workshop) => {
+  active = workshop.build === "full" ? full : small;
+  setEmulatorBuild(workshop.build ?? "small");
+};
 const handler = new EmulatorHandler(async (r) => core.dispatch(r), new CallLog(), (b) => Readable.from([Buffer.from(b)]));
 
 // The browser bundles these with import.meta.glob (src/workshop/files.ts); here they come from disk.
@@ -60,6 +67,7 @@ let p1 = 0;
 let p1Total = 0;
 const unchecked = [];
 for (const [cliName, awsCli] of CLIS) for (const workshop of WORKSHOPS) {
+  selectBuild(workshop);
   core.reset();
   shell = await shellFor(workshop, awsCli);
   console.log(`\nPart 1 on ${cliName}: ${workshop.title}, command by command`);
@@ -105,6 +113,7 @@ for (const [argv, expected] of [
 
 // Part 2: the same lab on a fresh emulator, with extra get-item checks between
 // steps (lab.ts), so the state each step leaves behind is verified too.
+selectBuild(EXPLORE_CLI);
 core.reset();
 shell = await shellFor(EXPLORE_CLI);
 console.log("\nPart 2: the lab with state checks between steps");
@@ -136,6 +145,7 @@ const p2Total = LAB.reduce((sum, s) => sum + s.commands.length, 0);
 console.log(`\n${p2}/${p2Total} commands with state checks matched`);
 
 // Part 3: the terminal runs other commands too: AWS commands for every service in the build, and bash.
+selectBuild(EXPLORE_CLI);
 core.reset();
 shell = await shellFor(EXPLORE_CLI);
 console.log("\nPart 3: other AWS commands");

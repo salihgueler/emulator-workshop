@@ -70,6 +70,12 @@ export interface Workshop {
    * a hosted event's account would already contain (for example a pre-staged bucket).
    */
   setup?: string[];
+  /**
+   * Which emulator build the workshop runs on. `small` (the default) has the site's eight
+   * services; `full` adds Lambda, KMS, Kinesis, CloudWatch Logs, Cognito and Glue, and needs
+   * a cross-origin isolated page.
+   */
+  build?: "small" | "full";
 }
 
 /** Run a workshop's setup commands in a fresh shell; a failure stops with its output. */

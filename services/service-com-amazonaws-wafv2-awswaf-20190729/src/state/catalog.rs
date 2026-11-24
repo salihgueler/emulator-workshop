@@ -86,19 +86,6 @@ pub struct ManagedRuleGroupDescriptor {
     /// catalogued group offers at least its initial version (see
     /// [`MANAGED_RULE_GROUP_CATALOGUE`]).
     pub versions: &'static [ManagedRuleGroupRelease],
-    /// The version its vendor currently sets as this group's DEFAULT, when that is
-    /// not simply the newest version it offers.
-    ///
-    /// `ListAvailableManagedRuleGroupVersionsResponse$CurrentDefaultVersion` is
-    /// "the name of the version that's currently set as the default", which is the
-    /// version a `ManagedRuleGroupStatement` that pins none runs: a property the
-    /// VENDOR publishes per group, and not the same thing as the version it
-    /// released last — a vendor that keeps a long version ladder on offer can hold
-    /// the default at an earlier version so that statements pinning nothing do not
-    /// move with every release. `None` means the vendor's default is the newest
-    /// version on offer, which is what a group with one version on offer has; see
-    /// [`Self::current_default_version`].
-    pub default_version: Option<&'static str>,
     /// The versions of this group its vendor has RETIRED, oldest first: ones it
     /// published and has since stopped offering.
     ///
@@ -137,20 +124,21 @@ pub struct ManagedRuleGroupDescriptor {
 }
 
 impl ManagedRuleGroupDescriptor {
-    /// The version of this group that is currently the default: the one its vendor
-    /// publishes as such ([`Self::default_version`]), and otherwise the NEWEST
-    /// version it offers.
+    /// The version of this group that is currently the default: the NEWEST version
+    /// its vendor still offers.
     ///
     /// `ListAvailableManagedRuleGroupVersionsResponse$CurrentDefaultVersion` is
     /// "the name of the version that's currently set as the default", and
     /// `DescribeManagedRuleGroup$VersionName` says WAF "uses the vendor's default
-    /// version" when a request names none. The catalogue keeps each group's
-    /// versions in release order, so a group whose vendor publishes no default of
-    /// its own defaults to the last of them — which is every group that keeps one
-    /// version on offer.
+    /// version" when a request names none. A vendor moves that default forward onto
+    /// the versions it releases, so the default is the newest version it has on
+    /// offer: never one it has retired, and never a rung of the ladder a caller
+    /// paging [`Self::versions_newest_first`] has yet to reach — whatever `Limit` a
+    /// request names, the default is the FIRST entry of the first page. The
+    /// catalogue keeps each group's versions in release order, so it is the last of
+    /// them, and a group whose vendor offers one version defaults to that one.
     pub fn current_default_version(&self) -> Option<&'static str> {
-        self.default_version
-            .or_else(|| self.versions.last().map(|release| release.name))
+        self.versions.last().map(|release| release.name)
     }
 
     /// The versions this group's vendor offers, NEWEST first: the order
@@ -165,19 +153,17 @@ impl ManagedRuleGroupDescriptor {
         self.versions.iter().rev().collect()
     }
 
-    /// This entry with `versions` on offer, `expired_versions` retired and
-    /// `default_version` published as the vendor's default — the version ladder of
-    /// a group whose publisher states one, replacing what the constructor assumed.
+    /// This entry with `versions` on offer and `expired_versions` retired — the
+    /// version ladder of a group whose publisher states one, replacing what the
+    /// constructor assumed.
     pub(super) const fn offering(
         self,
         versions: &'static [ManagedRuleGroupRelease],
         expired_versions: &'static [ManagedRuleGroupRelease],
-        default_version: &'static str,
     ) -> Self {
         Self {
             versions,
             expired_versions,
-            default_version: Some(default_version),
             ..self
         }
     }
@@ -192,19 +178,21 @@ impl ManagedRuleGroupDescriptor {
     /// out of step with it: the `(VendorName, ManagedRuleSetName)` pair that
     /// identifies the group, its title and description, and its two flags.
     ///
-    /// `ProductId` is "a unique identifier for the rule group", and a
-    /// vendor-published group is identified by its name within its vendor, so the
-    /// name is that identifier. `ProductLink` is left off: it is "for Amazon Web
-    /// Services Marketplace managed rule groups only", and this catalogue
-    /// publishes no marketplace group. `SnsTopicArn` is the topic "used to provide
-    /// notification of changes to the managed rule group": one topic per group, in
-    /// the region the group's `scope` is reached through, minted through the
-    /// emulator's own ARN builder like every other ARN this service answers.
+    /// `ProductId` is "a unique identifier for the rule group", which is the
+    /// product's OWN identifier rather than the name a caller writes in a
+    /// `ManagedRuleGroupStatement` — see [`managed_product_id`], which publishes
+    /// one per product for both vendor families. `ProductLink` is left off: it is
+    /// "for Amazon Web Services Marketplace managed rule groups only", and these
+    /// are the groups Amazon Web Services Managed Rules publish, not a
+    /// Marketplace seller's ([`MARKETPLACE_MANAGED_PRODUCT_CATALOGUE`] carries
+    /// those). `SnsTopicArn` is the topic "used to provide notification of changes
+    /// to the managed rule group": the one its publishing vendor announces its
+    /// changes on ([`Self::sns_topic_arn`]).
     pub fn product(&self) -> ManagedProductDescriptor {
         ManagedProductDescriptor {
             vendor_name: Some(self.vendor_name.to_string()),
             managed_rule_set_name: Some(self.name.to_string()),
-            product_id: Some(self.name.to_string()),
+            product_id: Some(managed_product_id(self.vendor_name, self.name)),
             product_link: None,
             product_title: Some(self.product_title.to_string()),
             product_description: Some(self.product_description.to_string()),
@@ -223,13 +211,11 @@ impl ManagedRuleGroupDescriptor {
     /// Its publisher announces every change to its managed rule groups on ONE topic,
     /// in the one region that topic lives in, so the ARN carries neither the group nor
     /// the scope nor the caller's region: see
-    /// [`AWS_MANAGED_RULE_NOTIFICATION_TOPIC`].
+    /// [`AWS_MANAGED_RULE_NOTIFICATION_TOPIC`]. One topic per VENDOR is the same
+    /// reading a Marketplace seller's listing is reported under
+    /// ([`managed_product_topic_arn`], which mints both).
     pub fn sns_topic_arn(&self) -> String {
-        ::engine::emulator_arn(
-            "sns",
-            AWS_MANAGED_RULE_NOTIFICATION_REGION,
-            AWS_MANAGED_RULE_NOTIFICATION_TOPIC,
-        )
+        managed_product_topic_arn(AWS_MANAGED_RULE_NOTIFICATION_TOPIC)
     }
 
     /// The version of this group `requested` names, or the vendor's default when a
@@ -544,8 +530,8 @@ impl ManagedRuleGroupRelease {
 /// Each entry also carries the VERSIONS its vendor offers of that group (see
 /// [`ManagedRuleGroupDescriptor::versions`]), oldest first: every published group
 /// offers at least its initial version, which is what
-/// `ListAvailableManagedRuleGroupVersions` lists newest first, and the version its
-/// vendor sets as the default among them
+/// `ListAvailableManagedRuleGroupVersions` lists newest first — the newest of them
+/// being the one its vendor currently has as the default
 /// ([`ManagedRuleGroupDescriptor::current_default_version`]).
 ///
 /// And it carries what the group is PUBLISHED as — the description its publisher
@@ -572,11 +558,7 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
          vulnerabilities described in OWASP publications.",
         COMMON_RULE_SET_RULES,
     )
-    .offering(
-        COMMON_RULE_SET_VERSIONS,
-        COMMON_RULE_SET_RETIRED_VERSIONS,
-        COMMON_RULE_SET_DEFAULT_VERSION,
-    ),
+    .offering(COMMON_RULE_SET_VERSIONS, COMMON_RULE_SET_RETIRED_VERSIONS),
     descriptor(
         "AWSManagedRulesAdminProtectionRuleSet",
         "admin-protection",
@@ -635,7 +617,7 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         "Contains rules that block request patterns associated with exploiting \
          vulnerabilities specific to POSIX/POSIX-like OS, including LFI attacks. \
          This can help prevent attacks that expose file contents or execute code \
-         for which the attacker should not have had access.",
+         for which access should not been allowed.",
         "POSIX operating system",
         "Blocks request patterns associated with the exploitation of \
          vulnerabilities specific to POSIX and POSIX-like operating systems.",
@@ -660,10 +642,9 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         "php-app",
         100,
         "Contains rules that block request patterns associated with exploiting \
-         vulnerabilities specific to the use of the PHP programming language, \
-         including injection of unsafe PHP functions. This can help prevent \
-         exploits that allow an attacker to remotely execute code or commands for \
-         which they are not authorized.",
+         vulnerabilities specific to the use of the PHP, including injection of \
+         unsafe PHP functions. This can help prevent exploits that allow an \
+         attacker to remotely execute code or commands.",
         "PHP application",
         "Blocks request patterns associated with the exploitation of \
          vulnerabilities specific to the use of the PHP programming language, \
@@ -699,10 +680,10 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         "anonymous-ip-list",
         50,
         "This group contains rules that allow you to block requests from services \
-         that permit the obfuscation of viewer identity. This can include \
-         requests originating from VPNs, proxies, Tor nodes, and hosting \
-         providers. This is useful if you want to filter out viewers that may be \
-         trying to hide their identity from your application.",
+         that allow obfuscation of viewer identity. This can include request \
+         originating from VPN, proxies, Tor nodes, and hosting providers. This is \
+         useful if you want to filter out viewers that may be trying to hide \
+         their identity from your application.",
         "Anonymous IP list",
         "Blocks requests from services that permit the obfuscation of viewer \
          identity, such as VPNs, proxies, Tor nodes and hosting providers.",
@@ -734,10 +715,9 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         ATP_RETIRED_VERSIONS,
         "Provides protection for your login page against stolen credentials, \
          credential stuffing attacks, brute force login attempts, and other \
-         anomalous login activities. With AWS WAF Fraud Control account takeover \
-         prevention (ATP), you can prevent unauthorized access that might lead to \
-         fraudulent activities, or inform legitimate users to take a preventive \
-         action.",
+         anomalous login activities. With account takeover prevention, you can \
+         prevent unauthorized access that may lead to fraudulent activities, or \
+         inform legitimate users to take a preventive action.",
         "Account takeover prevention",
         "Detects and manages requests that are part of malicious account takeover \
          attempts against your login pages.",
@@ -751,9 +731,8 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         ACFP_VERSIONS,
         NO_RETIRED_VERSIONS,
         "Provides protection against the creation of fraudulent accounts on your \
-         site. Fraudulent accounts can be used for activities such as abusing \
-         promotion and sign-up bonuses, impersonating someone, and to carry out \
-         phishing and spam attacks.",
+         site. Fraudulent accounts can be used for activities such as obtaining \
+         sign-up bonuses and impersonating legitimate users.",
         "Account creation fraud prevention",
         "Detects and manages requests that are part of malicious account creation \
          attempts against your account registration pages.",
@@ -766,10 +745,8 @@ pub const MANAGED_RULE_GROUP_CATALOGUE: &[ManagedRuleGroupDescriptor] = &[
         50,
         ANTI_DDOS_VERSIONS,
         NO_RETIRED_VERSIONS,
-        "Provides protection against distributed denial of service (DDoS) events. \
-         This rule group contains rules that detect requests that are \
-         contributing to a DDoS event against your protected resources and \
-         challenge or block them.",
+        "Provides protection against DDoS attacks targeting the application layer, \
+         also known as Layer 7 attacks.",
         "Anti-DDoS",
         "Detects and manages requests that are part of a distributed \
          denial-of-service event against your protected resources.",
@@ -864,14 +841,6 @@ pub(super) const COMMON_RULE_SET_RETIRED_VERSIONS: &[ManagedRuleGroupRelease] = 
     release("Version_1.13", "2023-08-21T00:00:00Z"),
 ];
 
-/// The version its vendor currently publishes as the core rule set's DEFAULT.
-///
-/// Not the newest version on offer: a vendor holds the default of a long-lived rule
-/// set at an earlier version so that a `ManagedRuleGroupStatement` pinning none
-/// keeps running the same rules as new versions are published. See
-/// [`ManagedRuleGroupDescriptor::default_version`].
-pub(super) const COMMON_RULE_SET_DEFAULT_VERSION: &str = "Version_1.1";
-
 /// The versions offered of `AWSManagedRulesBotControlRuleSet`, oldest first.
 ///
 /// The intelligent-threat-mitigation groups below are the ones the WAF Developer
@@ -943,7 +912,6 @@ pub(super) const fn descriptor(
         is_versioning_supported: true,
         is_advanced_managed_rule_set: false,
         versions: CURRENT_VERSION_ONLY,
-        default_version: None,
         expired_versions: RETIRED_INITIAL_VERSION,
         rules,
         token_labels: NO_TOKEN_LABELS,
@@ -986,7 +954,6 @@ pub(super) const fn unversioned(
         is_versioning_supported: false,
         is_advanced_managed_rule_set: false,
         versions: CURRENT_VERSION_ONLY,
-        default_version: None,
         expired_versions: RETIRED_INITIAL_VERSION,
         rules,
         token_labels: NO_TOKEN_LABELS,
@@ -1027,7 +994,6 @@ pub(super) const fn advanced(
         is_versioning_supported: true,
         is_advanced_managed_rule_set: true,
         versions,
-        default_version: None,
         expired_versions,
         rules,
         token_labels,

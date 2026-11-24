@@ -612,12 +612,12 @@ fn epoch_secs(at: SystemTime) -> f64 {
 /// in [`Metered`], under the modelled name the protocol resolves for it.
 ///
 /// WHICH operations those are, and which type each one's requests are: the object data plane
-/// — the reads, writes and deletes of a key, the multipart upload that writes one in parts —
-/// and the listings of what a bucket holds. The two copies, which this service already serves
-/// behind its front door for the refusal only a door can word, are wrapped where they are
-/// built ([`super::front_door`]) so that one operation is not served twice; the four
-/// listings, which need a door for the same reason, are wrapped HERE
-/// ([`meter_behind_door`]) for that same reason.
+/// — the reads, writes and deletes of a key, the multipart upload that writes one in parts.
+/// The two copies, which this service already serves behind its front door for the refusal
+/// only a door can word, are wrapped where they are built ([`super::front_door`]) so that one
+/// operation is not served twice; the four listings of a bucket's contents, which need a door
+/// for the same reason and are MANAGEMENT events besides, are wrapped where their record is
+/// built ([`super::management_events::audited_table`]).
 ///
 /// Not here, and why: `DeleteObjects` names the objects it deletes in its request DOCUMENT
 /// rather than in its address, so which filtered configurations its keys fall under is not a
@@ -628,84 +628,69 @@ fn epoch_secs(at: SystemTime) -> f64 {
 pub fn serve_metered<Eng: Send + Sync + 'static>(
     table: &mut OperationRoutingTable,
     engine: &Arc<Eng>,
+    data_events: &Arc<super::data_events::ObjectDataEvents<Eng>>,
 ) {
     meter(
         table,
         engine,
+        data_events,
         crate::ops::get_object::GetObject::new(Arc::clone(engine)),
         RequestKind::Get,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::head_object::HeadObject::new(Arc::clone(engine)),
         RequestKind::Head,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::put_object::PutObject::new(Arc::clone(engine)),
         RequestKind::Put,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::delete_object::DeleteObject::new(Arc::clone(engine)),
         RequestKind::Delete,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::upload_part::UploadPart::new(Arc::clone(engine)),
         RequestKind::Put,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::create_multipart_upload::CreateMultipartUpload::new(Arc::clone(engine)),
         RequestKind::Post,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::complete_multipart_upload::CompleteMultipartUpload::new(Arc::clone(engine)),
         RequestKind::Post,
     );
     meter(
         table,
         engine,
+        data_events,
         crate::ops::abort_multipart_upload::AbortMultipartUpload::new(Arc::clone(engine)),
         RequestKind::Delete,
     );
-    // The four listings are served behind a door as well as counted: each binds the
-    // `encoding-type` whose refusal carries members of its own ([`super::refused_argument`]),
-    // and only a door routes a refusal the BOUNDARY makes through this service's own
-    // renderer. One entry per operation, so the door and the counting are the same served
-    // operation rather than two.
-    meter_behind_door(
-        table,
-        engine,
-        crate::ops::list_objects_v2::ListObjectsV2::new(Arc::clone(engine)),
-        RequestKind::List,
-    );
-    meter_behind_door(
-        table,
-        engine,
-        crate::ops::list_objects::ListObjects::new(Arc::clone(engine)),
-        RequestKind::List,
-    );
-    meter_behind_door(
-        table,
-        engine,
-        crate::ops::list_object_versions::ListObjectVersions::new(Arc::clone(engine)),
-        RequestKind::List,
-    );
-    meter_behind_door(
-        table,
-        engine,
-        crate::ops::list_multipart_uploads::ListMultipartUploads::new(Arc::clone(engine)),
-        RequestKind::List,
-    );
+    // The four listings of what a bucket holds are counted AND served behind a door AND
+    // recorded as management events of this service, so they are served where that record is
+    // built ([`super::management_events::audited_table`], which composes
+    // [`counted_behind_door`] inside its recorder): one entry per operation, so the counting,
+    // the door and the record are the same served operation rather than three.
 }
 
 /// Add one metered operation to `table` behind this service's FRONT DOOR, keyed by its own
@@ -718,24 +703,51 @@ pub fn serve_metered<Eng: Send + Sync + 'static>(
 /// ids every other answer of this service is named by. Behind the door that refusal is worded
 /// by [`super::uri_value_wording`] and rendered by this service
 /// (`super::EmulatedService::detailed_refusal`).
-fn meter_behind_door<Eng, O>(
+pub(super) fn meter_behind_door<Eng, O>(
     table: &mut OperationRoutingTable,
     engine: &Arc<Eng>,
+    data_events: &Arc<super::data_events::ObjectDataEvents<Eng>>,
     operation: O,
     kind: RequestKind,
 ) where
     Eng: Send + Sync + 'static,
     O: Operation + ErasedOperation + 'static,
 {
-    table.add_operation(
-        O::NAME,
-        Box::new(Metered::new(
-            FrontDoor::worded(operation, super::submitted_value_wording)
-                .wording_uri(super::uri_value_wording),
-            Arc::clone(engine),
-            kind,
-        )),
-    );
+    // The same split [`meter`] makes, for the same reason: a call on one object's contents is
+    // a DATA event of the account, recorded inside this wrapper and delivered outside it.
+    let entry: Box<dyn ErasedOperation> = match super::data_events::recorded_class(O::NAME) {
+        Some(class) => super::data_events::served_as_data_event(
+            data_events,
+            operation,
+            class,
+            |audited| counted_behind_door(audited, engine, kind),
+        ),
+        None => Box::new(counted_behind_door(operation, engine, kind)),
+    };
+    table.add_operation(O::NAME, served_to_every_caller::<O>(entry));
+}
+
+/// `operation` behind this service's front door, with its answers counted — the pair
+/// [`meter_behind_door`] serves, as a FUNCTION so the two arms above can wrap values of two
+/// different types (a closure is monomorphic in its argument).
+///
+/// Reached from the AUDIT table as well ([`super::management_events`]), which serves the
+/// listings of a bucket's contents through this same pair with the record built inside it.
+pub(super) fn counted_behind_door<Eng, O>(
+    operation: O,
+    engine: &Arc<Eng>,
+    kind: RequestKind,
+) -> Metered<Eng, FrontDoor<O>>
+where
+    Eng: Send + Sync + 'static,
+    O: Operation + ErasedOperation,
+{
+    Metered::new(
+        FrontDoor::worded(operation, super::submitted_value_wording)
+            .wording_uri(super::uri_value_wording),
+        Arc::clone(engine),
+        kind,
+    )
 }
 
 /// Add one metered operation to `table`, keyed by its own modelled name — the key the
@@ -744,16 +756,44 @@ fn meter_behind_door<Eng, O>(
 fn meter<Eng, O>(
     table: &mut OperationRoutingTable,
     engine: &Arc<Eng>,
+    data_events: &Arc<super::data_events::ObjectDataEvents<Eng>>,
     operation: O,
     kind: RequestKind,
 ) where
     Eng: Send + Sync + 'static,
     O: Operation + ErasedOperation + 'static,
 {
-    table.add_operation(
-        O::NAME,
-        Box::new(Metered::new(operation, Arc::clone(engine), kind)),
-    );
+    // A call on the CONTENTS of one object is also a DATA event of the account, which the
+    // catalog states once ([`super::data_events::DATA_EVENT_OPERATIONS`]): such an operation
+    // is served with its record built inside this wrapper and delivered outside it, and every
+    // other one is served counted and nothing more.
+    let entry: Box<dyn ErasedOperation> = match super::data_events::recorded_class(O::NAME) {
+        Some(class) => super::data_events::served_as_data_event(
+            data_events,
+            operation,
+            class,
+            |audited| Metered::new(audited, Arc::clone(engine), kind),
+        ),
+        None => Box::new(Metered::new(operation, Arc::clone(engine), kind)),
+    };
+    table.add_operation(O::NAME, served_to_every_caller::<O>(entry));
+}
+
+/// `entry` wrapped so that the ANONYMOUS caller reaches it too, for the operations of this
+/// service that judge that caller themselves
+/// ([`super::unsigned_request::served_to_the_anonymous_caller`] is the catalog) — and `entry`
+/// unchanged for every other one, which keeps the refusal an unsigned request earns at the
+/// signature boundary.
+///
+/// Applied OUTSIDE the counting and the data-event record, because admitting the caller is what
+/// decides whether the request is served at all: an anonymous read that IS served is counted
+/// into the addressed bucket's request metrics and recorded as that object's data event exactly
+/// as the owner's own read is.
+fn served_to_every_caller<O: Operation>(entry: Box<dyn ErasedOperation>) -> Box<dyn ErasedOperation> {
+    if super::unsigned_request::served_to_the_anonymous_caller(O::NAME) {
+        return Box::new(super::unsigned_request::ServedUnsigned::new(entry));
+    }
+    entry
 }
 
 #[cfg(test)]

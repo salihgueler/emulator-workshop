@@ -4,10 +4,13 @@
 //! bucket's own configuration subresources, and the operations that act on the objects it
 //! holds as a SET.
 //!
-//! A handler that administers storage rather than storing through it calls these: it reads
-//! and replaces the notification container that decides where a bucket's object events are
-//! published, reads and replaces the bucket's tag set, lists the versions a bucket holds and
-//! removes a set of them in one call. Every one of them is bound exactly as the object calls
+//! A handler that administers storage rather than storing through it calls these: it probes
+//! whether a bucket is there and usable at all, lists the account's buckets, reads the Region
+//! a bucket resides in, reads and
+//! replaces the notification container that decides where a bucket's object events are
+//! published, reads and replaces the bucket's tag set, its versioning state and its default
+//! server-side encryption, lists the versions a bucket holds and removes a set of them in
+//! one call. Every one of them is bound exactly as the object calls
 //! beside it are ([`super`]): the request is built, signed and parsed by the S3 client this
 //! crate holds, over the in-process callback, so the answer is the emulated S3 service's
 //! own — that operation's output members for a success, and S3's own code, message and
@@ -22,14 +25,154 @@
 use ::serde_json::{Map, Value};
 
 use ::aws_sdk_s3::types::{
-    Delete, Event, EventBridgeConfiguration, FilterRule, FilterRuleName, LambdaFunctionConfiguration,
+    BucketLocationConstraint, BucketVersioningStatus, ChecksumAlgorithm, Delete, Event,
+    EventBridgeConfiguration, FilterRule,
+    FilterRuleName, LambdaFunctionConfiguration, MfaDelete, MfaDeleteStatus,
     NotificationConfiguration, NotificationConfigurationFilter, ObjectIdentifier, Owner,
-    QueueConfiguration, S3KeyFilter, Tag, Tagging, TopicConfiguration,
+    QueueConfiguration, S3KeyFilter, ServerSideEncryption, ServerSideEncryptionByDefault,
+    ServerSideEncryptionConfiguration, ServerSideEncryptionRule, TopicConfiguration,
+    VersioningConfiguration,
 };
 use ::aws_sdk_s3::Client;
 
 use super::super::aws_api::{Answer, Refusal};
-use super::{insert_number, insert_text, insert_timestamp, refused, Input, Observed};
+use super::{
+    insert_flag, insert_number, insert_text, insert_timestamp, not_made, read_tagging, refused,
+    refused_without_a_document, tag_set_document, Input, Observed,
+};
+
+/// `HeadBucket`: whether the bucket is there and whether this identity may use it.
+///
+/// "You can use this operation to determine if a bucket exists and if you have permission to
+/// access it. The action returns a 200 OK HTTP status code if the bucket exists and you have
+/// permission to access it" (`HeadBucket`'s own documentation) — the probe a handler makes
+/// before it stores anything, which is why it is bound beside the HEAD of one object.
+///
+/// Its answer carries NO BODY either way — "if the bucket doesn't exist or you don't have
+/// permission to access it, the HEAD request returns a generic 400 Bad Request, 403
+/// Forbidden, or 404 Not Found HTTP status code. A message body isn't included, so you can't
+/// determine the exception beyond these HTTP response codes" — so a refusal is reported the
+/// way an SDK reports one with nothing to read: the STATUS as the code, with that status's
+/// own reason as the message ([`super::refused_without_a_document`]), exactly as the HEAD of
+/// an object is.
+pub(super) async fn head_bucket(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "ExpectedBucketOwner"])?;
+    let sent = client
+        .head_bucket()
+        .bucket(input.required_text("Bucket")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused_without_a_document(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "BucketRegion", read.bucket_region());
+    insert_text(&mut document, "BucketArn", read.bucket_arn());
+    insert_text(&mut document, "BucketLocationName", read.bucket_location_name());
+    insert_text(
+        &mut document,
+        "BucketLocationType",
+        read.bucket_location_type()
+            .map(::aws_sdk_s3::types::LocationType::as_str),
+    );
+    insert_flag(&mut document, "AccessPointAlias", read.access_point_alias());
+    observed.answer(document, Vec::new())
+}
+
+/// `ListBuckets`: one page of the buckets the calling identity may list.
+pub(super) async fn list_buckets(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["MaxBuckets", "ContinuationToken", "Prefix", "BucketRegion"])?;
+    let sent = client
+        .list_buckets()
+        .set_max_buckets(input.number("MaxBuckets")?)
+        .set_continuation_token(input.text("ContinuationToken")?)
+        .set_prefix(input.text("Prefix")?)
+        .set_bucket_region(input.text("BucketRegion")?)
+        .send()
+        .await;
+    let listed = match sent {
+        Ok(listed) => listed,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    document.insert(
+        "Buckets".to_string(),
+        Value::Array(
+            listed
+                .buckets()
+                .iter()
+                .map(|bucket| {
+                    let mut entry = Map::new();
+                    insert_text(&mut entry, "Name", bucket.name());
+                    insert_text(&mut entry, "BucketRegion", bucket.bucket_region());
+                    insert_text(&mut entry, "BucketArn", bucket.bucket_arn());
+                    insert_timestamp(&mut entry, "CreationDate", bucket.creation_date());
+                    Value::Object(entry)
+                })
+                .collect(),
+        ),
+    );
+    insert_owner(&mut document, listed.owner());
+    insert_text(
+        &mut document,
+        "ContinuationToken",
+        listed.continuation_token(),
+    );
+    insert_text(&mut document, "Prefix", listed.prefix());
+    observed.answer(document, Vec::new())
+}
+
+/// `GetBucketLocation`: the Region the bucket resides in.
+///
+/// "Returns the Region the bucket resides in. You set the bucket's Region using the
+/// LocationConstraint request parameter in a CreateBucket request" (`GetBucketLocation`'s own
+/// documentation) — the read a handler resolves a bucket's Region with before it addresses a
+/// client at it, which is why it is bound beside the probe and the listing above.
+///
+/// "Buckets in Region us-east-1 have a LocationConstraint of null"
+/// (`GetBucketLocationOutput$LocationConstraint`), so the member is reported as the NULL an
+/// answer carrying no constraint carries rather than left off the document: a handler reading
+/// it for such a bucket reads the absence of a constraint, which is what that bucket's answer
+/// says.
+pub(super) async fn get_bucket_location(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "ExpectedBucketOwner"])?;
+    let sent = client
+        .get_bucket_location()
+        .bucket(input.required_text("Bucket")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused(&error, observed),
+    };
+    let constraint = read
+        .location_constraint()
+        .map(BucketLocationConstraint::as_str)
+        .filter(|constraint| !constraint.is_empty());
+    let mut document = Map::new();
+    document.insert(
+        "LocationConstraint".to_string(),
+        constraint.map_or(Value::Null, |constraint| {
+            Value::String(constraint.to_string())
+        }),
+    );
+    observed.answer(document, Vec::new())
+}
 
 /// `GetBucketNotificationConfiguration`: the notification container the bucket carries.
 ///
@@ -165,22 +308,9 @@ pub(super) async fn get_bucket_tagging(
         Err(error) => return refused(&error, observed),
     };
     let mut document = Map::new();
-    // `TagSet` is a required output member, so it is reported whether or not it holds
-    // anything (`GetBucketTaggingOutput$TagSet`).
-    document.insert(
-        "TagSet".to_string(),
-        Value::Array(
-            read.tag_set()
-                .iter()
-                .map(|tag| {
-                    let mut entry = Map::new();
-                    entry.insert("Key".to_string(), Value::String(tag.key().to_string()));
-                    entry.insert("Value".to_string(), Value::String(tag.value().to_string()));
-                    Value::Object(entry)
-                })
-                .collect(),
-        ),
-    );
+    // `TagSet` is a required output member, so it is reported whether or not the bucket
+    // carries any tags (`GetBucketTaggingOutput$TagSet`).
+    document.insert("TagSet".to_string(), tag_set_document(read.tag_set()));
     observed.answer(document, Vec::new())
 }
 
@@ -191,30 +321,225 @@ pub(super) async fn put_bucket_tagging(
     observed: &Observed,
 ) -> Result<Answer, Refusal> {
     input.only(&["Bucket", "Tagging", "ExpectedBucketOwner"])?;
-    let tagging = input.required_structure("Tagging")?;
-    tagging.only(&["TagSet"])?;
-    let mut tags = Vec::new();
-    // `TagSet` is required on the container (`smithy_query(query="shape",shape="Tagging")`),
-    // so a container carrying none of it stops the call rather than replacing the bucket's
-    // tag set with nothing.
-    for tag in tagging.required_structures("TagSet")? {
-        tag.only(&["Key", "Value"])?;
-        tags.push(
-            Tag::builder()
-                .key(tag.required_text("Key")?)
-                .value(tag.required_text("Value")?)
-                .build()
-                .map_err(not_made)?,
-        );
-    }
     let sent = client
         .put_bucket_tagging()
         .bucket(input.required_text("Bucket")?)
-        .tagging(
-            Tagging::builder()
-                .set_tag_set(Some(tags))
+        .tagging(read_tagging(input)?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    match sent {
+        Ok(_) => observed.answer(Map::new(), Vec::new()),
+        Err(error) => refused(&error, observed),
+    }
+}
+
+/// `GetBucketVersioning`: the versioning state the bucket is in.
+///
+/// "If the versioning state has never been set on a bucket, it has no versioning state"
+/// (`GetBucketVersioning`), so a bucket nothing has set reports neither member rather than
+/// a state it is not in.
+pub(super) async fn get_bucket_versioning(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "ExpectedBucketOwner"])?;
+    let sent = client
+        .get_bucket_versioning()
+        .bucket(input.required_text("Bucket")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(
+        &mut document,
+        "Status",
+        read.status().map(BucketVersioningStatus::as_str),
+    );
+    insert_text(
+        &mut document,
+        "MFADelete",
+        read.mfa_delete().map(MfaDeleteStatus::as_str),
+    );
+    observed.answer(document, Vec::new())
+}
+
+/// `PutBucketVersioning`: the versioning state the bucket is put into.
+pub(super) async fn put_bucket_versioning(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Bucket",
+        "VersioningConfiguration",
+        "MFA",
+        "ChecksumAlgorithm",
+        "ContentMD5",
+        "ExpectedBucketOwner",
+    ])?;
+    // `VersioningConfiguration` is the operation's required payload
+    // (`smithy_query(query="shape",shape="VersioningConfiguration")`: `Status`, `MFADelete`).
+    let configuration = input.required_structure("VersioningConfiguration")?;
+    configuration.only(&["Status", "MFADelete"])?;
+    let sent = client
+        .put_bucket_versioning()
+        .bucket(input.required_text("Bucket")?)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .set_status(
+                    configuration
+                        .text("Status")?
+                        .map(|value| BucketVersioningStatus::from(value.as_str())),
+                )
+                .set_mfa_delete(
+                    configuration
+                        .text("MFADelete")?
+                        .map(|value| MfaDelete::from(value.as_str())),
+                )
+                .build(),
+        )
+        .set_mfa(input.text("MFA")?)
+        .set_checksum_algorithm(
+            input
+                .text("ChecksumAlgorithm")?
+                .map(|value| ChecksumAlgorithm::from(value.as_str())),
+        )
+        .set_content_md5(input.text("ContentMD5")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    match sent {
+        // The operation's output is `Unit`: the success IS the status, with no member to
+        // report.
+        Ok(_) => observed.answer(Map::new(), Vec::new()),
+        Err(error) => refused(&error, observed),
+    }
+}
+
+/// `GetBucketEncryption`: the default server-side encryption the bucket applies.
+pub(super) async fn get_bucket_encryption(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "ExpectedBucketOwner"])?;
+    let sent = client
+        .get_bucket_encryption()
+        .bucket(input.required_text("Bucket")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused(&error, observed),
+    };
+    let Some(configuration) = read.server_side_encryption_configuration() else {
+        return observed.answer(Map::new(), Vec::new());
+    };
+    let rules: Vec<Value> = configuration
+        .rules()
+        .iter()
+        .map(|rule| {
+            let mut entry = Map::new();
+            if let Some(by_default) = rule.apply_server_side_encryption_by_default() {
+                let mut carried = Map::new();
+                carried.insert(
+                    "SSEAlgorithm".to_string(),
+                    Value::String(by_default.sse_algorithm().as_str().to_string()),
+                );
+                insert_text(
+                    &mut carried,
+                    "KMSMasterKeyID",
+                    by_default.kms_master_key_id(),
+                );
+                entry.insert(
+                    "ApplyServerSideEncryptionByDefault".to_string(),
+                    Value::Object(carried),
+                );
+            }
+            if let Some(bucket_key) = rule.bucket_key_enabled() {
+                entry.insert("BucketKeyEnabled".to_string(), Value::Bool(bucket_key));
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let mut carried = Map::new();
+    // `Rules` is a required member of the container, so it is reported whether or not it
+    // holds anything (`ServerSideEncryptionConfiguration$Rules`).
+    carried.insert("Rules".to_string(), Value::Array(rules));
+    let mut document = Map::new();
+    document.insert(
+        "ServerSideEncryptionConfiguration".to_string(),
+        Value::Object(carried),
+    );
+    observed.answer(document, Vec::new())
+}
+
+/// `PutBucketEncryption`: the whole default-encryption container, replacing what the bucket
+/// carried before.
+pub(super) async fn put_bucket_encryption(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Bucket",
+        "ServerSideEncryptionConfiguration",
+        "ContentMD5",
+        "ChecksumAlgorithm",
+        "ExpectedBucketOwner",
+    ])?;
+    let configuration = input.required_structure("ServerSideEncryptionConfiguration")?;
+    configuration.only(&["Rules"])?;
+    let mut rules = Vec::new();
+    // `Rules` is required on the container
+    // (`smithy_query(query="shape",shape="ServerSideEncryptionConfiguration")`), so a
+    // container carrying none of it stops the call rather than replacing the bucket's
+    // encryption with nothing.
+    for rule in configuration.required_structures("Rules")? {
+        rule.only(&["ApplyServerSideEncryptionByDefault", "BucketKeyEnabled"])?;
+        let by_default = match rule.structure("ApplyServerSideEncryptionByDefault")? {
+            Some(carried) => {
+                carried.only(&["SSEAlgorithm", "KMSMasterKeyID"])?;
+                Some(
+                    ServerSideEncryptionByDefault::builder()
+                        .sse_algorithm(ServerSideEncryption::from(
+                            carried.required_text("SSEAlgorithm")?.as_str(),
+                        ))
+                        .set_kms_master_key_id(carried.text("KMSMasterKeyID")?)
+                        .build()
+                        .map_err(not_made)?,
+                )
+            }
+            None => None,
+        };
+        rules.push(
+            ServerSideEncryptionRule::builder()
+                .set_apply_server_side_encryption_by_default(by_default)
+                .set_bucket_key_enabled(rule.boolean("BucketKeyEnabled")?)
+                .build(),
+        );
+    }
+    let sent = client
+        .put_bucket_encryption()
+        .bucket(input.required_text("Bucket")?)
+        .server_side_encryption_configuration(
+            ServerSideEncryptionConfiguration::builder()
+                .set_rules(Some(rules))
                 .build()
                 .map_err(not_made)?,
+        )
+        .set_content_md5(input.text("ContentMD5")?)
+        .set_checksum_algorithm(
+            input
+                .text("ChecksumAlgorithm")?
+                .map(|value| ChecksumAlgorithm::from(value.as_str())),
         )
         .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
         .send()
@@ -616,12 +941,4 @@ fn insert_owner(entry: &mut Map<String, Value>, owner: Option<&Owner>) {
     insert_text(&mut carried, "ID", owner.id());
     insert_text(&mut carried, "DisplayName", owner.display_name());
     entry.insert("Owner".to_string(), Value::Object(carried));
-}
-
-/// A container the handler's document could not be read into is a call that was NOT MADE,
-/// carrying what the client said was missing.
-fn not_made<E: ::std::fmt::Display>(error: E) -> Refusal {
-    Refusal::NotMade(format!(
-        "this Amazon S3 call could not be built from the parameters it was given: {error}"
-    ))
 }

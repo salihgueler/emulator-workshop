@@ -317,18 +317,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // must not be handed out.
             Err(why) => return Err(crate::scaffolded::Scaffolded::validation(why.message())),
         };
-        if let Err(why) = crate::state::honour_minimum_token_size(
-            &*self.engine,
-            &mut registry,
-            store,
-            &minted,
-            input.minimum_session_token_size,
-        ) {
-            return Err(crate::scaffolded::Scaffolded::validation(why));
-        }
-
+        // `MinimumSessionTokenSize` asks for a token of at least a given size, and every
+        // value inside its modelled range is served: what the response reports is the size
+        // of the token this mint actually vended (`crate::state::session_token_metrics`).
         let (session_token_utilization, session_token_size) =
             crate::state::session_token_metrics(&minted.credentials);
+        // Which CLASS of credential this call vends is what a service deciding a request
+        // signed with it reads — a `GetSessionToken` credential answers `aws:PrincipalType`
+        // as the IAM user it is of, and may not call IAM unless this mint was MFA-backed
+        // (`crate::state::publish_minted_credential`). The session lock is given up first,
+        // so this handler never holds the IAM lock and the session lock at once.
+        drop(registry);
+        crate::state::publish_minted_credential(
+            crate::state::iam_state(&*self.engine).as_ref(),
+            &minted,
+            now,
+        );
         Ok(GetSessionTokenOutput {
             credentials: Some(minted.credentials),
             session_token_utilization: Some(session_token_utilization),

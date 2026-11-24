@@ -1,0 +1,1536 @@
+// SPDX-License-Identifier: CC0-1.0
+
+//! @op CreateVpcEndpoint
+//! IMPLEMENTED: creates the VPC endpoint the request describes in the VPC it names, stores
+//! it as the modelled [`VpcEndpoint`] shape — the endpoint service it connects to, the
+//! subnets and security groups the request named, the policy attached to it, and the
+//! endpoint network interface created in each subnet — and answers it in the state its type
+//! is created in ([`created_state`]): a gateway endpoint stands up no interface, so it is
+//! `available` at once, while an endpoint that does is `pending` with the instant the clock
+//! owes it `available` recorded beside it (see
+//! [`crate::state::ComAmazonawsEc2Amazonec2State::vpc_endpoint_moves`]).
+//! `DescribeVpcEndpoints` reports the record this operation stored.
+//!
+//! An endpoint of a type that points at a resource configuration or a service network, and a
+//! request member naming state this slice does not hold, is answered with a 501 rather than
+//! an endpoint that silently lacks what was asked for — the same rule the siblings of this
+//! operation follow. `IpAddressType` is NOT one of them: it names the address families the
+//! endpoint's own network interfaces are reached over, each of which comes out of the CIDR
+//! blocks of the subnet the interface sits in, so a subnet with no block of one of those
+//! families is refused with `InvalidSubnet` naming the subnet and the type.
+//! `ServiceName` is RESOLVED before anything is
+//! written, against the one catalogue of endpoint services `DescribeVpcEndpointServices`
+//! reports from ([`crate::state::endpoint_service_name_is_offered`]), in the Region that HOSTS
+//! the service — the one `ServiceRegion` names, or the Region the name itself carries: the
+//! services Amazon Web Services publishes in that Region and the account's own configurations
+//! hosted there, so a name neither offers is refused with `InvalidServiceName` instead of
+//! yielding an endpoint to a service that does not exist.
+//! The resolved service also decides
+//! which endpoint TYPES it can be reached through, narrowed to the ones that reach a service of
+//! ITS Region from THIS one ([`crate::state::endpoint_types_available`]): a service hosted in
+//! another Region is reached across Regions, which only an interface endpoint does, so a type
+//! that cannot reach it is refused with `InvalidParameter` naming the requested type and the
+//! types available ([`crate::state::endpoint_type_mismatch`]). It decides TWO more things about the endpoint:
+//! whether an endpoint to it takes a policy that narrows access at all — a service that
+//! supports no endpoint policy allows full access to itself whatever document were attached,
+//! so a document granting less is refused with `InvalidParameter`
+//! ([`crate::state::endpoint_policy_unsupported`]) rather than stored as a restriction nothing
+//! applies — and which DNS names private DNS resolves for it
+//! ([`crate::state::endpoint_service_private_dns_names`]), which are the names an interface
+//! endpoint reports after its own ([`dns_entries`]). A request that names no policy gets the
+//! document the service installs on an endpoint of its type
+//! ([`crate::state::default_vpc_endpoint_policy`]), held as the bytes it was installed as. An
+//! endpoint to one of the
+//! account's own services also owes the `pendingAcceptance` state and a
+//! `VpcEndpointConnection` row, which is that operation's change rather than this one's.
+//!
+//! A repeat of a request under one `ClientToken` is answered with the endpoint that request
+//! already created and creates nothing — asked BEFORE the questions about what the store
+//! already holds, so a retry is never refused for state the first of the two calls wrote
+//! itself (the route a gateway endpoint added to each table it associated).
+//!
+//! This is the ONLY file to touch for this operation.
+//!
+//! ## Shape of an operation
+//!
+//! Each operation is a struct that owns the shared engine and implements
+//! [`smithy_server_runtime::Operation`]. The framework constructs one per service via
+//! `CreateVpcEndpoint::new(engine)` and drives it through the centralized request walk:
+//! deserialize → validate → `handle` → serialize. You write ONLY the `handle` body.
+//!
+//! ## Reaching this service's state
+//!
+//! The engine is held on `self` (constructor-injected), NOT passed per request — so
+//! engine access is guaranteed by the time any request runs. Reach the store through
+//! [`crate::state::service_state`] and read and write it through the guard it hands back:
+//!
+//! ```ignore
+//!     let state = crate::state::service_state(&*self.engine)
+//!         .ok_or(/* a modelled server error */)?;
+//!     state.lock().your_field = /* ... */;
+//! ```
+//!
+//! `ctx` ([`smithy_server_runtime::OperationContext`]) carries request metadata only —
+//! headers, URI, method, and anything middleware placed in `ctx.parts().extensions`.
+//! The engine is NOT reached through `ctx`.
+//!
+//! @generated by the emulator core scaffold op-stub generator.
+//! Shared types live in `super::types`; the error channel in `crate::scaffolded`.
+//!
+//! ---
+//!
+//! # Modeled contract for `CreateVpcEndpoint`
+//!
+//! What AWS documents for this operation, from this service's Smithy model. HTML is
+//! stripped and long entries are clipped at ` …`. For the FULL text of any one item,
+//! ask the model rather than reading the raw JSON:
+//!
+//! ```text
+//! smithy_query(query="doc",shape="<Shape>",member="<Member>",model_path="services/service-com-amazonaws-ec2-amazonec2/smithy-model/com-amazonaws-ec2-amazonec2.json")
+//! ```
+//!
+//! Creates a VPC endpoint. A VPC endpoint provides a private connection between the
+//! specified VPC and the specified endpoint service. You can use an endpoint service
+//! provided by Amazon Web Services, an Amazon Web Services Marketplace Partner, or another
+//! Amazon Web Services account. For more information, see the Amazon Web Services
+//! PrivateLink User Guide.
+//!
+//! ## Input
+//!
+//! * `ClientToken` (String) — Unique, case-sensitive identifier that you provide to ensure
+//!   the idempotency of the request. For more information, see How to ensure idempotency.
+//! * `DnsOptions` (DnsOptionsSpecification) — The DNS options for the endpoint.
+//! * `DryRun` (Boolean) — Checks whether you have the required permissions for the action,
+//!   without actually making the request, and provides an error response. If you have the
+//!   required permissions, the error response is DryRunOperation. Otherwise, it is
+//!   UnauthorizedOperation.
+//! * `IpAddressType` (IpAddressType, one of: dualstack | ipv4 | ipv6) — The IP address type
+//!   for the endpoint.
+//! * `PolicyDocument` (String) — (Interface and gateway endpoints) A policy to attach to the
+//!   endpoint that controls access to the service. The policy must be in valid JSON format.
+//!   If this parameter is not specified, we attach a default policy that allows full access
+//!   to the service.
+//! * `PrivateDnsEnabled` (Boolean) — (Interface endpoint) Indicates whether to associate a
+//!   private hosted zone with the specified VPC. The private hosted zone contains a record
+//!   set for the default public DNS name for the service for the Region (for example,
+//!   kinesis.us-east-1.amazonaws.com), which resolves to the private IP addresses of the
+//!   endpoint network interfaces in the VPC. This enables you to make requests to the default
+//!   public DNS name for the service instead of the public DNS names that are automatically
+//!   generated by the VPC endpoint service. To use a private hosted zone, you must set the
+//!   following VPC attributes to true: enableDnsHostnames and enableDnsSupport. Use
+//!   ModifyVpcAttribute to set the VPC attributes.
+//! * `ResourceConfigurationArn` (ResourceConfigurationArn) — (Resource and Tunnel endpoints
+//!   only) The Amazon Resource Name (ARN) of a resource configuration associated with the VPC
+//!   endpoint. The type of resource configuration depends on the endpoint type: For a
+//!   Resource endpoint, you can specify a resource configuration that is of type SINGLE,
+//!   GROUP, or ARN. To reach a resource that belongs to a group, specify the parent GROUP
+//!   resource configuration. For a Tunnel endpoint, you can specify a resource configuration
+//!   that is of type CIDR. For more information about the types of resource configurations,
+//!   see Types of resource configurations in the Amazon Web Services PrivateLink User Guide.
+//!   This request fails if a VPC endpoint owned by a different Amazon …
+//! * `RouteTableIds` (VpcEndpointRouteTableIdList) — (Gateway endpoint) The route table IDs.
+//! * `SecurityGroupIds` (VpcEndpointSecurityGroupIdList) — (Interface, Resource,
+//!   ServiceNetwork, and Tunnel endpoints only) The IDs of the security groups to associate
+//!   with the endpoint network interfaces. If this parameter is not specified, we use the
+//!   default security group for the VPC.
+//! * `ServiceName` (String) — The name of the endpoint service.
+//! * `ServiceNetworkArn` (ServiceNetworkArn) — The Amazon Resource Name (ARN) of a service
+//!   network that will be associated with the VPC endpoint of type service-network.
+//! * `ServiceRegion` (String) — The Region where the service is hosted. The default is the
+//!   current Region.
+//! * `SubnetConfigurations` (SubnetConfigurationsList) — The subnet configurations for the
+//!   endpoint.
+//! * `SubnetIds` (VpcEndpointSubnetIdList) — (Interface, Gateway Load Balancer endpoints,
+//!   Resource, ServiceNetwork, and Tunnel endpoints only) The IDs of the subnets in which to
+//!   create endpoint network interfaces. For a Gateway Load Balancer endpoint, you can
+//!   specify only one subnet. For a Tunnel endpoint, the subnets must be in the Availability
+//!   Zones of the resource gateway associated with the shared resource configuration. An
+//!   endpoint network interface is created only in an Availability Zone that the resource
+//!   gateway is also in.
+//! * `TagSpecifications` (TagSpecificationList) — The tags to associate with the endpoint.
+//! * `VpcEndpointType` (VpcEndpointType, one of: Gateway | GatewayLoadBalancer | Interface |
+//!   Resource | ServiceNetwork | Tunnel) — The type of endpoint. For more information about
+//!   the types of VPC endpoints, see VPC endpoints in the Amazon Web Services PrivateLink
+//!   User Guide. Default: Gateway
+//! * `VpcId` (VpcId) **required** — The ID of the VPC.
+//!
+//! ## Output
+//!
+//! * `ClientToken` (String) — Unique, case-sensitive identifier that you provide to ensure
+//!   the idempotency of the request.
+//! * `VpcEndpoint` (VpcEndpoint) — Information about the endpoint.
+
+#[allow(unused_imports)]
+use super::types::*;
+
+// `#[operation_error]` below expands to an invocation of the LOCAL declarative
+// `smithy!` macro, which this line is what emits into the module. Without it the
+// expansion fails with `cannot find macro 'smithy' in this scope` and the
+// `CreateVpcEndpointError` enum is never produced.
+smithy_macros::smithy_model!("smithy-model/com-amazonaws-ec2-amazonec2.json");
+
+// The operation's MODELED errors. `#[operation_error]` accepts only variants the
+// model declares for this operation, so the scaffold's `NotImplemented` cannot live
+// here — hence the `CreateVpcEndpointError` alias below. An operation that models no errors
+// generates an UNINHABITED enum here, which is correct and expected: there is nothing
+// to construct until the model says otherwise.
+#[smithy_macros::operation_error("com.amazonaws.ec2#CreateVpcEndpoint")]
+#[derive(Debug)]
+pub enum CreateVpcEndpointErrorModeled {
+}
+
+/// This operation's error channel, as the generated `impl Operation` names it
+/// (`crate::ops::create_vpc_endpoint::CreateVpcEndpointError`). Wrapping the modeled enum is what
+/// lets a scaffolded operation answer 501 for one whose model declares no errors at all.
+pub type CreateVpcEndpointError = crate::scaffolded::Scaffolded<CreateVpcEndpointErrorModeled>;
+
+/// Lets `?` and `.into()` lift a modeled failure into the error channel, so an
+/// implemented handler writes `Err(SomeModeledError.into())` rather than naming the
+/// wrapper variant. See `crate::scaffolded` for how to drop the wrapper entirely once
+/// this operation is implemented.
+impl From<CreateVpcEndpointErrorModeled> for CreateVpcEndpointError {
+    fn from(modeled: CreateVpcEndpointErrorModeled) -> Self {
+        crate::scaffolded::Scaffolded::Modeled(modeled)
+    }
+}
+
+/// The `CreateVpcEndpoint` operation.
+///
+/// Owns the shared engine (the constructor seam) and implements
+/// [`smithy_server_runtime::Operation`]. Generic over the engine type `Eng`, so this
+/// crate names no concrete engine type: a migrated service that needs state picks a
+/// concrete engine where it mounts the service, not here.
+pub struct CreateVpcEndpoint<Eng> {
+    engine: ::std::sync::Arc<Eng>,
+}
+
+impl<Eng> CreateVpcEndpoint<Eng> {
+    /// Construct the operation from the shared engine. INFALLIBLE — the engine is a
+    /// construction-time dependency, so engine access is guaranteed by the time any
+    /// request runs. Called by the generated `EmulatedService::new(engine)` constructor.
+    pub fn new(engine: ::std::sync::Arc<Eng>) -> Self {
+        Self { engine }
+    }
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_runtime::Operation
+    for CreateVpcEndpoint<Eng>
+{
+    type Input = CreateVpcEndpointInput;
+    type Output = CreateVpcEndpointOutput;
+    type Error = CreateVpcEndpointError;
+
+    const NAME: &'static str = "CreateVpcEndpoint";
+    const INPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::CREATE_VPC_ENDPOINT_INPUT_SCHEMA;
+    const OUTPUT_SCHEMA: &'static ::aws_smithy_schema::Schema = super::types::CREATE_VPC_ENDPOINT_OUTPUT_SCHEMA;
+    const SUCCESS_STATUS: u16 = 200u16;
+
+    async fn handle(
+        &self,
+        input: Self::Input,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+    ) -> Result<Self::Output, Self::Error> {
+        use crate::scaffolded::Scaffolded;
+        use crate::state;
+        use std::time::SystemTime;
+
+        // "The type of endpoint … Default: Gateway" (`VpcEndpointType`). The member targets
+        // the `VpcEndpointType` enum, so the boundary validator has already refused every
+        // value outside it.
+        let endpoint_type = input
+            .vpc_endpoint_type
+            .clone()
+            .unwrap_or_else(|| state::VPC_ENDPOINT_TYPE_GATEWAY.to_string());
+        let gateway = endpoint_type == state::VPC_ENDPOINT_TYPE_GATEWAY;
+        let interface = endpoint_type == state::VPC_ENDPOINT_TYPE_INTERFACE;
+        let load_balancer = endpoint_type == state::VPC_ENDPOINT_TYPE_GATEWAY_LOAD_BALANCER;
+
+        // Request shapes this slice holds no state for. Each one CONTRADICTS what the
+        // endpoint would otherwise report, so it is answered with a 501 ("nobody has
+        // written this yet") rather than with an endpoint that silently lacks what was
+        // asked for. A `Resource`, `ServiceNetwork` or `Tunnel` endpoint points at a
+        // resource configuration or a service network — resources of their own, which this
+        // emulator holds no store of.
+        if !(gateway || interface || load_balancer) {
+            return Err(Scaffolded::not_implemented(&format!(
+                "CreateVpcEndpoint of type {endpoint_type}"
+            )));
+        }
+        if input.resource_configuration_arn.is_some() || input.service_network_arn.is_some() {
+            return Err(Scaffolded::not_implemented(
+                "CreateVpcEndpoint for a resource configuration or a service network",
+            ));
+        }
+        // "(Gateway endpoint) The route table IDs" (`RouteTableIds`): the tables the
+        // endpoint is reached through, deduplicated first — naming one table twice asks for
+        // it once — and bounded before any per-entry work is done.
+        let requested_route_tables =
+            state::deduplicate_ids(input.route_table_ids.as_deref().unwrap_or_default());
+        if requested_route_tables.len() > state::MAX_RESOURCE_IDS {
+            return Err(state::invalid_parameter_value(format!(
+                "RouteTableIds carries {supplied} ids, above the maximum of {maximum}",
+                supplied = requested_route_tables.len(),
+                maximum = state::MAX_RESOURCE_IDS,
+            )));
+        }
+        // "The IP address type for the endpoint" (`IpAddressType`): the member targets the
+        // `IpAddressType` enum, so the boundary validator has already refused every value
+        // outside it, and each of the three names the address families the endpoint's own
+        // endpoint network interfaces are reached over — which is what each of its subnets
+        // then has to have a CIDR block for (asked of each subnet below).
+        let ip_address_type = input
+            .ip_address_type
+            .as_deref()
+            .unwrap_or(state::IP_ADDRESS_TYPE_IPV4);
+        let endpoint_ipv4 = ip_address_type == state::IP_ADDRESS_TYPE_IPV4
+            || ip_address_type == state::IP_ADDRESS_TYPE_DUALSTACK;
+        let endpoint_ipv6 = ip_address_type == state::IP_ADDRESS_TYPE_IPV6
+            || ip_address_type == state::IP_ADDRESS_TYPE_DUALSTACK;
+        let requested_dns_options = input.dns_options.clone().unwrap_or_default();
+        // "The DNS records created for the endpoint" (`DnsOptions$DnsRecordIpType`): the
+        // records resolve the endpoint's own addresses, so a records type names a family the
+        // endpoint has to be reached over — and the records an endpoint gets when the request
+        // says nothing are of the families it HAS. An endpoint that stands up no endpoint
+        // network interface mints no record of its own at all: it resolves the records the
+        // SERVICE defines ([`crate::state::DNS_RECORD_IP_TYPE_SERVICE_DEFINED`]), which is the
+        // records type a gateway endpoint created without `DnsOptions` reports.
+        let dns_record_ip_type = requested_dns_options
+            .dns_record_ip_type
+            .clone()
+            .unwrap_or_else(|| {
+                if gateway {
+                    state::DNS_RECORD_IP_TYPE_SERVICE_DEFINED.to_string()
+                } else {
+                    ip_address_type.to_string()
+                }
+            });
+        // The two refusals below are about a records type the REQUEST named — the endpoint's
+        // own records have to be of a family it is reached over. `service-defined` records are
+        // the Resource and ServiceNetwork endpoint types' own option, and those types are
+        // refused above, so a REQUEST naming that value is still unwritten here; the gateway
+        // endpoint's own records type, defaulted above, is the service's rather than a family
+        // of the endpoint's, so it is not held to either question.
+        if let Some(requested) = requested_dns_options.dns_record_ip_type.as_deref() {
+            let records_ipv4 = requested == state::DNS_RECORD_IP_TYPE_IPV4
+                || requested == state::IP_ADDRESS_TYPE_DUALSTACK;
+            let records_ipv6 = requested == state::IP_ADDRESS_TYPE_IPV6
+                || requested == state::IP_ADDRESS_TYPE_DUALSTACK;
+            if !(records_ipv4 || records_ipv6) {
+                return Err(Scaffolded::not_implemented(&format!(
+                    "CreateVpcEndpoint with the {requested} DNS record IP type"
+                )));
+            }
+            if (records_ipv4 && !endpoint_ipv4) || (records_ipv6 && !endpoint_ipv6) {
+                return Err(state::invalid_parameter_combination(format!(
+                    "DnsRecordIpType {requested} cannot be specified for a \
+                     {ip_address_type} endpoint"
+                )));
+            }
+        }
+        if requested_dns_options.private_dns_preference.is_some()
+            || requested_dns_options.private_dns_specified_domains.is_some()
+        {
+            // "Only supported when private DNS is enabled and when the VPC endpoint type is
+            // ServiceNetwork or Resource"
+            // (`DnsOptionsSpecification$PrivateDnsPreference`) — the types refused above.
+            return Err(Scaffolded::not_implemented(
+                "CreateVpcEndpoint with a private DNS domain preference",
+            ));
+        }
+        if requested_dns_options
+            .private_dns_only_for_inbound_resolver_endpoint
+            .is_some()
+        {
+            // "Indicates whether to enable private DNS only for inbound endpoints"
+            // (`DnsOptionsSpecification$PrivateDnsOnlyForInboundResolverEndpoint`): an
+            // inbound Resolver endpoint is a resource of another service entirely.
+            return Err(Scaffolded::not_implemented(
+                "CreateVpcEndpoint with private DNS only for inbound resolver endpoints",
+            ));
+        }
+        let subnet_configurations: &[SubnetConfiguration] =
+            input.subnet_configurations.as_deref().unwrap_or_default();
+        // "The IPv4/IPv6 address to assign to the endpoint network interface in the subnet"
+        // (`SubnetConfiguration$Ipv4` / `$Ipv6`): an address of a family the endpoint is not
+        // reached over names an address no interface of this endpoint will hold, so it is
+        // refused rather than stored and reported back as though it had been honoured.
+        if !endpoint_ipv4
+            && subnet_configurations
+                .iter()
+                .any(|configuration| configuration.ipv4.is_some())
+        {
+            return Err(state::invalid_parameter_combination(format!(
+                "An IPv4 address cannot be specified for a subnet of a {ip_address_type} \
+                 endpoint"
+            )));
+        }
+        if !endpoint_ipv6
+            && subnet_configurations
+                .iter()
+                .any(|configuration| configuration.ipv6.is_some())
+        {
+            return Err(state::invalid_parameter_combination(format!(
+                "An IPv6 address cannot be specified for a subnet of a {ip_address_type} \
+                 endpoint"
+            )));
+        }
+
+        // The members each endpoint TYPE admits, from the doc of each: a member this type
+        // has no meaning for is refused rather than stored and reported back as though it
+        // had been honoured. The lists are deduplicated first — naming one subnet or group
+        // twice asks for it once — and bounded before any per-entry work is done.
+        let requested_subnets =
+            state::deduplicate_ids(input.subnet_ids.as_deref().unwrap_or_default());
+        let requested_groups =
+            state::deduplicate_ids(input.security_group_ids.as_deref().unwrap_or_default());
+        if requested_subnets.len() > state::MAX_RESOURCE_IDS {
+            return Err(state::invalid_parameter_value(format!(
+                "SubnetIds carries {supplied} ids, above the maximum of {maximum}",
+                supplied = requested_subnets.len(),
+                maximum = state::MAX_RESOURCE_IDS,
+            )));
+        }
+        if requested_groups.len() > state::MAX_SECURITY_GROUPS_PER_INSTANCE {
+            return Err(state::invalid_parameter_value(format!(
+                "SecurityGroupIds names {supplied} security groups, above the maximum of \
+                 {maximum} per network interface",
+                supplied = requested_groups.len(),
+                maximum = state::MAX_SECURITY_GROUPS_PER_INSTANCE,
+            )));
+        }
+        if gateway && !requested_subnets.is_empty() {
+            // "(Interface, Gateway Load Balancer endpoints, Resource, ServiceNetwork, and
+            // Tunnel endpoints only) The IDs of the subnets" (`SubnetIds`).
+            return Err(state::invalid_parameter_combination(
+                "SubnetIds cannot be specified for a Gateway endpoint",
+            ));
+        }
+        if !gateway && !requested_route_tables.is_empty() {
+            // "(Gateway endpoint) The route table IDs" (`RouteTableIds`): every other type
+            // is reached through endpoint network interfaces in subnets rather than through
+            // a route, so a route table names nothing for one.
+            return Err(state::invalid_parameter_combination(format!(
+                "RouteTableIds cannot be specified for a {endpoint_type} endpoint"
+            )));
+        }
+        if !interface && !requested_groups.is_empty() {
+            // "(Interface, Resource, ServiceNetwork, and Tunnel endpoints only) The IDs of
+            // the security groups" (`SecurityGroupIds`).
+            return Err(state::invalid_parameter_combination(format!(
+                "SecurityGroupIds cannot be specified for a {endpoint_type} endpoint"
+            )));
+        }
+        if load_balancer && requested_subnets.len() > 1 {
+            // "For a Gateway Load Balancer endpoint, you can specify only one subnet"
+            // (`SubnetIds`).
+            return Err(state::invalid_parameter_value(
+                "A GatewayLoadBalancer endpoint can be created in only one subnet",
+            ));
+        }
+        if !interface && input.private_dns_enabled.unwrap_or(false) {
+            // "(Interface endpoint) Indicates whether to associate a private hosted zone
+            // with the specified VPC" (`PrivateDnsEnabled`): there is no private hosted zone
+            // to associate for any other type. Asking for it to be OFF is what every other
+            // type already is, so only a request asking for it ON is refused.
+            return Err(state::invalid_parameter_combination(format!(
+                "PrivateDnsEnabled cannot be enabled for a {endpoint_type} endpoint"
+            )));
+        }
+        // "The subnet configurations for the endpoint" (`SubnetConfigurations`): each one
+        // configures one of the subnets the endpoint is created in, so a configuration for
+        // any other subnet configures nothing, and a second one for a subnet already
+        // configured has no defined winner. The configurations are read into a map keyed by
+        // subnet BEFORE any placement is resolved, so the matching below costs one lookup
+        // per subnet rather than a walk of the list — the model bounds neither list, and the
+        // PRODUCT of the two is what an unbounded scan would cost.
+        let named_subnets: ::std::collections::BTreeSet<&str> =
+            requested_subnets.iter().map(String::as_str).collect();
+        let mut configured: ::std::collections::BTreeMap<&str, &SubnetConfiguration> =
+            ::std::collections::BTreeMap::new();
+        for configuration in subnet_configurations {
+            let subnet_id = configuration.subnet_id.as_deref().unwrap_or_default();
+            if !named_subnets.contains(subnet_id) {
+                return Err(state::invalid_parameter_combination(format!(
+                    "The subnet configuration for '{subnet_id}' names a subnet that is not \
+                     one of SubnetIds"
+                )));
+            }
+            if configured.insert(subnet_id, configuration).is_some() {
+                return Err(state::invalid_parameter_combination(format!(
+                    "The subnet '{subnet_id}' is configured more than once"
+                )));
+            }
+        }
+
+        // "The name of the endpoint service" (`ServiceName`): every endpoint this operation
+        // creates is an endpoint TO a service, so one has to be named — and a value that is
+        // not an endpoint service name at all names no service rather than one that cannot
+        // be found.
+        let Some(service_name) = input
+            .service_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        else {
+            return Err(state::missing_parameter(
+                "The request must contain the parameter ServiceName",
+            ));
+        };
+        let Some(service) = state::parse_endpoint_service_name(service_name) else {
+            return Err(state::invalid_service_name(service_name));
+        };
+        // "The Region where the service is hosted. The default is the current Region"
+        // (`ServiceRegion`) — which is the Region the service NAME carries for a service of
+        // the current Region, so the name is what the default is read from rather than a
+        // second source that could disagree with it. A name of ANOTHER Region therefore
+        // reports that Region as the one hosting the service, which is what the member
+        // means, rather than the Region the request was signed for: an endpoint to it is a
+        // CROSS-REGION endpoint, which is held to the types such an endpoint can be created
+        // as below.
+        let region = state::request_region(ctx.parts());
+        let service_region = match input.service_region.as_deref() {
+            None => service.region.clone(),
+            Some(named) if state::region_name_is_well_formed(named) => named.to_string(),
+            Some(named) => {
+                return Err(state::invalid_parameter_value(format!(
+                    "Value ({named}) for parameter serviceRegion is invalid. \
+                     This is not a Region name."
+                )))
+            }
+        };
+
+        // "Unique, case-sensitive identifier that you provide to ensure the idempotency of
+        // the request" (`ClientToken`) — a caller-chosen string this store retains, so it is
+        // held to the length EC2 documents for a client token.
+        if let Some(token) = input.client_token.as_deref() {
+            if token.chars().count() > state::MAX_CLIENT_TOKEN_CHARS {
+                return Err(state::invalid_parameter_value(format!(
+                    "Invalid value for clientToken: it may carry at most {max} characters",
+                    max = state::MAX_CLIENT_TOKEN_CHARS,
+                )));
+            }
+        }
+
+        // "The tags to associate with the endpoint" — the shared tag-specification reader
+        // every create of this crate uses, so the resource-type rule, the tag ceilings and
+        // the reserved-key refusal cannot drift per operation.
+        let tags: Vec<Tag> = state::tags_from_specifications(
+            input.tag_specifications.as_deref(),
+            state::RESOURCE_TYPE_VPC_ENDPOINT,
+            Self::NAME,
+        )?;
+
+        // "(Interface and gateway endpoints) A policy to attach to the endpoint that
+        // controls access to the service. The policy must be in valid JSON format. If this
+        // parameter is not specified, we attach a default policy that allows full access to
+        // the service" (`PolicyDocument`). A Gateway Load Balancer endpoint is neither, so
+        // it carries no policy at all.
+        if load_balancer && input.policy_document.is_some() {
+            return Err(state::invalid_parameter_combination(
+                "PolicyDocument cannot be specified for a GatewayLoadBalancer endpoint",
+            ));
+        }
+        // The document the REQUEST attached, if any, read once here: both the refusal below —
+        // for a service that supports no endpoint policy — and the stored document are about
+        // this one value.
+        let requested_policy: Option<String> =
+            state::requested_vpc_endpoint_policy(input.policy_document.as_deref())?;
+        let policy_document: Option<String> = if load_balancer {
+            None
+        } else {
+            // Read through the ONE reading of this member, which both bounds the document by
+            // the published policy quota and parses it, so a create and a modify cannot hold
+            // one caller's document to different terms. A request that named none gets the
+            // default, which is this operation's own answer to "no document" — the document
+            // the SERVICE installs on an endpoint of this type
+            // ([`crate::state::default_vpc_endpoint_policy`]), stored as the bytes it was
+            // installed as so a later read returns exactly the document the endpoint carries.
+            Some(
+                requested_policy
+                    .clone()
+                    .unwrap_or_else(|| state::default_vpc_endpoint_policy(&endpoint_type).to_string()),
+            )
+        };
+
+        let endpoints = state::require_service_state(&*self.engine)?;
+        let mut store = endpoints.lock();
+        // Every move the clock already owed is applied before this request reads the store,
+        // so the endpoint an idempotent replay answers with is not a stale one.
+        store.materialize_due_transitions();
+
+        // "Creates a VPC endpoint … between the specified VPC and the specified endpoint
+        // service": a VPC id this account holds no VPC for is a refusal, not an endpoint in
+        // no VPC.
+        if !store.vpcs.contains_key(&input.vpc_id) {
+            return Err(state::invalid_vpc_id_not_found(&input.vpc_id));
+        }
+
+        // "… and the specified endpoint service": the name is RESOLVED against the endpoint
+        // services this caller can reach in the Region that HOSTS the service — the ones
+        // Amazon Web Services publishes there, and the account's own service configurations
+        // hosted there — before any state is written
+        // ([`crate::state::endpoint_service_name_is_offered`]). One catalogue serves both this
+        // create and `DescribeVpcEndpointServices`, so a name that describe refuses as naming
+        // no service cannot have an endpoint created to it either: a typo yields EC2's own
+        // refusal rather than an endpoint to a service that does not exist, which nothing
+        // could ever reach.
+        if !state::endpoint_service_name_is_offered(&store, &service_region, service_name) {
+            return Err(state::invalid_service_name(service_name));
+        }
+
+        // The endpoint SERVICE the name resolved to, where it is one of the ACCOUNT's own
+        // configurations rather than one the Region publishes — read through the one
+        // resolution of such a service ([`crate::state::account_endpoint_service_record_of`]),
+        // which is what the question above resolved the name against. "When a consumer
+        // creates an endpoint to your service, a connection request is sent to you" (the
+        // PrivateLink User Guide's "Manage endpoint connection requests"): an endpoint to a
+        // service with an OWNER records the connection that owner acts on, and whether the
+        // owner must accept it before the endpoint comes into service is what the
+        // configuration's `AcceptanceRequired` says.
+        let account_service =
+            state::account_endpoint_service_record_of(&store, &service_region, service_name);
+
+        // "The type of endpoint" (`VpcEndpointType`) has to be one the endpoint can REACH the
+        // service through ("the type of service", `ServiceDetail$ServiceType`): a gateway
+        // endpoint reaches a service only through that service's route-table prefix list and
+        // an interface endpoint only through endpoint network interfaces the service answers
+        // on, so an endpoint of a type the service is not available through would reach
+        // nothing at all. The types come from the one catalogue the describe reports from,
+        // narrowed to the ones an endpoint of THIS VPC's Region can be created as
+        // ([`crate::state::endpoint_types_available`]) — a service hosted in another Region is
+        // reached across Regions, which only an interface endpoint does — so the pair the
+        // refusal names is the pair that describe shows for a service of this Region, and a
+        // service whose types this emulator cannot know — one another account or a Marketplace
+        // partner offers — is held to its name's form alone rather than to a type list that
+        // does not exist here.
+        if let Some(service_types) =
+            state::endpoint_types_available(&store, &region, &service_region, service_name)
+        {
+            if !service_types.contains(&endpoint_type) {
+                return Err(state::endpoint_type_mismatch(&endpoint_type, &service_types));
+            }
+        }
+
+        // "(Interface endpoint) Indicates whether to associate a private hosted zone with the
+        // specified VPC. The private hosted zone contains a record set for the default public
+        // DNS name for the service for the Region … To use a private hosted zone, you must
+        // set the following VPC attributes to true: enableDnsHostnames and enableDnsSupport"
+        // (`PrivateDnsEnabled`). Two things have to hold for that zone to resolve anything,
+        // and each is asked here rather than left to fail silently:
+        //
+        // * the SERVICE has to publish a default public DNS name, since the record set for
+        //   that name is the whole content of the zone
+        //   ([`crate::state::endpoint_service_private_dns_name`], read off the one catalogue
+        //   `DescribeVpcEndpointServices` reports from) — a service with none has no zone to
+        //   associate;
+        // * the VPC has to have both DNS attributes on, which is what makes a private hosted
+        //   zone resolve inside it at all.
+        //
+        // BOTH are asked BELOW, after the dry-run probe: each reads a resource the request
+        // NAMED — the endpoint service's own published name, the VPC's own attributes —
+        // against what the request asked for, rather than reading the request, so they are
+        // part of carrying the create out.
+        //
+        // The model publishes no DEFAULT for the member (`smithy_query(query="doc",
+        // shape="CreateVpcEndpointRequest",member="PrivateDnsEnabled")` states the rule above
+        // and no default), and the service's own default is ON for a service that publishes a
+        // private DNS name: private DNS is what makes an interface endpoint intercept the
+        // service's public hostname, so an endpoint created without a word about it is created
+        // with it — and is held to the VPC's attributes exactly as one that asked for it is. A
+        // service that publishes no such name has nothing to turn on, so an endpoint to one
+        // defaults to off.
+        let service_private_dns_name = state::endpoint_service_private_dns_name(&store, service_name);
+        let private_dns_enabled = interface
+            && input
+                .private_dns_enabled
+                .unwrap_or(service_private_dns_name.is_some());
+        // The domain the zone would answer, where the service publishes one at all; a service
+        // that publishes none has nothing to turn on, which is the refusal below.
+        let private_dns_domain = service_private_dns_name
+            .as_deref()
+            .filter(|_| private_dns_enabled);
+        let private_dns_has_no_domain = private_dns_enabled && service_private_dns_name.is_none();
+
+        // "The IDs of the subnets in which to create endpoint network interfaces"
+        // (`SubnetIds`): each subnet is what an interface's Availability Zone and address
+        // range come from, so a subnet this account does not hold — or one of another VPC,
+        // which this endpoint cannot reach — is an error. "You can specify only one subnet
+        // per Availability Zone" (Amazon Web Services PrivateLink User Guide, "Interface
+        // endpoints"), so two subnets of one zone are refused rather than given two
+        // interfaces in one zone. The member carries no `@required` and no documented
+        // minimum, so a request naming none asks for an endpoint with no interface yet,
+        // which is stored as such rather than refused for a bound the model does not state.
+        let mut placements: Vec<EndpointPlacement> = Vec::with_capacity(requested_subnets.len());
+        for subnet_id in &requested_subnets {
+            let Some(subnet) = store
+                .subnets
+                .get(subnet_id)
+                .filter(|subnet| subnet.vpc_id.as_deref() == Some(input.vpc_id.as_str()))
+            else {
+                return Err(state::invalid_subnet_id_not_found(subnet_id));
+            };
+            // "The IP address type for the endpoint" (`IpAddressType`) names the address
+            // families the endpoint's network interfaces are reached over, and each interface
+            // takes its addresses out of its SUBNET's own CIDR blocks — so a subnet with no
+            // block of a family the endpoint needs cannot hold one of its interfaces at all.
+            // Read through the one reading of that question this crate has
+            // ([`crate::state::subnet_serves_ip_address_type`]).
+            if !state::subnet_serves_ip_address_type(subnet, ip_address_type) {
+                return Err(state::subnet_incompatible_with_ip_address_type(
+                    subnet_id,
+                    ip_address_type,
+                ));
+            }
+            let availability_zone = subnet.availability_zone.clone().unwrap_or_default();
+            let ipv6_cidr_block = subnet
+                .ipv6_cidr_block_association_set
+                .iter()
+                .flatten()
+                .find_map(|association| association.ipv6_cidr_block.clone())
+                .unwrap_or_default();
+            // The refusal names the subnet the REQUEST asked for — the one whose zone is
+            // already taken by a subnet named before it.
+            if placements
+                .iter()
+                .any(|placement| placement.availability_zone == availability_zone)
+            {
+                return Err(state::duplicate_subnets_in_same_zone(subnet_id));
+            }
+            placements.push(EndpointPlacement {
+                subnet_id: subnet_id.clone(),
+                cidr_block: subnet.cidr_block.clone().unwrap_or_default(),
+                ipv6_cidr_block,
+                availability_zone,
+                availability_zone_id: subnet.availability_zone_id.clone().unwrap_or_default(),
+                // "The IPv4 address to assign to the endpoint network interface in the
+                // subnet" (`SubnetConfiguration$Ipv4`), when the request chose one.
+                requested_address: configured
+                    .get(subnet_id.as_str())
+                    .and_then(|configuration| configuration.ipv4.clone())
+                    .filter(|address| !address.is_empty()),
+                // "The IPv6 address to assign to the endpoint network interface in the
+                // subnet" (`SubnetConfiguration$Ipv6`), when the request chose one.
+                requested_ipv6_address: configured
+                    .get(subnet_id.as_str())
+                    .and_then(|configuration| configuration.ipv6.clone())
+                    .filter(|address| !address.is_empty()),
+            });
+        }
+
+        // "The IDs of the security groups to associate with the endpoint network
+        // interfaces" (`SecurityGroupIds`). A group has to exist and has to be a group of
+        // the endpoint's own VPC — a security group only applies within its VPC.
+        let mut groups: Vec<GroupIdentifier> = Vec::with_capacity(requested_groups.len());
+        for group_id in &requested_groups {
+            if !state::security_group_id_is_well_formed(group_id) {
+                return Err(state::invalid_group_id_malformed(group_id));
+            }
+            let Some(group) = store
+                .security_groups
+                .get(group_id)
+                .filter(|group| group.vpc_id.as_deref() == Some(input.vpc_id.as_str()))
+            else {
+                return Err(state::invalid_group_not_found(group_id));
+            };
+            groups.push(GroupIdentifier {
+                group_id: group.group_id.clone(),
+                group_name: group.group_name.clone(),
+            });
+        }
+        // "If this parameter is not specified, we use the default security group for the
+        // VPC" (`SecurityGroupIds`) — the group "your VPC automatically comes with" — so an
+        // interface endpoint created without groups gets its VPC's default group rather
+        // than none.
+        if interface && groups.is_empty() {
+            if let Some(default_group) = store.security_groups.values().find(|group| {
+                group.vpc_id.as_deref() == Some(input.vpc_id.as_str())
+                    && group.group_name.as_deref() == Some(state::DEFAULT_SECURITY_GROUP_NAME)
+            }) {
+                groups.push(GroupIdentifier {
+                    group_id: default_group.group_id.clone(),
+                    group_name: default_group.group_name.clone(),
+                });
+            }
+        }
+
+        // "(Gateway endpoint) The route table IDs" (`RouteTableIds`): "a gateway endpoint
+        // … you specify the route tables that use the endpoint" (Amazon Web Services
+        // PrivateLink User Guide, "Gateway endpoints"), so each table has to exist and has
+        // to route for the endpoint's own VPC — a table of another VPC routes traffic the
+        // endpoint cannot carry.
+        for route_table_id in &requested_route_tables {
+            let Some(route_table) = store.route_tables.get(route_table_id) else {
+                return Err(state::invalid_route_table_id_not_found(route_table_id));
+            };
+            if route_table.vpc_id.as_deref() != Some(input.vpc_id.as_str()) {
+                return Err(state::invalid_parameter_value(format!(
+                    "route table {route_table_id} and VPC {vpc_id} belong to different \
+                     networks",
+                    vpc_id = input.vpc_id,
+                )));
+            }
+        }
+        // The destination of the route a gateway endpoint adds to each of those tables: "the
+        // route … uses the prefix list for the service as the destination" (same guide), and
+        // the prefix lists a Region publishes are exactly the services it serves gateway
+        // endpoints for ([`crate::state::service_prefix_lists_in_region`]). A service of
+        // another Region publishes no list here, which is why only an interface endpoint
+        // reaches one ([`crate::state::endpoint_types_available`], asked above); a name this
+        // Region publishes no list for under a type it does offer names no gateway endpoint
+        // service at all, which is the refusal EC2 answers for a service name it does not
+        // serve.
+        let endpoint_prefix_list = state::service_prefix_lists_in_region(&region)
+            .into_iter()
+            .find(|published| published.prefix_list_name == service_name)
+            .map(|published| published.prefix_list_id);
+        if !requested_route_tables.is_empty() && endpoint_prefix_list.is_none() {
+            return Err(state::invalid_service_name(service_name));
+        }
+        // "Unique, case-sensitive identifier that you provide to ensure the idempotency of
+        // the request": a repeat of a request this store already served answers with the
+        // endpoint it created then, and creates nothing. Compared on what the REQUEST chose
+        // — never on the values the service selected itself, which a repeat could not have
+        // asked for — and answered before any ceiling is asked about, so a replay is
+        // neither charged again nor refused for a store that has since filled up. A token
+        // naming an endpoint the store no longer holds names nothing, so it is no replay and
+        // this request is served as a first one rather than refused for the store's own
+        // bookkeeping.
+        let replayed: Option<VpcEndpoint> = input
+            .client_token
+            .as_deref()
+            .and_then(|token| store.vpc_endpoint_client_tokens.get(token))
+            .and_then(|endpoint_id| store.vpc_endpoints.get(endpoint_id))
+            .cloned();
+        if let Some(stored) = replayed {
+            let stored_group_ids: Vec<Option<String>> = stored
+                .groups
+                .iter()
+                .flatten()
+                .map(|group| group.group_id.clone())
+                .collect();
+            let asked_group_ids: Vec<Option<String>> = groups
+                .iter()
+                .map(|group| group.group_id.clone())
+                .collect();
+            // The address asked for in each subnet is part of what the request chose too,
+            // and the stored endpoint holds it on the interface of that subnet — so the
+            // comparison reads the addresses those interfaces took rather than a second
+            // copy of the request.
+            let stored_addresses: Vec<Option<String>> = stored
+                .network_interface_ids
+                .iter()
+                .flatten()
+                .map(|network_interface_id| {
+                    store
+                        .network_interfaces
+                        .get(network_interface_id)
+                        .and_then(|interface| interface.private_ip_address.clone())
+                })
+                .collect();
+            let asked_addresses_match = placements.iter().enumerate().all(|(index, placement)| {
+                placement.requested_address.is_none()
+                    || stored_addresses.get(index).cloned().flatten()
+                        == placement.requested_address
+            });
+            let same_request = stored.vpc_id.as_deref() == Some(input.vpc_id.as_str())
+                && stored.vpc_endpoint_type.as_deref() == Some(endpoint_type.as_str())
+                && stored.service_name.as_deref() == Some(service_name)
+                && stored.service_region.as_deref() == Some(service_region.as_str())
+                && stored.policy_document == policy_document
+                && stored.private_dns_enabled.unwrap_or(false) == private_dns_enabled
+                && stored.subnet_ids.as_deref().unwrap_or_default() == requested_subnets
+                && stored.route_table_ids.as_deref().unwrap_or_default()
+                    == requested_route_tables
+                && stored_group_ids == asked_group_ids
+                && asked_addresses_match
+                && stored
+                    .ip_address_type
+                    .as_deref()
+                    .is_none_or(|held| held == ip_address_type)
+                && stored
+                    .dns_options
+                    .as_ref()
+                    .and_then(|options| options.dns_record_ip_type.as_deref())
+                    .is_none_or(|held| held == dns_record_ip_type)
+                && state::same_tags(stored.tags.as_deref().unwrap_or_default(), &tags);
+            if !same_request {
+                return Err(state::idempotent_parameter_mismatch());
+            }
+            // A dry run never makes the request, and an idempotent repeat is still the
+            // request: "If you have the required permissions, the error response is
+            // DryRunOperation" (`DryRun`).
+            if input.dry_run.unwrap_or(false) {
+                return Err(state::dry_run_operation());
+            }
+            return Ok(CreateVpcEndpointOutput {
+                vpc_endpoint: Some(stored),
+                client_token: input.client_token.clone(),
+            });
+        }
+
+        // Each named table has to have ROOM for that one route, and must not already route
+        // its destination: a table that already routes the service's prefix list and the
+        // per-table route quota are the table's own bounds, asked before anything is written
+        // — so an endpoint is never stored reporting a table it does not actually route to,
+        // and a request naming an occupied table BESIDE a clean one leaves the clean one
+        // untouched. The refusal names the occupied TABLE as well as the destination
+        // ([`crate::state::vpc_endpoint_route_already_exists`]), which is the only way a
+        // caller that named several tables learns which of them is the one in the way.
+        //
+        // Asked AFTER the replay above, because both questions are about what this store
+        // already holds rather than about the request: the route the FIRST of two identical
+        // calls added is exactly what the destination question would find, so asking it first
+        // would refuse the caller's own retry of a request that has already been served — the
+        // one thing a client token exists to prevent.
+        if let Some(prefix_list_id) = endpoint_prefix_list.as_deref() {
+            for route_table_id in &requested_route_tables {
+                if store.route_table_holds_destination(route_table_id, prefix_list_id) {
+                    return Err(state::vpc_endpoint_route_already_exists(
+                        route_table_id,
+                        prefix_list_id,
+                    ));
+                }
+                if store.route_count(route_table_id) >= state::MAX_ROUTES_PER_ROUTE_TABLE {
+                    return Err(state::route_limit_exceeded());
+                }
+            }
+        }
+
+        // The private hosted zone this endpoint would associate answers ONE domain inside the
+        // VPC, so it belongs to at most one endpoint per VPC per service: a request that is not
+        // the replay answered above, and that would claim a domain another endpoint of this VPC
+        // already holds for this service, is refused rather than served into a configuration
+        // nothing could resolve ([`crate::state::vpc_has_private_dns_endpoint_for_service`], the
+        // one definition of that question, which the modify asks too). Asked after the members
+        // of the request itself have been read, so a request that is also malformed is refused
+        // for that first.
+        if let Some(private_dns_domain) = private_dns_domain {
+            if state::vpc_has_private_dns_endpoint_for_service(
+                &store,
+                &input.vpc_id,
+                service_name,
+                None,
+            ) {
+                return Err(state::private_dns_conflicting_domain(
+                    private_dns_domain,
+                    &input.vpc_id,
+                ));
+            }
+        }
+
+        // A count ceiling first, then the byte budget: a record count on its own admits
+        // gigabytes, because each record holds strings the caller chose the length of. The
+        // endpoint network interfaces are counted against their own store's ceiling as each
+        // one is created below.
+        if !store.has_vpc_endpoint_capacity() {
+            return Err(state::vpc_endpoint_limit_exceeded());
+        }
+        // An endpoint to one of the account's own services also stores the CONNECTION its
+        // owner acts on, so that store's ceiling is asked here too — before anything is
+        // written, so this create never leaves behind an endpoint whose service holds no
+        // connection for it.
+        if account_service.is_some() && !store.has_vpc_endpoint_connection_capacity(1) {
+            return Err(state::vpc_endpoint_limit_exceeded());
+        }
+        // What this request would retain: the record itself and its tags (what
+        // `insert_vpc_endpoint` charges), the caller-chosen policy, service name and client
+        // token, and an upper bound on the derived DNS names of an interface endpoint.
+        let payload_bytes = state::tag_list_bytes(&tags)
+            .saturating_add(state::STORED_RECORD_OVERHEAD_BYTES)
+            .saturating_add(policy_document.as_deref().map_or(0, str::len))
+            .saturating_add(service_name.len())
+            .saturating_add(input.client_token.as_deref().map_or(0, str::len))
+            .saturating_add(if interface {
+                dns_payload_bound(&service.service, &service_region, &placements)
+            } else {
+                0
+            });
+        if store.would_exceed_stored_bytes(payload_bytes) {
+            return Err(Scaffolded::tag_limit_exceeded(format!(
+                "This emulator holds {held} of at most {max} bytes of caller-supplied \
+                 data, so it cannot store {payload_bytes} more",
+                held = store.stored_bytes(),
+                max = state::MAX_STORED_BYTES,
+            )));
+        }
+
+        // The request is one that would have succeeded, so a dry run stops HERE: "If you
+        // have the required permissions, the error response is DryRunOperation" (`DryRun`).
+        // Nothing has been written yet, and nothing is.
+        if input.dry_run.unwrap_or(false) {
+            return Err(state::dry_run_operation());
+        }
+
+        // "The private hosted zone contains a record set for the default public DNS name for
+        // the service for the Region" (`PrivateDnsEnabled`): that record set is the whole
+        // content of the zone, so a service publishing no such name has no zone to associate
+        // — through the one wording this crate refuses that with. Asked AFTER the probe
+        // above, with the VPC's attributes below: it reads the named service's own published
+        // name against what the request asked for.
+        if private_dns_has_no_domain {
+            return Err(state::private_dns_unsupported_service(service_name));
+        }
+        // "To use a private hosted zone, you must set the following VPC attributes to true:
+        // enableDnsHostnames and enableDnsSupport" (`PrivateDnsEnabled`): the zone this
+        // endpoint would associate resolves nothing inside a VPC that resolves no private
+        // names at all, so the association is refused rather than recorded as one no name
+        // would answer.
+        //
+        // Asked AFTER the dry-run probe above, for the reason the policy-support refusal
+        // below is: this reads the VPC's attributes against what the request asked for —
+        // two resources against each other — rather than reading the request, so it is part
+        // of carrying the create out. A recorded `DryRun` probe over a VPC whose attributes
+        // are off is answered `DryRunOperation`, and the real call is answered this.
+        if private_dns_domain.is_some() {
+            let attributes = store
+                .vpc_attributes_of(&input.vpc_id)
+                .ok_or_else(|| state::invalid_vpc_id_not_found(&input.vpc_id))?;
+            if !(attributes.enable_dns_support && attributes.enable_dns_hostnames) {
+                return Err(state::private_dns_unsupported_vpc(&input.vpc_id));
+            }
+        }
+
+        // "Indicates whether the service supports endpoint policies"
+        // (`ServiceDetail$VpcEndpointPolicySupported`): an endpoint to a service that supports
+        // none allows full access to that service whatever document were attached to it, so a
+        // document granting LESS than full access is refused rather than stored as a
+        // restriction nothing would apply — a caller must not be told it has locked an endpoint
+        // down to a policy the service would ignore. A document that grants full access asks
+        // for what such an endpoint already has, so it is accepted
+        // ([`crate::state::policy_document_grants_full_access`] answers that question about the
+        // document's GRANT rather than about its spelling). Asked off the one catalogue the
+        // describe reports the capability from, so the two cannot disagree, and a service whose
+        // capabilities this emulator cannot know — one another account or a Marketplace partner
+        // offers — is held to nothing here.
+        //
+        // Asked AFTER the dry-run probe above, because this is a refusal of the attachment
+        // this call would carry out rather than a reading of the request: a recorded `DryRun`
+        // probe carrying such a document is answered `DryRunOperation` rather than this
+        // refusal, so the probe tells a caller about its permissions and the real call tells it
+        // about the service's policy support.
+        if let (Some(false), Some(requested)) = (
+            state::endpoint_service_supports_endpoint_policy(&store, service_name),
+            requested_policy.as_deref(),
+        ) {
+            if !state::policy_document_grants_full_access(requested) {
+                return Err(state::endpoint_policy_unsupported(service_name));
+            }
+        }
+
+        // "An endpoint network interface is created … in an Availability Zone"
+        // (`SubnetIds`): one interface per subnet, taking a private address out of that
+        // subnet's own range through the store's one choice-and-take, so no two resources of
+        // a subnet can be handed the same address. Every refusal below hands back what this
+        // loop already took, so a refused create leaves the store where it found it.
+        let interface_type = if load_balancer {
+            state::NETWORK_INTERFACE_TYPE_GATEWAY_LOAD_BALANCER_ENDPOINT
+        } else {
+            state::NETWORK_INTERFACE_TYPE_VPC_ENDPOINT
+        };
+        let mut network_interface_ids: Vec<String> = Vec::with_capacity(placements.len());
+        for placement in &placements {
+            // The IPv4 address, for an endpoint reached over IPv4: an endpoint reached over
+            // IPv6 alone holds no IPv4 address on its interfaces, so none is taken for one.
+            let address = match (endpoint_ipv4, placement.requested_address.as_deref()) {
+                (false, _) => None,
+                (true, Some(asked)) => {
+                    if !state::is_assignable_subnet_address(&placement.cidr_block, asked) {
+                        release_interfaces(&mut store, &network_interface_ids);
+                        return Err(state::invalid_parameter_value(format!(
+                            "Value ({asked}) for parameter ipv4 is invalid. Address does not \
+                             fall within the subnet's assignable address range {cidr}",
+                            cidr = placement.cidr_block,
+                        )));
+                    }
+                    if !store.reserve_private_ip(asked) {
+                        release_interfaces(&mut store, &network_interface_ids);
+                        return Err(Scaffolded::invalid_ip_address_in_use(asked));
+                    }
+                    Some(asked.to_string())
+                }
+                (true, None) => match store.mint_private_ip_in_cidr(&placement.cidr_block) {
+                    Some(free) => Some(free),
+                    None => {
+                        release_interfaces(&mut store, &network_interface_ids);
+                        return Err(Scaffolded::insufficient_free_addresses());
+                    }
+                },
+            };
+            // The IPv6 address, for an endpoint reached over IPv6: taken out of the SUBNET's
+            // own IPv6 range through the one resolution of an interface's IPv6 members this
+            // crate has, so an endpoint network interface and a caller-created one are given
+            // their IPv6 addresses on the same terms — and an address this loop already gave
+            // an earlier interface is held, that interface being stored before the next
+            // placement is resolved.
+            let ipv6_address = if endpoint_ipv6 {
+                let requested = state::RequestedInterfaceIpv6 {
+                    named_addresses: placement
+                        .requested_ipv6_address
+                        .clone()
+                        .into_iter()
+                        .collect(),
+                    wanted_addresses: 1,
+                    ..Default::default()
+                };
+                match store.resolve_requested_ipv6(&placement.ipv6_cidr_block, &requested) {
+                    Ok(assigned) => assigned.addresses,
+                    Err(refusal) => {
+                        if let Some(address) = address.as_deref() {
+                            store.release_private_ip(address);
+                        }
+                        release_interfaces(&mut store, &network_interface_ids);
+                        return Err(refusal);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let spec = state::NetworkInterfaceSpec {
+                subnet_id: placement.subnet_id.clone(),
+                vpc_id: input.vpc_id.clone(),
+                availability_zone: placement.availability_zone.clone(),
+                availability_zone_id: placement.availability_zone_id.clone(),
+                region: region.clone(),
+                // Filled in with the endpoint it serves once the endpoint has its id.
+                description: String::new(),
+                interface_type: interface_type.to_string(),
+                private_ip_addresses: address.clone().into_iter().collect(),
+                groups: groups.clone(),
+                // An endpoint network interface is attached to nothing a caller can see.
+                attachment: None,
+                requester: None,
+                ipv6_addresses: ipv6_address,
+                // The endpoint carries the request's tags; its interfaces are not the
+                // resource the request tagged.
+                tags: Vec::new(),
+                ..Default::default()
+            };
+            match store.insert_network_interface(spec) {
+                Some(network_interface_id) => network_interface_ids.push(network_interface_id),
+                None => {
+                    if let Some(address) = address.as_deref() {
+                        store.release_private_ip(address);
+                    }
+                    release_interfaces(&mut store, &network_interface_ids);
+                    return Err(state::network_interface_limit_exceeded());
+                }
+            }
+        }
+
+        // The record itself. It is stored in the state this call ANSWERS with — the
+        // terminal one for an endpoint that stands up nothing, the non-terminal one for an
+        // endpoint whose network interfaces are still being provisioned, and the one an
+        // endpoint waiting for its service's owner sits in ([`created_state`]) — and
+        // "Indicates whether the endpoint is being managed by its
+        // service" (`RequesterManaged`) is false for one a caller created. Every ID LIST the
+        // endpoint has is reported as a list — the ids the request named for it, empty where it
+        // named none — while a member that is not a list is set only for a type that has one,
+        // so a gateway endpoint does not report an address type it has none of.
+        let acceptance_required = account_service
+            .as_ref()
+            .is_some_and(|service| service.acceptance_required);
+        let created_state = created_state(gateway, acceptance_required);
+        let endpoint = VpcEndpoint {
+            vpc_endpoint_type: Some(endpoint_type.clone()),
+            vpc_id: Some(input.vpc_id.clone()),
+            service_name: Some(service_name.to_string()),
+            state: Some(created_state.to_string()),
+            policy_document: policy_document.clone(),
+            // "(Gateway endpoint) The IDs of the route tables associated with the
+            // endpoint": the tables the request named, each of which the endpoint's own
+            // route is added to below. Reported as a LIST whichever type the endpoint is,
+            // EMPTY for a type that is reached through endpoint network interfaces rather
+            // than through a route and so names no table.
+            route_table_ids: Some(requested_route_tables.clone()),
+            subnet_ids: Some(
+                placements
+                    .iter()
+                    .map(|placement| placement.subnet_id.clone())
+                    .collect(),
+            ),
+            groups: Some(
+                groups
+                    .iter()
+                    .map(|group| SecurityGroupIdentifier {
+                        group_id: group.group_id.clone(),
+                        group_name: group.group_name.clone(),
+                    })
+                    .collect(),
+            ),
+            ip_address_type: Some(ip_address_type.to_string()),
+            dns_options: Some(DnsOptions {
+                dns_record_ip_type: Some(dns_record_ip_type.clone()),
+                ..Default::default()
+            }),
+            private_dns_enabled: Some(private_dns_enabled),
+            requester_managed: Some(false),
+            network_interface_ids: Some(network_interface_ids.clone()),
+            // "(Interface endpoint) The DNS entries for the endpoint" (`DnsEntries`), reported
+            // as a LIST whichever type the endpoint is — EMPTY for a type that mints no name of
+            // its own, the way every other id list of the record is reported. The names
+            // themselves are filled in below, once the endpoint has the id they are built from.
+            dns_entries: Some(Vec::new()),
+            creation_timestamp: Some(state::system_time_to_date_time(SystemTime::now())),
+            tags: Some(tags.clone()),
+            owner_id: Some(::engine::emulator_account_id().to_string()),
+            service_region: Some(service_region.clone()),
+            ..Default::default()
+        };
+        // `None` only when the store filled between the capacity question above and here,
+        // which cannot happen under the one lock this handler holds — answered with the
+        // refusal that question earns rather than unwrapped, handing back the interfaces and
+        // the addresses they took.
+        let Some(endpoint_id) = store.insert_vpc_endpoint(endpoint) else {
+            release_interfaces(&mut store, &network_interface_ids);
+            return Err(state::vpc_endpoint_limit_exceeded());
+        };
+        // The caller-chosen bytes the record retains beyond the tags `insert_vpc_endpoint`
+        // charged, reserved by the budget question above.
+        store.add_stored_bytes(
+            policy_document
+                .as_deref()
+                .map_or(0, str::len)
+                .saturating_add(service_name.len()),
+        );
+        // What the clock now owes this endpoint: `available`, one TRANSITION_DELAY from now
+        // — the same span, off the same monotonic clock, as every other move this store
+        // owes. The span is never zero, so a caller that reads the endpoint straight after
+        // this call still sees it `pending`. An endpoint this call already answered
+        // `available` owes no move at all, and neither does one waiting for the owner of its
+        // service to answer its connection request: that is an action rather than an instant
+        // ([`created_state`]).
+        if created_state == state::VPC_ENDPOINT_STATE_PENDING {
+            store.vpc_endpoint_moves.insert(
+                endpoint_id.clone(),
+                state::PendingStateMove::starting_now(state::VPC_ENDPOINT_STATE_AVAILABLE),
+            );
+        }
+        // "We automatically add a route to the route table with a destination of the prefix
+        // list for the service and a target of the gateway endpoint" (Amazon Web Services
+        // PrivateLink User Guide, "Gateway endpoints"): the endpoint is only REACHED through
+        // that route, so a table the request associated carries it from the moment the
+        // endpoint exists. It is stored through the one writer of a route
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::insert_route`]), so
+        // `DescribeRouteTables` reports it exactly as it reports a route a caller added.
+        if let Some(prefix_list_id) = endpoint_prefix_list.as_deref() {
+            for route_table_id in &requested_route_tables {
+                let stored = store.insert_route(
+                    route_table_id,
+                    state::RouteSpec {
+                        destination_cidr_block: None,
+                        destination_ipv6_cidr_block: None,
+                        destination_prefix_list_id: Some(prefix_list_id.to_string()),
+                        // A VPC endpoint is reported as a route's `GatewayId`, the modelled
+                        // `Route` carrying no member of its own for one.
+                        target: state::RouteTarget::Gateway(endpoint_id.clone()),
+                        // "`CreateRoute` - The route was manually added to the route table"
+                        // (`Route$Origin`) is the origin AWS reports an endpoint route under:
+                        // it is a route of the table rather than one the table came with.
+                        origin: state::ROUTE_ORIGIN_CREATE_ROUTE,
+                    },
+                );
+                if !stored {
+                    // Unreachable: every bound the insert enforces was asked above and the
+                    // store is locked throughout. Answered rather than discarded, because an
+                    // endpoint that reported a table it does not route to would be a success
+                    // nothing carried out — so the endpoint, the routes already added for it
+                    // and the bytes it took are handed back, leaving the store as the request
+                    // found it.
+                    store.drop_routes_to_gateway(&endpoint_id);
+                    store.vpc_endpoints.remove(&endpoint_id);
+                    store.vpc_endpoint_moves.remove(&endpoint_id);
+                    store.release_stored_bytes(
+                        state::STORED_RECORD_OVERHEAD_BYTES
+                            .saturating_add(state::tag_list_bytes(&tags))
+                            .saturating_add(policy_document.as_deref().map_or(0, str::len))
+                            .saturating_add(service_name.len()),
+                    );
+                    release_interfaces(&mut store, &network_interface_ids);
+                    return Err(state::route_limit_exceeded());
+                }
+            }
+        }
+        // "(Interface endpoint) The DNS entries for the endpoint" (`DnsEntries`): the names
+        // the endpoint answers on, built from the id it was just given, the service it is to
+        // and the zones its interfaces sit in.
+        if interface {
+            let hosted_zone_id = store.mint_hosted_zone_id();
+            // The service's own published names, which are what a private hosted zone answers
+            // — resolved above against the one catalogue the describe reports from. An endpoint
+            // created without private DNS intercepts none of them, so it reports none.
+            let private_dns_names: Vec<String> = if private_dns_enabled {
+                state::endpoint_service_private_dns_names(&store, service_name)
+            } else {
+                Vec::new()
+            };
+            let entries = dns_entries(
+                &endpoint_id,
+                &service.service,
+                &service_region,
+                &placements,
+                &hosted_zone_id,
+                &private_dns_names,
+                // Nothing is held yet: every private hosted zone of this endpoint is one the
+                // clock publishes when the endpoint reaches `available`.
+                &[],
+            );
+            store.add_stored_bytes(state::dns_entry_list_bytes(&entries));
+            if let Some(stored) = store.vpc_endpoints.get_mut(&endpoint_id) {
+                stored.dns_entries = Some(entries);
+            }
+        }
+        // Each endpoint network interface names the endpoint it serves, is managed by the
+        // service rather than by the caller, and is HELD by the endpoint for as long as the
+        // endpoint exists — recorded through the one seam that records it
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::hold_endpoint_network_interfaces`]).
+        store.hold_endpoint_network_interfaces(&endpoint_id, &network_interface_ids);
+        // The CONNECTION the owner of the service acts on, for an endpoint to one of the
+        // account's own endpoint services: "when a consumer creates an endpoint to your
+        // service, a connection request is sent to you" (the PrivateLink User Guide's "Manage
+        // endpoint connection requests"), and that request is what
+        // `DescribeVpcEndpointConnections` reports and what
+        // `AcceptVpcEndpointConnections` / `RejectVpcEndpointConnections` act on — so an
+        // endpoint to such a service is never one its service knows nothing about. It carries
+        // the state the endpoint itself is in and the load balancers the service is behind,
+        // read off the one record describe reports each from, and goes in through the one
+        // writer of a connection, whose ceiling was asked before anything was written.
+        if let Some(service) = account_service.as_ref() {
+            let endpoint_dns_entries = store
+                .vpc_endpoints
+                .get(&endpoint_id)
+                .and_then(|stored| stored.dns_entries.clone())
+                .unwrap_or_default();
+            let behind = store.vpc_endpoint_services.get(&service.service_id);
+            let network_load_balancer_arns = behind
+                .and_then(|configuration| configuration.network_load_balancer_arns.clone())
+                .unwrap_or_default();
+            let gateway_load_balancer_arns = behind
+                .and_then(|configuration| configuration.gateway_load_balancer_arns.clone())
+                .unwrap_or_default();
+            store.insert_vpc_endpoint_connection(state::VpcEndpointConnectionSpec {
+                service_id: service.service_id.clone(),
+                vpc_endpoint_id: endpoint_id.clone(),
+                // "The ID of the Amazon Web Services account that owns the VPC endpoint"
+                // (`VpcEndpointConnection$VpcEndpointOwner`): the account this emulator
+                // serves, which is the account that just created it.
+                vpc_endpoint_owner: ::engine::emulator_account_id().to_string(),
+                vpc_endpoint_state: created_state.to_string(),
+                creation_timestamp: SystemTime::now(),
+                vpc_endpoint_region: region.clone(),
+                ip_address_type: interface.then(|| ip_address_type.to_string()),
+                dns_entries: endpoint_dns_entries,
+                network_load_balancer_arns,
+                gateway_load_balancer_arns,
+                // A payer responsibility is a setting of the endpoint something modified; a
+                // create asks for none, so the connection carries none.
+                payer_responsibilities: Vec::new(),
+                // The tags belong to the endpoint the request tagged, not to the connection
+                // its service holds for it.
+                tags: Vec::new(),
+            });
+            // A service that waived acceptance accepts it itself — "if you don't enable
+            // acceptance required, endpoint connections are automatically accepted" (the same
+            // guide) — so the connection is in the endpoint's own non-terminal state with the
+            // clock owing it `available`, exactly as the endpoint is. One the owner must
+            // answer owes nothing: that is an action rather than an instant.
+            if created_state == state::VPC_ENDPOINT_STATE_PENDING {
+                store.vpc_endpoint_connection_moves.insert(
+                    endpoint_id.clone(),
+                    state::PendingStateMove::starting_now(state::VPC_ENDPOINT_STATE_AVAILABLE),
+                );
+            }
+        }
+        if let Some(token) = input.client_token.clone() {
+            store.add_stored_bytes(token.len());
+            store
+                .vpc_endpoint_client_tokens
+                .insert(token, endpoint_id.clone());
+        }
+
+        // The answer is the record as it was stored, so `CreateVpcEndpoint` and
+        // `DescribeVpcEndpoints` cannot drift apart.
+        let Some(stored) = store.vpc_endpoints.get(&endpoint_id).cloned() else {
+            return Err(state::internal_error(
+                "the VPC endpoint just created could not be read back",
+            ));
+        };
+        Ok(CreateVpcEndpointOutput {
+            vpc_endpoint: Some(stored),
+            client_token: input.client_token.clone(),
+        })
+    }
+}
+
+/// The state an endpoint of this type is CREATED in: the state this call answers and the
+/// store holds from the moment the endpoint exists.
+///
+/// A gateway endpoint is nothing but an entry a route table routes to — it creates no
+/// endpoint network interface in any subnet and reserves no address — so it is in service as
+/// soon as it exists, whether or not any route table was associated with it: availability is
+/// not reachability, and the route tables that reach it are changed by `ModifyVpcEndpoint`
+/// for the whole life of the endpoint. An interface or Gateway Load Balancer endpoint, by
+/// contrast, is only in service once the endpoint network interfaces it stood up in its
+/// subnets are, so it is answered in the non-terminal `pending` state with the move to
+/// `available` owed by the clock (see the caller).
+///
+/// An endpoint to a service whose owner must ACCEPT the connection is in neither: "when a
+/// consumer creates an endpoint to your service, a connection request is sent to you" (the
+/// PrivateLink User Guide's "Manage endpoint connection requests"), and until that request is
+/// answered the endpoint is `pendingAcceptance` — an ACTION rather than an instant, so
+/// nothing is owed on it and it stays there until the owner accepts or rejects it
+/// (`ComAmazonawsEc2Amazonec2State::accept_vpc_endpoint_connection` /
+/// `reject_vpc_endpoint_connection`).
+fn created_state(gateway: bool, acceptance_required: bool) -> &'static str {
+    if acceptance_required {
+        crate::state::VPC_ENDPOINT_STATE_PENDING_ACCEPTANCE
+    } else if gateway {
+        crate::state::VPC_ENDPOINT_STATE_AVAILABLE
+    } else {
+        crate::state::VPC_ENDPOINT_STATE_PENDING
+    }
+}
+
+/// One subnet the endpoint is created in, as the resolution above read it off the stored
+/// subnet: what an endpoint network interface's zone and address range come from, beside the
+/// address the request asked for in that subnet, if it asked for one.
+pub(crate) struct EndpointPlacement {
+    /// The subnet itself.
+    pub(crate) subnet_id: String,
+    /// Its IPv4 range, which the interface's private address comes out of. Empty for a subnet
+    /// that has none, which only an endpoint reached over IPv6 alone can sit in.
+    pub(crate) cidr_block: String,
+    /// Its IPv6 range, which the interface's IPv6 address comes out of. Empty for a subnet
+    /// that has none, which only an endpoint reached over IPv4 alone can sit in.
+    pub(crate) ipv6_cidr_block: String,
+    /// "The Availability Zone of the subnet" — one subnet per zone, so this is also the zone
+    /// the endpoint's zonal DNS name is built for.
+    pub(crate) availability_zone: String,
+    /// That zone's id.
+    pub(crate) availability_zone_id: String,
+    /// `SubnetConfiguration$Ipv4` for this subnet, when the request carried one.
+    pub(crate) requested_address: Option<String>,
+    /// `SubnetConfiguration$Ipv6` for this subnet, when the request carried one.
+    pub(crate) requested_ipv6_address: Option<String>,
+}
+
+/// The DNS names an interface endpoint answers on.
+///
+/// AWS gives an interface endpoint endpoint-specific regional and zonal names under
+/// [`crate::state::ENDPOINT_DNS_SUFFIX`] —
+/// `<endpoint>-<suffix>.<service>.<region>.<endpoint domain>` and one
+/// `<endpoint>-<suffix>-<zone>.…` per Availability Zone its interfaces sit in, where `<suffix>`
+/// is the endpoint's own DNS suffix ([`crate::state::vpc_endpoint_dns_suffix`]) — and, when a
+/// private hosted zone was asked for, the names the SERVICE publishes: "the default public DNS
+/// name for the service for the Region (for example, kinesis.us-east-1.amazonaws.com)"
+/// (`CreateVpcEndpointRequest$PrivateDnsEnabled`) and its dual-stack sibling
+/// ([`crate::state::endpoint_service_private_dns_names`]). They are reported in that ORDER —
+/// the endpoint's own regional name first, then its zonal names, then the service's — so a
+/// client that takes the first entry as the name to put in its own resolver or in TLS SNI gets
+/// the name that reaches THIS endpoint rather than the service's public one. Every part is
+/// derived: the endpoint's own id, the service name's labels, and the zones of the stored
+/// subnets — never a value read off a clock or a random source.
+///
+/// `service` is the service's LABEL as its name carries it; the host those names sit under is
+/// that label's host form ([`crate::state::endpoint_service_dns_label`]), since an endpoint
+/// service name is the reverse-domain spelling of the host the service answers on.
+///
+/// `private_dns_names` are the service's own published names, which are the names a private
+/// hosted zone answers — read off the one catalogue `DescribeVpcEndpointServices` reports from
+/// rather than rebuilt here, so the zone's record set and the catalogue cannot disagree about
+/// what it resolves. Each keeps the hosted zone it is ALREADY answered in where `held` carries
+/// one for it, and is otherwise reported as not published yet
+/// ([`crate::state::HOSTED_ZONE_ID_PENDING`]): the private hosted zone of a name exists once the
+/// endpoint is in service, which is when the clock publishes it.
+pub(crate) fn dns_entries(
+    endpoint_id: &str,
+    service: &str,
+    service_region: &str,
+    placements: &[EndpointPlacement],
+    hosted_zone_id: &str,
+    private_dns_names: &[String],
+    held: &[DnsEntry],
+) -> Vec<DnsEntry> {
+    let suffix = crate::state::ENDPOINT_DNS_SUFFIX;
+    let service = crate::state::endpoint_service_dns_label(service);
+    let endpoint = format!(
+        "{endpoint_id}-{dns_suffix}",
+        dns_suffix = crate::state::vpc_endpoint_dns_suffix(endpoint_id),
+    );
+    let mut entries: Vec<DnsEntry> =
+        Vec::with_capacity(placements.len() + private_dns_names.len() + 1);
+    entries.push(DnsEntry {
+        dns_name: Some(format!("{endpoint}.{service}.{service_region}.{suffix}")),
+        hosted_zone_id: Some(hosted_zone_id.to_string()),
+    });
+    for placement in placements {
+        entries.push(DnsEntry {
+            dns_name: Some(format!(
+                "{endpoint}-{zone}.{service}.{service_region}.{suffix}",
+                zone = placement.availability_zone,
+            )),
+            hosted_zone_id: Some(hosted_zone_id.to_string()),
+        });
+    }
+    for private_dns_name in private_dns_names {
+        let held_zone = held
+            .iter()
+            .find(|entry| entry.dns_name.as_deref() == Some(private_dns_name.as_str()))
+            .and_then(|entry| entry.hosted_zone_id.clone())
+            .unwrap_or_else(|| crate::state::HOSTED_ZONE_ID_PENDING.to_string());
+        entries.push(DnsEntry {
+            dns_name: Some(private_dns_name.clone()),
+            hosted_zone_id: Some(held_zone),
+        });
+    }
+    entries
+}
+
+/// An upper bound on [`crate::state::dns_entry_list_bytes`] of the entries an interface
+/// endpoint in `placements` will be given, which the create's byte-budget question asks
+/// about BEFORE the endpoint id those names are built from has been minted.
+///
+/// The bound is exact up to the fixed widths of a minted id and hosted zone id, which is
+/// what a budget gate needs: a request is refused when storing it would pass the budget, not
+/// accounted to the byte.
+pub(crate) fn dns_payload_bound(
+    service: &str,
+    service_region: &str,
+    placements: &[EndpointPlacement],
+) -> usize {
+    // `vpce-` and 17 hexadecimal digits (`ComAmazonawsEc2Amazonec2State::next_id`), a hosted
+    // zone id of `Z` and 13 (`mint_hosted_zone_id`), and the endpoint's own DNS suffix
+    // (`crate::state::VPC_ENDPOINT_DNS_SUFFIX_CHARS`).
+    const MINTED_ID_BYTES: usize = 32 + crate::state::VPC_ENDPOINT_DNS_SUFFIX_CHARS;
+    let longest_zone = placements
+        .iter()
+        .map(|placement| placement.availability_zone.len())
+        .max()
+        .unwrap_or(0);
+    let per_entry = MINTED_ID_BYTES
+        + longest_zone
+        + service.len()
+        + service_region.len()
+        + crate::state::ENDPOINT_DNS_SUFFIX.len()
+        + crate::state::SERVICE_DNS_SUFFIX.len()
+        // The separating dots and dashes of the longest form.
+        + 8;
+    // One regional name, one name per zone, and the service's own published names — of which
+    // there are at most two, its default public name and that name's dual-stack sibling
+    // ([`crate::state::endpoint_service_private_dns_names`]).
+    per_entry.saturating_mul(placements.len().saturating_add(3))
+}
+
+/// Hand back every endpoint network interface this call had already created.
+///
+/// The loop above TAKES a private address per interface, which is what stops two resources
+/// of a subnet being handed one address; so every refusal after the first interface removes
+/// them again ([`crate::state::ComAmazonawsEc2Amazonec2State::remove_network_interface`],
+/// the exact reverse of the insert), which gives their addresses, their bytes and the
+/// subnet's own available-address count back — leaving the store as the request found it.
+pub(crate) fn release_interfaces(
+    store: &mut crate::state::ComAmazonawsEc2Amazonec2State,
+    network_interface_ids: &[String],
+) {
+    for network_interface_id in network_interface_ids {
+        store.remove_network_interface(network_interface_id);
+    }
+}

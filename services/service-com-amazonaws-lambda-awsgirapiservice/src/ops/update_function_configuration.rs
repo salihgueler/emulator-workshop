@@ -381,17 +381,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         }
 
-        // AWS's published Lambda quotas on `Timeout` (900 seconds) and `MemorySize`
-        // (10,240 MB) are narrower than the ranges this model declares, so an over-quota
-        // value reaches the handler and is refused here by the single rule every operation
-        // that accepts these members applies — judged on the REQUEST, before the record is
-        // read or touched, so a configuration no function could run is never applied and
-        // the refusal does not depend on what the function's state happens to be. Both
-        // clauses state a bound on the VALUE of a member, so both are answered the way the
-        // framework's own constraint walk answers one.
-        if let Some(message) =
-            crate::state::configuration_quota_refusal(input.timeout, input.memory_size)
-        {
+        // AWS's published Lambda quotas on `Timeout` (900 seconds), `MemorySize`
+        // (10,240 MB) and `EphemeralStorage.Size` (10,240 MB) are narrower than the ranges
+        // this model declares, so an over-quota value reaches the handler and is refused
+        // here by the single rule every operation that accepts these members applies —
+        // judged on the REQUEST, before the record is read or touched, so a configuration no
+        // function could run is never applied and the refusal does not depend on what the
+        // function's state happens to be. Every clause states a bound on the VALUE of a
+        // member, so all are answered the way the framework's own constraint walk answers
+        // one.
+        if let Some(message) = crate::state::configuration_quota_refusal(
+            input.timeout,
+            input.memory_size,
+            input.ephemeral_storage.as_ref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
@@ -403,6 +406,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::log_level_format_refusal(input.logging_config.as_ref())
         {
             return Err(invalid_parameter(message.to_string()));
+        }
+
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the members carrying this model's
+        // "an ARN, or nothing at all" expression are judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before the record is
+        // read or touched. A value that could never be valid is then the validation error it
+        // is, rather than whatever refusal this function's current state would have produced.
+        if let Some(message) = crate::state::arn_or_empty_refusal(&[
+            (&["KMSKeyArn"], input.kms_key_arn.as_deref()),
+            (
+                &["DeadLetterConfig", "TargetArn"],
+                input
+                    .dead_letter_config
+                    .as_ref()
+                    .and_then(|config| config.target_arn.as_deref()),
+            ),
+            (
+                &["DurableConfig", "KMSKeyArn"],
+                input
+                    .durable_config
+                    .as_ref()
+                    .and_then(|config| config.kms_key_arn.as_deref()),
+            ),
+        ]) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
         let now = ::std::time::SystemTime::now();
@@ -445,6 +475,70 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // A request that SETS or REPLACES the function's environment key resolves that key
+        // exactly as creation resolves the first one: the variables are stored ENCRYPTED
+        // under it, so a key the key service holds no record of is refused with the
+        // function's configuration left exactly as it was (see
+        // [`crate::state::absent_environment_key_refusal`], including the answers that
+        // establish nothing about the key and refuse nothing). The function has to exist for
+        // its configuration to be updated at all, so that is settled first, under a guard
+        // scoped to the read so none is held across the in-process hop to the key service.
+        if let Some(kms_key_arn) = input.kms_key_arn.as_deref() {
+            let stored = {
+                let store = state.lock();
+                store
+                    .functions
+                    .get(&reference.name)
+                    .map(|record| record.config.environment.clone())
+            };
+            let Some(stored_variables) = stored else {
+                return Err(not_found(&region, &reference.name));
+            };
+            if let Some(message) = crate::state::absent_environment_key_refusal(
+                ctx.callback(),
+                &region,
+                Some(kms_key_arn),
+            )
+            .await
+            {
+                return Err(invalid_parameter(message));
+            }
+            // The key this update puts on the function has to be able to PERFORM that
+            // encryption, not merely exist: applying it re-encrypts the variables the function
+            // will hold — the ones this request states, or the ones already stored when it
+            // states none — so a key the key service holds that cannot encrypt under the
+            // default symmetric algorithm is an encryption that fails and an update that is
+            // not applied (see [`crate::state::unencryptable_environment_refusal`]). A set of
+            // variables the environment rule itself refuses is left to the refusal it already
+            // gets below.
+            let variables = match input.environment.as_ref() {
+                Some(environment) => {
+                    crate::state::environment_variables(Some(environment)).ok()
+                }
+                None => Some(stored_variables),
+            };
+            if let Some(variables) = variables {
+                if let Some(message) = crate::state::unencryptable_environment_refusal(
+                    ctx.callback(),
+                    &region,
+                    Some(kms_key_arn),
+                    &variables,
+                )
+                .await
+                {
+                    return Err(
+                        UpdateFunctionConfigurationErrorModeled::ServiceException(
+                            ServiceException {
+                                r#type: None,
+                                message: Some(message.to_string()),
+                            },
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+
         let mut store = state.lock();
 
         // A request naming no stored function is refused for THAT before any of its
@@ -475,6 +569,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ),
             None => None,
         };
+        // What the execution environment EXPANDS TO is the function's own package together
+        // with every layer mounted into it, and that sum is what the published unzipped
+        // ceiling bounds (see [`crate::state::combined_unzipped_refusal`]) — so a list this
+        // update attaches is judged against the package the function already holds, before
+        // anything is applied.
+        if let Some(layers) = layers.as_deref() {
+            let held = store
+                .functions
+                .get(&reference.name)
+                .and_then(|record| record.code.zip_bytes.clone());
+            if let Some(message) =
+                crate::state::combined_unzipped_refusal(held.as_deref(), layers)
+            {
+                return Err(invalid_parameter(message));
+            }
+        }
         // "Environment variables that are accessible from function code during
         // execution", under the same quota every operation that accepts a set of them
         // applies.
@@ -485,6 +595,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ),
             None => None,
         };
+
+        // "Configuration values that override the container image Dockerfile settings":
+        // the member configures the IMAGE a function runs from, and a function deployed as
+        // a .zip archive has none, so the update is refused before anything is applied, and
+        // the sentence names the packaging THIS function's own record carries (see
+        // [`crate::state::unsupported_package_member_message`]).
+        if input.image_config.is_some() {
+            let packaging = store
+                .functions
+                .get(&reference.name)
+                .map(|record| record.config.package_type.clone())
+                .filter(|package_type| package_type != crate::state::PACKAGE_TYPE_IMAGE);
+            if let Some(package_type) = packaging {
+                return Err(invalid_parameter(
+                    crate::state::unsupported_package_member_message(
+                        "ImageConfig",
+                        &package_type,
+                    ),
+                ));
+            }
+        }
 
         let record = store
             .functions
@@ -544,18 +675,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let is_image = record.config.package_type == crate::state::PACKAGE_TYPE_IMAGE;
         if is_image && input.runtime.is_some() {
             return Err(invalid_parameter(
-                "Runtime cannot be set for a function whose PackageType is Image".to_string(),
+                crate::state::unsupported_package_member_message(
+                    "Runtime",
+                    &record.config.package_type,
+                ),
             ));
         }
         if is_image && input.handler.is_some() {
             return Err(invalid_parameter(
-                "Handler cannot be set for a function whose PackageType is Image".to_string(),
+                crate::state::unsupported_package_member_message(
+                    "Handler",
+                    &record.config.package_type,
+                ),
             ));
         }
         if !is_image && input.image_config.is_some() {
             return Err(invalid_parameter(
-                "ImageConfig can only be set for a function whose PackageType is Image"
-                    .to_string(),
+                crate::state::unsupported_package_member_message(
+                    "ImageConfig",
+                    &record.config.package_type,
+                ),
             ));
         }
 
@@ -566,12 +705,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a configuration whose policy is `Enforce` has layers Lambda cannot attribute to
         // one of that configuration's allowed publishers BLOCKED, with nothing stored, and
         // the same change lands under the `Warn` policy ([`crate::state::DeployedArtifact`]).
-        // A request that names no layers mounts none and deploys nothing.
-        if layers.as_ref().is_some_and(|layers| !layers.is_empty()) {
+        // A request that names no layers mounts none and deploys nothing. The versions
+        // handed over are the RESOLVED ones, because each of them is the package whose
+        // signature was verified when that version was published and whose own ARN the
+        // refusal names.
+        if let Some(layers) = layers.as_deref().filter(|layers| !layers.is_empty()) {
             if let Some(config) = &signing_config {
                 if let Some(message) = crate::state::untrusted_deployment_refusal(
                     config,
-                    crate::state::DeployedArtifact::Layers,
+                    crate::state::DeployedArtifact::Layers(layers),
                     &record.arn,
                 ) {
                     return Err(code_verification_failed(message));
@@ -603,6 +745,58 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // An Amazon EFS file system is reached through a mount target INSIDE a VPC, so the
+        // configuration this request would LEAVE BEHIND has to attach the function to one
+        // before it mounts an access point of it: the mounts and the attachment are judged
+        // as the pair the function would run with — the half this request installs, or the
+        // stored half it leaves alone — so neither a mount added to a function outside a VPC
+        // nor an attachment taken away from a function that mounts one gets through (see
+        // [`crate::state::file_system_attachment`]).
+        if input.file_system_configs.is_some() || input.vpc_config.is_some() {
+            let file_system_configs = input
+                .file_system_configs
+                .clone()
+                .unwrap_or_else(|| record.config.file_system_configs.clone());
+            let vpc_config = input
+                .vpc_config
+                .clone()
+                .or_else(|| record.config.vpc_config.clone());
+            if let Some(message) = crate::state::unreachable_file_system_refusal(
+                Some(&file_system_configs),
+                vpc_config.as_ref(),
+            ) {
+                return Err(invalid_parameter(message));
+            }
+        }
+
+        // "The dead-letter queue for failed asynchronous invocations" (`DeadLetterConfig`)
+        // names the queue or topic the event of an invocation Lambda gave up on is written
+        // to, and Lambda writes it acting as the function's OWN execution role, so a target
+        // that role may not write is a dead-letter queue no event could ever reach: it is
+        // refused here, before the configuration is written, rather than left to
+        // asynchronous invocations whose events are silently lost (see
+        // [`crate::state::dead_letter_target`], including the cases that show nothing about
+        // the role and refuse nothing). Both halves of the pair are the ones the function
+        // would RUN with: the role and the target this request installs, or the stored ones
+        // it leaves alone — so the gate is passed by every request that states either half.
+        if input.dead_letter_config.is_some() || input.role.is_some() {
+            let role = input
+                .role
+                .clone()
+                .unwrap_or_else(|| record.config.role.clone());
+            let dead_letter_config = input
+                .dead_letter_config
+                .clone()
+                .or_else(|| record.config.dead_letter_config.clone());
+            if let Some(message) = crate::state::unwritable_dead_letter_target(
+                &*self.engine,
+                &role,
+                dead_letter_config.as_ref(),
+            ) {
+                return Err(invalid_parameter(message));
+            }
+        }
+
         // SnapStart "create[s] a snapshot of the initialized execution environment when
         // you publish a function version", which only a managed runtime carrying the
         // snapshot/restore machinery can do, so a request applying it to any other runtime
@@ -625,6 +819,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     crate::state::snap_start_unsupported_message(runtime.as_deref()),
                 ));
             }
+        }
+
+        // The attachment a configuration this request installs ASKS FOR, stood up in the
+        // account's own EC2 inventory: "Lambda creates an elastic network interface for each
+        // subnet in your function's VPC configuration", so the configuration it reports is
+        // reconciled with the interfaces the function already holds — a subnet it keeps keeps
+        // its interface, one it has left gives it back, one it has just been attached to gets
+        // its own, and a configuration naming no subnet gives all of them back. The VPC those
+        // subnets belong to is what `VpcId` reports, resolved against that inventory rather
+        // than taken from the request (see [`crate::state::vpc_interfaces`]).
+        let mut resolved_vpc_id = None;
+        if input.vpc_config.is_some() {
+            let attachment = crate::state::reconcile_function_interfaces(
+                &*self.engine,
+                &region,
+                &record.config.name,
+                input.vpc_config.as_ref(),
+                &record.vpc_network_interface_ids,
+            );
+            record.vpc_network_interface_ids = attachment.network_interface_ids;
+            resolved_vpc_id = attachment.vpc_id;
         }
 
         // Every member the request carries replaces the stored value, and every member
@@ -667,6 +882,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         if let Some(vpc_config) = input.vpc_config {
             config.vpc_config = Some(vpc_config);
+            config.vpc_id = resolved_vpc_id;
         }
         if let Some(dead_letter_config) = input.dead_letter_config {
             config.dead_letter_config = Some(dead_letter_config);

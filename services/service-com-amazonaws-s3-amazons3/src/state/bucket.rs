@@ -684,7 +684,11 @@ impl Bucket {
     /// over one of them is DECIDED: the guardrail clause AWS publishes for a bucket policy —
     /// a `Deny` of everything that did not arrive over a secure transport — holds for no
     /// request this emulator serves, and the same clause stated the other way holds for
-    /// every one.
+    /// every one; and a clause over the requester's own ADDRESS is decided against the
+    /// address the request was made from ([`crate::state::source_ip_conditions`]). A bucket
+    /// under ABAC answers the keys naming its own tags beside them
+    /// ([`Bucket::resource_tag_conditions`]), so a `Deny` conditioned on one of those is
+    /// decided here too.
     ///
     /// Only a deny this evaluation could decide refuses: a clause over a key this service
     /// does not answer leaves the statement UNDECIDED, and the evaluation's reading of an
@@ -707,15 +711,28 @@ impl Bucket {
         principals.extend(::service_common::iam_authorization::account_principals(
             &caller,
         ));
-        let context = [(
+        let mut context = vec![(
             SECURE_TRANSPORT_KEY.to_string(),
             SECURE_TRANSPORT_VALUE.to_string(),
         )];
+        // And the NETWORK the request arrived from, which is what a clause over the
+        // requester's address is decided against ([`crate::state::source_ip_conditions`]) —
+        // the same value the full authorization gate and the anonymous decision answer that
+        // key with.
+        context.extend(crate::state::source_ip_conditions());
+        // The bucket's own TAGS, which a clause over the resource-tag family is decided
+        // against while ABAC is enabled on it ([`Bucket::resource_tag_conditions`]) — the
+        // same keys the full authorization gate answers for a request addressed here.
+        let mut published: Vec<&str> = REQUEST_CONDITION_KEYS.to_vec();
+        if let Some(tags) = self.resource_tag_conditions() {
+            context.extend(tags);
+            published.push(RESOURCE_TAG_CONDITION_KEY_FAMILY);
+        }
         let outcome = ::service_common::iam_authorization::resource_outcome_prepared(
             &::service_common::iam_authorization::PreparedDocument::read(policy),
             &::service_common::iam_authorization::Request::new(action, resource, &principals)
                 .with_context(&context)
-                .with_published_keys(REQUEST_CONDITION_KEYS),
+                .with_published_keys(&published),
         );
         outcome.decision == ::service_common::iam_authorization::Decision::Denied
             && outcome.required_context_keys.is_empty()
@@ -786,6 +803,47 @@ impl Bucket {
     /// writes nothing and a later caller sees exactly what this one saw.
     pub fn abac_status(&self) -> &str {
         self.abac.as_deref().unwrap_or(DEFAULT_BUCKET_ABAC_STATUS)
+    }
+
+    /// Whether the bucket's TAG SET is in force as access control: it is a GENERAL PURPOSE
+    /// bucket whose ABAC status is [`ENABLED_BUCKET_ABAC_STATUS`].
+    ///
+    /// "If ABAC is enabled on your bucket, you can use tags on the bucket for access control"
+    /// (`GetBucketAbac`'s own documentation), so this is what decides whether a request
+    /// addressed to the bucket answers the condition keys naming those tags
+    /// ([`crate::service::request_authorization::AddressedTags`]). ABAC is a property of
+    /// a general purpose bucket — "sets the attribute-based access control (ABAC) property of
+    /// the general purpose bucket" (`PutBucketAbac`'s own documentation) — so a DIRECTORY
+    /// bucket's tags are not in force as access control whatever status a put recorded on it,
+    /// which is decided HERE rather than per operation, so one document decides alike on every
+    /// path. A pure read, like [`Bucket::abac_status`] it derives from.
+    pub fn abac_enabled(&self) -> bool {
+        !self.is_directory() && self.abac_status() == ENABLED_BUCKET_ABAC_STATUS
+    }
+
+    /// The condition keys naming this bucket's own TAGS, which a statement conditioned on
+    /// [`RESOURCE_TAG_CONDITION_KEY_FAMILY`] is decided against: one pair per tag the bucket
+    /// holds while ABAC is enabled on it, and `None` for a bucket whose tags decide nothing,
+    /// where a clause over one of those keys stays undecided and so grants nothing.
+    ///
+    /// ONE reading, so the full authorization gate
+    /// ([`crate::service::request_authorization::AddressedTags`]) and the bucket-policy
+    /// deny this module decides ([`Bucket::caller_is_denied`]) answer the family alike. A
+    /// bucket under ABAC that holds NO tag answers the family with no pair at all, which is
+    /// not the same as not answering it: a clause over a tag key it does not carry is then
+    /// decided as absent.
+    pub fn resource_tag_conditions(&self) -> Option<Vec<(String, String)>> {
+        self.abac_enabled().then(|| {
+            self.tags()
+                .iter()
+                .map(|tag| {
+                    (
+                        format!("{RESOURCE_TAG_CONDITION_KEY_FAMILY}{}", tag.key),
+                        tag.value.clone(),
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Set the bucket's ABAC status from the `AbacStatus` a `PutBucketAbac` request
@@ -1077,7 +1135,8 @@ impl Bucket {
     ///   that is ignored admits nobody;
     /// * a bucket policy statement that allows [`GET_OBJECT_ACTION`] on this object to
     ///   every principal ([`policy_decision_for_anonymous`]) — unless
-    ///   `RestrictPublicBuckets` is on, which "restricts access to … buckets with public
+    ///   `RestrictPublicBuckets` is on AND this bucket's policy is PUBLIC, which
+    ///   "restricts access to … buckets with public
     ///   policies to only AWS service principals and authorized users within the bucket
     ///   owner's account" (`PublicAccessBlockConfiguration$RestrictPublicBuckets`), a set
     ///   this caller is in neither of. An explicit `Deny` refuses the read whatever the
@@ -1091,11 +1150,89 @@ impl Bucket {
     /// `account` is the Block Public Access configuration the owning ACCOUNT carries, in
     /// force on this bucket together with its own ([`settings_in_force`]), so either level's
     /// `IgnorePublicAcls` or `RestrictPublicBuckets` governs this read.
+    ///
+    /// Decided by [`Self::anonymous_read_refusal`], the one reading of that rule — the same one
+    /// a read of the BUCKET asks ([`Self::anonymous_bucket_read_refusal`]) — so the two cannot
+    /// weigh an ACL, a policy and the Block Public Access settings differently.
     pub fn anonymous_object_read_refusal(
         &self,
         bucket: &str,
         key: &str,
         object: Option<&Object>,
+        account: Option<BucketPublicAccessBlock>,
+    ) -> Option<&'static str> {
+        let granted_by_acl = object.is_some_and(|object| {
+            acl_grants_to_all_users(&self.object_acl_grants(object, account), PERMISSION_READ)
+        });
+        self.anonymous_read_refusal(
+            GET_OBJECT_ACTION,
+            &object_arn(bucket, key),
+            granted_by_acl,
+            account,
+        )
+    }
+
+    /// Why S3 refuses a read of the BUCKET named `bucket` itself — the listing of what it
+    /// holds, or the report that it is there — to a caller that presents NO credential, or
+    /// `None` when the public may perform it.
+    ///
+    /// The same rule [`Self::anonymous_object_read_refusal`] answers for an object, asked about
+    /// the bucket: what the anonymous caller may do is what this bucket's own configuration
+    /// gives to EVERYONE, which for a read of the bucket is an ACL grant to `AllUsers` carrying
+    /// `READ` — "you must have READ access to the bucket" to list its objects, and that is the
+    /// permission the bucket's ACL grants — or a bucket policy statement allowing `action` on
+    /// the bucket to every principal, each judged under the Block Public Access settings in
+    /// force at both levels.
+    ///
+    /// `action` is the IAM action the operation asking is authorized under
+    /// ([`LIST_BUCKET_ACTION`] for the listings and for the report that the bucket is there),
+    /// so a policy that grants exactly that action to everyone admits exactly the calls it
+    /// names.
+    pub fn anonymous_bucket_read_refusal(
+        &self,
+        bucket: &str,
+        action: &str,
+        account: Option<BucketPublicAccessBlock>,
+    ) -> Option<&'static str> {
+        let granted_by_acl = acl_grants_to_all_users(&self.acl_grants(account), PERMISSION_READ);
+        self.anonymous_read_refusal(action, &self.arn(bucket), granted_by_acl, account)
+    }
+
+    /// Why S3 refuses `action` on `resource` to a caller that presents NO credential, or `None`
+    /// when this bucket's own configuration gives it to everyone — the ONE reading of that
+    /// rule, which the object read and the bucket read above both ask.
+    ///
+    /// `granted_by_acl` is whether the ACL of the addressed resource carries the `READ` the
+    /// call needs for `AllUsers`, judged on the grants an ACL read REPORTS — which is where
+    /// `IgnorePublicAcls` has already dropped the public grants S3 ignores, so a grant that is
+    /// ignored admits nobody. The bucket policy is then asked about the request
+    /// ([`policy_decision_for_anonymous`], which reaches a statement whose principal element
+    /// names every principal and no other), and a grant it makes is withheld while
+    /// `RestrictPublicBuckets` is on AND this bucket's policy is PUBLIC — the setting
+    /// "restricts access to … buckets with PUBLIC policies to only AWS service principals and
+    /// authorized users within the bucket owner's account"
+    /// (`PublicAccessBlockConfiguration$RestrictPublicBuckets`), a set this caller is in
+    /// neither of. WHICH policies those are is the one classification this service makes of a
+    /// document ([`policy_grants_public_access`], what `GetBucketPolicyStatus` reports and what
+    /// `BlockPublicPolicy` refuses a put of): a statement held back by a `Condition` fixing the
+    /// values of one of the keys that name identities or sources — a grant to a set of
+    /// ADDRESSES, the documented way to publish content to named networks while Block Public
+    /// Access is on — is not public, so this setting does not withhold its grant. An explicit
+    /// `Deny` refuses the call whatever the ACL grants, the way IAM combines the two.
+    ///
+    /// A Requester Pays bucket refuses it ahead of all of that
+    /// ([`Self::requester_pays_anonymous_refusal`]): there is no account to charge. And a
+    /// request that came through an access point confined to a VPC is refused ahead of even
+    /// that, for the network it arrived over.
+    ///
+    /// `account` is the Block Public Access configuration the owning ACCOUNT carries, in force
+    /// on this bucket together with its own ([`settings_in_force`]), so either level's
+    /// `IgnorePublicAcls` or `RestrictPublicBuckets` governs the call.
+    fn anonymous_read_refusal(
+        &self,
+        action: &str,
+        resource: &str,
+        granted_by_acl: bool,
         account: Option<BucketPublicAccessBlock>,
     ) -> Option<&'static str> {
         // An access point confined to a VPC answers no request from outside it, whoever
@@ -1109,17 +1246,20 @@ impl Bucket {
         if let Some(message) = self.requester_pays_anonymous_refusal() {
             return Some(message);
         }
-        let granted_by_acl = object.is_some_and(|object| {
-            acl_grants_to_all_users(&self.object_acl_grants(object, account), PERMISSION_READ)
-        });
+        // `RestrictPublicBuckets` restricts the grants of a PUBLIC policy and no others, so
+        // the setting is read together with this bucket's own document: a policy restricted to
+        // fixed values of one of the keys that name identities or sources is not public, and
+        // the access it grants is the access it names.
         let restricted = settings_in_force(self.public_access_block(), account)
-            .restrict_public_buckets;
+            .restrict_public_buckets
+            && self
+                .policy
+                .as_deref()
+                .is_some_and(policy_grants_public_access);
         let by_policy = self
             .policy
             .as_deref()
-            .map(|policy| {
-                policy_decision_for_anonymous(policy, GET_OBJECT_ACTION, &object_arn(bucket, key))
-            })
+            .map(|policy| policy_decision_for_anonymous(policy, action, resource))
             // A bucket carrying no policy has no policy to state anything, which is the
             // decision a document that says nothing about the request reaches.
             .unwrap_or_default();
@@ -1350,7 +1490,12 @@ impl Bucket {
     /// `false` is a bucket carrying NO metadata configuration, in which case nothing is
     /// written: there is no configuration to enable a table for, and the caller answers
     /// [`METADATA_CONFIGURATION_NOT_FOUND_CODE`].
-    pub fn update_metadata_annotation_table(
+    ///
+    /// PRIVATE: a table this provisions is a table of the managed table bucket, which the
+    /// STORE reaches, so [`ComAmazonawsS3Amazons3State::update_metadata_annotation_table`] is
+    /// the one way in — it is what creates the table in the service that owns it and what
+    /// takes one back, so the bucket's record and that store cannot be written apart.
+    pub(super) fn update_metadata_annotation_table(
         &mut self,
         configuration_state: String,
         role: Option<String>,
@@ -1832,13 +1977,13 @@ impl Bucket {
     /// `PutBucketEncryption` associated with it, or the single SSE-S3 rule every bucket
     /// carries until one does ([`default_encryption_rule`]).
     ///
-    /// A configured rule that names NO `BlockedEncryptionTypes` leaves the bucket's blocked
-    /// set at [`DEFAULT_BLOCKED_ENCRYPTION_TYPES`], which is what this materialises:
-    /// blocking an encryption type is "a bucket-level setting … used to prevent the upload
-    /// of new objects encrypted with the specified server-side encryption type", one whose
-    /// own enum publishes the value that UNBLOCKS it (`NONE`, beside `SSE-C` —
-    /// `smithy_query(query="shape",shape="EncryptionType")`), so a configuration that says
-    /// nothing about it neither turns the blocking off nor hides it from a reader.
+    /// A configured rule is reported with exactly the members it was configured with, except
+    /// for the blocked set: `BlockedEncryptionTypes` is "a bucket-level setting for Amazon S3
+    /// general purpose buckets used to prevent the upload of new objects encrypted with the
+    /// specified server-side encryption type"
+    /// (`ServerSideEncryptionRule$BlockedEncryptionTypes`) rather than a per-put one, so a
+    /// rule that named none is in force with the set the bucket carries anyway
+    /// ([`default_blocked_encryption_types`]) and only a rule that NAMED a set replaces it.
     ///
     /// COMPUTED, never stored: a bucket that was never configured keeps [`Self::encryption`]
     /// at `None`, so reading this changes nothing a later caller sees. This is what
@@ -1858,6 +2003,38 @@ impl Bucket {
                 .collect(),
             None => vec![default_encryption_rule()],
         }
+    }
+
+    /// Whether the bucket's default encryption configuration BLOCKS an upload that supplies
+    /// its own encryption key (SSE-C).
+    ///
+    /// `BlockedEncryptionTypes` is "a bucket-level setting for Amazon S3 general purpose
+    /// buckets used to prevent the upload of new objects encrypted with the specified
+    /// server-side encryption type" (`ServerSideEncryptionRule$BlockedEncryptionTypes`), and
+    /// "currently, this parameter only supports blocking or unblocking server-side encryption
+    /// with customer-provided keys (SSE-C)" (same member) — so the question a write asks of the
+    /// bucket is whether [`SSE_C_ENCRYPTION_TYPE`] is among the types any rule in force blocks.
+    ///
+    /// Read off the rules IN FORCE ([`Self::effective_encryption_rules`]), the same accessor
+    /// `GetBucketEncryption` reports from, so what a write is refused for is exactly what a read
+    /// of the subresource says the bucket blocks. A DIRECTORY bucket carries no such setting —
+    /// it is a general purpose bucket setting, and that kind of bucket refuses a
+    /// customer-provided key for its own reason
+    /// ([`crate::service::object_write::directory_bucket_customer_key_refusal`]) — so it blocks
+    /// nothing here.
+    ///
+    /// Reading it writes nothing, exactly as reading the rules does.
+    pub fn blocks_customer_key_encryption(&self) -> bool {
+        !self.is_directory()
+            && self.effective_encryption_rules().iter().any(|rule| {
+                rule.blocked_encryption_types
+                    .as_deref()
+                    .is_some_and(|blocked| {
+                        blocked
+                            .iter()
+                            .any(|encryption_type| encryption_type == SSE_C_ENCRYPTION_TYPE)
+                    })
+            })
     }
 
     /// The encryption an object written to this bucket WITHOUT naming any encryption of its
@@ -2028,6 +2205,17 @@ impl Bucket {
         self.stored_version(key, version_id)?.as_object()
     }
 
+    /// The DELETE MARKER version of `key` that `version_id` names, or `None` when the bucket
+    /// holds no such version or that version holds an object.
+    ///
+    /// The read seam for the refusal every object-level operation answers a version that is a
+    /// marker with ([`crate::scaffolded::Scaffolded::delete_marker_method_not_allowed`]),
+    /// which has to NAME the marker it refused — so the marker itself is resolved here rather
+    /// than each handler asking whether the version merely is one.
+    pub fn delete_marker_version(&self, key: &str, version_id: &str) -> Option<&DeleteMarker> {
+        self.stored_version(key, version_id)?.as_delete_marker()
+    }
+
     /// The object version a request ADDRESSES: the one `version_id` names, or the key's
     /// current object when the request names no version.
     ///
@@ -2040,6 +2228,36 @@ impl Bucket {
         match version_id {
             None => self.object(key),
             Some(version_id) => self.object_version(key, version_id),
+        }
+    }
+
+    /// The version id a READ of one of this bucket's versions REPORTS, for a version the
+    /// store minted the id `minted` for — and `None` for an object of a bucket that has no
+    /// version ids at all.
+    ///
+    /// A bucket that CARRIES a versioning status has a version id for every version it
+    /// holds. `Enabled` mints a unique one ("All objects added to the bucket receive a
+    /// unique version ID"); every other version it holds is the `null` version
+    /// ([`NULL_VERSION_ID`]) — the write made while the status was `Suspended` ("All objects
+    /// added to the bucket receive the version ID null") and the object stored before the
+    /// status was ever set ("Objects stored in your bucket before you set the versioning
+    /// state have a version ID of null", both from `PutBucketVersioning`'s own
+    /// documentation). That id is one a reader reports and a request names
+    /// ([`Self::stored_version`] resolves it), so such a version is reported as the `null`
+    /// version rather than as a version with no id.
+    ///
+    /// A bucket whose versioning state has never been set is the one case with no version
+    /// ids: "if the versioning state has never been set on a bucket, it has no versioning
+    /// state" (same documentation), so a read of its object reports no version id at all.
+    ///
+    /// ONE place, so no two readers of one version can disagree about the id it carries.
+    pub fn reported_version_id(&self, minted: Option<&str>) -> Option<String> {
+        match minted {
+            Some(version_id) => Some(version_id.to_string()),
+            None => self
+                .versioning
+                .is_some()
+                .then(|| NULL_VERSION_ID.to_string()),
         }
     }
 

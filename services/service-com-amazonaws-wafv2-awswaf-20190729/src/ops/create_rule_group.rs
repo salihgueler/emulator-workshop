@@ -268,6 +268,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // Every judgement one statement earns from its OWN settings: a statement kind
+        // written where that kind may not appear, an enumerated setting outside the
+        // values it accepts, and a setting applied to a request component it is not
+        // defined for. The same judgements the web ACL save path makes, because a rule
+        // is the same rule inside a rule group — and all of them are made before
+        // anything is written, so a refused create leaves no rule group behind.
+        if let Some(refusal) = crate::state::statement_settings_refusal(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            return Err(CreateRuleGroupErrorModeled::WAFInvalidParameterException(refusal).into());
+        }
+
+        // Every precondition the monetization settings put on the document being
+        // written: the namespace the feature is available in, the rules that may take
+        // its action, and the configuration those payments settle against. The same
+        // judgements the web ACL save path makes, because the setting lives on both
+        // kinds of resource — and all of them are made before anything is written, so
+        // a refused create leaves no rule group behind.
+        if let Some(refusal) = crate::state::monetization_save_refusal(
+            &input.scope,
+            input.rules.as_deref().unwrap_or_default(),
+            input.monetization_config.as_ref(),
+            crate::state::MONETIZED_RESOURCE_RULE_GROUP,
+        ) {
+            return Err(refusal
+                .refuse(
+                    CreateRuleGroupErrorModeled::WAFInvalidOperationException,
+                    CreateRuleGroupErrorModeled::WAFInvalidParameterException,
+                )
+                .into());
+        }
+
         // A `ChallengeConfig` is "available at the web ACL level and in each rule",
         // and for the Challenge action the immunity time has a floor of its own,
         // above the modelled one that applies to a CAPTCHA immunity: a save carrying
@@ -316,7 +348,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        let region = crate::service::requests::request_region(ctx.parts());
+        // The region whose namespace this rule group lands in: a REGIONAL group
+        // belongs to the region of the endpoint that created it, a CLOUDFRONT-scoped
+        // one to the one global namespace (`crate::state::namespace_region`).
+        let region = crate::service::requests::namespace_region(&input.scope, ctx.parts());
         let mut state = state.lock();
 
         // Every reference the rule tree carries must name an entity this service
@@ -365,7 +400,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "You cannot change the name of a rule group after you create it"
         // (`Name`'s doc), and a scope is a namespace, so a name already taken in
         // this scope is a duplicate.
-        let name_key = (input.scope.clone(), input.name.clone());
+        let name_key = crate::state::name_key(&input.scope, &region, &input.name);
         if state.rule_group_names.contains_key(&name_key) {
             crate::state::audit(
                 "CreateRuleGroup",
@@ -380,7 +415,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        if state.rule_groups_in_scope(&input.scope) >= crate::state::MAX_RULE_GROUPS_PER_SCOPE {
+        if state.rule_groups_in_scope(&input.scope, &region)
+            >= crate::state::MAX_RULE_GROUPS_PER_SCOPE
+            || state.region_partitions_exhausted(&input.scope, &region)
+        {
             crate::state::audit(
                 "CreateRuleGroup",
                 &input.scope,
@@ -492,6 +530,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         state.rule_groups.insert(
             (input.scope.clone(), id.clone()),
             crate::state::RuleGroupEntry {
+                region: region.clone(),
                 scope: input.scope.clone(),
                 rule_group,
                 lock_token,

@@ -48,10 +48,15 @@
 //! whose recordings show it, and is asked before the envelope.
 //!
 //! [`too_many_properties`], [`missing_required_properties`], [`instance_type_mismatch`],
-//! [`array_too_short`], [`pattern_mismatch`],
+//! [`array_too_short`], [`array_too_long`], [`array_contains_duplicates`],
+//! [`pattern_mismatch`],
 //! [`string_too_long`], [`string_too_short`], [`numeric_above_maximum`],
 //! [`numeric_below_minimum`] and [`enum_value_not_found`] are the SENTENCES that layer states
-//! for the constraint classes it reports on a member it read from the request BODY. A service whose front door words
+//! for the constraint classes it reports on a member it read from the request BODY,
+//! [`instance_matched_not_exactly_one_schema`] the one it states for a member validated
+//! against a CHOICE of schemas that matches other than exactly one of them, and
+//! [`format_attribute_not_supported`] the one it states about ITSELF for a `format`
+//! attribute it implements no check for. A service whose front door words
 //! those findings itself — because it has to tell a body member from one bound to the URI,
 //! which the refusal seam cannot — builds them from here, so the sentences do not drift
 //! per crate. [`expected_vendor`] is the one sentence here that is not a schema finding:
@@ -63,13 +68,21 @@
 //! shows its words for them — has the whole message in one call:
 //! [`pattern_constraint_report`], the bracketed list over [`pattern_mismatch`], which
 //! declines any refusal holding another class so no message is half in one voice and half
-//! in the other.
+//! in the other. A service that states them for EVERY class takes [`schema_finding`], the
+//! one dispatch from a violation class to the sentence that layer states about it, over
+//! [`bracketed_findings`].
 //!
 //! The other difference this module owns is the VALUE half of a clause: a COLLECTION
 //! (list or map) whose `@length` was broken is stated with no value at all —
 //! `Value at '<member path>' failed to satisfy constraint: …` — where a scalar states the
 //! value it submitted. There is no scalar rendering of a list or a map, so none is
 //! invented.
+//!
+//! A service whose recordings state a `@length` violation's LENGTH in place of its value
+//! (`Value with length <n> at '<member path>' …`) reads that number here as well
+//! ([`stated_length`]): `@length` counts a string's characters, a collection's elements and
+//! a blob's bytes, none of which the violation carries, so it comes off the walk's own
+//! renderings and the value re-read from the request.
 //!
 //! The same half is dropped for a member whose value the refusal WITHHOLDS: a member
 //! modelled `@sensitive` is one the service never discloses, so its clause names the
@@ -140,7 +153,10 @@
 //! element of a list that is not `@sparse` also has to be present, or one whose list members
 //! are nested inside structures, which are looked up under their own member names — states
 //! that set itself and hands it to [`aws_validation_refusal_over_elements_stating`], which
-//! keeps every other clause, the value half and the envelope here.
+//! keeps every other clause, the value half and the envelope here — or, where that service
+//! ALSO quotes the collection and withholds a `@sensitive` member's value, to
+//! [`aws_validation_refusal_over_elements_stating_quoting_withholding`], the one entry point
+//! taking all three of those choices at once.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -151,7 +167,7 @@ use aws_smithy_schema_server::constraints::{
 use aws_smithy_schema_server::{envelope, Violation, ViolationKind};
 use smithy_server_runtime::{Refusal, Refused};
 
-use crate::validation::{list_of_element, unanchored};
+use crate::validation::{list_of_element, unanchored, SubmittedEcho};
 
 /// The two suffixes the validating walk renders a COLLECTION's size with when it
 /// length-checks one: a list as `<n> items`, a map as `<n> entries`
@@ -196,6 +212,63 @@ pub fn map_entry_count(stored: &str) -> Option<usize> {
 #[must_use]
 pub fn list_item_count(stored: &str) -> Option<usize> {
     collection_size(stored, " items")
+}
+
+/// How many bytes the framework's rendering of a BLOB member states, when `stored` is one.
+/// `None` for a collection's rendering and for a caller's own string.
+///
+/// The third rendering the walk writes in place of a value it has no text for, beside the two
+/// collection summaries above: a blob has no text rendering at all, so a clause about one
+/// states `<n> bytes` and nothing of its content. `pub` for the same reason [`list_item_count`]
+/// is — a service that reads a stored echo to tell one of the walk's own renderings from a
+/// caller's text has no other means to tell this one, and two services must not disagree about
+/// which is which.
+///
+/// Read as the walk's rendering only when the count it states EXCEEDS the text stating it,
+/// which is the discipline [`crate::validation::named_byte_count`] applies to the elision
+/// marker and for the same reason: `4096 bytes` summarises a blob, while `5 bytes` is seven
+/// characters a caller sent.
+#[must_use]
+pub fn blob_byte_count(stored: &str) -> Option<usize> {
+    let named = collection_size(stored, " bytes")?;
+    (named > stored.len()).then_some(named)
+}
+
+/// Which COLLECTION a `@length` violation is about, and how much of it the request
+/// carried.
+///
+/// The two shapes a length bound reaches besides a string, told apart because a schema
+/// finding states a different sentence for each: a list is an ARRAY ([`array_too_short`],
+/// [`array_too_long`]) and a map is the request's own JSON OBJECT, whose ceiling is a
+/// property count ([`too_many_properties`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmittedCollection {
+    /// A list, carrying this many elements.
+    List(usize),
+    /// A map, carrying this many entries.
+    Map(usize),
+}
+
+/// Which collection `violation` is about and how large it was, or `None` when it is about
+/// a string — a caller's own value rather than a collection the walk summarised.
+///
+/// Read off the summary the validating walk stores in place of a value for a collection it
+/// length-checked, through the two shared readings of that summary ([`list_item_count`] and
+/// [`map_entry_count`]): the violation carries the constraint that was broken, not the kind
+/// of shape that broke it, so that summary is the only signal there is.
+///
+/// THE HOME for that dispatch, which every service wording a schema finding needs and each
+/// had to spell for itself:
+/// `services/service-com-amazonaws-pcaconnectorad-pcaconnectorad/src/service/schema_findings.rs`
+/// carries its own `Collection` / `collection_size` copy, written before this module had
+/// one, and is to be migrated onto this entry point rather than copied again.
+#[must_use]
+pub fn submitted_collection(violation: &Violation) -> Option<SubmittedCollection> {
+    let stored = violation.value.as_deref()?;
+    if let Some(found) = list_item_count(stored) {
+        return Some(SubmittedCollection::List(found));
+    }
+    map_entry_count(stored).map(SubmittedCollection::Map)
 }
 
 /// The clause a COLLECTION member's `@length` violation states — the framework's own,
@@ -258,6 +331,44 @@ pub fn quoting_the_submitted_collection(
             ..violation
         },
         _ => violation,
+    }
+}
+
+/// `violation` with the value half of its clause restored to the EMPTY collection the
+/// request submitted, where the framework's walk stored its own summary of one.
+///
+/// The same restoring rule as [`quoting_the_submitted_collection`], for the layer that has
+/// the violations but NOT the request they were found in
+/// (`Service::override_refusal`): the walk renders a list as `<n> items` and a map as
+/// `<n> entries`, and where that `<n>` is ZERO the collection is determined completely by
+/// the summary — an empty list renders `[]` and an empty map `{}`
+/// ([`crate::validation::rendered_list`], [`crate::validation::rendered_map`]) — so the
+/// collection AWS quotes can be stated without reading the request back.
+///
+/// ONLY that one clause is touched: a summary stating any other size needs the request's
+/// own elements and keeps the framework's text, and so does a violation whose stored value
+/// is already the caller's own bytes.
+#[must_use]
+pub fn quoting_an_empty_submitted_collection(violation: Violation) -> Violation {
+    if !matches!(
+        violation.kind,
+        ViolationKind::MinLength(_) | ViolationKind::MaxLength(_)
+    ) {
+        return violation;
+    }
+    let Some(stored) = violation.value.as_deref() else {
+        return violation;
+    };
+    let rendered = if list_item_count(stored) == Some(0) {
+        crate::validation::rendered_list(&[])
+    } else if map_entry_count(stored) == Some(0) {
+        crate::validation::rendered_map(&[])
+    } else {
+        return violation;
+    };
+    Violation {
+        value: Some(rendered),
+        ..violation
     }
 }
 
@@ -342,6 +453,89 @@ pub fn valueless_clause(violation: &Violation) -> Option<String> {
     };
     let requirement_half = violation.message().strip_prefix(&value_half)?.to_string();
     Some(format!("Value {requirement_half}"))
+}
+
+/// The length the violated `@length` check COUNTED, for a clause that states it, and `None`
+/// for every other constraint class and for a value nothing at hand measures.
+///
+/// A service whose refusals name that number states it in front of the member (`Value with
+/// length <n> at '<member path>' …`), and the number is not on the violation, which carries
+/// the BOUND that was broken and not the size that broke it. `@length` counts a string's
+/// characters, a collection's elements and a blob's bytes, so it is read off the value, from
+/// the two places a value reaches a clause:
+///
+/// * the validating walk's own rendering of a value it has no text for, which states the
+///   size it counted — a list as `<n> items`, a map as `<n> entries`
+///   ([`list_item_count`], [`map_entry_count`]), a blob as the bytes it held
+///   ([`blob_byte_count`]);
+/// * the value the caller submitted, re-read from the request
+///   ([`SubmittedEcho::Rendered`]) and measured in CHARACTERS, which is what `@length`
+///   counts on a string.
+///
+/// `None` rather than a number nothing measured, which is the fail-safe direction — a clause
+/// then names the member and the requirement alone: a seam that holds no request, a value
+/// elided past the bounds the collecting walk states
+/// ([`crate::validation::named_byte_count`] reads that marker), and a COLLECTION reached
+/// with no size beside it (a `@sensitive` collection member, whose summary the walk
+/// withholds), whose rendering is its elements rather than how many there were.
+///
+/// `pub` because this is one reading of the walk's own renderings, shared for the reason
+/// [`list_item_count`] is: two services must not state two different lengths for one value.
+#[must_use]
+pub fn stated_length(violation: &Violation, echo: &SubmittedEcho) -> Option<usize> {
+    if !matches!(
+        violation.kind,
+        ViolationKind::MinLength(_) | ViolationKind::MaxLength(_)
+    ) {
+        return None;
+    }
+    if let Some(summarised) = violation.value.as_deref().and_then(summarised_size) {
+        return Some(summarised);
+    }
+    match echo {
+        SubmittedEcho::Rendered(submitted) => measured_value(submitted),
+        // The walk's own rendering of the value is all there is: measurable only while it IS
+        // the value, never once it has been elided into a prefix plus the marker naming the
+        // whole value's byte count.
+        _ => violation
+            .value
+            .as_deref()
+            .filter(|stored| crate::validation::named_byte_count(stored).is_none())
+            .and_then(measured_value),
+    }
+}
+
+/// The size the walk's own summary of a value it has no text for states — a list's items, a
+/// map's entries, a blob's bytes — and `None` for a caller's own text.
+fn summarised_size(stored: &str) -> Option<usize> {
+    list_item_count(stored)
+        .or_else(|| map_entry_count(stored))
+        .or_else(|| blob_byte_count(stored))
+}
+
+/// `rendering` measured the way `@length` counts the value it renders: the characters of
+/// the value's own text.
+///
+/// `None` for a rendering that is not that text and whose characters would therefore state a
+/// length no check counted: the rendering of a COLLECTION, which states the elements it held
+/// rather than how many of them there were, and the buffer a BLOB was read into
+/// ([`crate::validation::rendered_blob`]), whose own byte count is the length instead.
+fn measured_value(rendering: &str) -> Option<usize> {
+    if let Some(bytes) = crate::validation::rendered_blob_bytes(rendering) {
+        return Some(bytes);
+    }
+    (!renders_a_collection(rendering)).then(|| rendering.chars().count())
+}
+
+/// Whether `rendering` is how a LIST or a MAP renders inside a clause
+/// ([`crate::validation::rendered_list`], [`crate::validation::rendered_map`]): bracketed
+/// elements, or a braced set of entries.
+fn renders_a_collection(rendering: &str) -> bool {
+    let bounded = |open: char, close: char| {
+        let mut characters = rendering.chars();
+        characters.next() == Some(open) && characters.next_back() == Some(close)
+    };
+    bounded('[', ']') || bounded('{', '}')
 }
 
 /// The sentence a JSON-schema layer states for an object carrying more properties than
@@ -438,6 +632,68 @@ pub fn array_too_short(found: usize, min: i64) -> String {
     format!(
         "array is too short: must have at least {min} elements but instance has {found} elements"
     )
+}
+
+/// The finding that layer states for an ARRAY carrying more elements than its schema
+/// admits: the maximum the schema declares and the count the instance carries.
+///
+/// The mirror of [`array_too_short`], down to the value half it has none of:
+/// `services/service-com-amazonaws-deadline-deadline/src/state.rs` carries its own inlined
+/// copy of this sentence, written before this module had it, and is to be migrated onto
+/// this one rather than copied again.
+#[must_use]
+pub fn array_too_long(found: usize, max: i64) -> String {
+    format!(
+        "array is too long: must have at most {max} elements but instance has {found} elements"
+    )
+}
+
+/// The finding that layer states for an ARRAY whose elements its schema requires to be
+/// distinct and which carries the same element twice.
+///
+/// The requirement is about the array as a whole rather than about one element, so the
+/// finding states it and nothing else: neither the repeated element nor its position.
+#[must_use]
+pub fn array_contains_duplicates() -> String {
+    "array must not contain duplicate elements".to_string()
+}
+
+/// The finding that layer states for an instance validated against a CHOICE of schemas —
+/// the alternatives of a union, or the forms one document member admits — that does not
+/// match exactly one of them: how many alternatives the instance DID match, and how many
+/// the schema offers.
+///
+/// A choice states its OWN outcome and never the sub-constraint one alternative failed, so
+/// the finding carries neither the value the instance held nor the members an alternative
+/// admits. `alternatives` is the count the service's PUBLISHED schema declares for that
+/// choice, which the member list of the model need not agree with (a schema may publish one
+/// alternative per FORM a member admits), so it is passed in rather than counted here.
+///
+/// `services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/src/state.rs`
+/// carries its own inlined copy of this sentence, for the policy document it validates,
+/// written before this module had it; it is to be migrated onto this one rather than copied
+/// again.
+#[must_use]
+pub fn instance_matched_not_exactly_one_schema(matched: usize, alternatives: usize) -> String {
+    format!(
+        "instance failed to match exactly one schema (matched {matched} out of {alternatives})"
+    )
+}
+
+/// The finding that layer states about ITSELF for a schema declaring a `format` attribute
+/// the validator implements no check for: the attribute, double-quoted.
+///
+/// It reports on the validator rather than on a value, so it refuses nothing on its own and
+/// names no member. `attribute` is the attribute as the schema spells it (`"double"`,
+/// `"int32"`, `"password"`), which follows the TYPE a member is modelled with.
+///
+/// `services/service-com-amazonaws-connectcontactlens-amazonconnectcontactlens/src/service/invalid_request.rs`
+/// and `services/service-com-amazonaws-deadline-deadline/src/state.rs` carry their own
+/// inlined copies of this sentence, written before this module had it, and are to be
+/// migrated onto this one rather than copied again.
+#[must_use]
+pub fn format_attribute_not_supported(attribute: &str) -> String {
+    format!("format attribute \"{attribute}\" not supported")
 }
 
 /// The finding that layer states for a number above the maximum its schema admits: that
@@ -655,6 +911,33 @@ pub fn in_pattern_first_order(violations: &[Violation]) -> Vec<&Violation> {
     keyed.into_iter().map(|(_, violation)| violation).collect()
 }
 
+/// The violations of ONE refusal in the order a front door states them that reports its
+/// clauses by MEMBER PATH: the paths compared as text, so a request breaking two members'
+/// constraints is refused with the same message whichever order it listed those members in.
+///
+/// The framework's walk reports violations in the order it REACHED them — the input shape's
+/// member order for a value it read, the deserializer's for a member that was absent — which
+/// is a fact about the model rather than about the request. A front door that holds its
+/// findings by the member they name states them in this order instead.
+///
+/// STABLE, and over the path alone, so two requirements of ONE member keep the order the walk
+/// collected them in and only the members move. Only the ORDER changes: each clause, its
+/// member path and its requirement stay the framework's, so a service that takes this cannot
+/// word a constraint differently from one that does not. A service hands its violations
+/// through this before the envelope is rendered.
+///
+/// THE HOME for this order:
+/// `services/service-com-amazonaws-personalizeevents-amazonpersonalizeevents`'s
+/// `in_member_path_order`, and `directoryservicedata-directoryservicedata` and
+/// `osis-amazonopensearchingestionservice` inline, each carry the same sort, written before
+/// this module had one, and are to be migrated onto this function rather than copied again.
+#[must_use]
+pub fn in_member_path_order(violations: &[Violation]) -> Vec<&Violation> {
+    let mut ordered: Vec<&Violation> = violations.iter().collect();
+    ordered.sort_by(|one, other| one.path.cmp(&other.path));
+    ordered
+}
+
 /// A service's own statement of the value sets it lists in an order of its own: one row
 /// per enumerated type, holding the values as the MODEL declares them and the values as
 /// the SERVICE states them, in the order it states them.
@@ -847,6 +1130,91 @@ pub fn in_float_value_rendering(
 #[must_use]
 pub fn bracketed_findings(findings: &[String]) -> String {
     format!("[{}]", findings.join(", "))
+}
+
+/// The ONE finding a JSON-schema layer states about a value that broke a rule its schema
+/// declares, or `None` for a violation that layer states no finding about.
+///
+/// The dispatch from a violation CLASS to its sentence, in one place: every service whose
+/// front door reports these findings was spelling the same `match` over
+/// [`ViolationKind`], and a second copy of it is how one service comes to word a class
+/// differently from another handed the same violation. The sentences themselves are the
+/// ones beside it in this module, so what is single-homed here is which sentence a class
+/// takes and what goes into it.
+///
+/// `echo` is the value the caller submitted, as the collecting walk rendered it
+/// ([`crate::validation::SubmittedEcho`]) rather than as the framework elided it, because
+/// a finding that quotes a value quotes the bytes the request carried.
+///
+/// `None`, so the caller can leave the whole refusal to the framework's envelope rather
+/// than report it half in this layer's voice, for:
+///
+/// * a violation whose value the boundary WITHHELD (a member the model marks
+///   `@sensitive`), and one whose value that walk could not render: a finding states the
+///   value, and this layer neither discloses a withheld one nor invents one;
+/// * an object below a property MINIMUM, which no sentence here states;
+/// * a required property the request left out, which a JSON Schema states about the
+///   OBJECT rather than about one member ([`missing_required_properties`], over the
+///   property names as the schema spells them, which only the caller knows);
+/// * a class added upstream to the `#[non_exhaustive]` [`ViolationKind`].
+///
+/// `services/service-com-amazonaws-pcaconnectorad-pcaconnectorad/src/service/schema_findings.rs`
+/// carries its own copy of this dispatch, written before this module had one, and declines
+/// two classes beside those — a list above its maximum and a repeated element — because no
+/// recording of that service shows its words for them; it is to be migrated onto this entry
+/// point when one does, rather than copied again.
+#[must_use]
+pub fn schema_finding(
+    violation: &Violation,
+    echo: &crate::validation::SubmittedEcho,
+) -> Option<String> {
+    if violation.sensitive {
+        return None;
+    }
+    let submitted = match echo {
+        crate::validation::SubmittedEcho::Rendered(value) => Some(value.as_str()),
+        crate::validation::SubmittedEcho::Absent | crate::validation::SubmittedEcho::Unrendered => {
+            None
+        }
+    };
+    match &violation.kind {
+        // The values the model declares for the enumerated type, in its declared order —
+        // the order the validating walk carries them in — and the submitted value.
+        ViolationKind::EnumValue(permitted) => {
+            Some(enum_value_not_found(submitted?, permitted))
+        }
+        // The expression as the MODEL declares it, anchors included: this is the schema's
+        // own expression, not the per-member clause's rendering of it.
+        ViolationKind::Pattern(pattern) => Some(pattern_mismatch(pattern, submitted?)),
+        // `@length` bounds a string's characters, a list's elements and a map's entries, and
+        // this layer states a different finding for each: a string quotes itself and its
+        // length, an ARRAY states the two counts (it has no scalar rendering to quote), and a
+        // MAP is the request's own JSON OBJECT, so its ceiling is a property count.
+        ViolationKind::MinLength(min) => match submitted_collection(violation) {
+            Some(SubmittedCollection::List(found)) => Some(array_too_short(found, *min)),
+            Some(SubmittedCollection::Map(_)) => None,
+            None => {
+                let value = submitted?;
+                Some(string_too_short(value, value.chars().count(), *min))
+            }
+        },
+        ViolationKind::MaxLength(max) => match submitted_collection(violation) {
+            Some(SubmittedCollection::List(found)) => Some(array_too_long(found, *max)),
+            Some(SubmittedCollection::Map(found)) => Some(too_many_properties(found, *max)),
+            None => {
+                let value = submitted?;
+                Some(string_too_long(value, value.chars().count(), *max))
+            }
+        },
+        // A number outside its `@range`: the bound as the model writes it and the value as
+        // the request carried it, neither re-rendered here.
+        ViolationKind::MinValue(min) => Some(numeric_below_minimum(submitted?, min)),
+        ViolationKind::MaxValue(max) => Some(numeric_above_maximum(submitted?, max)),
+        // A rule about the collection AS A WHOLE, which names neither the value nor the
+        // element that repeated.
+        ViolationKind::UniqueItems => Some(array_contains_duplicates()),
+        _ => None,
+    }
 }
 
 /// The whole message a service states for a request whose values are outside the
@@ -1526,6 +1894,7 @@ pub fn aws_validation_refusal_over_elements_stating(
         &quoted_collection,
         &|_| false,
         &element_set,
+        &|_| None,
     )
 }
 
@@ -1555,6 +1924,46 @@ pub fn aws_validation_refusal_over_elements_quoting(
         &quoted_collection,
         &|_| false,
         &|_| None,
+        &|_| None,
+    )
+}
+
+/// [`aws_validation_refusal_over_elements_quoting`], with a constraint broken by one of a
+/// MAP's VALUES stated at the MAP MEMBER too — the entry point for a service whose
+/// recordings show BOTH collection groupings.
+///
+/// The framework checks a map's value shape on each ENTRY and reports it at that entry
+/// (`<map member>.<key>`) with the one constraint that failed, where AWS reports it at the
+/// map member, quoting the value that member held and listing the value shape's whole
+/// declared set. `map_value_clause` is asked for that clause BY THE VIOLATION'S PATH, and
+/// `None` keeps the framework's per-entry clause — so a service states only the maps whose
+/// clause is its own. The clause itself is built by the one layer that can: the map a clause
+/// quotes is the value that member held, which no violation carries and only the request can
+/// answer ([`crate::submitted_collections::stated_map_value_clauses`], which owns the
+/// sentence, the set read off the same schemas and every bound on what one clause may
+/// quote).
+///
+/// Two entries of one map, and two constraints of one value, yield the SAME clause — it
+/// names the member, the whole map and the whole set — so the dedupe below states it once:
+/// one offending map is ONE validation error. Everything else is
+/// [`aws_validation_refusal_over_elements_quoting`]'s: the same grouping over a list's
+/// elements, the same value half, the same envelope and the same clauses for every other
+/// violation.
+pub fn aws_validation_refusal_over_collections_quoting(
+    refusal: &Refusal,
+    input_schemas: &[&'static Schema],
+    quote_pattern: impl Fn(&str) -> String,
+    quoted_collection: impl Fn(&str) -> Option<String>,
+    map_value_clause: impl Fn(&str) -> Option<String>,
+) -> Option<Refused> {
+    grouped_refusal(
+        refusal,
+        input_schemas,
+        &quote_pattern,
+        &quoted_collection,
+        &|_| false,
+        &|_| None,
+        &map_value_clause,
     )
 }
 
@@ -1582,6 +1991,7 @@ pub fn aws_validation_refusal_over_elements_withholding(
         &quote_pattern,
         &|_| None,
         &withholds_value,
+        &|_| None,
         &|_| None,
     )
 }
@@ -1614,6 +2024,7 @@ pub fn aws_validation_refusal_over_elements_quoting_withholding(
         &quoted_collection,
         &withholds_value,
         &|_| None,
+        &|_| None,
     )
 }
 
@@ -1644,6 +2055,41 @@ pub fn aws_validation_refusal_over_elements_stating_withholding(
         &|_| None,
         &withholds_value,
         &element_set,
+        &|_| None,
+    )
+}
+
+/// [`aws_validation_refusal_over_elements_stating`], with BOTH the collection a grouped
+/// clause quotes and the members whose value the refusal WITHHOLDS decided by the caller —
+/// the entry point for a service that takes all three choices this module offers.
+///
+/// Each is the choice one of the entry points above takes alone, composed over the one
+/// [`grouped_refusal`] body: the nested requirement of a grouped clause
+/// ([`aws_validation_refusal_over_elements_stating`], for a service whose list members sit
+/// INSIDE structures the handed-over schemas name under their own member names, so the set
+/// cannot be looked up by the member path the clause is stated at), the collection that
+/// clause quotes ([`aws_validation_refusal_over_elements_quoting`], which only the request
+/// can answer) and the value half of every OTHER clause
+/// ([`aws_validation_refusal_over_elements_withholding`], for a refusal that withholds what
+/// a `@sensitive` member submitted). A grouped clause is never asked the last question, so
+/// the rules compose rather than overlap, and everything none of them covers — the grouping,
+/// the envelope, the member paths, the `@pattern` rendering and every other requirement — is
+/// that same body's and the framework's.
+pub fn aws_validation_refusal_over_elements_stating_quoting_withholding(
+    refusal: &Refusal,
+    quote_pattern: impl Fn(&str) -> String,
+    quoted_collection: impl Fn(&str) -> Option<String>,
+    withholds_value: impl Fn(&str) -> bool,
+    element_set: impl Fn(&str) -> Option<String>,
+) -> Option<Refused> {
+    grouped_refusal(
+        refusal,
+        &[],
+        &quote_pattern,
+        &quoted_collection,
+        &withholds_value,
+        &element_set,
+        &|_| None,
     )
 }
 
@@ -1733,6 +2179,7 @@ fn grouped_refusal(
     quoted_collection: &dyn Fn(&str) -> Option<String>,
     withholds_value: &dyn Fn(&str) -> bool,
     element_set: &dyn Fn(&str) -> Option<String>,
+    map_value_clause: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Refused> {
     let Refusal::Invalid(violations) = refusal else {
         return None;
@@ -1763,6 +2210,11 @@ fn grouped_refusal(
                     ),
                 }
             })
+            // A constraint one of a MAP's VALUES broke is the other collection grouping:
+            // the clause the caller states at the map member, which needs the request the
+            // map was carried in (see
+            // [`aws_validation_refusal_over_collections_quoting`]).
+            .or_else(|| map_value_clause(&violation.path))
             .or_else(|| {
                 withholds_value(&violation.path)
                     .then(|| valueless_clause(violation))
@@ -1973,7 +2425,7 @@ mod tests {
         aws_validation_refusal_withholding_with, element_set_requirement, enum_value_bucket,
         enum_value_not_found,
         envelope_over, float_value_text, hashed_enum_order, in_float_value_rendering,
-        in_hashed_enum_order, in_pattern_first_order, in_stated_enum_order,
+        in_hashed_enum_order, in_member_path_order, in_pattern_first_order, in_stated_enum_order,
         instance_type_mismatch, map_key_refusal,
         map_key_refusal_quoting, map_key_requirements_refusal, must_be_at_least, must_be_at_most,
         must_be_one_of,
@@ -1981,9 +2433,11 @@ mod tests {
         parameter_value_mismatch, parameters_value_mismatch, pattern_constraint_report,
         pattern_mismatch, pattern_requirement_unstated, property_count_refusal,
         quoting_the_submitted_collection, quoting_the_whole_submitted_value, requirement,
-        stated_enum_value_set, string_too_long, string_too_short, StatedEnumValueSets,
+        stated_enum_value_set, stated_length, string_too_long, string_too_short,
+        StatedEnumValueSets,
     };
-    use crate::validation::unanchored_grouping_alternation;
+    use crate::validation::{rendered_blob, rendered_list, unanchored_grouping_alternation,
+        SubmittedEcho};
     use aws_smithy_schema::{Schema, ShapeId, ShapeType, TraitMap};
     use aws_smithy_schema_server::constraints::{
         ElementConstraintsTrait, LengthTrait, PatternTrait,
@@ -1999,6 +2453,146 @@ mod tests {
             kind,
             value: Some(value.to_owned()),
             sensitive: false,
+        }
+    }
+
+    /// RULE: the length a `@length` clause states is the size the check counted — a
+    /// string's characters, a collection's elements, a blob's bytes — read off the walk's
+    /// own rendering of the value or off the value re-read from the request; no other
+    /// constraint class states one, and neither does a value nothing at hand measures.
+    ///
+    /// The rows span what that generalises over: the kind of shape the length was counted
+    /// on, which bound was broken, where the number is read from, and the values no length
+    /// can be stated for.
+    #[test]
+    fn a_length_clause_states_the_size_the_check_counted() {
+        /// One row: the case it names, the constraint it broke, the value the walk holds,
+        /// how a clause can state that value, and the length stated for it.
+        type LengthRow = (
+            &'static str,
+            ViolationKind,
+            Option<String>,
+            SubmittedEcho,
+            Option<usize>,
+        );
+
+        // (case, kind, the value the walk holds, the echo, the length stated)
+        let rows: Vec<LengthRow> = vec![
+            (
+                "a string over its maximum, re-read from the request",
+                ViolationKind::MaxLength(64),
+                Some("n".repeat(65)),
+                SubmittedEcho::Rendered("n".repeat(65)),
+                Some(65),
+            ),
+            (
+                "a string under its minimum",
+                ViolationKind::MinLength(1),
+                Some(String::new()),
+                SubmittedEcho::Rendered(String::new()),
+                Some(0),
+            ),
+            (
+                "a string of multi-byte characters, counted in characters",
+                ViolationKind::MaxLength(3),
+                Some("\u{e9}\u{e9}\u{e9}\u{e9}".to_owned()),
+                SubmittedEcho::Rendered("\u{e9}\u{e9}\u{e9}\u{e9}".to_owned()),
+                Some(4),
+            ),
+            (
+                "a sensitive string, whose summary the walk withheld",
+                ViolationKind::MaxLength(128),
+                None,
+                SubmittedEcho::Rendered("t".repeat(129)),
+                Some(129),
+            ),
+            (
+                "a list over its element maximum",
+                ViolationKind::MaxLength(10),
+                Some("11 items".to_owned()),
+                SubmittedEcho::Rendered(rendered_list(&["a", "b"])),
+                Some(11),
+            ),
+            (
+                "an empty list under its minimum",
+                ViolationKind::MinLength(1),
+                Some("0 items".to_owned()),
+                SubmittedEcho::Rendered("[]".to_owned()),
+                Some(0),
+            ),
+            (
+                "a map over its entry maximum",
+                ViolationKind::MaxLength(50),
+                Some("51 entries".to_owned()),
+                SubmittedEcho::Unrendered,
+                Some(51),
+            ),
+            (
+                "a blob rendering: its own byte count, not the width of the summary",
+                ViolationKind::MinLength(1),
+                None,
+                SubmittedEcho::Rendered(rendered_blob(0)),
+                Some(0),
+            ),
+            (
+                "a large blob, whose summary the walk kept",
+                ViolationKind::MaxLength(1024),
+                Some("1048576 bytes".to_owned()),
+                SubmittedEcho::Unrendered,
+                Some(1_048_576),
+            ),
+            (
+                "a value elided past the ceiling the collecting walk states",
+                ViolationKind::MaxLength(64),
+                Some("nnn... [20000 bytes]".to_owned()),
+                SubmittedEcho::Unrendered,
+                None,
+            ),
+            (
+                "a collection reached with no size beside it",
+                ViolationKind::MaxLength(10),
+                None,
+                SubmittedEcho::Rendered(rendered_list(&["a", "b"])),
+                None,
+            ),
+            (
+                "a member that was absent altogether",
+                ViolationKind::MinLength(1),
+                None,
+                SubmittedEcho::Absent,
+                None,
+            ),
+        ];
+
+        for (case, kind, stored, echo, expected) in rows {
+            let held = Violation {
+                path: "member".to_owned(),
+                kind,
+                value: stored,
+                sensitive: false,
+            };
+            let actual = stated_length(&held, &echo);
+            assert_eq!(
+                actual, expected,
+                "case {case:?}: expected {expected:?}, got {actual:?}"
+            );
+        }
+
+        // Every OTHER constraint class states no length, whatever value is at hand.
+        for kind in [
+            ViolationKind::MissingRequiredMember,
+            ViolationKind::MaxValue("100".to_owned()),
+            ViolationKind::MinValue("1".to_owned()),
+            ViolationKind::Pattern("^[a-z]+$".to_owned()),
+            ViolationKind::EnumValue(vec!["NUMERIC".to_owned()]),
+            ViolationKind::UniqueItems,
+        ] {
+            let held = violation("member", kind.clone(), "abcdef");
+            let actual = stated_length(&held, &SubmittedEcho::Rendered("abcdef".to_owned()));
+            assert_eq!(
+                actual, None,
+                "case {kind:?}: only a length clause states a length, got {actual:?}"
+            );
         }
     }
 
@@ -2067,6 +2661,67 @@ mod tests {
                     ("second", true),
                     ("second", false),
                 ],
+            ),
+            ("no violation at all", Vec::new(), Vec::new()),
+        ];
+
+        for (case, violations, expected) in cases {
+            let actual = stated(&violations);
+            assert_eq!(
+                actual, expected,
+                "case {case:?}: expected the order {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    /// RULE: the clauses come out ordered by the member path each is stated at, with two
+    /// requirements of one member in the order the walk collected them.
+    ///
+    /// The rows span what the order generalises over: two members the walk reported in the
+    /// wrong order and in the right one, a nested path against a top-level one, a member with
+    /// two requirements, and the empty refusal.
+    #[test]
+    fn the_clauses_come_out_ordered_by_member_path() {
+        /// The `(path, is a pattern)` pairs one ordering produced, as a reader sees them.
+        fn stated(violations: &[Violation]) -> Vec<(&str, bool)> {
+            in_member_path_order(violations)
+                .into_iter()
+                .map(|violation| {
+                    (
+                        violation.path.as_str(),
+                        matches!(violation.kind, ViolationKind::Pattern(_)),
+                    )
+                })
+                .collect()
+        }
+
+        let pattern = |path: &str| violation(path, ViolationKind::Pattern("^[a-z]+$".to_owned()), "NOPE");
+        let length = |path: &str| violation(path, ViolationKind::MinLength(1), "");
+
+        /// One row: the case, the violations the walk collected, and the order they come out
+        /// in.
+        type Row = (&'static str, Vec<Violation>, Vec<(&'static str, bool)>);
+
+        let cases: [Row; 5] = [
+            (
+                "two members the walk reported in the other order",
+                vec![length("name"), pattern("accountId")],
+                vec![("accountId", true), ("name", false)],
+            ),
+            (
+                "the same two in the order the paths already sort",
+                vec![pattern("accountId"), length("name")],
+                vec![("accountId", true), ("name", false)],
+            ),
+            (
+                "a nested member beside a top-level one",
+                vec![length("resourceId"), pattern("filterCriteria.comparison")],
+                vec![("filterCriteria.comparison", true), ("resourceId", false)],
+            ),
+            (
+                "two requirements of one member, which keep the walk's order",
+                vec![length("name"), pattern("name")],
+                vec![("name", false), ("name", true)],
             ),
             ("no violation at all", Vec::new(), Vec::new()),
         ];

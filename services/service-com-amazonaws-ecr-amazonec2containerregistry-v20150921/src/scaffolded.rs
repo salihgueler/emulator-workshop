@@ -177,15 +177,22 @@ impl SerializableStruct for ValidationException {
     }
 }
 
-/// The `message` member of the synthetic `AccessDeniedException` error shape.
+/// The member an `AccessDeniedException` carries its sentence in.
+///
+/// `Message`, capitalised, on every protocol: the AWS COMMON errors are rendered by the
+/// authorization layer in front of a service rather than from the service's own model, and
+/// that envelope names this member `Message` — which is also what the recorded ECR refusals
+/// carry, beside the lowercase `message` this service's MODELLED errors use. So the member
+/// name is the wire name here, not a `@jsonName` override: the awsJson protocols write a
+/// member under its Smithy name.
 static ACCESS_DENIED_MESSAGE: Schema = Schema::new_member(
     ShapeId::from_static(
-        "smithy.framework#AccessDeniedException$message",
+        "smithy.framework#AccessDeniedException$Message",
         "smithy.framework",
-        "message",
+        "Message",
     ),
     ShapeType::String,
-    "message",
+    "Message",
     0,
 )
 .with_xml_name("Message");
@@ -264,8 +271,8 @@ pub enum Scaffolded<E> {
     ///
     /// A COMMON error rather than a modeled one: this service's model declares no
     /// `AccessDeniedException`, so it cannot travel as [`Modeled`](Self::Modeled). It is
-    /// answered by [`crate::state::authorization`], the one gate the operations that reach a
-    /// repository's images and layers consult.
+    /// answered by [`crate::state::authorization`], the one gate every operation scoped to a
+    /// repository consults.
     AccessDenied(AccessDeniedException),
     /// The request was refused as invalid. Renders as HTTP 400 with the error code
     /// `ValidationException`.

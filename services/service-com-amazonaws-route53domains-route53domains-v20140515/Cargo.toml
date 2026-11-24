@@ -1,0 +1,43 @@
+[package]
+name = "service-com-amazonaws-route53domains-route53domains-v20140515"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+# The fleet's shared refusal wording: AWS's validation envelope, the value a clause
+# quotes, the members a refusal withholds and the order an enum's value set is listed in.
+service-common = { path = "../common" }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Calendar arithmetic: a domain's ExpirationDate is its registration date advanced by
+# `DurationInYears` CALENDAR years, which needs civil-date conversion, not 365-day steps.
+# Pinned to the version already in the resolved graph (vendor/server and
+# vendor/emulator-telemetry pin the same), so the workspace keeps one `time`. The root
+# manifest is not editable here, so this cannot be a `workspace = true` reference.
+time = "0.3.55"
+# The Public Suffix List, compiled in: which suffixes a registry actually delegates
+# under, so `DomainName` resolution asks a real rule rather than a hand-cut TLD table.
+psl = "2"
+# `OperationId` values: AWS renders them as UUIDs, so mint real v4 UUIDs.
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

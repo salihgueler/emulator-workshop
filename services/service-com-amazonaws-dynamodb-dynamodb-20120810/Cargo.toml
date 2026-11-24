@@ -25,6 +25,11 @@ http = { workspace = true }
 # what lets a document this service reads and reports back (a resource-based policy) keep
 # the member order it was written in (`state::policies`).
 serde_json = { workspace = true, features = ["preserve_order"] }
+# The deserialization layer asks the maintained JSON reader for ONE value of a request body
+# at one path, so the diagnosis a body it cannot read is refused with — the class found, the
+# type expected and the line and column it stopped at — is that reader's own rather than a
+# sentence written here (`service::request_layer`).
+serde = { workspace = true }
 tracing = { workspace = true }
 # Linear-time substring search over BYTES: `contains(path, :operand)` over a binary
 # attribute searches one caller-sized value for another, so the search has to cost the
@@ -80,6 +85,10 @@ ruzstd = "0.9"
 # `AWS/DynamoDB` `ConsumedReadCapacityUnits`/`ConsumedWriteCapacityUnits` back and what an
 # alarm on those metrics is evaluated against.
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# CloudWatch Logs owns the log group a table import reports its per-row errors in: recording
+# an import creates `/aws-dynamodb/imports` in that service's own log-group store, which is
+# where `DescribeLogGroups` then reports it and what the `CloudWatchLogGroupArn` an import
+# reader answers with names (`state::import_log_groups`).
 # `query_error_envelope`: the tree's one statement of how a response names the request it
 # answers (`x-amzn-RequestId`), wired into this service's operation dispatch and its
 # framework-level error renderers (`service::EmulatedService`).
@@ -95,14 +104,28 @@ rand = "0.9"
 # `sts:GetCallerIdentity` answers from, and reads the identity-based policies the IAM store
 # holds for that principal through STS's own view of it.
 service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+# The Account API owns which Regions this account has turned on (`EnableRegion` /
+# `GetRegionOptStatus`): the Region gate ahead of every operation reads that service's own
+# store, so a Region the account has not opted into serves no request here
+# (`state::region_opt_in`).
+service-com-amazonaws-account-account = { workspace = true }
 
 # WASM SPIKE: not in the browser build.
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
+service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
 service-com-amazonaws-kinesis-kinesis-20131202 = { workspace = true }
 service-com-amazonaws-kms-trentservice = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }
+
+# unique id a policy holds a principal by makes and deletes them through that service's own
+# API, mounted beside this one on the shared engine
+# (`tests/all/resource_policy_principal_unique_ids`).
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+# ... and IAM speaks awsQuery, so that suite's request bodies are percent-encoded by the
+# maintained encoder rather than by hand.
+percent-encoding = "2"
 
 [lints]
 workspace = true

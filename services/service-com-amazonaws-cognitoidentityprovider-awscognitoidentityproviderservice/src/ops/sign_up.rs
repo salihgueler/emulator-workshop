@@ -8,6 +8,12 @@
 //! `UNCONFIRMED` with a freshly minted `sub` — which is the `UserSub` the response
 //! carries and what `AdminGetUser` reads back.
 //!
+//! A pool carrying a `LambdaConfig.PreSignUp` trigger has that function EVALUATE the account
+//! this registration proposes before it is stored, so the answer decides what gets stored and
+//! what this call reports: a function that bypassed the registrant's own confirmation leaves
+//! it `CONFIRMED` with no code to answer, and one that failed registers nobody
+//! ([`crate::state::lambda_triggers::pre_sign_up`]).
+//!
 //! The registration attempt this terminates is also an OBSERVATION of the app client it
 //! was made through, published into the pool's `AWS/Cognito` sign-up series
 //! ([`crate::state::auth_metrics`]).
@@ -296,6 +302,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // the password the user registers with.
                 challenge: None,
                 ip_address,
+                // A registration is no authentication request, so the pool's
+                // always-block address ranges decide nothing about it and its
+                // threat protection found nothing against it.
+                risk_decision: crate::state::auth_events::RiskDecision::NoRisk,
                 // This one call is the whole attempt: it answers no challenge and
                 // leaves none outstanding.
                 answered_session: None,
@@ -319,26 +329,61 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
-        // The registration is performed under this service's lock, and that lock is
-        // RELEASED before the pool's custom email sender is invoked: nothing else of this
+        // A source address reaches this pool's threat protection only from an app
+        // client configured to propagate it: "if you don't include
+        // [EnablePropagateAdditionalUserContextData], you can't send the source IP
+        // address to Amazon Cognito threat protection features" (this service's
+        // model), so a request that sends one to any other app client of the pool
+        // sends a value that app client may not use
+        // ([`crate::state::propagated_address_forbidden`]), and nothing is stored.
+        if state.lock().propagated_address_forbidden(
+            &input.client_id,
+            input
+                .user_context_data
+                .as_ref()
+                .and_then(|context| context.ip_address.as_deref()),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::PROPAGATED_ADDRESS_FORBIDDEN_MESSAGE.to_string(),
+            ));
+        }
+        let caller =
+            crate::state::lambda_triggers::Caller::of(ctx.parts(), Some(&input.client_id));
+        // The registration is decided under this service's lock, and that lock is RELEASED
+        // before any of the pool's trigger functions is invoked: nothing else of this
         // service can be served while a function is being waited for.
-        let registered = self.register(&input)?;
+        let planned = self.plan(&input, caller)?;
 
-        // A pool that routes its email to a custom sender delivers this sign-up's code by
-        // handing it to that function instead of mailing it, with the app client the
-        // registration was made through as the event's caller. A sign-up that sent no code
-        // at all — the pool verifies nothing the user holds a value for — hands over
-        // nothing either.
+        // A pool carrying a pre-sign-up trigger has that function EVALUATE the account this
+        // registration proposes before it is stored: the trigger "evaluates new users and
+        // can bypass confirmation, link a federated user profile, or block sign-up requests"
+        // (`LambdaConfigType$PreSignUp`), so what the function answered is what gets stored
+        // and a function that failed stores nothing at all.
+        let decision = crate::state::lambda_triggers::pre_sign_up::invoke_pre_sign_up(
+            ctx,
+            planned.dispatch.as_ref(),
+        )
+        .await
+        .map_err(trigger_failed)?;
+        let registered = self.store(planned, &decision)?;
+
+        // A pool that routes a medium's messages to a custom sender delivers this sign-up's
+        // code by handing it to that function instead of sending it, with the app client the
+        // registration was made through as the event's caller. Which sender receives it is
+        // decided by the medium the code travelled over — the attribute it was addressed to.
+        // A sign-up that sent no code at all — the pool verifies nothing the user holds a
+        // value for — hands over nothing either.
         if let Some(issued_code) = registered.issued_code {
-            crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+            crate::state::lambda_triggers::custom_sender::fire_over_medium(
                 ctx,
                 &state,
                 &registered.user_pool_id,
                 &registered.username,
-                crate::state::lambda_triggers::custom_email::CustomEmailSource::SignUp,
-                crate::state::lambda_triggers::Caller::of(ctx.parts(), Some(&input.client_id)),
+                &issued_code.medium,
+                crate::state::lambda_triggers::custom_sender::Stage::SignUp,
+                caller,
                 input.client_metadata.as_ref(),
-                &issued_code,
+                &issued_code.code,
             )
             .await
             .map_err(trigger_failed)?;
@@ -349,7 +394,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
 }
 
 /// What a completed registration left behind: the answer it owes its caller, which pool
-/// and user it wrote, and the code it issued for the pool's custom email sender to
+/// and user it wrote, and the code it issued for the pool's custom sender to
 /// deliver.
 struct Registered {
     /// The answer this registration owes, rendered from the stored user.
@@ -359,22 +404,56 @@ struct Registered {
     /// The STORED username of that user, however the request named it.
     username: String,
     /// The code this sign-up issued, or `None` where it sent no message at all.
-    issued_code: Option<String>,
+    issued_code: Option<IssuedCode>,
+}
+
+/// One issued code and the medium its message travelled over, which is what decides the
+/// custom sender it is handed to.
+struct IssuedCode {
+    /// The code itself, which the custom sender is the only recipient of.
+    code: String,
+    /// The `DeliveryMediumType` the message travelled over, read off the attribute it was
+    /// addressed to ([`crate::state::delivery_medium`]).
+    medium: String,
+}
+
+/// What a registration DECIDED before anything was stored: the account it would store, where
+/// it would store it, and the pre-sign-up invocation the pool owes for it.
+struct Planned {
+    /// The pool the account would be registered in.
+    user_pool_id: String,
+    /// The key that pool would hold it under.
+    key: String,
+    /// The account itself, as the request and the pool's own configuration decided it.
+    user: crate::state::User,
+    /// The instant this registration is made at, which the code it issues is issued at.
+    now: ::std::time::SystemTime,
+    /// The pool's pre-sign-up invocation, or `None` for a pool that configures none.
+    dispatch: Option<crate::state::lambda_triggers::Dispatch>,
+    /// The stage this registration dispatched that invocation as, which is also what decides
+    /// whether what the function asked for is applied to the account
+    /// ([`crate::state::lambda_triggers::pre_sign_up::Registration::honours_asked_for`]).
+    registration: crate::state::lambda_triggers::pre_sign_up::Registration,
 }
 
 impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
-    /// Register the user `input` asks for, and report what that left behind.
+    /// Decide the registration `input` asks for: the account it would store and the
+    /// pre-sign-up invocation the pool owes for it, or the refusal the request earns.
     ///
     /// Everything here happens under this service's lock, which this call OWNS: the lock
     /// is taken and released inside it, so its caller holds none of it while it invokes a
     /// trigger function.
-    fn register(&self, input: &SignUpInput) -> Result<Registered, SignUpError> {
+    fn plan(
+        &self,
+        input: &SignUpInput,
+        caller: crate::state::lambda_triggers::Caller<'_>,
+    ) -> Result<Planned, SignUpError> {
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
 
         let now = ::std::time::SystemTime::now();
-        let mut guard = state.lock();
+        let guard = state.lock();
 
         // This operation models no `UserPoolId` at all: the app client the request
         // names is what resolves the pool the user is registered in.
@@ -433,7 +512,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
         if let Some(message) = password.and_then(|password| {
             pool.check_password(
                 password,
-                crate::state::PasswordPolicyWording::UserSuppliesPassword,
+                crate::state::PasswordPolicyWording::SignsUpOrChangesPassword,
             )
         }) {
             return Err(invalid_password(message));
@@ -462,6 +541,37 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
             )
         }) {
             return Err(invalid_parameter(defect.to_string()));
+        }
+        // A submitted `preferred_username` is a NAME its holder answers to rather
+        // than an address, so it is held to the pool's own username namespace,
+        // the same rule the attribute writes apply
+        // ([`crate::state::submitted_name_defect`]).
+        if let Some(defect) = crate::state::submitted_name_defect(
+            pool,
+            requested_attributes.iter().map(|attribute| {
+                (
+                    attribute.name.as_str(),
+                    attribute.value.as_deref().unwrap_or_default(),
+                )
+            }),
+        ) {
+            return Err(invalid_parameter(defect));
+        }
+        // A submitted value also has to satisfy the constraints the pool's schema
+        // declares for its attribute, the same rule every other writer of a user
+        // attribute applies ([`crate::state::schema_constraint_refusal`]) — this
+        // operation REGISTERING an account, so with that stage's own wording.
+        if let Some(refusal) = crate::state::schema_constraint_refusal(
+            pool,
+            crate::state::SchemaValidationStage::Registration,
+            requested_attributes.iter().map(|attribute| {
+                (
+                    attribute.name.as_str(),
+                    attribute.value.as_deref().unwrap_or_default(),
+                )
+            }),
+        ) {
+            return Err(invalid_parameter(refusal));
         }
         // An attribute submitted with an empty value is stored for no user
         // (`crate::state::stored_attribute_values`).
@@ -584,15 +694,72 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
             // for one minted, and it has expressed no passkey MFA preference of
             // its own.
             software_token_registered: false,
+            software_token_authenticated_step: None,
             software_token_key: None,
             web_authn_mfa_enabled: None,
             // The registration this call logs is appended once the user is
             // stored, so the history it starts out with is empty.
             auth_events: Vec::new(),
         };
-        let pool = guard
-            .pool_mut(&user_pool_id)
-            .ok_or_else(internal_error)?;
+
+        // What the pool's pre-sign-up function is handed, built while this lock is still
+        // held: the account this registration would store, which is what the function
+        // evaluates.
+        let registration = crate::state::lambda_triggers::pre_sign_up::Registration::SignUp;
+        let dispatch = crate::state::lambda_triggers::pre_sign_up::pre_sign_up(
+            pool,
+            crate::state::lambda_triggers::pre_sign_up::Proposed {
+                username: &user.username,
+                attributes: &user.attributes,
+                validation_data: input.validation_data.as_deref(),
+            },
+            registration,
+            caller,
+            input.client_metadata.as_ref(),
+        );
+        Ok(Planned {
+            user_pool_id,
+            key,
+            user,
+            now,
+            dispatch,
+            registration,
+        })
+    }
+
+    /// Store the account `planned` decided, as the pool's pre-sign-up function left it, and
+    /// report what that registration owes.
+    ///
+    /// Takes this service's lock itself, the pre-sign-up invocation having been made with it
+    /// released.
+    fn store(
+        &self,
+        planned: Planned,
+        decision: &crate::state::lambda_triggers::pre_sign_up::Decision,
+    ) -> Result<Registered, SignUpError> {
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(internal_error());
+        };
+        let Planned {
+            user_pool_id,
+            key,
+            mut user,
+            now,
+            registration,
+            ..
+        } = planned;
+        // What the function decided is applied BEFORE the account is stored, so the stored
+        // user is what this response reports and what every later read of this pool reports.
+        decision.apply(&mut user, registration);
+
+        let mut guard = state.lock();
+        let pool = guard.pool_mut(&user_pool_id).ok_or_else(internal_error)?;
+        // Another registration may have taken the name while the function was being waited
+        // for, and a second user under a name the pool already holds is refused here exactly
+        // as it is before the function is asked.
+        if pool.users.contains_key(&key) {
+            return Err(username_exists());
+        }
         pool.users.insert(key.clone(), user);
 
         // Registering the user is what sends its confirmation code: `ConfirmSignUp`
@@ -600,22 +767,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
         // your user pool", and the pool's own `AutoVerifiedAttributes` decide where it
         // goes (`UserPool::confirmation_destination`). A pool that verifies nothing, or
         // a user holding no value for what it verifies, has no destination — so no code
-        // is minted and no delivery is reported.
+        // is minted and no delivery is reported. Nor is one for an account that owes no
+        // confirmation at all: a code is what the registrant answers to confirm its
+        // sign-up, and a pre-sign-up function that bypassed that confirmation left nothing
+        // to answer.
         let stored = pool.users.get(&key).ok_or_else(internal_error)?;
-        let delivery = pool
-            .confirmation_destination(stored)
+        let delivery = (stored.status == crate::state::UserStatus::Unconfirmed)
+            .then(|| pool.confirmation_destination(stored))
+            .flatten()
             .map(|(attribute, destination)| {
                 crate::state::VerificationCode::issued(&attribute, &destination, now)
             });
-        let user = pool.user_mut(&input.username).ok_or_else(internal_error)?;
+        let user = pool.users.get_mut(&key).ok_or_else(internal_error)?;
         let issued = delivery
             .map(|code| user.issue_code(crate::state::CodePurpose::SignUpConfirmation, code));
         let code_delivery_details = issued
             .as_ref()
             .and_then(crate::state::VerificationCode::delivery_details);
-        // The code itself is handed to the pool's custom email sender, which on a pool
-        // that configures one is the only place this code is delivered at all.
-        let issued_code = issued.map(|code| code.code);
+        // The code itself is handed to the custom sender of the medium it travelled over,
+        // which on a pool that configures one is the only place this code is delivered at
+        // all.
+        let issued_code = issued.map(|code| IssuedCode {
+            medium: crate::state::delivery_medium(&code.attribute)
+                .unwrap_or_default()
+                .to_string(),
+            code: code.code,
+        });
 
         // Read back from the STORED user, so the response reports what a later read of
         // this pool reports.
@@ -661,6 +838,15 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> SignUpErro
         }
         crate::state::lambda_triggers::Failure::NotInvokable(message) => {
             SignUpErrorModeled::UnexpectedLambdaException(UnexpectedLambdaException {
+                message: Some(message),
+            })
+            .into()
+        }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            SignUpErrorModeled::InvalidLambdaResponseException(InvalidLambdaResponseException {
                 message: Some(message),
             })
             .into()

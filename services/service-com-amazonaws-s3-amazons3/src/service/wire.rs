@@ -86,6 +86,14 @@
 //! anything the document spells, and it changes what the codec reads only for a
 //! configuration that is refused, so no accepted request is affected by it.
 //!
+//! The NOTIFICATION document is withheld the same way and for the same reason
+//! (`crate::state::notification_document_rejection`): the two values Amazon S3 judges in it
+//! itself — an `Events` entry and a key-name filter rule's `Name` — are refused as the
+//! ARGUMENT they are, in a document that names the field and echoes the value, which only the
+//! operation's envelope can carry. And a rule name spelled in another CASE is folded onto the
+//! published spelling ([`filter_rule_names_folded`]) rather than withheld, because S3 accepts
+//! it: it is the spelling a reader of a stored configuration gets back.
+//!
 //! ## The TEXT of an element: what the codec trims, and what a boolean may be spelled
 //!
 //! Two more things the codec reads differently from the schema S3 publishes, both about an
@@ -98,6 +106,12 @@
 //! catalog of the elements a request document binds a boolean from and
 //! [`xsd_boolean_spellings_folded`] re-spells those two values onto the words; text in neither
 //! spelling is left exactly as it arrived, for the codec to refuse.
+//!
+//! One kind of boolean element is not refused for such text, because it states no value the
+//! service keeps: one whose published rule is that ADDING it with the value `true` turns a MODE
+//! on ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]). The only thing it can state is whether the mode
+//! is on, so text stating no `true` leaves it off — the reading the element's own absence has —
+//! and [`mode_switch_booleans_folded`] re-spells it onto the word that says so.
 //!
 //! And the codec reads every element's text TRIMMED, which is right for a value whose own
 //! lexical space ignores surrounding whitespace and wrong for one the caller CHOSE: an object
@@ -799,6 +813,85 @@ const WEBSITE_CONFIGURATION_MEMBER: &str = "WebsiteConfiguration";
 /// (`request_document`) and refuses it from that, so nothing is read from this stand-in.
 const EMPTY_WEBSITE_CONFIGURATION: &[u8] = b"<WebsiteConfiguration></WebsiteConfiguration>";
 
+/// Whether the input's XML document payload is an `AnalyticsConfiguration` — the one
+/// configuration document whose own refusals `PutBucketAnalyticsConfiguration` is the place
+/// that states them, so the withholding below is scoped to it by the member the codec would
+/// bind rather than by anything the document happens to spell.
+fn carries_analytics_document(input_schema: &Schema) -> bool {
+    input_schema
+        .members()
+        .iter()
+        .find(|member| is_xml_document_payload(member))
+        .and_then(|payload| payload.member_name())
+        == Some(ANALYTICS_CONFIGURATION_MEMBER)
+}
+
+/// The input member `PutBucketAnalyticsConfiguration` binds its document as
+/// (`smithy_query(query="operation",operation="PutBucketAnalyticsConfiguration")` reports
+/// `AnalyticsConfiguration` as the `@httpPayload`).
+const ANALYTICS_CONFIGURATION_MEMBER: &str = "AnalyticsConfiguration";
+
+/// The analytics document handed to the codec in place of one the published schema rejects:
+/// the container with each member the model REQUIRES and nothing in them, so the codec binds
+/// a configuration rather than refusing the request for a member the rejected document is not
+/// read for. `PutBucketAnalyticsConfiguration` reads the document the request actually
+/// carried ([`request_document`]) and refuses it from that before it reads the configuration
+/// at all, so nothing is read from this stand-in.
+const EMPTY_ANALYTICS_CONFIGURATION: &[u8] =
+    b"<AnalyticsConfiguration><Id></Id><StorageClassAnalysis></StorageClassAnalysis>\
+      </AnalyticsConfiguration>";
+
+/// Whether the input's XML document payload is a `NotificationConfiguration` — the one
+/// document whose events and filter rule names Amazon S3 judges itself, so the two rewrites
+/// below are scoped to it by the member the codec would bind rather than by anything the
+/// document happens to spell.
+fn carries_notification_document(input_schema: &Schema) -> bool {
+    input_schema
+        .members()
+        .iter()
+        .find(|member| is_xml_document_payload(member))
+        .and_then(|payload| payload.member_name())
+        == Some(NOTIFICATION_CONFIGURATION_MEMBER)
+}
+
+/// The input member `PutBucketNotificationConfiguration` binds its document as
+/// (`smithy_query(query="operation",operation="PutBucketNotificationConfiguration")` reports
+/// `NotificationConfiguration` as the `@httpPayload`).
+const NOTIFICATION_CONFIGURATION_MEMBER: &str = "NotificationConfiguration";
+
+/// The notification document handed to the codec in place of one whose vocabulary Amazon S3
+/// refuses: the container with no member in it, which is also the document that turns
+/// notifications off — and nothing is read from it, because
+/// `PutBucketNotificationConfiguration` refuses such a request from the bytes it actually
+/// carried ([`request_document`]) before it reads the configuration at all.
+const EMPTY_NOTIFICATION_CONFIGURATION: &[u8] =
+    b"<NotificationConfiguration></NotificationConfiguration>";
+
+/// The element a key-name filter rule's name is carried in — the member's own declared name,
+/// which restXml writes it under — as the fold below matches it.
+///
+/// Matching by name is safe here because the fold runs only for the NOTIFICATION document
+/// ([`carries_notification_document`]), whose only `<Name>` is a filter rule's.
+const FILTER_RULE_NAME_ELEMENT: &str = "Name";
+
+/// `document` with every key-name filter rule `Name` folded onto the spelling
+/// `FilterRuleName` publishes, or `None` when every rule already names one (in which case
+/// nothing is rewritten and the original bytes are used).
+///
+/// Only the CASE of a name changes, and only for a name that IS a published one in some case
+/// ([`crate::state::published_filter_rule_name`]): S3 reads the rule name case-insensitively —
+/// a stored rule is reported under the capitalised spelling, so a client that reads a
+/// configuration back and puts it again sends that one — while the model's enum lists the
+/// lower-case wire tokens alone. A name published in no case at all is left exactly as it
+/// arrived; such a document is withheld from the codec whole, for the operation to refuse.
+fn filter_rule_names_folded(document: &[u8]) -> Option<Vec<u8>> {
+    fold_element_text(document, &[FILTER_RULE_NAME_ELEMENT], &|raw| {
+        let spelled = ::std::str::from_utf8(raw).ok()?;
+        let published = crate::state::published_filter_rule_name(spelled.trim())?;
+        (published != spelled).then(|| published.to_string())
+    })
+}
+
 /// The violation to refuse `request` with when its body is an XML DOCUMENT in which a member
 /// the model declares a UNION does not carry EXACTLY ONE member, or `None` when every union
 /// the document spells carries one (and for every request whose body is not a document).
@@ -1310,6 +1403,122 @@ fn xsd_boolean_spellings_folded(document: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// Every ELEMENT a request document of this service turns a MODE ON with, under the name
+/// restXml writes it with.
+///
+/// Such an element states no value the service keeps: its published rule is that ADDING it with
+/// the value `true` turns the mode on, so the only thing it can state is whether the mode is on.
+/// `Delete$Quiet` is the one this service publishes — "Element to enable quiet mode for the
+/// request. When you add this element, you must set its value to `true`"
+/// (`smithy_query(query="doc",shape="Delete",member="Quiet")`), the mode being the one
+/// `DeleteObjects` documents as "the operation supports two modes for the response: verbose and
+/// quiet. By default, the operation uses verbose mode". Text that states no `true` therefore
+/// leaves the mode OFF — the reading the member's own absence has — rather than making the
+/// document one that does not validate, which is why such an element is folded onto a word the
+/// codec reads instead of being left for it to refuse.
+///
+/// Every entry is also one of [`XML_BOOLEAN_DOCUMENT_ELEMENTS`], the model-derived catalog of
+/// the elements a request document binds a boolean from; `tests/all/zzz_batch_probe.rs`
+/// re-checks that, so an element named here cannot drift away from the member it belongs to.
+pub const XML_MODE_SWITCH_DOCUMENT_ELEMENTS: &[&str] = &["Quiet"];
+
+/// The two words a mode-switch element is folded onto: the mode on, and the mode off.
+///
+/// The words rather than the numeric spellings, because the codec reads those two alone
+/// ([`XSD_BOOLEAN_SPELLINGS`]).
+const MODE_ON: &str = "true";
+/// The mode off — see [`MODE_ON`].
+const MODE_OFF: &str = "false";
+
+/// `document` with the text of every mode-switch element
+/// ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]) re-spelled as the state it puts the mode in —
+/// [`MODE_ON`] where its text states true in the published lexical space, [`MODE_OFF`] for text
+/// that states no true at all, an element carrying no text included — or `None` when it carries
+/// no such element whose text is not already that word (in which case nothing is rewritten and
+/// the original bytes are used).
+///
+/// Only the TEXT of an element the catalog names changes: every other element, every attribute
+/// and every other value is written back exactly as it arrived, and a document in which such an
+/// element carries anything but text is left for the framework's own parser to refuse.
+///
+/// A walk of its own rather than one of [`fold_element_text`]'s: that walk hands an element's
+/// text to its fold as the BYTES it arrived as and writes what comes back where that text was,
+/// which is what keeps an object key's escaping untouched and what a fold re-spelling a VALUE
+/// needs. This one answers a different question — which state the element puts the mode in —
+/// so it reads the text DECODED, and it must be able to write a word into an element that
+/// carried no text at all (`<Quiet></Quiet>`, `<Quiet/>`), where there is no text event to fold.
+fn mode_switch_booleans_folded(document: &[u8]) -> Option<Vec<u8>> {
+    let names = |name: &[u8]| {
+        XML_MODE_SWITCH_DOCUMENT_ELEMENTS
+            .iter()
+            .any(|element| element.as_bytes() == name)
+    };
+    let mut reader = Reader::from_reader(document);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut changed = false;
+    // The start tag of the mode-switch element being read and the text it has carried so far.
+    // Written at its END tag rather than as each event arrives, because an element carrying no
+    // text at all still states which state the mode is in.
+    let mut reading: Option<(BytesStart<'static>, String)> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(start)) if reading.is_none() && names(start.name().as_ref()) => {
+                reading = Some((start.into_owned(), String::new()));
+            }
+            Ok(Event::Empty(empty)) if reading.is_none() && names(empty.name().as_ref()) => {
+                changed = true;
+                let start = empty.into_owned();
+                let end =
+                    BytesEnd::new(::std::str::from_utf8(start.name().as_ref()).ok()?.to_owned());
+                writer.write_event(Event::Start(start)).ok()?;
+                writer
+                    .write_event(Event::Text(BytesText::from_escaped(MODE_OFF)))
+                    .ok()?;
+                writer.write_event(Event::End(end)).ok()?;
+            }
+            Ok(Event::Text(text)) if reading.is_some() => {
+                if let Some((_, carried)) = reading.as_mut() {
+                    carried.push_str(&text.xml10_content().unwrap_or_default());
+                }
+            }
+            Ok(Event::End(end)) if reading.is_some() => {
+                let (start, carried) = reading.take()?;
+                let stated = match XSD_BOOLEAN_SPELLINGS
+                    .iter()
+                    .find(|(numeric, _)| *numeric == carried.trim())
+                    .map(|(_, word)| *word)
+                    .unwrap_or(carried.trim())
+                {
+                    MODE_ON => MODE_ON,
+                    _ => MODE_OFF,
+                };
+                changed |= carried != stated;
+                writer.write_event(Event::Start(start)).ok()?;
+                writer
+                    .write_event(Event::Text(BytesText::from_escaped(stated)))
+                    .ok()?;
+                writer.write_event(Event::End(end)).ok()?;
+            }
+            // Anything else inside such an element is no text a boolean can be read from, so
+            // the document is left exactly as it arrived.
+            Ok(_) if reading.is_some() => return None,
+            Ok(other) => {
+                writer.write_event(other).ok()?;
+            }
+            // A document the XML reader cannot walk is left for the framework's own parser to
+            // refuse, so the refusal a client sees is the framework's.
+            Err(_) => return None,
+        }
+    }
+    // A start tag the document never closed is not one this walk can have written back whole.
+    if reading.is_some() {
+        return None;
+    }
+    changed.then(|| writer.into_inner())
+}
+
 /// `document` with every `@xmlAttribute` member moved out of its own element and onto its
 /// parent's start tag, with the namespace its prefix needs declared there, or `None` when
 /// it carries none.
@@ -1409,18 +1618,42 @@ fn elements_as_attributes(document: &[u8]) -> Option<Vec<u8>> {
 /// two components off a request URI, and one reader for both keeps the request this
 /// service ROUTES and the request it DESERIALIZES from disagreeing about which path and
 /// which query string arrived.
+///
+/// The QUERY is split off FIRST, and only then is an authority looked for: a server request
+/// arrives in origin form (`/<bucket>/<key>?<query>`), so a `://` anywhere in such a URI is
+/// part of the query or of an object key rather than a scheme separator — and a path read
+/// from after it would be one the request never addressed, while every address decision of
+/// this module (which bucket, which access point, which labels) is taken from this one value.
+/// An absolute-form URI is still read as one, because what precedes its separator is a SCHEME:
+/// the characters a scheme is spelled in ("ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )",
+/// RFC 3986 §3.1), starting at the very beginning of the URI.
 pub(super) fn request_path(uri: &str) -> &str {
-    let after_authority = match uri.find("://") {
-        None => uri,
-        Some(scheme_end) => match uri[scheme_end + 3..].find('/') {
+    let path_and_authority = uri.split('?').next().unwrap_or(uri);
+    match authority_separator(path_and_authority) {
+        None => path_and_authority,
+        Some(scheme_end) => match path_and_authority[scheme_end + 3..].find('/') {
             None => "/",
-            Some(path_start) => &uri[scheme_end + 3 + path_start..],
+            Some(path_start) => &path_and_authority[scheme_end + 3 + path_start..],
         },
-    };
-    after_authority
-        .split('?')
+    }
+}
+
+/// Where the `://` that separates a SCHEME from an authority sits in `uri`, or `None` for a
+/// URI in the origin form a server request arrives in.
+///
+/// It is a separator only when everything in front of it is a scheme and the scheme opens the
+/// URI: "scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )" (RFC 3986 §3.1). So a `://` that
+/// a path or a key happens to carry separates nothing.
+fn authority_separator(uri: &str) -> Option<usize> {
+    let separator = uri.find("://")?;
+    let scheme = uri.get(..separator)?;
+    let mut characters = scheme.chars();
+    let opens = characters
         .next()
-        .unwrap_or(after_authority)
+        .is_some_and(|first| first.is_ascii_alphabetic());
+    let spelled = characters
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'));
+    (opens && spelled).then_some(separator)
 }
 
 /// The query component of a request URI (everything after the first `?`), or the empty
@@ -1567,23 +1800,27 @@ fn as_bound_timestamp(value: &str, format: ::aws_smithy_types::date_time::Format
 /// The request headers whose value the OPERATION judges rather than the boundary, each
 /// WITHHELD from the codec when it is outside the value set the model publishes for it.
 ///
-/// `x-amz-acl` and `x-amz-object-ownership` are the two. A value outside the published set
-/// is refused by S3 with its own `InvalidArgument` envelope — the `<ArgumentName>` /
+/// `x-amz-acl`, `x-amz-object-ownership` and `x-amz-storage-class` are the three. A value
+/// outside the published set is refused by S3 with its own envelope — the `<ArgumentName>` /
 /// `<ArgumentValue>` pair naming the header and the value as sent, beside a sentence that is
-/// empty for the one ([`crate::scaffolded::Scaffolded::invalid_canned_acl`]) and names the
-/// header for the other ([`crate::state::invalid_object_ownership_message`]) — and an
-/// envelope with members of its own is something only a handler can answer: the boundary's
-/// refusal carries the constraint clause the validating walk wrote, which names the Smithy
-/// member path and the model's value list instead.
+/// empty for the first ([`crate::scaffolded::Scaffolded::invalid_canned_acl`]) and names the
+/// header for the second ([`crate::state::invalid_object_ownership_message`]), and the
+/// `InvalidStorageClass` document naming the class asked for for the third
+/// ([`crate::service::object_write::invalid_storage_class`]) — and an envelope with members of
+/// its own is something only a handler can answer: the boundary's refusal carries the
+/// constraint clause the validating walk wrote, which names the Smithy member path and the
+/// model's value list instead.
 ///
 /// So the value is kept from the codec, exactly as a website document the owning operation
 /// is the one to refuse is ([`crate::state::website_document_rejection`]), and every
 /// operation that binds the header answers the refusal itself from the request's own
-/// headers ([`rejected_canned_acl`], [`rejected_object_ownership`]). The set is still
-/// enforced, in that one place: nothing outside it is ever stored.
-const HEADERS_JUDGED_BY_THE_HANDLER: [&str; 2] = [
+/// headers ([`rejected_canned_acl`], [`rejected_object_ownership`],
+/// [`rejected_storage_class`]). The set is still enforced, in that one place: nothing outside
+/// it is ever stored.
+const HEADERS_JUDGED_BY_THE_HANDLER: [&str; 3] = [
     crate::state::CANNED_ACL_ARGUMENT,
     crate::state::OBJECT_OWNERSHIP_ARGUMENT,
+    crate::service::object_write::STORAGE_CLASS_HEADER,
 ];
 
 /// The `x-amz-acl` value `parts` carried that is outside the set `input_schema`'s own `ACL`
@@ -1632,6 +1869,30 @@ pub(crate) fn rejected_object_ownership<'p>(
     (!permitted.contains(&value)).then_some(value)
 }
 
+/// The `x-amz-storage-class` value `parts` carried that is outside the set `input_schema`'s
+/// own `StorageClass` member publishes, or `None` for a request carrying a published value or
+/// no such header at all.
+///
+/// The judgement the boundary would have made, made where the refusal can carry S3's own
+/// envelope — see [`HEADERS_JUDGED_BY_THE_HANDLER`], which is what withholds the value from
+/// the codec, and [`rejected_canned_acl`], the same reading for another header judged that
+/// way. The envelope itself is the object-write path's
+/// ([`crate::service::object_write::rejected_storage_class`], which is what a handler calls).
+pub(crate) fn rejected_storage_class<'p>(
+    parts: &'p ::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<&'p str> {
+    let value = parts
+        .headers
+        .get(crate::service::object_write::STORAGE_CLASS_HEADER)
+        .and_then(|value| value.to_str().ok())?;
+    let permitted = permitted_values(header_member(
+        input_schema,
+        crate::service::object_write::STORAGE_CLASS_HEADER,
+    )?)?;
+    (!permitted.contains(&value)).then_some(value)
+}
+
 /// The `max-buckets` value `parts` carried that bounds no page of buckets, with the fault it
 /// carries — or `None` for a request bounding one, and for an operation that binds no such
 /// parameter.
@@ -1641,7 +1902,7 @@ pub(crate) fn rejected_object_ownership<'p>(
 /// as sent, which only a handler's envelope can carry. A value that is no INTEGER the
 /// boundary cannot word at all — its codec reports a parse failure, in a sentence about Rust
 /// types — so such a value is withheld from the codec
-/// ([`without_withheld_max_buckets`]) and the operation answers both faults, through the one
+/// ([`without_withheld_parameters`]) and the operation answers both faults, through the one
 /// reading of them ([`crate::state::max_buckets_fault`]).
 pub(crate) fn rejected_max_buckets(
     parts: &::http::request::Parts,
@@ -1656,9 +1917,180 @@ fn rejected_max_buckets_in(
     query: &str,
     input_schema: &Schema,
 ) -> Option<(String, crate::state::MaxBucketsFault)> {
-    query_member(input_schema, crate::state::MAX_BUCKETS_ARGUMENT)?;
-    let value = super::sigv4::query_parameter(query, crate::state::MAX_BUCKETS_ARGUMENT)?;
+    let value = bound_query_value(query, input_schema, crate::state::MAX_BUCKETS_ARGUMENT)?;
     crate::state::max_buckets_fault(&value).map(|fault| (value, fault))
+}
+
+/// The `max-keys` value `parts` carried that bounds no page of objects, with the fault it
+/// carries — or `None` for a request bounding one, and for an operation that binds no such
+/// parameter.
+///
+/// The page bound of the OBJECT listings, read the way the page bound of the bucket listing
+/// is ([`rejected_max_buckets`]) and for the same reason: S3's refusal of it names the
+/// parameter and echoes the value in members only a handler's envelope can carry, and a value
+/// that is no integer of the member's type is one the boundary can only word as a parse
+/// failure, so it is withheld from the codec ([`without_withheld_parameters`]).
+pub(crate) fn rejected_max_keys(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<(String, crate::state::MaxKeysFault)> {
+    let value = bound_query_value(
+        parts.uri.query().unwrap_or_default(),
+        input_schema,
+        crate::state::MAX_KEYS_ARGUMENT,
+    )?;
+    crate::state::max_keys_fault(&value).map(|fault| (value, fault))
+}
+
+/// The `bucket-region` value `parts` carried that names no AWS Region, or `None` for a
+/// request naming one, carrying none, and for an operation that binds no such parameter.
+///
+/// Read from the request's own query rather than from the bound member for the same reason
+/// the page bounds above are: the filter stated with an EMPTY value is a value the request
+/// SENT, and S3's refusal of it echoes it in an `<ArgumentValue>` of its own, so what the
+/// refusal names has to be the text the query carried.
+pub(crate) fn rejected_bucket_region(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<String> {
+    let value = bound_query_value(
+        parts.uri.query().unwrap_or_default(),
+        input_schema,
+        crate::state::BUCKET_REGION_ARGUMENT,
+    )?;
+    (!crate::state::names_an_aws_region(&value)).then_some(value)
+}
+
+/// The request header a read binds the byte range it asks for from
+/// (`smithy_query(query="operation",operation="GetObject")` reports
+/// `Range: {httpHeader: "Range"}`), which is the other way one selects a span of the object
+/// — see [`selects_both_range_and_part_number`].
+const RANGE_HEADER: &str = "Range";
+
+/// The `partNumber` value `parts` carried that addresses no part of any object, as the
+/// request spelled it — or `None` for a request addressing one, carrying none, and for an
+/// operation that binds no such parameter.
+///
+/// The judgement is made over the request's own QUERY TEXT, for the reason the page bounds
+/// above are: S3's refusal of such a value names the parameter and echoes the value as sent in
+/// members only a handler's envelope can carry, and a value that is no integer the codec
+/// cannot word at all — its sentence is about Rust types — so that text is withheld from the
+/// codec ([`without_withheld_parameters`]) and both faults are answered through the one
+/// reading of them ([`crate::state::part_number_addresses_a_part`]).
+pub(crate) fn rejected_part_number(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<String> {
+    let value = bound_query_value(
+        parts.uri.query().unwrap_or_default(),
+        input_schema,
+        crate::state::PART_NUMBER_ARGUMENT,
+    )?;
+    (!crate::state::part_number_addresses_a_part(&value)).then_some(value)
+}
+
+/// Whether `parts` selects a span of the object BOTH ways at once — a `Range` header beside a
+/// `partNumber` query parameter — for an operation whose input binds both.
+///
+/// The `partNumber` is read from the query TEXT rather than from the bound member, so a
+/// request stating it in a value the codec was not handed is still a request that stated it.
+pub(crate) fn selects_both_range_and_part_number(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> bool {
+    let states_part_number = bound_query_value(
+        parts.uri.query().unwrap_or_default(),
+        input_schema,
+        crate::state::PART_NUMBER_ARGUMENT,
+    )
+    .is_some();
+    states_part_number
+        && header_member(input_schema, RANGE_HEADER).is_some()
+        && parts.headers.contains_key(RANGE_HEADER)
+}
+
+/// The `response-`-prefixed query parameter `parts` carried that overrides no response header
+/// — the parameter name as the request spelled it — or `None` for a request whose overrides
+/// are all in the set.
+///
+/// WHICH overrides are in the set is the MODEL's answer: the operation's input binds one
+/// member per overridable response header, each under its own `response-`-prefixed query
+/// parameter, so a parameter under that prefix the input binds no member for names no
+/// overridable header. Read here, over the request's own query, because the codec ignores a
+/// parameter no member binds — the read would be served with the override silently dropped —
+/// and because the refusal names the parameter in its sentence and in its envelope.
+///
+/// An operation that binds no such member at all (one with no overrides to ask for) is left
+/// alone: the prefix means nothing on it.
+pub(crate) fn unoverridable_response_header(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<(String, String)> {
+    let query = parts.uri.query().unwrap_or_default();
+    if !binds_a_response_header_override(input_schema) {
+        return None;
+    }
+    query.split('&').find_map(|parameter| {
+        let (name, value) = match parameter.split_once('=') {
+            Some((name, value)) => (name, super::sigv4::percent_decoded(value)),
+            None => (parameter, String::new()),
+        };
+        let name = super::sigv4::percent_decoded(name);
+        let overrides_a_header = name.starts_with(crate::state::RESPONSE_HEADER_OVERRIDE_PREFIX);
+        (overrides_a_header && query_member(input_schema, &name).is_none())
+            .then_some((name, value))
+    })
+}
+
+/// Whether `input_schema` binds any OVERRIDE of a response header at all — see
+/// [`unoverridable_response_header`].
+fn binds_a_response_header_override(input_schema: &Schema) -> bool {
+    input_schema.members().iter().any(|member| {
+        member.http_query().is_some_and(|query| {
+            query
+                .value()
+                .starts_with(crate::state::RESPONSE_HEADER_OVERRIDE_PREFIX)
+        })
+    })
+}
+
+/// The `encoding-type` text `parts` carried, or `None` for a listing that carried none and
+/// for one that carried it with no value, which asks for no encoding
+/// ([`crate::state::withholds_empty_listing_value`]).
+///
+/// What a listing ECHOES in its `<EncodingType>`: S3 reads the value as a MODE NAME, so it
+/// serves a listing that spells it in another case ([`MODE_QUERY_VALUES`] is the fold the
+/// codec is given) and reports it back as the REQUEST spelled it — recorded behavior. The
+/// bound member carries the model's spelling, which is what decides whether the key-name
+/// elements are encoded; this is the text that says what was asked for.
+pub(crate) fn encoding_type_as_sent(parts: &::http::request::Parts) -> Option<String> {
+    super::sigv4::query_parameter(
+        parts.uri.query().unwrap_or_default(),
+        crate::state::ENCODING_TYPE_PARAMETER,
+    )
+    .filter(|value| !value.is_empty())
+}
+
+/// The `response-expires` text `parts` carried, or `None` for a read that carried none and
+/// for one that carried it with no value at all, which overrides nothing.
+///
+/// The one reading of that parameter: it is text the answer ECHOES rather than an instant
+/// anything is computed from, so it never goes through the codec at all
+/// ([`crate::state::withholds_response_expires`] is what keeps it from one).
+pub(crate) fn response_expires_as_sent(parts: &::http::request::Parts) -> Option<String> {
+    super::sigv4::query_parameter(
+        parts.uri.query().unwrap_or_default(),
+        crate::state::RESPONSE_EXPIRES_ARGUMENT,
+    )
+    .filter(|value| !value.is_empty())
+}
+
+/// The value `query` states for the parameter `name`, for an operation whose input really
+/// binds that parameter — `None` for one that binds nothing from it, so no reading is ever
+/// made of a parameter another operation's query happens to carry under the same name.
+fn bound_query_value(query: &str, input_schema: &Schema, name: &str) -> Option<String> {
+    query_member(input_schema, name)?;
+    super::sigv4::query_parameter(query, name)
 }
 
 /// The INPUT member `input_schema` binds to the request query parameter `name`, or `None` for
@@ -1675,24 +2107,127 @@ fn query_member<'s>(input_schema: &'s Schema, name: &str) -> Option<&'s Schema> 
         .copied()
 }
 
-/// `query` with the `max-buckets` parameter removed when its value is one the codec must not
-/// be handed ([`crate::state::withholds_max_buckets`]) — a value bounding no page, which the
-/// operation refuses itself ([`rejected_max_buckets`]), and a parameter stated with no value,
-/// which states no bound at all. `None` when the query carries nothing to withhold, which
-/// leaves it exactly as it arrived.
-fn without_withheld_max_buckets(query: &str, input_schema: &Schema) -> Option<String> {
-    query_member(input_schema, crate::state::MAX_BUCKETS_ARGUMENT)?;
-    let value = super::sigv4::query_parameter(query, crate::state::MAX_BUCKETS_ARGUMENT)?;
-    if !crate::state::withholds_max_buckets(&value) {
+/// Whether the codec must not be handed the value a request stated a judged parameter with —
+/// the reading [`QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER`] pairs with each parameter's name.
+type WithholdsValue = fn(&str) -> bool;
+
+/// The request QUERY PARAMETERS whose value the OPERATION judges rather than the boundary,
+/// each WITHHELD from the codec when its text is one the codec must not be handed.
+///
+/// Each is a SCALAR the model binds to a query parameter and whose text S3 answers for
+/// itself: a page bound S3 refuses in an envelope with members of its own — the
+/// `<ArgumentName>` / `<ArgumentValue>` pair naming the parameter and the value as sent,
+/// which only a handler can answer, where the codec can only report a parse failure in a
+/// sentence about Rust types; the PART NUMBER a read addresses a part by, refused in that same
+/// envelope and against the published range ([`rejected_part_number`]); a narrowing parameter
+/// stated with NO value, which states nothing at all
+/// ([`crate::state::withholds_empty_listing_value`]); and a response override
+/// S3 ECHOES as the text it arrived as, which the codec would refuse the whole read for.
+///
+/// So the value is kept from the codec, exactly as the two headers an operation judges are
+/// ([`HEADERS_JUDGED_BY_THE_HANDLER`]), and the operation reads it from the request's own
+/// query ([`rejected_max_buckets`], [`rejected_max_keys`], [`response_expires_as_sent`]).
+/// Each rule is still enforced, in that one place.
+const QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER: [(&str, WithholdsValue); 6] = [
+    (
+        crate::state::MAX_BUCKETS_ARGUMENT,
+        crate::state::withholds_max_buckets,
+    ),
+    (
+        crate::state::PART_NUMBER_ARGUMENT,
+        crate::state::withholds_part_number,
+    ),
+    (
+        crate::state::MAX_KEYS_ARGUMENT,
+        crate::state::withholds_max_keys,
+    ),
+    (
+        crate::state::DELIMITER_PARAMETER,
+        crate::state::withholds_empty_listing_value,
+    ),
+    (
+        crate::state::ENCODING_TYPE_PARAMETER,
+        crate::state::withholds_empty_listing_value,
+    ),
+    (
+        crate::state::RESPONSE_EXPIRES_ARGUMENT,
+        crate::state::withholds_response_expires,
+    ),
+];
+
+/// The request QUERY PARAMETERS whose VALUE S3 reads as a MODE NAME rather than as a
+/// case-sensitive identifier, each with the spellings the model gives that mode.
+///
+/// `encoding-type` is the one such parameter this service binds: it asks for the encoding the
+/// key-name elements of a listing are written in, and its target enum has exactly ONE
+/// permitted value ([`crate::ops::types::ENCODING_TYPE_VALUES`], `["url"]`), so a
+/// case-insensitive match cannot be ambiguous. S3 serves the listing however a client spells
+/// it, where refusing it answers `InvalidArgument` for a request AWS serves 200. No other
+/// value is accepted: an encoding the model does not list is still refused
+/// ([`crate::state::INVALID_ENCODING_METHOD_MESSAGE`]), because only the CASE is folded here.
+///
+/// The same rule the headers carry ([`MODE_HEADER_VALUES`]), over the query half, and from
+/// the same source: the GENERATED value set the model's own enum produced, so a value the
+/// enum gains cannot drift from this fold.
+const MODE_QUERY_VALUES: &[(&str, &[&str])] = &[(
+    crate::state::ENCODING_TYPE_PARAMETER,
+    crate::ops::types::ENCODING_TYPE_VALUES,
+)];
+
+/// One `name=value` pair of a query string re-spelled with its MODE value in the spelling the
+/// model gives that mode — `None` when `parameter` carries no value, when it names no
+/// [`MODE_QUERY_VALUES`] parameter, when the operation binds no such parameter, and when the
+/// value is already spelled the way the model spells it.
+fn folded_query_parameter(parameter: &str, input_schema: &Schema) -> Option<String> {
+    let (name, value) = parameter.split_once('=')?;
+    let spelled = super::sigv4::percent_decoded(value);
+    let modelled = MODE_QUERY_VALUES
+        .iter()
+        .filter(|(published, _)| *published == name)
+        .flat_map(|(_, modelled)| modelled.iter())
+        .find(|modelled| **modelled != spelled && modelled.eq_ignore_ascii_case(&spelled))
+        .copied()?;
+    query_member(input_schema, name)?;
+    Some(format!("{name}={modelled}"))
+}
+
+/// `query` as the codec behind this protocol is given it, or `None` when nothing about it
+/// changes — which is every request that needs neither rule below.
+///
+/// Both rules are driven off `input_schema`, so each applies only to a parameter the operation
+/// being served really binds, and each is about a value the framework's own codec would
+/// otherwise read as something the request did not say:
+///
+/// * a value the OPERATION judges is withheld
+///   ([`QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER`]);
+/// * a MODE value spelled in another case is folded to the model's spelling
+///   ([`folded_query_parameter`]).
+fn normalized_query(query: &str, input_schema: &Schema) -> Option<String> {
+    if query.is_empty() {
         return None;
     }
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|parameter| {
-            parameter.split('=').next().unwrap_or(parameter) != crate::state::MAX_BUCKETS_ARGUMENT
+    let withheld: Vec<&str> = QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER
+        .iter()
+        .filter(|(name, withholds)| {
+            bound_query_value(query, input_schema, name).is_some_and(|value| withholds(&value))
         })
+        .map(|(name, _)| *name)
         .collect();
-    Some(kept.join("&"))
+    let mut changed = !withheld.is_empty();
+    let mut kept: Vec<String> = Vec::new();
+    for parameter in query.split('&') {
+        if withheld.contains(&parameter.split('=').next().unwrap_or(parameter)) {
+            continue;
+        }
+        match folded_query_parameter(parameter, input_schema) {
+            Some(folded) => {
+                kept.push(folded);
+                changed = true;
+            }
+            None => kept.push(parameter.to_string()),
+        }
+    }
+    changed.then(|| kept.join("&"))
 }
 
 /// The member a create's configuration names the Region the bucket is to be created in, as
@@ -2295,7 +2830,7 @@ fn with_date_time_timestamp_headers(mut response: Response) -> Response {
 /// Response Headers*), which every S3 response carries — it is what a client's
 /// `ResponseMetadata.RequestId` reports and what an event notification names the call it
 /// came of by.
-const REQUEST_ID_HEADER: &str = "x-amz-request-id";
+pub(crate) const REQUEST_ID_HEADER: &str = "x-amz-request-id";
 
 /// The second correlation header of that same list: "`x-amz-id-2`: A special token that
 /// helps Amazon Web Services troubleshoot problems", reported as
@@ -2320,7 +2855,8 @@ fn with_request_correlation(
     correlation: crate::state::request_ids::RequestCorrelation,
 ) -> Response {
     // A value a header map refuses is dropped rather than turning a served response into a
-    // transport failure; both are hex, so neither ever is.
+    // transport failure; both ids are drawn from characters a header value admits, so
+    // neither ever is.
     let _ = response
         .headers_mut()
         .try_insert(REQUEST_ID_HEADER, correlation.request_id);
@@ -2670,7 +3206,7 @@ fn without_unbound_body(mut response: Response, output_schema: &Schema) -> Respo
 /// [`as_second_resolution_date_time`]). Fixed text, so the form is fixed-width.
 const SECOND_RESOLUTION_FRACTION: &str = ".000";
 
-/// The elements a response DOCUMENT of this service reports an instant S3 ITSELF RECORDED in.
+/// The elements a response DOCUMENT of this service reports an instant in.
 ///
 /// The generated schemas carry an operation's own members and not the shapes they reach, so
 /// which elements a document reports a timestamp in cannot be walked at serialization time;
@@ -2679,17 +3215,18 @@ const SECOND_RESOLUTION_FRACTION: &str = ".000";
 /// shapes those outputs reach, under the element name restXml writes it with — so a model
 /// update that reports another instant cannot quietly keep the framework's rendering of it.
 ///
-/// A timestamp a REQUEST document also carries is deliberately NOT here: a lifecycle rule's
-/// `Date` and an Object Lock `RetainUntilDate` are values the CALLER sent and the service
-/// stored, and a stored configuration reads back as the caller wrote it. The form below is the
-/// one S3 renders the instants IT records in, which is why the catalog is the output-only
-/// half.
+/// A timestamp the CALLER sent and the service stored is here too, for the reason every other
+/// one is: the form is a property of the DOCUMENT S3 writes rather than of where the instant
+/// came from, so a lifecycle rule's `Date` reads back in the same fixed-width form a bucket's
+/// `CreationDate` does, however the request that stored it happened to spell it.
 pub const DOCUMENT_TIMESTAMP_ELEMENTS: &[&str] = &[
     "CreationDate",
+    "Date",
     "Expiration",
     "Initiated",
     "LastModified",
     "RestoreExpiryDate",
+    "RetainUntilDate",
 ];
 
 /// Whether `output_schema`'s response body is one of this service's XML DOCUMENTS.
@@ -2861,6 +3398,15 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // records `None` rather than leaving the previous request's note behind.
         let through_access_point = self.served_access_point(request);
         crate::state::access_points::remember(through_access_point.clone());
+        // And the ADDRESS the request was made FROM, for the decisions taken about the network
+        // it arrived over: a bucket policy clause over `aws:SourceIp` confines a grant — or a
+        // refusal — to a set of addresses, and the seams that decide one are handed the store
+        // rather than the request (see [`crate::state::source_address`]). Recorded for EVERY
+        // request this service reads, so the note a decision reads is always its own
+        // request's.
+        crate::state::source_address::remember(
+            request.headers().get(crate::state::FORWARDED_FOR_HEADER),
+        );
         // The request's address in the PATH-STYLE form every route of this service is bound
         // in ([`Self::path_style_path`]), which is the path the three notes below and the
         // `@httpLabel` members are read from: a virtual-hosted-style request's bucket comes
@@ -2932,8 +3478,20 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         }
         // And when a UNION member of that document does not carry exactly one member, which
         // is not a document of the shape it claims to be. See [`union_arity_violation`].
-        if let Some(violation) = union_arity_violation(request, input_schema) {
-            return Err(ProtocolError::Invalid(vec![violation]));
+        //
+        // Not for a document whose own operation refuses it
+        // (`crate::state::analytics_document_rejection`, withheld from the codec below): S3
+        // reports the configuration's missing analysis ahead of the shape of its filter, and
+        // this refusal would report the filter instead.
+        let withheld_analytics_document = carries_analytics_document(input_schema)
+            && request
+                .body()
+                .bytes()
+                .is_some_and(|body| crate::state::analytics_document_rejection(body).is_some());
+        if !withheld_analytics_document {
+            if let Some(violation) = union_arity_violation(request, input_schema) {
+                return Err(ProtocolError::Invalid(vec![violation]));
+            }
         }
         // The PATH the `@httpLabel` members are bound from, when it is not the path the
         // request arrived with — the PATH-STYLE address resolved above
@@ -2959,13 +3517,15 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // value an OPERATION judges ([`normalized_headers`]). `None` leaves the headers
         // exactly as they arrived, which is every request that needs no normalization.
         let folded_headers = normalized_headers(request, input_schema);
-        // The QUERY the bound members are read from, with the one PARAMETER an OPERATION
-        // judges withheld: a `max-buckets` that bounds no page is kept from the codec, whose
-        // own report of a value that is no integer is a sentence about Rust types, so
-        // `ListBuckets` answers the refusal S3 publishes for it instead
-        // ([`rejected_max_buckets`]), and so is one stated with no value at all, which states
-        // no bound. `None` leaves the query exactly as it arrived.
-        let folded_query = without_withheld_max_buckets(request_query(request.uri()), input_schema);
+        // The QUERY the bound members are read from, with every PARAMETER an OPERATION judges
+        // withheld ([`QUERY_PARAMETERS_JUDGED_BY_THE_HANDLER`]) and a MODE value spelled in
+        // another case folded onto the model's spelling ([`normalized_query`]): a page bound
+        // that bounds no page is kept from the codec, whose own report of a value that is no
+        // integer is a sentence about Rust types, so the listing answers the refusal S3
+        // publishes for it instead, and so is one stated with no value at all, which states no
+        // bound; and so is a response override the answer only echoes. `None` leaves the query
+        // exactly as it arrived.
+        let folded_query = normalized_query(request_query(request.uri()), input_schema);
         // Only a request whose BODY IS AN XML DOCUMENT can carry a member the framework's
         // codec cannot bind as the document spells it, and only a body that actually
         // spells one needs normalizing; everything else — every request whose body is not
@@ -2976,9 +3536,8 @@ impl ServerProtocol for UnwrappedXmlRestXml {
                 .body()
                 .bytes()
                 .ok_or_else(|| ProtocolError::BodyRead("body is not available as bytes".into()))?;
-            // Four normalizations, each applied only to a document that calls for it, and
-            // each over the result of the one before it so a document needing several is
-            // served.
+            // Each normalization is applied only to a document that calls for it, and each
+            // over the result of the one before it so a document needing several is served.
             let mut normalized: Option<Vec<u8>> = None;
             if XML_ATTRIBUTE_MEMBERS
                 .iter()
@@ -3009,7 +3568,22 @@ impl ServerProtocol for UnwrappedXmlRestXml {
                     normalized = Some(document);
                 }
             }
-            // And a FOURTH, for the whitespace an OBJECT KEY's element begins or ends with:
+            // And a FOURTH, for a boolean element that states no VALUE but turns a MODE on: its
+            // published rule is that adding it with the value `true` turns the mode on, so text
+            // stating no true leaves the mode off — the reading the element's own absence has —
+            // rather than making the document one that does not validate
+            // ([`mode_switch_booleans_folded`]). The byte scan comes first, so only a document
+            // that carries such an element at all is walked.
+            let current: &[u8] = normalized.as_deref().unwrap_or(body);
+            if XML_MODE_SWITCH_DOCUMENT_ELEMENTS
+                .iter()
+                .any(|element| holds(current, format!("<{element}").as_bytes()))
+            {
+                if let Some(document) = mode_switch_booleans_folded(current) {
+                    normalized = Some(document);
+                }
+            }
+            // And a FIFTH, for the whitespace an OBJECT KEY's element begins or ends with:
             // the codec reads an element's text trimmed, and a key's whitespace is part of the
             // key, so it is re-spelled as the character references that state it
             // ([`verbatim_text_folded`]). The byte scan comes first, so only a document that
@@ -3023,7 +3597,7 @@ impl ServerProtocol for UnwrappedXmlRestXml {
                     normalized = Some(document);
                 }
             }
-            // And a FIFTH, for the one document whose refusals `PutBucketWebsite` is the
+            // And a SIXTH, for the one document whose refusals `PutBucketWebsite` is the
             // one place that can state them: a website document that operation refuses on
             // the DOCUMENT — because the published schema rejects it, or because a member
             // carries a value only the document still holds — is withheld from the codec in
@@ -3038,7 +3612,7 @@ impl ServerProtocol for UnwrappedXmlRestXml {
             {
                 normalized = Some(EMPTY_WEBSITE_CONFIGURATION.to_vec());
             }
-            // And a SIXTH, for the one VALUE a create's configuration carries that the
+            // And a SEVENTH, for the one VALUE a create's configuration carries that the
             // operation rather than the boundary refuses: a location constraint naming no
             // Region the model publishes is withheld from the codec — the whole container is
             // replaced by [`EMPTY_CREATE_BUCKET_CONFIGURATION`] — so `CreateBucket` answers
@@ -3047,6 +3621,40 @@ impl ServerProtocol for UnwrappedXmlRestXml {
             // See [`rejected_location_constraint`].
             if rejected_location_constraint(input_schema).is_some() {
                 normalized = Some(EMPTY_CREATE_BUCKET_CONFIGURATION.to_vec());
+            }
+            // And an EIGHTH, for the two values of a NOTIFICATION document that Amazon S3
+            // judges itself. A document naming an event or a filter rule name the published
+            // vocabulary does not carry is withheld from the codec whole — replaced by
+            // [`EMPTY_NOTIFICATION_CONFIGURATION`] — so
+            // `PutBucketNotificationConfiguration` answers the refusal S3 publishes for it,
+            // which names the field in a member of its own, rather than the boundary
+            // reporting the document as one that does not validate. Judged on the body AS IT
+            // ARRIVED, which is the same bytes the handler reads it from
+            // ([`request_document`]), so the two cannot disagree about which documents that
+            // operation is the one to refuse. Otherwise a rule name spelled in another case
+            // is folded onto the published spelling, which S3 accepts
+            // ([`filter_rule_names_folded`]).
+            if carries_notification_document(input_schema) {
+                let current: &[u8] = normalized.as_deref().unwrap_or(body);
+                if crate::state::notification_document_rejection(body).is_some() {
+                    normalized = Some(EMPTY_NOTIFICATION_CONFIGURATION.to_vec());
+                } else if let Some(document) = filter_rule_names_folded(current) {
+                    normalized = Some(document);
+                }
+            }
+            // And a NINTH, for the one configuration document whose own refusals
+            // `PutBucketAnalyticsConfiguration` is the one place that states them: a document
+            // the published schema rejects, or one naming no storage class analysis, is
+            // withheld from the codec in full — replaced by
+            // [`EMPTY_ANALYTICS_CONFIGURATION`] — so that operation answers the code S3
+            // publishes for the fault, which for a configuration naming no analysis at all is
+            // a code of its own, rather than the boundary reporting every such document as
+            // one that does not validate. Judged on the body AS IT ARRIVED, which is the same
+            // bytes the handler reads it from ([`request_document`]), so the two cannot
+            // disagree about which documents that operation is the one to refuse. See
+            // `crate::state::analytics_document_rejection`.
+            if withheld_analytics_document {
+                normalized = Some(EMPTY_ANALYTICS_CONFIGURATION.to_vec());
             }
             if let Some(document) = normalized {
                 let uri = request.uri();
@@ -3267,5 +3875,74 @@ impl ServerProtocol for UnwrappedXmlRestXml {
     ) -> Result<Self::Response, ProtocolError> {
         self.inner
             .serialize_event_stream_message(event_type, is_exception, event, event_schema)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_path_read_off_a_request_is_the_one_it_addressed() {
+        // Every address decision of this module is taken from this one reader, so the rows
+        // differ along the FORM the URI arrives in and along what the parts of it that are
+        // not the request target happen to carry: the origin form a server request arrives
+        // in, the absolute form, a query, a query whose own value spells a URI, an object key
+        // that spells one, and an authority with no path at all.
+        let rows: [(&str, &str, &str, &str); 9] = [
+            ("the origin form", "/bucket/key", "/bucket/key", ""),
+            ("the origin form with a query", "/bucket/key?acl", "/bucket/key", "acl"),
+            ("the service root", "/", "/", ""),
+            (
+                "a query whose value spells a URI",
+                "/bucket/key?website-redirect=http://alias/evil",
+                "/bucket/key",
+                "website-redirect=http://alias/evil",
+            ),
+            (
+                "a key that spells a URI",
+                "/bucket/https://alias/evil",
+                "/bucket/https://alias/evil",
+                "",
+            ),
+            (
+                "the absolute form",
+                "https://s3.us-east-1.amazonaws.com/bucket/key",
+                "/bucket/key",
+                "",
+            ),
+            (
+                "the absolute form with a query",
+                "https://s3.us-east-1.amazonaws.com/bucket/key?uploads",
+                "/bucket/key",
+                "uploads",
+            ),
+            (
+                "an authority with no path",
+                "https://s3.us-east-1.amazonaws.com",
+                "/",
+                "",
+            ),
+            (
+                "an authority with no path and a query",
+                "https://s3.us-east-1.amazonaws.com?list-type=2",
+                "/",
+                "list-type=2",
+            ),
+        ];
+        for (case, uri, path, query) in rows {
+            assert_eq!(
+                request_path(uri),
+                path,
+                "case {case:?}: expected the path {path:?} of {uri:?}, got {:?}",
+                request_path(uri)
+            );
+            assert_eq!(
+                request_query(uri),
+                query,
+                "case {case:?}: expected the query {query:?} of {uri:?}, got {:?}",
+                request_query(uri)
+            );
+        }
     }
 }

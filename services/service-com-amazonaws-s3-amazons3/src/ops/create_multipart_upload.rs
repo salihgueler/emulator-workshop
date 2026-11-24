@@ -341,6 +341,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::scaffolded::Scaffolded::invalid_canned_acl(value));
         }
 
+        // The storage class it asks the finished object to be stored under has to be one the
+        // `StorageClass` member publishes, judged HERE for the same reason and through the
+        // same reading ([`crate::service::object_write::rejected_storage_class`]). A
+        // PUBLISHED class the addressed bucket cannot host is the same refusal, taken below
+        // once the bucket is known.
+        if let Some(refusal) = crate::service::object_write::rejected_storage_class(
+            ctx.parts(),
+            super::types::CREATE_MULTIPART_UPLOAD_INPUT_SCHEMA,
+        ) {
+            return Err(refusal);
+        }
+
         // What this emulator cannot carry out faithfully, refused rather than answered
         // with an upload id that would claim it. Each member decides something about the
         // object the upload completes into that nothing here performs:
@@ -383,12 +395,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is recorded: a name S3 cannot store names no object this upload could become
         // ([`crate::service::object_write::key_refusal`] holds both published rules, and the
         // store's own ceiling answers the same code below).
-        if let Some((code, message)) = crate::service::object_write::key_refusal(&input.key) {
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                code,
-                crate::service::object_write::KEY_REFUSAL_STATUS,
-                message,
-            ));
+        if let Some(refusal) = crate::service::object_write::key_refusal(&input.key) {
+            return Err(refusal.scaffolded());
         }
 
         // `ServerSideEncryption` is an enum member, so the boundary refuses a value
@@ -404,6 +412,45 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         "x-amz-server-side-encryption must be one of \
                          {SERVER_SIDE_ENCRYPTION_VALUES:?}, got {algorithm:?}"
                     ),
+                ));
+            }
+        }
+
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            // Without the store the upload cannot be recorded at all, and no modelled
+            // error says that, so the documented code for "we could not carry out the
+            // request" goes out rather than a 501, which would claim this operation is
+            // unwritten.
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::INTERNAL_ERROR_CODE,
+                crate::state::INTERNAL_ERROR_STATUS,
+                "the shared S3 store is unreachable from this engine",
+            ));
+        };
+
+        // WHETHER the bucket this upload addresses serves a CUSTOMER-PROVIDED key at all, asked
+        // before the key's own members are judged: a DIRECTORY bucket does not serve that
+        // encryption form, so on such a bucket no value of those members could be used and what
+        // is refused is the ASK — with the restriction that kind of bucket publishes, through
+        // the one place that rule lives for every write of this service
+        // ([`crate::service::object_write::directory_bucket_customer_key_refusal`]) and before
+        // the upload is registered, so no part can be uploaded under an encryption the finished
+        // object could not be stored with. A bucket this emulator does not hold is answered by
+        // the initiation below.
+        {
+            let store = state.lock();
+            if let Some(message) = store.bucket(&input.bucket).and_then(|bucket| {
+                crate::service::object_write::directory_bucket_customer_key_refusal(
+                    bucket,
+                    input.sse_customer_algorithm.as_deref(),
+                    input.sse_customer_key.as_deref(),
+                    input.sse_customer_key_md5.as_deref(),
+                )
+            }) {
+                return Err(crate::scaffolded::Scaffolded::unmodeled(
+                    crate::state::NOT_IMPLEMENTED_CODE,
+                    crate::state::NOT_IMPLEMENTED_STATUS,
+                    message,
                 ));
             }
         }
@@ -546,47 +593,44 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // The Object Lock this initiation asks the finished object to be stored with, read
-        // off the three members that carry it through the one rule every write in this
-        // service reads them by ([`crate::state::requested_object_lock`]). Half a retention
+        // off the members that carry it through the one rule every write in this service
+        // reads them by ([`crate::state::requested_object_lock`]). Half a retention
         // describes no period and a date outside the range this platform holds names no
         // instant: either is a parameter that is not valid for the request, which is
         // `InvalidRequest` (400) with the sentence the modelled shape states for itself —
         // this operation declares no error shapes, so it goes out through the unmodelled
         // channel, and nothing is recorded.
         let requested_lock = match crate::state::requested_object_lock(
-            input.object_lock_mode.as_deref(),
-            input.object_lock_retain_until_date.as_ref(),
-            input.object_lock_legal_hold_status.as_deref(),
+            crate::state::RequestedObjectLockMembers {
+                mode: input.object_lock_mode.as_deref(),
+                retain_until_date: input.object_lock_retain_until_date.as_ref(),
+                legal_hold_status: input.object_lock_legal_hold_status.as_deref(),
+                event_hold: input.object_lock_event_hold.as_deref(),
+                event_hold_duration_days: input.object_lock_event_hold_duration_days,
+                event_hold_duration_years: input.object_lock_event_hold_duration_years,
+            },
             ::std::time::SystemTime::now(),
         ) {
             Ok(requested) => requested,
-            // A date that is not in the FUTURE is a bad VALUE in a named field rather than a
-            // parameter that cannot be carried out, so it is refused as that field's
-            // `InvalidArgument`.
-            Err(crate::state::ObjectLockRequestRejection::RetainUntilDateNotInFuture) => {
-                return Err(crate::scaffolded::Scaffolded::retain_until_date_not_in_future(
+            // A date that is not in the FUTURE, and one that does not cover the event hold
+            // beside it, are bad VALUES in a named field rather than parameters that cannot
+            // be carried out, so each is refused as that field's `InvalidArgument` — through
+            // the one place every call of this service builds these refusals in
+            // ([`crate::scaffolded::Scaffolded::object_lock_rejection`]).
+            Err(rejection) => {
+                return Err(crate::scaffolded::Scaffolded::object_lock_rejection(
+                    rejection,
+                    crate::state::OBJECT_LOCK_RETAIN_UNTIL_DATE_HEADER,
                     input.object_lock_retain_until_date.as_ref(),
-                ))
+                )
+                .unwrap_or_else(|| {
+                    crate::scaffolded::Scaffolded::unmodeled(
+                        crate::state::INVALID_REQUEST_CODE,
+                        crate::state::INVALID_REQUEST_STATUS,
+                        crate::state::INVALID_REQUEST_MESSAGE,
+                    )
+                }))
             }
-            Err(_) => {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::state::INVALID_REQUEST_CODE,
-                    crate::state::INVALID_REQUEST_STATUS,
-                    crate::state::INVALID_REQUEST_MESSAGE,
-                ))
-            }
-        };
-
-        let Some(state) = crate::state::service_state(&*self.engine) else {
-            // Without the store the upload cannot be recorded at all, and no modelled
-            // error says that, so the documented code for "we could not carry out the
-            // request" goes out rather than a 501, which would claim this operation is
-            // unwritten.
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                crate::state::INTERNAL_ERROR_CODE,
-                crate::state::INTERNAL_ERROR_STATUS,
-                "the shared S3 store is unreachable from this engine",
-            ));
         };
 
         // The encryption the upload is INITIATED under, which is what every later part write
@@ -599,6 +643,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is stored under exactly the encryption a write of the same bytes would be. Reading
         // it writes nothing: a never-configured bucket's default is computed, not
         // materialised.
+        //
+        // An initiation made under a directory bucket's SESSION settles that session's own
+        // encryption settings instead of the bucket's default — the same member says so, and
+        // the block below applies it once the session has been read.
         let mut encryption = if requested.names_no_member() {
             let store = state.lock();
             match store.bucket(&input.bucket) {
@@ -637,26 +685,43 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }) {
                 return Err(refusal);
             }
-            if store
+        }
+        let committed = {
+            let store = state.lock();
+            match store
                 .bucket(&input.bucket)
                 .is_some_and(crate::state::Bucket::is_directory)
             {
-                let committed = crate::service::object_write::committed_encryption(
+                true => crate::service::object_write::committed_encryption(
                     &store,
                     &input.bucket,
                     &ctx.parts().headers,
                     ::std::time::SystemTime::now(),
-                );
-                if let Some(message) = crate::service::object_write::session_encryption_refusal(
-                    committed.as_deref(),
-                    input.server_side_encryption.as_deref(),
-                ) {
-                    return Err(crate::scaffolded::Scaffolded::unmodeled(
-                        crate::state::INVALID_REQUEST_CODE,
-                        crate::state::INVALID_REQUEST_STATUS,
-                        message,
-                    ));
-                }
+                ),
+                false => None,
+            }
+        };
+        if let Some(message) = crate::service::object_write::session_encryption_refusal(
+            committed
+                .as_ref()
+                .and_then(|committed| committed.sse_algorithm.as_deref()),
+            input.server_side_encryption.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::INVALID_REQUEST_STATUS,
+                message,
+            ));
+        }
+        // And an initiation that names NO encryption member settles the settings its session
+        // committed: "you don't need to explicitly specify these encryption settings values in
+        // Zonal endpoint API calls, and Amazon S3 will use the encryption settings values from
+        // the CreateSession request to protect new objects in the directory bucket" (same
+        // member) — so what every part write and the finished object report is the session's,
+        // not the bucket's default.
+        if requested.names_no_member() {
+            if let Some(committed) = &committed {
+                encryption = committed.clone();
             }
         }
 
@@ -685,20 +750,56 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         // The bucket's own policy, copied out under a guard taken and released here: the
         // decision itself reads no state of this service, and a bucket this emulator does not
-        // hold is answered by the initiation below rather than by this gate.
-        let bucket_policy = {
+        // hold is answered by the initiation below rather than by this gate. The tags it
+        // answers the ABAC condition keys with are copied out under that same guard, and so is
+        // the refusal the bucket's BLOCKED ENCRYPTION TYPES owe this initiation, so one guard
+        // answers everything the two decisions below need of the bucket record.
+        let (bucket_policy, addressed_tags, blocked_encryption) = {
             let store = state.lock();
-            store
-                .bucket(&input.bucket)
-                .and_then(|bucket| bucket.policy.clone())
+            let bucket = store.bucket(&input.bucket);
+            (
+                bucket.and_then(|bucket| bucket.policy.clone()),
+                bucket
+                    .map(crate::service::request_authorization::AddressedTags::of)
+                    .unwrap_or_default(),
+                bucket.and_then(|bucket| {
+                    crate::service::object_write::blocked_customer_key_denial(
+                        bucket,
+                        &caller.arn,
+                        PUT_OBJECT_ACTION,
+                        &input.bucket,
+                        &input.key,
+                        customer_key.as_ref(),
+                    )
+                }),
+            )
         };
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             bucket_policy.as_deref(),
+            &addressed_tags,
             PUT_OBJECT_ACTION,
             &crate::state::object_arn(&input.bucket, &input.key),
             &write_context.conditions(),
         ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::ACCESS_DENIED_CODE,
+                crate::state::ACCESS_DENIED_STATUS,
+                message,
+            ));
+        }
+
+        // And whether the bucket SERVES the encryption type this initiation asks for at all: a
+        // bucket whose default encryption configuration blocks uploads that supply their own
+        // key refuses this one — "prevent[s] the upload of new objects encrypted with the
+        // specified server-side encryption type"
+        // (`ServerSideEncryptionRule$BlockedEncryptionTypes`) — through the one place that rule
+        // lives for every write of this service
+        // ([`crate::service::object_write::blocked_customer_key_denial`], asked under the guard
+        // above), and no upload is registered, so no part can be uploaded under an encryption
+        // the finished object could not be stored with. Charged for the action the initiation is
+        // authorized under, because the write this setting prevents is that one.
+        if let Some(message) = blocked_encryption {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 crate::state::ACCESS_DENIED_CODE,
                 crate::state::ACCESS_DENIED_STATUS,
@@ -848,12 +949,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // is `KeyTooLongError` with HTTP 400 (Amazon S3 "Error responses", list of
             // error codes); the model declares no shape for it, so it goes out through the
             // unmodelled channel with the code and status S3 sends.
-            crate::state::MultipartUploadCreation::KeyTooLong { .. } => {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::service::object_write::KEY_TOO_LONG_CODE,
-                    crate::service::object_write::KEY_REFUSAL_STATUS,
-                    crate::service::object_write::KEY_TOO_LONG_MESSAGE,
-                ));
+            crate::state::MultipartUploadCreation::KeyTooLong { bytes } => {
+                return Err(
+                    crate::service::object_write::KeyRefusal::TooLong { bytes }.scaffolded()
+                );
             }
             // "Within the PUT request header, the user-defined metadata is limited to 2
             // KB in size" (Amazon S3 User Guide). Past it S3 answers `MetadataTooLarge`
@@ -921,7 +1020,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // under.
             server_side_encryption: encryption.sse_algorithm.clone(),
             ssekms_key_id: encryption.kms_key_id.clone(),
-            ssekms_encryption_context: encryption.kms_encryption_context.clone(),
+            // The context the object this upload completes into will be bound to, reported
+            // the one way every write of this service reports it
+            // ([`crate::state::sse_kms::reported_encryption_context`]): the entry naming
+            // what S3 will encrypt beside the pairs the initiation supplied.
+            ssekms_encryption_context: crate::state::sse_kms::reported_encryption_context(
+                &input.bucket,
+                &input.key,
+                &encryption,
+            ),
             bucket_key_enabled: encryption.reported_bucket_key_enabled(),
             // And, for an initiation that supplied its OWN key: the algorithm it named and
             // the digest of that key, which is what every later part of this upload has to
@@ -958,15 +1065,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// The feature `input` asks for that this emulator does not serve, if any — named for the
 /// 501 that refuses it, the way `HeadObject` names its own.
 fn unserved_feature(input: &CreateMultipartUploadInput) -> Option<&'static str> {
-    [
-        (
-            input.object_lock_event_hold.is_some(),
-            "ObjectLockEventHold",
-        ),
-        (input.request_payer.is_some(), "RequestPayer"),
-    ]
-    .into_iter()
-    .find_map(|(asked, name)| asked.then_some(name))
+    [(input.request_payer.is_some(), "RequestPayer")]
+        .into_iter()
+        .find_map(|(asked, name)| asked.then_some(name))
 }
 
 /// The IAM action an initiation is authorized under — "you must be allowed to perform the

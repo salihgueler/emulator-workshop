@@ -22,8 +22,9 @@ use crate::ops::types::{
 };
 
 use super::{
-    code_location_url, configured_capacity_provider, configured_log_group, event_payload,
-    iso8601,
+    code_location_url, configured_application_log_level, configured_capacity_provider,
+    configured_function_arn, configured_log_format, configured_log_group,
+    configured_system_log_level, event_payload, iso8601,
     mint_durable_execution_id, mint_revision_id, resolved_image_uri, runtime_version_arn,
     service_managed_function_scaling_config, AliasRecord, AsyncInvocationOutcome,
     AsyncInvocationRecord, CapacityProviderVersion, CodeRecord, DurableExecutionRecord,
@@ -31,9 +32,9 @@ use super::{
     FunctionUrlConfigRecord,
     FunctionVersionRecord, PolicyRecord, ProvisionedConcurrencyRecord, RequestChainRecord,
     RuntimeManagementConfigRecord, ASYNC_DELIVERY_DELAY, ASYNC_NOT_DELIVERED_REASON,
-    ASYNC_RECURSION_STOPPED_REASON, DEFAULT_LOG_FORMAT, DEFAULT_LOG_LEVEL,
+    ASYNC_RECURSION_STOPPED_REASON,
     DURABLE_EXECUTION_ARN_INFIX, EVENT_TYPE_EXECUTION_STARTED, EXECUTION_STATUS_RUNNING,
-    LAST_UPDATE_STATUS_IN_PROGRESS, LAST_UPDATE_STATUS_SUCCESSFUL, LOG_FORMAT_JSON,
+    LAST_UPDATE_STATUS_IN_PROGRESS, LAST_UPDATE_STATUS_SUCCESSFUL,
     MAX_DURABLE_EXECUTIONS, MAX_QUEUED_ASYNC_INVOCATIONS,
     NO_CAPACITY_PROVIDER_MESSAGE, REPOSITORY_TYPE_ECR, REPOSITORY_TYPE_S3,
     S3_OBJECT_STORAGE_MODE_REFERENCE, SNAP_START_APPLY_ON_NONE,
@@ -42,6 +43,22 @@ use super::{
     STATE_REASON_CODE_CREATING, STATE_REASON_CREATING, UPDATE_DELAY, VERSION_LATEST,
     VERSION_LATEST_PUBLISHED,
 };
+
+/// The deployment a code update replaced, kept while that update is still being applied.
+///
+/// A code update opens a window — `LastUpdateStatus` is `InProgress` until the clock makes
+/// its completion due — and "During this time, you can't modify the function, but you can
+/// still invoke it": an invocation inside the window is served by the deployment that was
+/// already in place. So the package it runs is kept here, beside the revision it was
+/// deployed at, which is what says which execution environments may serve it
+/// ([`FunctionRecord::serving_code_of`], [`FunctionRecord::serving_revision_of`]).
+#[derive(Debug, Clone)]
+pub struct ServingDeployment {
+    /// The deployment package that keeps serving until the update completes.
+    pub code: CodeRecord,
+    /// The `RevisionId` the function was at when that package was deployed.
+    pub revision_id: String,
+}
 
 /// One Lambda function: its unpublished (`$LATEST`) configuration, its code, its
 /// lifecycle state, its tags and its published versions.
@@ -56,6 +73,19 @@ pub struct FunctionRecord {
     pub config: FunctionConfig,
     /// Where the code came from.
     pub code: CodeRecord,
+    /// The deployment that KEEPS SERVING invocations while a code update is still being
+    /// applied: "During this time, you can't modify the function, but you can still invoke
+    /// it" — and what those invocations run is the deployment the function was already
+    /// serving, because the new one is not in place until the update completes.
+    ///
+    /// [`Self::code`] is the package the function has been GIVEN, which every report of the
+    /// function (its `CodeSha256`, its `CodeSize`, its code location, and a version it
+    /// publishes) names from the instant the update is accepted. This holds the one it
+    /// replaced until the clock makes the update's completion due, when
+    /// [`FunctionRecord::materialize`] drops it and the two become one again; a function with
+    /// no code update in flight holds none at all. Read it through
+    /// [`Self::serving_code_of`].
+    pub serving_code: Option<ServingDeployment>,
     /// The model's `State` of the function.
     pub state: String,
     /// The model's `StateReason`, while there is one.
@@ -70,6 +100,16 @@ pub struct FunctionRecord {
     pub last_update_due: Option<SystemTime>,
     /// When the move to [`STATE_ACTIVE`] becomes due.
     pub active_due: SystemTime,
+    /// The `NetworkInterfaceId` of each elastic network interface Lambda stands up in the
+    /// account's EC2 inventory for this function's VPC attachment — "Lambda creates an
+    /// elastic network interface for each subnet in your function's VPC configuration" — in
+    /// the order of the subnets they sit in; empty for a function attached to no VPC.
+    ///
+    /// It is a FUNCTION-level holding rather than a version-specific one: the interfaces carry
+    /// the traffic of the function, so every qualifier of it reaches the VPC through the same
+    /// ones, and they are given back when the attachment is removed or the function is deleted
+    /// ([`crate::state::vpc_interfaces`]).
+    pub vpc_network_interface_ids: Vec<String>,
     /// Function-level tags, as supplied.
     pub tags: BTreeMap<String, String>,
     /// The reserved concurrency, when `PutFunctionConcurrency` has set one.
@@ -200,6 +240,13 @@ impl FunctionRecord {
             self.last_update_status = Some(LAST_UPDATE_STATUS_SUCCESSFUL.to_string());
             self.last_update_due = None;
         }
+        // A replaced deployment keeps serving only while an update is in flight, so it is
+        // dropped whenever the window is CLOSED rather than only where this reader closed it:
+        // the update just applied, and any other way the window ends, leave the package the
+        // function was given as the one that serves ([`Self::serving_code`]).
+        if self.last_update_due.is_none() {
+            self.serving_code = None;
+        }
         // The same rule for the asynchronous event queue: a queued event whose delivery
         // attempt the clock has already made due and which NO ATTEMPT IS PENDING for has had
         // no attempt at all, so it was never executed. The outcome would have been owed at
@@ -256,6 +303,28 @@ impl FunctionRecord {
         self.last_update_due = Some(now + UPDATE_DELAY);
     }
 
+    /// Store `code` as this function's deployment package, keeping the one it replaces
+    /// SERVING until the update that is starting completes.
+    ///
+    /// "During this time, you can't modify the function, but you can still invoke it": an
+    /// invocation that arrives inside the update window is served, and what it runs is the
+    /// package the function was already serving — the new one takes over when the clock makes
+    /// the update's completion due ([`Self::materialize`]). Every REPORT of the function
+    /// names the new package at once, which is why it is this field that moves and
+    /// [`Self::serving_code`] that remembers.
+    pub fn deploy_code(&mut self, code: CodeRecord) {
+        let replaced = ServingDeployment {
+            revision_id: self.config.revision_id.clone(),
+            code: ::std::mem::replace(&mut self.code, code),
+        };
+        // The window is exclusive — a second deployment inside it is refused with the
+        // modelled conflict — so the deployment that was serving when this one arrived is
+        // the one just replaced, unless one is already waiting to take over.
+        if self.serving_code.is_none() {
+            self.serving_code = Some(replaced);
+        }
+    }
+
     /// Freeze `config` as this function's next published version, answering the number
     /// it got.
     ///
@@ -266,23 +335,31 @@ impl FunctionRecord {
     /// The version is a SEPARATE identity from the unpublished one: it gets its own
     /// `RevisionId`, which is what makes a revision precondition mean one identity rather
     /// than two ("The RevisionId provided does not match the latest RevisionId for the
-    /// Lambda function or alias"), and the revision it was taken from is kept beside it
-    /// as [`FunctionVersionRecord::source_revision_id`]. It also freezes the deployment
-    /// package the function currently holds, because a later `UpdateFunctionCode`
-    /// replaces only the unpublished version's.
+    /// Lambda function or alias"). It also freezes the deployment package the function
+    /// currently holds, because a later `UpdateFunctionCode` replaces only the unpublished
+    /// version's.
+    ///
+    /// Publishing is a CHANGE to the function, so it also leaves the unpublished
+    /// configuration at a fresh `RevisionId` of its own: a revision names one state of the
+    /// function, and the state a caller reads after this call holds a version it did not
+    /// hold before. The revision it is left at is kept beside the version it published as
+    /// [`FunctionVersionRecord::unpublished_revision_id`], so the "nothing changed,
+    /// nothing published" rule can still ask whether anything has changed since.
     pub fn publish_next_version(
         &mut self,
         mut config: FunctionConfig,
         now: SystemTime,
     ) -> Option<u64> {
         let version = self.latest_version.checked_add(1)?;
-        let source_revision_id = ::std::mem::replace(&mut config.revision_id, mint_revision_id());
+        config.revision_id = mint_revision_id();
+        let unpublished_revision_id = mint_revision_id();
+        self.config.revision_id = unpublished_revision_id.clone();
         self.versions.insert(
             version,
             FunctionVersionRecord {
                 version,
                 config,
-                source_revision_id,
+                unpublished_revision_id,
                 code: self.code.clone(),
                 created: iso8601(now),
             },
@@ -375,13 +452,12 @@ impl FunctionRecord {
     /// The ARN of `version` of this function: the unqualified ARN for `$LATEST`, and
     /// the `:<version>`-suffixed one for a published version, exactly as the model's
     /// `NameSpacedFunctionArn` pattern allows.
+    ///
+    /// The spelling itself is [`super::qualified_arn`], which a refusal naming a function
+    /// this store holds NO record of shares, so the two cannot drift.
     #[must_use]
     pub fn versioned_arn(&self, version: &str) -> String {
-        if version == VERSION_LATEST {
-            self.arn.clone()
-        } else {
-            format!("{}:{}", self.arn, version)
-        }
+        super::qualified_arn(&self.arn, version)
     }
 
     /// The model's `State` reported for the configuration of `version`, which is this
@@ -433,6 +509,10 @@ impl FunctionRecord {
     /// The execution's settings come from the function's own `DurableConfig`: the key it
     /// encrypts payload data under, and the `ExecutionTimeout` whose due instant is
     /// stored here once rather than recomputed on every read.
+    ///
+    /// Started for NO tenant: the start an invocation carrying a `TenantId` makes is
+    /// [`FunctionRecord::start_durable_execution_for_tenant`], which scopes the whole rule
+    /// above to the tenant that owns the execution.
     pub fn start_durable_execution(
         &mut self,
         name: &str,
@@ -440,7 +520,30 @@ impl FunctionRecord {
         payload: &[u8],
         now: SystemTime,
     ) -> DurableExecutionStart {
+        self.start_durable_execution_for_tenant(name, version, payload, None, now)
+    }
+
+    /// [`FunctionRecord::start_durable_execution`] for the invocation of a TENANT.
+    ///
+    /// An execution is the state of ONE tenant's work, and what a de-duplicated repeat is
+    /// answered with is that execution's own ARN and, later, its own result — so the
+    /// de-duplication above holds only between starts of the SAME tenant. A start under a name
+    /// another tenant already holds is [`DurableExecutionStart::NameAlreadyStarted`]: the name
+    /// is taken within the function, which is the state the modelled
+    /// `DurableExecutionAlreadyStartedException` describes, and nothing of the other tenant's
+    /// execution is reported to this caller.
+    pub fn start_durable_execution_for_tenant(
+        &mut self,
+        name: &str,
+        version: &str,
+        payload: &[u8],
+        tenant_id: Option<&str>,
+        now: SystemTime,
+    ) -> DurableExecutionStart {
         if let Some(held) = self.durable_executions.get(name) {
+            if held.tenant_id.as_deref() != tenant_id {
+                return DurableExecutionStart::NameAlreadyStarted;
+            }
             if held.input_payload == payload {
                 return DurableExecutionStart::AlreadyStarted(self.durable_execution_arn(held));
             }
@@ -452,8 +555,14 @@ impl FunctionRecord {
         let durable_config = self
             .config_of(version)
             .and_then(|config| config.durable_config.clone());
+        // The instant the execution started, at the resolution every report of it shares
+        // ([`crate::state::execution_instant`]): the `StartTimestamp` a read answers and the
+        // start instant every status-change event of this execution carries are one instant,
+        // and the `ExecutionTimeout` falls due a whole number of seconds after it.
+        let now = crate::state::execution_instant(now);
         let mut execution = DurableExecutionRecord {
             name: name.to_string(),
+            tenant_id: tenant_id.map(str::to_string),
             execution_id: mint_durable_execution_id(),
             version: version.to_string(),
             status: EXECUTION_STATUS_RUNNING.to_string(),
@@ -476,6 +585,13 @@ impl FunctionRecord {
                 // than at a panic.
                 .and_then(|seconds| now.checked_add(Duration::from_secs(seconds))),
             history: Vec::new(),
+            // The token the execution's FIRST checkpoint must carry: "a unique token that
+            // identifies the current checkpoint state", which the Lambda runtime driving the
+            // execution is handed and every later checkpoint rotates
+            // ([`crate::state::durable_checkpoint`]).
+            checkpoint_token: crate::state::mint_checkpoint_token(),
+            // Nothing has been checkpointed yet, so no duplicate request can be identified.
+            answered_checkpoint: None,
         };
         // The history opens with the event the start itself is: "The input payload
         // provided for the durable execution" and "the maximum amount of time that the
@@ -506,9 +622,24 @@ impl FunctionRecord {
     #[must_use]
     pub fn durable_execution_arn(&self, execution: &DurableExecutionRecord) -> String {
         format!(
-            "{}:{}/{DURABLE_EXECUTION_ARN_INFIX}/{}/{}",
-            self.arn, execution.version, execution.name, execution.execution_id
+            "{}/{DURABLE_EXECUTION_ARN_INFIX}/{}/{}",
+            self.durable_execution_function_arn(execution),
+            execution.name,
+            execution.execution_id
         )
+    }
+
+    /// The ARN of the function VERSION `execution` runs on, as a durable execution names the
+    /// function it belongs to: this function's ARN qualified by that version, `$LATEST`
+    /// included.
+    ///
+    /// It is the function part of the execution's own ARN ([`Self::durable_execution_arn`]),
+    /// whose pattern carries the qualifier for every version — so the function a durable
+    /// execution's status-change event names and the function its ARN names are one string,
+    /// spelled once here.
+    #[must_use]
+    pub fn durable_execution_function_arn(&self, execution: &DurableExecutionRecord) -> String {
+        format!("{}:{}", self.arn, execution.version)
     }
 
     /// The `Execution` the wire reports for `execution`, built entirely out of what is
@@ -845,13 +976,23 @@ impl FunctionRecord {
                 size: config.ephemeral_storage_mb,
             }),
             // `VpcConfig` goes in and `VpcConfigResponse` comes out: the two differ only
-            // by the `VpcId` of the VPC the subnets belong to, which lives in EC2. This
-            // emulator resolves no EC2 state, so it reports no id it did not look up.
+            // by the `VpcId` of the VPC the subnets belong to, which lives in EC2 and is
+            // resolved against that inventory by the write that applied the configuration
+            // (`crate::state::vpc_interfaces`), so what is reported here is an id that was
+            // looked up rather than one the request carried.
             vpc_config: config.vpc_config.as_ref().map(|vpc| VpcConfigResponse {
                 subnet_ids: vpc.subnet_ids.clone(),
                 security_group_ids: vpc.security_group_ids.clone(),
-                vpc_id: None,
-                ipv6_allowed_for_dual_stack: vpc.ipv6_allowed_for_dual_stack,
+                vpc_id: config.vpc_id.clone(),
+                // "Allows outbound IPv6 traffic on VPC functions that are connected to
+                // dual-stack subnets" (`VpcConfigResponse$Ipv6AllowedForDualStack`): a
+                // SETTING of the attachment, which every attachment therefore has — it is
+                // off on one whose request did not turn it on, and is reported as off rather
+                // than omitted, so a client reads the setting unconditionally instead of
+                // inferring it from a missing member.
+                ipv6_allowed_for_dual_stack: Some(
+                    vpc.ipv6_allowed_for_dual_stack.unwrap_or(false),
+                ),
             }),
             dead_letter_config: config.dead_letter_config.clone(),
             // A function the caller mounted no file system on carries no
@@ -902,35 +1043,17 @@ impl FunctionRecord {
             // the JSON format reports both — the levels really in effect. A function on the
             // plain-text format reports whatever is stored for them and nothing defaulted,
             // because that format filters by no level at all.
+            //
+            // Every one of the four is read through [`crate::state::invocation_logs`], the one
+            // reading of this configuration, so what a read REPORTS and what a run's records
+            // are DELIVERED under cannot disagree.
             logging_config: {
-                let log_format = config
-                    .logging_config
-                    .as_ref()
-                    .and_then(|logging| logging.log_format.clone())
-                    .unwrap_or_else(|| DEFAULT_LOG_FORMAT.to_string());
-                let level = |configured: Option<String>| {
-                    configured.or_else(|| {
-                        (log_format == LOG_FORMAT_JSON).then(|| DEFAULT_LOG_LEVEL.to_string())
-                    })
-                };
+                let logging = config.logging_config.as_ref();
                 Some(LoggingConfig {
-                    application_log_level: level(
-                        config
-                            .logging_config
-                            .as_ref()
-                            .and_then(|logging| logging.application_log_level.clone()),
-                    ),
-                    system_log_level: level(
-                        config
-                            .logging_config
-                            .as_ref()
-                            .and_then(|logging| logging.system_log_level.clone()),
-                    ),
-                    log_group: Some(configured_log_group(
-                        config.logging_config.as_ref(),
-                        &config.name,
-                    )),
-                    log_format: Some(log_format),
+                    application_log_level: configured_application_log_level(logging),
+                    system_log_level: configured_system_log_level(logging),
+                    log_group: Some(configured_log_group(logging, &config.name)),
+                    log_format: Some(configured_log_format(logging).to_string()),
                 })
             },
             // The runtime version the function is pinned to. A container image carries no
@@ -944,8 +1067,42 @@ impl FunctionRecord {
             capacity_provider_config: config.capacity_provider_config.clone(),
             durable_config: config.durable_config.clone(),
             tenancy_config: config.tenancy_config.clone(),
+            // "The ARN of the signing profile version" and "The ARN of the signing job" of
+            // the deployment package this configuration holds: both are read off the
+            // signature the package itself carried when it was deployed
+            // ([`crate::state::verified_package_signature`]), so a function reports the
+            // publisher of the code it is serving and an unsigned one reports neither
+            // member.
+            signing_profile_version_arn: config.signing_profile_version_arn.clone(),
+            signing_job_arn: config.signing_job_arn.clone(),
             ..CreateFunctionOutput::default()
         }
+    }
+
+    /// The `FunctionConfiguration` reported by a READ addressed by `named_qualifier` —
+    /// the version or alias the request itself named, through either half of the
+    /// `FunctionName`/`Qualifier` pair ([`crate::state::named_qualifier`]).
+    ///
+    /// It is [`Self::configuration`] with the one member that depends on how the resource
+    /// was ADDRESSED: `FunctionArn` targets `NameSpacedFunctionArn`, whose pattern admits a
+    /// trailing qualifier (`…:function:<name>(:($LATEST(.PUBLISHED)?|<alias-or-version>))?`),
+    /// and a read reports the qualified ARN exactly when the request qualified the
+    /// identity it asked about — `$LATEST` named explicitly included, which is the one
+    /// qualifier [`Self::versioned_arn`] cannot tell from an unqualified read, because
+    /// that is the version an unqualified read resolves to. A request that named no
+    /// qualifier addressed the function itself and reports its unqualified ARN.
+    #[must_use]
+    pub fn addressed_configuration(
+        &self,
+        named_qualifier: Option<&str>,
+        version: &str,
+        config: &FunctionConfig,
+    ) -> CreateFunctionOutput {
+        let mut reported = self.configuration(version, config);
+        if let Some(named) = named_qualifier {
+            reported.function_arn = Some(configured_function_arn(&self.arn, named));
+        }
+        reported
     }
 
     /// The `FunctionConfiguration` reported by a call whose SUBJECT is the FUNCTION — one
@@ -1007,20 +1164,63 @@ impl FunctionRecord {
             .unwrap_or_else(|| qualifier.to_string())
     }
 
+    /// The deployment package an INVOCATION of `version` runs.
+    ///
+    /// It is the package of that version ([`Self::code_of`]) except inside a code update's
+    /// window on the unpublished version, where the previous deployment keeps serving:
+    /// "During this time, you can't modify the function, but you can still invoke it" (see
+    /// [`Self::serving_code`]). A published version froze its own package, so no update of
+    /// the unpublished version changes what one runs.
+    ///
+    /// Read it only after [`Self::materialize`], so an update the clock has already settled
+    /// is not still serving the package it replaced.
+    #[must_use]
+    pub fn serving_code_of(&self, version: &str) -> &CodeRecord {
+        match (self.published_code_of(version), &self.serving_code) {
+            (Some(published), _) => published,
+            (None, Some(serving)) => &serving.code,
+            (None, None) => &self.code,
+        }
+    }
+
+    /// The REVISION an invocation of `version` runs at, given the revision its resolved
+    /// configuration is at.
+    ///
+    /// It is that revision, except inside a code update's window on the unpublished version:
+    /// what serves there is the deployment the update replaced, so the invocation runs at the
+    /// revision THAT deployment was made at. The revision is what says which execution
+    /// environments may serve an invocation
+    /// ([`crate::state::execution::warm_pool::EnvironmentKey`]), so naming the new one for a
+    /// run of the old package would let an environment built from the old package serve
+    /// invocations once the new one has taken over.
+    #[must_use]
+    pub fn serving_revision_of(&self, version: &str, resolved_revision: &str) -> String {
+        match (self.published_code_of(version), &self.serving_code) {
+            (None, Some(serving)) => serving.revision_id.clone(),
+            _ => resolved_revision.to_string(),
+        }
+    }
+
     /// The deployment package of `version`: the one a published version froze, and the
     /// current one for the unpublished version. An alias reads the package of the version
     /// it invokes, because the package belongs to the version.
     #[must_use]
     pub fn code_of(&self, version: &str) -> &CodeRecord {
+        self.published_code_of(version).unwrap_or(&self.code)
+    }
+
+    /// The package a PUBLISHED version froze, or `None` when `version` resolves to the
+    /// unpublished one — whose package is the function's own current holding.
+    ///
+    /// One resolution, shared by [`Self::code_of`] and [`Self::serving_code_of`], so the two
+    /// cannot disagree about which qualifiers an in-flight update can change.
+    fn published_code_of(&self, version: &str) -> Option<&CodeRecord> {
         let resolved = self.resolved_version(version);
-        let published = resolved
+        resolved
             .filter(|resolved| resolved != VERSION_LATEST)
             .and_then(|resolved| resolved.parse::<u64>().ok())
-            .and_then(|number| self.versions.get(&number));
-        match published {
-            Some(published) => &published.code,
-            None => &self.code,
-        }
+            .and_then(|number| self.versions.get(&number))
+            .map(|published| &published.code)
     }
 
     /// The `FunctionCodeLocation` `GetFunction` reports for the package of `version`.

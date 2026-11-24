@@ -47,6 +47,7 @@ use std::sync::mpsc::{channel, Receiver, SendError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::super::durable_steps::DurableStepJournal;
 use super::aws_api::AwsAccess;
 use super::outcome::{Budget, Completion, Finished};
 use super::package::PackageModule;
@@ -71,11 +72,17 @@ const IDLE_LIFETIME: Duration = Duration::from_secs(60);
 /// How many idle environments this process keeps at once.
 ///
 /// One of the two bounds on what the standing environments hold of this host, beside
-/// [`MAX_STANDING_BYTES`]: no more of them stand than the number of runs the engine-memory
-/// envelope admits at one instant ([`super::MAX_CONCURRENT_RUNS`]), and the longest-idle
-/// environment is retired to make room for a newly returned one. So what the pool holds does
-/// not grow with the number of function versions a client invokes.
-const MAX_IDLE_ENVIRONMENTS: usize = super::MAX_CONCURRENT_RUNS as usize;
+/// [`MAX_STANDING_BYTES`], and the longest-idle environment is retired to make room for a
+/// newly returned one — so what the pool holds does not grow with the number of function
+/// versions a client invokes.
+///
+/// It is a figure of its own rather than the count of runs the memory envelope admits at once
+/// ([`super::MAX_CONCURRENT_RUNS`]): what is STANDING is held in anticipation of an invocation
+/// nobody has made, so how much of this host that may take follows from what it can afford to
+/// hold IDLE and not from how many handlers it serves at one instant. It is well above the
+/// function versions one client invokes in a steady burst, so such a client is served by warm
+/// environments throughout.
+const MAX_IDLE_ENVIRONMENTS: usize = 16;
 
 /// How much memory the idle environments of this process hold between them, at most.
 ///
@@ -83,10 +90,10 @@ const MAX_IDLE_ENVIRONMENTS: usize = super::MAX_CONCURRENT_RUNS as usize;
 /// that is STANDING holds its interpreter's memory outside the per-invocation envelope (the
 /// share a run claims goes back when the invocation is answered), so the pool sums what each
 /// of its environments has grown by ([`python::Prepared::grown_bytes`]) and retires the
-/// longest-idle ones until the sum fits. The figure is the same envelope the runs in flight
-/// hold between them ([`super::MAX_CONCURRENT_RUN_MEMORY_MB`]), so what this process holds for
-/// the handlers it has run is bounded by that envelope again rather than by nothing.
-const MAX_STANDING_BYTES: u64 = super::MAX_CONCURRENT_RUN_MEMORY_MB as u64 * 1024 * 1024;
+/// longest-idle ones until the sum fits. It is stated here for the reason
+/// [`MAX_IDLE_ENVIRONMENTS`] is: this is the memory this process holds for handlers it has
+/// ALREADY run, which is not what the runs in flight may hold.
+const MAX_STANDING_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How many invocations one environment serves before it is recycled.
 ///
@@ -152,6 +159,9 @@ pub struct Served {
     pub handler: String,
     /// The environment this invocation runs with.
     pub environment: BTreeMap<String, String>,
+    /// The `Architectures` entry the function is configured for, which the run reports as
+    /// the machine its execution environment has.
+    pub architecture: String,
     /// The event payload, as the caller sent it.
     pub event: Option<String>,
     /// This invocation's request id.
@@ -166,6 +176,10 @@ pub struct Served {
     pub budget: Budget,
     /// How its handler reaches the rest of this emulator.
     pub aws: Option<AwsAccess>,
+    /// Where it reports the STEPS of the durable execution it is the run of
+    /// ([`super::super::durable_steps`]), and `None` for an invocation that is no durable
+    /// execution's run.
+    pub durable: Option<DurableStepJournal>,
 }
 
 impl Served {
@@ -175,6 +189,7 @@ impl Served {
             modules: &self.modules,
             handler: &self.handler,
             environment: &self.environment,
+            architecture: &self.architecture,
             event: self.event.as_deref(),
             request_id: &self.request_id,
             invoked_function_arn: &self.invoked_function_arn,
@@ -182,6 +197,7 @@ impl Served {
             tenant_id: self.tenant_id.as_deref(),
             budget: self.budget,
             aws: self.aws.as_ref(),
+            durable: self.durable.as_ref(),
         }
     }
 }
@@ -198,6 +214,15 @@ impl Served {
 /// the caller gave up on are [`super::run_invocation`]'s, whichever environment served it.
 #[must_use]
 pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
+    // WASM SPIKE: no environment thread in a WASI module, so every invocation is a cold run
+    // on the caller's own thread and nothing is kept warm.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))]
+    {
+        let _ = key;
+        return python::run(&served.as_run());
+    }
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+    {
     let mut served = served;
     // Two attempts at most: only an environment that was already standing can be lost this
     // way, so the second attempt builds one and has nothing to lose.
@@ -238,6 +263,7 @@ pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
         };
     }
     reported("the execution environment did not take the invocation".to_string())
+    }
 }
 
 /// What this module reports for a run that did not happen at all: never a result, only the
@@ -246,7 +272,15 @@ fn reported(why: String) -> Finished {
     Finished {
         completion: Completion::Internal(why),
         log: String::new(),
+        log_records: Vec::new(),
+        init_records: Vec::new(),
+        // Nothing was initialized, because nothing ran at all.
+        initialized: false,
+        init_duration: None,
+        log_stream: None,
         elapsed: Duration::ZERO,
+        // Nothing ran, so no reading of a run's memory was taken.
+        max_memory_bytes: None,
     }
 }
 
@@ -298,6 +332,17 @@ fn serve_jobs(jobs: Receiver<Job>) {
     };
     let clock = Clock::host();
     let initializing = Instant::now();
+    // The log STREAM this execution environment writes to: one stream per environment, which
+    // is what makes the invocations a standing environment serves share a stream and a new
+    // environment open one of its own. It is the stream the invocation that BUILT the
+    // environment was composed with, and every later invocation served here is told the same
+    // one — so what the runtime reports as its stream and what the delivery writes to are the
+    // environment's own ([`super::log_stream_name`]).
+    let log_stream = first
+        .served
+        .environment
+        .get(super::LOG_STREAM_VARIABLE)
+        .cloned();
     // What the environment is finally torn down against: the budget of the LAST invocation it
     // served, so a guest `atexit` callback is bounded like the handlers were.
     let mut budget = first.served.budget;
@@ -308,6 +353,7 @@ fn serve_jobs(jobs: Receiver<Job>) {
             // and no environment is kept.
             let mut finished = *failed;
             finished.elapsed = initializing.elapsed();
+            finished.log_stream = log_stream.clone();
             let _ = first.answer.send(Answered {
                 finished,
                 reusable: false,
@@ -321,12 +367,24 @@ fn serve_jobs(jobs: Receiver<Job>) {
     let mut served = 0u64;
     loop {
         served = served.saturating_add(1);
+        // Every invocation served here reports the stream of the environment serving it,
+        // whichever stream its own caller composed.
+        if let Some(stream) = log_stream.clone() {
+            job.served
+                .environment
+                .insert(super::LOG_STREAM_VARIABLE.to_string(), stream);
+        }
         let mut finished = prepared.invoke(&job.served.as_run(), &clock);
+        finished.log_stream = log_stream.clone();
         // The invocation that BUILT the environment waited for the initialization as well as
         // for its own run, so that is what its duration is. Every later invocation waited for
         // its own run alone, which is the whole point of the environment still standing.
         if let Some(initializing) = cold.take() {
-            finished.elapsed = initializing.elapsed();
+            let whole = initializing.elapsed();
+            // What the INITIALIZATION itself took: the whole wait, less the handler's own run
+            // — which is the span the report of a cold start states as its `Init Duration`.
+            finished.init_duration = Some(whole.saturating_sub(finished.elapsed));
+            finished.elapsed = whole;
         }
         // Whether this environment may stand: the invocation it just served has to have
         // COMPLETED, and the environment itself has to be within what a standing one may hold
@@ -824,6 +882,7 @@ mod tests {
                     error_type: "ValueError".to_string(),
                     error_message: "boom".to_string(),
                     stack_trace: Vec::new(),
+                    initialization: false,
                 },
                 true,
             ),

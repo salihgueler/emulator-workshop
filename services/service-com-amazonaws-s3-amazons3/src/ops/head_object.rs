@@ -345,17 +345,44 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Beyond its deserialized input this read needs only WHO is asking, which decides
         // whether the bucket's public grants are what admits it (below).
 
-        // What this read cannot answer faithfully is below ([`unserved_feature`]).
-        // Everything else is served: `Range` and `PartNumber` select a span of the object
-        // (answered 206 with a `Content-Range`), `If-Match` and `If-Unmodified-Since` are
-        // judged against the version the read resolves, `If-None-Match` and
-        // `If-Modified-Since` answer 304 for a caller whose copy is the current one,
-        // `VersionId` names one stored version of the key, and the SSE-C members carry the
-        // key an object stored under a customer-provided one is read with.
-        if let Some(unserved) = unserved_feature(&input) {
-            return Err(crate::scaffolded::Scaffolded::not_implemented(&format!(
-                "HeadObject with {unserved}"
-            )));
+        // WHICH span of the object this HEAD asks for has to be a span a read can ask for,
+        // judged over the request's own parameters and BEFORE anything about the object is
+        // resolved, through the one rule `GetObject` is judged by: a `partNumber` that is not
+        // an integer inside the published range addresses no part of any object, and a `Range`
+        // beside a `partNumber` asks for two spans at once — "a HEAD request has the same
+        // options as a GET operation on an object" (`HeadObject`'s own documentation), so the
+        // two cannot disagree about which request S3 serves at all.
+        if let Some(value) = crate::service::wire::rejected_part_number(
+            ctx.parts(),
+            super::types::HEAD_OBJECT_INPUT_SCHEMA,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::invalid_part_number_argument(
+                &value,
+            ));
+        }
+        if crate::service::wire::selects_both_range_and_part_number(
+            ctx.parts(),
+            super::types::HEAD_OBJECT_INPUT_SCHEMA,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::INVALID_REQUEST_STATUS,
+                crate::state::RANGE_AND_PART_NUMBER_MESSAGE,
+            ));
+        }
+
+        // The RESPONSE HEADERS this read is asked to override have to be ones it can override,
+        // by the same rule and from the same source — the model's own override members
+        // ([`crate::service::wire::unoverridable_response_header`]).
+        if let Some((parameter, value)) = crate::service::wire::unoverridable_response_header(
+            ctx.parts(),
+            super::types::HEAD_OBJECT_INPUT_SCHEMA,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::invalid_argument(
+                &parameter,
+                Some(&value),
+                crate::state::unoverridable_response_header_message(&parameter),
+            ));
         }
 
         // The ENCRYPTION HEADERS a WRITE names the configuration of the object it stores in
@@ -454,13 +481,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .filter(|_| input.version_id.is_some())
             .and_then(crate::state::StoredVersion::as_delete_marker)
         {
-            crate::service::wire::note_addressed_delete_marker(
-                marker.version_id.as_deref(),
-                marker.last_modified,
-            );
-            return Err(crate::scaffolded::Scaffolded::method_not_allowed(
+            return Err(crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
                 HEAD_METHOD,
-                crate::state::DELETE_MARKER_RESOURCE_TYPE,
+                marker,
             ));
         }
         let object = held.and_then(crate::state::StoredVersion::as_object);
@@ -504,6 +527,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 message,
             ));
         }
+
+        // What this read cannot answer faithfully, asked AFTER the caller has been admitted:
+        // whether a caller may make this read at all is S3's own answer and does not depend on
+        // the members the request carries, so a caller the bucket refuses is refused for the
+        // caller — "requests to a Requester Pays bucket must be authenticated: you cannot make
+        // anonymous requests" holds whether or not the request acknowledges the charge — and
+        // only a request this service WOULD serve is told that one of its members is not served
+        // here.
+        //
+        // Everything else is served: `Range` and `PartNumber` select a span of the object
+        // (answered 206 with a `Content-Range`), `If-Match` and `If-Unmodified-Since` are
+        // judged against the version the read resolves, `If-None-Match` and
+        // `If-Modified-Since` answer 304 for a caller whose copy is the current one,
+        // `VersionId` names one stored version of the key, and the SSE-C members carry the
+        // key an object stored under a customer-provided one is read with.
+        if let Some(unserved) = unserved_feature(&input) {
+            return Err(crate::scaffolded::Scaffolded::not_implemented(&format!(
+                "HeadObject with {unserved}"
+            )));
+        }
         // A missing bucket and a missing key are both a 404 on a HEAD, which carries no
         // body to tell them apart by an error document. The modelled `NotFound` cannot
         // say it: the shape carries no `@httpError`, so the framework would render the
@@ -546,6 +589,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let now = ::std::time::SystemTime::now();
 
+        // WHICH VERSION this HEAD resolved, as the bucket names it
+        // ([`crate::state::Bucket::reported_version_id`]): the id the store minted for it, or
+        // the `null` version id every other version of a bucket carrying a versioning status
+        // is addressed by. Read through the one rule `GetObject` reports its own version by,
+        // so a GET and a HEAD of one version cannot disagree about the id it carries — on the
+        // answer below and on the 304 for a caller that already holds it.
+        let reported_version_id = store
+            .bucket(&input.bucket)
+            .and_then(|bucket| bucket.reported_version_id(object.version_id.as_deref()));
+
         // WHICH SPAN of the object this HEAD describes: "a HEAD request has the same options
         // as a GET operation on an object" (`HeadObject`'s own documentation), so a
         // `PartNumber` or a `Range` is answered with the same span, the same `Content-Range`
@@ -559,10 +612,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             (Some(part_number), _) => match object.part_span(part_number) {
                 Some(span) => Some(span),
                 None => {
-                    return Err(crate::scaffolded::Scaffolded::unmodeled(
-                        crate::state::INVALID_PART_NUMBER_CODE,
-                        crate::state::INVALID_PART_NUMBER_STATUS,
-                        crate::state::INVALID_PART_NUMBER_MESSAGE,
+                    return Err(crate::scaffolded::Scaffolded::invalid_part_number(
+                        part_number,
+                        object.part_count(),
                     ))
                 }
             },
@@ -614,6 +666,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if crate::state::read_is_not_modified(
             &object.etag,
             object.last_modified,
+            now,
             input.if_none_match.as_deref(),
             input
                 .if_modified_since
@@ -623,7 +676,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::scaffolded::Scaffolded::not_modified(
                 &object.etag,
                 object.last_modified,
-                object.version_id.as_deref(),
+                reported_version_id.as_deref(),
             ));
         }
 
@@ -661,12 +714,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // (`HeadObjectOutput$PartsCount`) — both conditions, or no count.
             parts_count: input.part_number.and(object.parts_count()),
             last_modified: Some(::aws_smithy_types::DateTime::from(object.last_modified)),
-            content_type: object.content_type.clone(),
-            cache_control: object.cache_control.clone(),
-            content_disposition: object.content_disposition.clone(),
-            content_encoding: object.content_encoding.clone(),
-            content_language: object.content_language.clone(),
-            expires: object.expires.clone(),
+            // The `response-*` query parameters override the matching response headers
+            // ("Sets the Content-Type header of the response", and so on for each), the same
+            // overrides a GET of this request answers with
+            // ([`super::get_object`]), so a HEAD and a GET cannot disagree about the headers
+            // the caller asked for — and the `Expires` one is the TEXT the request sent, read
+            // from its own query ([`crate::service::wire::response_expires_as_sent`]),
+            // because the header it sets is published as a string.
+            content_type: input
+                .response_content_type
+                .clone()
+                .or_else(|| object.content_type.clone()),
+            cache_control: input
+                .response_cache_control
+                .clone()
+                .or_else(|| object.cache_control.clone()),
+            content_disposition: input
+                .response_content_disposition
+                .clone()
+                .or_else(|| object.content_disposition.clone()),
+            content_encoding: input
+                .response_content_encoding
+                .clone()
+                .or_else(|| object.content_encoding.clone()),
+            content_language: input
+                .response_content_language
+                .clone()
+                .or_else(|| object.content_language.clone()),
+            expires: crate::service::wire::response_expires_as_sent(ctx.parts())
+                .or_else(|| object.expires.clone()),
             website_redirect_location: object.website_redirect_location.clone(),
             metadata: Some(
                 object
@@ -690,11 +766,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // one with it. "If any": an object with no tags reports no count at all
             // rather than a zero.
             tag_count: object.tag_count(),
-            // "Version ID of the object" (`HeadObjectOutput$VersionId`), reported for a
-            // version the store minted an id for — a write into a bucket whose versioning
-            // status is `Enabled`. A `null` version carries no id of its own, so none is
-            // reported for it.
-            version_id: object.version_id.clone(),
+            // "Version ID of the object" (`HeadObjectOutput$VersionId`) — the id of the
+            // version this HEAD resolved, which in a bucket carrying a versioning status is
+            // the minted one or the `null` version id, and nothing at all for an object of a
+            // bucket that has no version ids (see the note above the span).
+            version_id: reported_version_id,
             // The encryption configuration the object was STORED under (`PutObject`
             // records it), so a HEAD of an SSE/SSE-KMS object reports the same
             // `x-amz-server-side-encryption` headers the write answered with.
@@ -734,14 +810,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .map(|replication| replication.status_at(now).to_string()),
             // The OBJECT LOCK state of this version: "the Object Lock mode, if any, that's
             // in effect for this object" and the date it runs to
-            // (`HeadObjectOutput$ObjectLockMode` / `$ObjectLockRetainUntilDate`), plus the
-            // legal hold status, which "is not returned if the specified version of this
-            // object has never had a legal hold applied". Read through the one renderer
-            // `GetObject` reports them through, so a HEAD and a GET of one version cannot
-            // disagree about its lock.
+            // (`HeadObjectOutput$ObjectLockMode` / `$ObjectLockRetainUntilDate`), the legal
+            // hold status, which "is not returned if the specified version of this object has
+            // never had a legal hold applied", and "the event hold status for this object"
+            // with the duration it runs for, which is "only returned when the event hold is
+            // enabled". Read through the one renderer `GetObject` reports them through, so a
+            // HEAD and a GET of one version cannot disagree about its lock.
             object_lock_mode: lock.mode,
             object_lock_retain_until_date: lock.retain_until.map(::aws_smithy_types::DateTime::from),
             object_lock_legal_hold_status: lock.legal_hold_status,
+            object_lock_event_hold: lock.event_hold,
+            object_lock_event_hold_duration_days: lock.event_hold_duration_days,
+            object_lock_event_hold_duration_years: lock.event_hold_duration_years,
             // Every remaining member is documented as reported only when something this
             // slice does not serve is true of the object: it is a delete marker
             // (`DeleteMarker`, which a delete records none of), it is in an

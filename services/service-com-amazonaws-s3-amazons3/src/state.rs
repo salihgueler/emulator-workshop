@@ -25,6 +25,7 @@
 //! ([`UploadedPart`]), each addressable by its own part number.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use md5::{Digest, Md5};
@@ -40,6 +41,10 @@ pub mod aws_published;
 // configured destinations are notified, what each notification carries, and the
 // in-process delivery itself — lives in `state/notifications.rs`.
 pub mod notifications;
+// Whether Amazon S3 can have a notification ENCRYPTED for a destination that seals its
+// messages under a customer managed KMS key — the second authority over a destination a
+// notification configuration names — lives in `state/destination_encryption.rs`.
+pub mod destination_encryption;
 // The request-correlation pair one response carries, which is also what a notification
 // names the call it came of by — see `state/request_ids.rs`.
 pub mod request_ids;
@@ -463,9 +468,12 @@ pub enum AnnotationWrite {
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// The object already carries [`MAX_ANNOTATIONS_PER_OBJECT`] annotations and this call
-    /// names a new one; nothing was written.
-    LimitReached,
+    /// The object already carries as many annotations as it may and this call names a new
+    /// one; nothing was written. `would_hold` is the annotation count the write WOULD have
+    /// produced (what the object version carries plus the one this call names) and `limit`
+    /// the ceiling in force ([`MAX_ANNOTATIONS_PER_OBJECT`]), so the caller reports the two
+    /// counts the refusal states without re-deriving either.
+    LimitReached { would_hold: usize, limit: usize },
     /// Keeping the annotation would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
     /// retained bytes; nothing was written.
     ByteBudgetReached { would_hold: usize },
@@ -785,6 +793,18 @@ pub const MAX_TAGS_PER_OBJECT: usize = 10;
 /// already refused at the boundary, before any handler runs.
 pub const MAX_TAG_KEY_CHARS: usize = 128;
 
+/// The sentence S3 refuses a tag key outside [`MAX_TAG_KEY_CHARS`] and its floor of one
+/// character with, stating the published bounds rather than echoing the key.
+///
+/// ONE sentence for a key of no characters however the document spells it — the element left
+/// empty, which the model's own `length {min 1}` refuses at the request boundary
+/// (`crate::service::published_refusal`), and the element left out, which the owning
+/// container's own validator refuses — so the two layers cannot word the same refusal two
+/// ways.
+pub fn tag_key_bounds_message() -> String {
+    format!("A Tag's Key must be a length between 1 and {MAX_TAG_KEY_CHARS}.")
+}
+
 /// The longest tag value a tag set may carry, in Unicode characters.
 ///
 /// Same source as [`MAX_TAG_KEY_CHARS`]. `Tag$Value` targets the unconstrained `Value`
@@ -803,6 +823,32 @@ pub fn first_repeated_tag_key(tags: &[crate::ops::types::Tag]) -> Option<&str> {
     tags.iter()
         .find(|tag| !seen.insert(tag.key.as_str()))
         .map(|tag| tag.key.as_str())
+}
+
+/// How many TOP-LEVEL predicates a configuration `Filter` names, when it names more than
+/// the one such a container is — or `None` when it names at most one.
+///
+/// `named` is one entry per predicate the container declares, each saying whether the
+/// document named that one.
+///
+/// A `Filter` is a CHOICE: "a `Filter` must specify exactly one `Prefix`, `Tag`, or an `And`
+/// child element" (`ReplicationRuleFilter`), "a `Filter` can have exactly one of `Prefix`,
+/// `Tag`, `ObjectSizeGreaterThan`, `ObjectSizeLessThan`, or `And` specified"
+/// (`LifecycleRuleFilter`) — several predicates travel INSIDE the `And` container, which is
+/// what "if you specify both a `Prefix` and a `Tag` filter, wrap these filters in an `And`
+/// tag" (`ReplicationRuleFilter$And`) states. A container naming two of them directly is
+/// therefore not a filter of the shape the schema publishes, whatever family of
+/// configuration it arrived in.
+///
+/// ONE reading for every filter container of this service — the families whose filter is a
+/// STRUCTURE, so a document naming two predicates parses to a container carrying both; a
+/// family whose filter is a union (`AnalyticsFilter`, `MetricsFilter`) is a choice the codec
+/// itself cannot bind two members of, and is judged where that document is read
+/// ([`analytics_document_rejection`]). Each family keeps its own refusal shape; the count is
+/// handed back so one that names it can.
+pub fn filter_names_several_predicates(named: &[bool]) -> Option<usize> {
+    let count = named.iter().filter(|named| **named).count();
+    (count > 1).then_some(count)
 }
 
 /// The punctuation a tag key or value may carry, beside Unicode letters, digits and
@@ -872,30 +918,62 @@ pub fn tag_set_bytes(tags: &[ResourceTag]) -> usize {
 pub struct TagSetLimits {
     /// The most tags this resource's tag set may carry.
     pub max_tags: usize,
-    /// What the resource is called in a refusal ("bucket", "object").
-    pub resource: &'static str,
+    /// The `<Message>` this resource's tagging path states for a set carrying more tags than
+    /// [`Self::max_tags`].
+    ///
+    /// Part of the limits rather than derived from the resource's noun because the two
+    /// tagging paths word that one refusal differently and neither sentence is a template
+    /// the other fills: a BUCKET tag set past its maximum is refused about the tag COUNT
+    /// ([`TOO_MANY_BUCKET_TAGS_MESSAGE`]), an OBJECT tag set about the TAGS
+    /// ([`TOO_MANY_OBJECT_TAGS_MESSAGE`]).
+    pub too_many_tags_message: &'static str,
     /// The `<Message>` this resource's tagging path states for a key in the namespace AWS
     /// keeps for its own tags — see [`RESERVED_TAG_KEY_PREFIX`].
     ///
-    /// Part of the limits rather than of the cause because the two tagging paths word that
-    /// one refusal differently and neither sentence is interchangeable with the other: a
-    /// BUCKET tag set is refused as a write of a system tag
+    /// Part of the limits for the reason [`Self::too_many_tags_message`] is: a BUCKET tag
+    /// set is refused as a write of a system tag
     /// ([`SYSTEM_TAGS_NOT_BY_REQUESTER_MESSAGE`]), an OBJECT tag set as a key carrying the
     /// reserved prefix ([`RESERVED_TAG_KEY_PREFIX_MESSAGE`]).
     pub reserved_key_prefix_message: &'static str,
 }
 
+/// The `<Message>` S3 sends for a BUCKET tag set carrying more than [`MAX_TAGS_PER_BUCKET`]
+/// tags.
+///
+/// Fixed text stating the published maximum the set was judged against: the count the
+/// request carried is no part of the sentence. The bound it spells is pinned to
+/// [`MAX_TAGS_PER_BUCKET`] by the assertion below, so the published limit and the sentence
+/// that states it cannot drift apart.
+pub const TOO_MANY_BUCKET_TAGS_MESSAGE: &str = "Bucket tag count cannot be greater than 50";
+
+// The sentence states the published maximum, so it is only correct for that maximum.
+const _: () = assert!(
+    MAX_TAGS_PER_BUCKET == 50,
+    "the bucket tag-count sentence spells the published maximum"
+);
+
+/// The `<Message>` S3 sends for an OBJECT tag set carrying more than
+/// [`MAX_TAGS_PER_OBJECT`] tags — the other wording of that one refusal, stated about the
+/// TAGS rather than about their count, and fixed text in the same way.
+pub const TOO_MANY_OBJECT_TAGS_MESSAGE: &str = "Object tags cannot be greater than 10";
+
+// The same pinning as above, for the object tag set's own published maximum.
+const _: () = assert!(
+    MAX_TAGS_PER_OBJECT == 10,
+    "the object tag-count sentence spells the published maximum"
+);
+
 /// The limits a BUCKET's tag set is judged against ([`MAX_TAGS_PER_BUCKET`]).
 pub const BUCKET_TAG_SET_LIMITS: TagSetLimits = TagSetLimits {
     max_tags: MAX_TAGS_PER_BUCKET,
-    resource: "bucket",
+    too_many_tags_message: TOO_MANY_BUCKET_TAGS_MESSAGE,
     reserved_key_prefix_message: SYSTEM_TAGS_NOT_BY_REQUESTER_MESSAGE,
 };
 
 /// The limits an OBJECT's tag set is judged against ([`MAX_TAGS_PER_OBJECT`]).
 pub const OBJECT_TAG_SET_LIMITS: TagSetLimits = TagSetLimits {
     max_tags: MAX_TAGS_PER_OBJECT,
-    resource: "object",
+    too_many_tags_message: TOO_MANY_OBJECT_TAGS_MESSAGE,
     reserved_key_prefix_message: RESERVED_TAG_KEY_PREFIX_MESSAGE,
 };
 
@@ -958,21 +1036,16 @@ pub struct TagSetRejection {
 impl std::fmt::Display for TagSetRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let TagSetLimits {
-            max_tags,
-            resource,
+            too_many_tags_message,
             reserved_key_prefix_message,
+            ..
         } = self.limits;
         match &self.cause {
-            // The resource's noun capitalised, and the published maximum the set was
-            // judged against: both come from the limits, never from the request — the
-            // count the set carried is not in the sentence.
+            // The sentence this resource's tagging path states for a set past its published
+            // maximum: fixed text naming the bound the set was judged against, never the
+            // count the request carried.
             TagSetRejectionCause::TooManyTags { .. } => {
-                let mut characters = resource.chars();
-                let noun: String = match characters.next() {
-                    Some(first) => first.to_uppercase().chain(characters).collect(),
-                    None => String::new(),
-                };
-                write!(f, "{noun} tags cannot be greater than {max_tags}")
+                write!(f, "{too_many_tags_message}")
             }
             TagSetRejectionCause::EmptyKey | TagSetRejectionCause::KeyTooLong { .. } => {
                 write!(f, "{INVALID_TAG_KEY_MESSAGE}")
@@ -2166,9 +2239,15 @@ pub fn canonical_filter_rule_name(name: &str) -> Option<&'static str> {
         .map(|(_, canonical)| *canonical)
 }
 
-/// The WIRE value of a filter rule kind, as the sentence refusing a second rule of that
-/// kind spells it, or `None` for a value that is no `FilterRuleName`.
-fn filter_rule_kind(name: &str) -> Option<&'static str> {
+/// The WIRE value of a filter rule kind — the spelling `FilterRuleName` publishes, which is
+/// what a request carries and what the codec binds — or `None` for a value that is no
+/// `FilterRuleName` in any case.
+///
+/// `pub(crate)`: it is also what the wire layer folds a rule name spelled in another case
+/// onto before the codec reads the document, and what the document walk
+/// ([`notification_document_rejection`]) judges a name by, so one reading of the set serves
+/// the request, the store and the refusal alike.
+pub(crate) fn published_filter_rule_name(name: &str) -> Option<&'static str> {
     FILTER_RULE_NAME_SPELLINGS
         .iter()
         .find(|(wire, _)| wire.eq_ignore_ascii_case(name))
@@ -2223,6 +2302,25 @@ impl NotificationDestination {
         }
     }
 
+    /// The ARN PATTERN this destination's member publishes, or `None` for a member S3
+    /// publishes none for.
+    ///
+    /// The `CloudFunction` of a Lambda destination is the one: a value that is an ARN and does
+    /// not satisfy [`CLOUD_FUNCTION_ARN_PATTERN`] is refused by QUOTING that pattern
+    /// ([`NotificationConfigurationRejection::DestinationArnPattern`]), which is recorded
+    /// behaviour — the S3 model puts no `@pattern` on any of the three ARN members
+    /// (`smithy_query(query="shape",shape="LambdaFunctionArn,QueueArn,TopicArn")` reports a
+    /// plain string for each). The other two answer `None` rather than a pattern of this
+    /// crate's own invention: a refusal quoting a constraint has to quote the constraint the
+    /// service really publishes, and a value that is no ARN of the member's service is already
+    /// refused for that ([`NotificationConfigurationRejection::InvalidDestinationArn`]).
+    pub fn arn_pattern(self) -> Option<&'static str> {
+        match self {
+            Self::Topic | Self::Queue => None,
+            Self::LambdaFunction => Some(CLOUD_FUNCTION_ARN_PATTERN),
+        }
+    }
+
     /// What the destination IS, as the per-destination detail of a validation refusal names
     /// it — the noun S3's own sentence for that destination kind uses (see
     /// [`destination_permissions_detail`]).
@@ -2232,6 +2330,53 @@ impl NotificationDestination {
             Self::Queue => "queue",
             Self::LambdaFunction => "Lambda function",
         }
+    }
+}
+
+/// The suffix the name of a FIFO queue or a FIFO topic ends with: "the name of a FIFO queue
+/// must end with the `.fifo` suffix" (`CreateQueue`, Amazon SQS API reference) and "the name of
+/// a FIFO topic must end with the `.fifo` suffix" (`CreateTopic`, Amazon SNS API reference),
+/// which is what makes the KIND of either readable out of the ARN that addresses it.
+pub const FIFO_QUEUE_SUFFIX: &str = ".fifo";
+
+/// Whether `arn` addresses a FIFO queue or a FIFO topic — the resource NAME is the last
+/// segment of an SQS queue's or an SNS topic's ARN
+/// (`arn:<partition>:sqs:<region>:<account>:<name>`), so the suffix is read off that segment
+/// rather than off the whole string: a queue named `orders.fifo.q` is not a FIFO queue, and
+/// neither is a standard queue in an account whose other resources are.
+pub fn names_a_fifo_resource(arn: &str) -> bool {
+    arn.rsplit(':')
+        .next()
+        .is_some_and(|resource| resource.ends_with(FIFO_QUEUE_SUFFIX))
+}
+
+/// The member a FIFO destination of `destination`'s kind arrives on, or `None` for a kind that
+/// has no FIFO form at all — a Lambda function, whose name the `.fifo` suffix says nothing
+/// about.
+fn fifo_capable_member(destination: NotificationDestination) -> Option<&'static str> {
+    match destination {
+        NotificationDestination::Queue | NotificationDestination::Topic => {
+            Some(destination.arn_member())
+        }
+        NotificationDestination::LambdaFunction => None,
+    }
+}
+
+/// The `<Message>` S3 refuses a notification configuration naming a FIFO destination of
+/// `destination`'s kind with ([`NotificationConfigurationRejection::FifoDestination`]).
+///
+/// FIXED text per destination kind, with nothing of the request in it — the ARN travels in the
+/// `<ArgumentValue>` beside the member, the way every other refusal of one destination
+/// reference carries it. It states the restriction itself rather than that validation failed,
+/// which is what makes the fix (use a standard queue or topic) readable from the refusal.
+pub fn fifo_destination_unsupported_message(destination: NotificationDestination) -> &'static str {
+    match destination {
+        NotificationDestination::Topic => "FIFO SNS topics are not supported.",
+        NotificationDestination::Queue => "FIFO SQS queues are not supported.",
+        // A Lambda function has no FIFO form at all, so nothing reaches this arm
+        // ([`fifo_capable_member`] answers `None` for one) — stated per variant rather than
+        // through a catch-all, so a destination kind added later has to be worded deliberately.
+        NotificationDestination::LambdaFunction => "FIFO destinations are not supported.",
     }
 }
 
@@ -2257,6 +2402,83 @@ pub fn destination_absent_detail(destination: NotificationDestination) -> String
     format!("The destination {} does not exist", destination.noun())
 }
 
+/// The same detail for a destination that IS there, whose own resource policy DOES let Amazon
+/// S3 publish this bucket's notifications to it, and that seals its messages under a KMS key
+/// no notification of this bucket can be sealed under
+/// ([`destination_encryption::unsealable_notification`] decides it): the publication cannot be
+/// encrypted, so it does not happen and the destination does not validate.
+///
+/// Only the destination's kind varies in the sentence, as it does in the two above
+/// ([`NotificationDestination::noun`]); nothing of the request is interpolated.
+pub fn destination_encryption_detail(destination: NotificationDestination) -> String {
+    format!(
+        "The message to the SSE {} could not be encrypted using KMS",
+        destination.noun()
+    )
+}
+
+/// The per-destination detail S3 carries for a LAMBDA destination it may not publish to,
+/// whichever way that destination failed.
+///
+/// One sentence for both, because for a Lambda destination S3 makes ONE check: "in the case
+/// of Lambda destinations, Amazon S3 verifies that the Lambda function permissions grant
+/// Amazon S3 permission to invoke the function from the Amazon S3 bucket"
+/// (`PutBucketNotificationConfiguration`'s own documentation). A function that is not there
+/// grants no such permission either, so what S3 reports in both cases is that it is not
+/// authorized to invoke that function — the queue and the topic, whose existence and whose
+/// policy are two separate questions, keep the two sentences above.
+///
+/// The one variable part is the FUNCTION, which comes from the request.
+pub fn function_invoke_detail(function_arn: &str) -> String {
+    format!("Not authorized to invoke function [{function_arn}]")
+}
+
+/// How a destination-validation refusal NAMES one destination in its `<ArgumentName{n}>`.
+///
+/// A queue and a topic are named by the ARN the request carried. A LAMBDA destination is named
+/// by the PAIR S3 reads that member as — the function and the qualifier — separated by `, `,
+/// with [`ABSENT_QUALIFIER`] where the reference names no version or alias: the `CloudFunction`
+/// member admits a qualifier after the function name
+/// ([`CLOUD_FUNCTION_ARN_PATTERN`]), and the refusal reports both halves of what it read.
+///
+/// Both halves come from the request's own value; nothing is invented here.
+pub fn refused_destination_name(destination: NotificationDestination, arn: &str) -> String {
+    if destination != NotificationDestination::LambdaFunction {
+        return arn.to_string();
+    }
+    let (function, qualifier) = function_and_qualifier(arn);
+    format!("{function}, {}", qualifier.unwrap_or(ABSENT_QUALIFIER))
+}
+
+/// What [`refused_destination_name`] writes for a Lambda reference that names no qualifier:
+/// the absent half of the pair, spelled the way S3's document spells an absent one.
+pub const ABSENT_QUALIFIER: &str = "null";
+
+/// A `CloudFunction` reference split into the FUNCTION it names and the QUALIFIER after it,
+/// which is `None` for a reference that names none.
+///
+/// The qualifier is the one optional trailing segment of the resource part
+/// ([`CLOUD_FUNCTION_ARN_PATTERN`] admits exactly one), read through the shared ARN parse so
+/// this crate does not split an ARN its own way; a value that is no ARN at all is the whole
+/// function half, there being nothing to split.
+fn function_and_qualifier(arn: &str) -> (&str, Option<&str>) {
+    let Some(parsed) = ::service_common::arn::parse(arn) else {
+        return (arn, None);
+    };
+    // `function:<name>` is two segments; a third is the qualifier.
+    let mut segments = parsed.resource.split(':');
+    let (Some(_), Some(_), Some(qualifier)) = (segments.next(), segments.next(), segments.next())
+    else {
+        return (arn, None);
+    };
+    (
+        arn.strip_suffix(qualifier)
+            .and_then(|function| function.strip_suffix(':'))
+            .unwrap_or(arn),
+        Some(qualifier),
+    )
+}
+
 /// One object key name filtering rule of a configuration's `Filter`.
 ///
 /// Both members are optional in the model (`smithy_query(query="shape",shape="FilterRule")`),
@@ -2278,7 +2500,7 @@ impl NotificationFilterRule {
     /// held in answers the same kind, so a filter cannot carry one kind twice under two
     /// spellings.
     pub fn kind(&self) -> Option<&'static str> {
-        filter_rule_kind(self.name.as_deref()?)
+        published_filter_rule_name(self.name.as_deref()?)
     }
 
     /// The value this rule filters by, empty when it named none — which filters on
@@ -2313,15 +2535,22 @@ pub struct NotificationTarget {
 }
 
 impl NotificationTarget {
-    /// The value this configuration filters keys by for one rule KIND (`prefix` /
+    /// The value this configuration MATCHES keys by for one rule KIND (`prefix` /
     /// `suffix`), empty when it carries no rule of that kind — which restricts nothing, so
     /// it is the value a configuration with no `Filter` filters by too.
-    fn filtered_by(&self, kind: &str) -> &str {
+    ///
+    /// URL-decoded, the one reading of a rule value a key is compared with
+    /// ([`notifications::matched_filter_value`]): two rules that restrict to the same keys
+    /// restrict to the same keys however either was spelled, which is what the overlap of
+    /// two configurations is read off ([`filters_overlap`]).
+    fn filtered_by(&self, kind: &str) -> std::borrow::Cow<'_, str> {
         self.filter_rules
             .iter()
             .flatten()
             .find(|rule| rule.kind() == Some(kind))
-            .map_or("", NotificationFilterRule::filtered_value)
+            .map_or(std::borrow::Cow::Borrowed(""), |rule| {
+                notifications::matched_filter_value(rule)
+            })
     }
 }
 
@@ -2394,17 +2623,16 @@ impl BucketNotificationConfiguration {
 
 /// Why a `NotificationConfiguration` cannot be applied to a bucket.
 ///
-/// Every one of these is a request S3 refuses with `InvalidArgument` (HTTP 400) rather
-/// than recording, so a refused put leaves the bucket's current configuration exactly as
-/// it was.
+/// Every one of these is a request S3 refuses with HTTP 400 rather than recording, so a
+/// refused put leaves the bucket's current configuration exactly as it was. WHICH code the
+/// 400 carries follows from what is wrong with the container ([`Self::code`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationConfigurationRejection {
-    /// An event outside [`EVENT_VALUES`]. The sentence S3 sends for this is FIXED text,
-    /// so neither member is interpolated into it; they are what the refusal is logged with.
+    /// An event outside [`EVENT_VALUES`]. The sentence S3 sends for this is FIXED text, so
+    /// the value is not interpolated into it: it travels in the `<ArgumentValue>` beside the
+    /// pair's `Event` ([`NotificationConfigurationRejection::argument`]).
     UnsupportedEvent {
-        /// The member the configuration arrived on.
-        member: &'static str,
-        /// The value that is not a published event.
+        /// The value that is not a published event, as the request spelled it.
         event: String,
     },
     /// A configuration naming no event at all: `Events` is a REQUIRED member of each
@@ -2448,20 +2676,53 @@ pub enum NotificationConfigurationRejection {
         /// The id that is used twice.
         id: String,
     },
-    /// A destination ARN that is not an ARN of the service that destination lives in.
+    /// A destination reference S3 cannot read as an ARN of the service that destination
+    /// lives in: the member requires one, so a value that does not parse as such an ARN —
+    /// a bare resource name, a truncated ARN, an ARN of another service — names no
+    /// destination at all. The sentence is FIXED text and the member and the value travel
+    /// in the `<ArgumentName>` / `<ArgumentValue>` pair beside it
+    /// ([`NotificationConfigurationRejection::argument`]).
     InvalidDestinationArn {
         /// The member the ARN arrived on (`Topic`, `Queue` or `CloudFunction`).
         member: &'static str,
         /// The service field such an ARN has to name.
         service: &'static str,
-        /// The value that is not such an ARN.
+        /// The value that is not such an ARN, as the request spelled it.
+        arn: String,
+    },
+    /// A destination reference that IS an ARN and does not satisfy the pattern the member it
+    /// arrived on publishes ([`NotificationDestination::arn_pattern`]): the refusal QUOTES
+    /// that pattern, so what the caller is told to satisfy is the constraint itself.
+    DestinationArnPattern {
+        /// The member the ARN arrived on (`CloudFunction` is the one that publishes a
+        /// pattern).
+        member: &'static str,
+        /// The pattern the value does not satisfy, as the member publishes it.
+        pattern: &'static str,
+        /// The value that does not satisfy it, as the request spelled it.
+        arn: String,
+    },
+    /// A destination reference naming a FIFO resource: a queue or a topic whose name ends in
+    /// [`FIFO_QUEUE_SUFFIX`] is a first-in-first-out one, and Amazon S3 publishes event
+    /// notifications to neither — so the destination names a resource of a KIND S3 cannot
+    /// publish to, which S3 says in a sentence of its own
+    /// ([`fifo_destination_unsupported_message`]) rather than in the generic
+    /// destination-validation text: the fix is to use a standard queue or topic, which no
+    /// "validation failed" sentence tells the caller.
+    FifoDestination {
+        /// The member the ARN arrived on (`Queue` or `Topic`).
+        member: &'static str,
+        /// Which destination kind it names, which is what the sentence states.
+        destination: NotificationDestination,
+        /// The FIFO resource's ARN, as the request spelled it.
         arn: String,
     },
     /// More configurations than [`MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`].
-    TooManyConfigurations {
-        /// How many the request carried.
-        count: usize,
-    },
+    ///
+    /// Carries nothing of the request: the cap is fixed and non-adjustable, so the sentence
+    /// S3 answers this with states that cap and nothing else — how many the request carried
+    /// is no part of it.
+    TooManyConfigurations,
 }
 
 impl std::fmt::Display for NotificationConfigurationRejection {
@@ -2472,11 +2733,8 @@ impl std::fmt::Display for NotificationConfigurationRejection {
                 f,
                 "A {member} configuration must specify at least one event"
             ),
-            Self::InvalidFilterRuleName { name } => write!(
-                f,
-                "filter rule name must be either prefix or suffix, got {name}"
-            ),
-            Self::DuplicateFilterRuleKind { kind } => {
+            Self::InvalidFilterRuleName { .. } => f.write_str(INVALID_FILTER_RULE_NAME_MESSAGE),
+            Self::DuplicateFilterRuleKind { kind, .. } => {
                 write!(f, "Cannot specify more than one {kind} rule in a filter.")
             }
             Self::AmbiguousConfiguration => f.write_str(
@@ -2487,45 +2745,95 @@ impl std::fmt::Display for NotificationConfigurationRejection {
                 "Configurations overlap. Configurations on the same bucket cannot share a \
                  common event type.",
             ),
-            Self::DuplicateConfigurationId { id } => {
-                write!(f, "Configuration ID {id} is not unique")
+            Self::DuplicateConfigurationId { .. } => f.write_str(DUPLICATE_CONFIGURATION_ID_MESSAGE),
+            Self::InvalidDestinationArn { .. } => f.write_str(UNPARSEABLE_DESTINATION_MESSAGE),
+            Self::DestinationArnPattern { pattern, .. } => {
+                write!(f, "{UNSATISFIED_ARN_CONSTRAINT_MESSAGE}{pattern}")
             }
-            Self::InvalidDestinationArn {
-                member,
-                service,
-                arn,
-            } => write!(
+            Self::FifoDestination { destination, .. } => {
+                f.write_str(fifo_destination_unsupported_message(*destination))
+            }
+            Self::TooManyConfigurations => write!(
                 f,
-                "The {member} ARN {arn} is not a valid {service} ARN"
-            ),
-            Self::TooManyConfigurations { count } => write!(
-                f,
-                "A notification configuration may carry at most \
-                 {MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET} configurations, got {count}"
+                "Too many configurations submitted. The maximum number of configurations \
+                 is {MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET}"
             ),
         }
     }
 }
 
 impl NotificationConfigurationRejection {
+    /// The wire error code S3 answers this refusal with.
+    ///
+    /// Two codes from S3's published "Error responses" list, both HTTP 400, told apart the
+    /// way [`WebsiteConfigurationRejection::code`] tells them apart: a VALUE the container
+    /// carries that the member it arrived on cannot accept — an unpublished event, a filter
+    /// rule name that is no `FilterRuleName`, a destination reference that is no ARN of its
+    /// service, two configurations that cannot hold beside each other — is
+    /// [`INVALID_ARGUMENT_CODE`], and the refusal names that field in its `<ArgumentName>` /
+    /// `<ArgumentValue>` pair ([`Self::argument`]). A container whose every value is
+    /// acceptable and which still asks for more than the service carries out — more
+    /// configurations than the fixed, non-adjustable per-bucket cap
+    /// [`MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`] — is [`INVALID_REQUEST_CODE`]: nothing
+    /// is wrong with any one configuration in it, so no argument is named either.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::TooManyConfigurations => INVALID_REQUEST_CODE,
+            _ => INVALID_ARGUMENT_CODE,
+        }
+    }
+
+    /// The HTTP status this refusal is rendered with: 400 for both codes ([`Self::code`]),
+    /// read from that code's own constant rather than repeated here.
+    pub fn status(&self) -> u16 {
+        match self.code() {
+            INVALID_REQUEST_CODE => INVALID_REQUEST_STATUS,
+            _ => INVALID_ARGUMENT_STATUS,
+        }
+    }
+
     /// The request field this refusal is ABOUT, as S3 names it in the `<ArgumentName>` of
     /// its `InvalidArgument` document, beside the value that field carried — or `None` for a
     /// refusal whose document names no argument.
     ///
     /// S3's `InvalidArgument` document carries an `<ArgumentName>` / `<ArgumentValue>` pair
-    /// beside its code and message (Amazon S3 API Reference, *Error responses*), and for a
-    /// document whose configurations share an event type the field it names is the `Event`,
-    /// carrying the two values the pair overlaps in: that class's sentence is the same for
-    /// every document in it, so the pair is the whole of what says which events to change.
+    /// beside its code and message (Amazon S3 API Reference, *Error responses*). Each class's
+    /// sentence is the same for every document in it, so the pair is the whole of what says
+    /// which part of the document to change, and the field it names is the one the class is
+    /// ABOUT:
     ///
-    /// Every other rejection answers `None` — the ambiguous-filters class included: the
-    /// message is what states the rule each of them broke, and naming a field S3 is not known
-    /// to name in those documents would invent one.
+    /// * a document whose configurations share an event type names the `Event`, carrying the
+    ///   two values the pair overlaps in;
+    /// * an `Events` entry outside the published set names the `Event` and echoes the value as
+    ///   sent;
+    /// * a document the key-name filter rules leave ambiguous, and a rule whose `Name` is no
+    ///   `FilterRuleName`, name the `FilterRule` — the rules being what the caller has to
+    ///   change — the second echoing the name as sent, the first naming no value, there being
+    ///   no single rule the ambiguity is in;
+    /// * a destination reference that is no ARN of its service names the MEMBER it arrived on
+    ///   (`Topic`, `Queue`, `CloudFunction`) and echoes the value as sent.
+    ///
+    /// Every other rejection answers `None`: the message is what states the rule each of them
+    /// broke, and naming a field S3 is not known to name in those documents would invent one.
     #[must_use]
     pub fn argument(&self) -> Option<(&'static str, Option<&str>)> {
         match self {
             Self::OverlappingEventTypes { events } => {
                 Some((EVENT_ARGUMENT, Some(events.as_str())))
+            }
+            Self::UnsupportedEvent { event, .. } => Some((EVENT_ARGUMENT, Some(event.as_str()))),
+            Self::AmbiguousConfiguration => Some((FILTER_RULE_ARGUMENT, None)),
+            Self::InvalidFilterRuleName { name } => {
+                Some((FILTER_RULE_ARGUMENT, Some(name.as_str())))
+            }
+            Self::InvalidDestinationArn { member, arn, .. } => Some((member, Some(arn.as_str()))),
+            Self::DestinationArnPattern { member, arn, .. } => {
+                Some((member, Some(arn.as_str())))
+            }
+            Self::FifoDestination { member, arn, .. } => Some((member, Some(arn.as_str()))),
+            Self::DuplicateFilterRuleKind { .. } => Some((FILTER_RULE_ARGUMENT, None)),
+            Self::DuplicateConfigurationId { id } => {
+                Some((CONFIGURATION_ID_ARGUMENT, Some(id.as_str())))
             }
             _ => None,
         }
@@ -2535,6 +2843,19 @@ impl NotificationConfigurationRejection {
 /// The request field a document whose configurations share an event type is reported about:
 /// the `Event` they overlap in, as the API publishes that member.
 const EVENT_ARGUMENT: &str = "Event";
+
+/// The request field a refusal about the KEY-NAME FILTER RULES of a document is reported
+/// about: the `FilterRule` the caller has to change, as the API publishes that member
+/// (`smithy_query(query="shape",shape="S3KeyFilter")` reports `FilterRules` as a list of
+/// `FilterRule`).
+///
+/// The three refusals about those rules name it: a document the rules leave ambiguous, a rule
+/// whose `Name` is no `FilterRuleName`, and a filter carrying two rules of one kind.
+const FILTER_RULE_ARGUMENT: &str = "FilterRule";
+
+/// The request field a refusal about a configuration's `Id` is reported about, as
+/// `NotificationId`'s own member is published.
+const CONFIGURATION_ID_ARGUMENT: &str = "Id";
 
 impl std::error::Error for NotificationConfigurationRejection {}
 
@@ -2598,6 +2919,81 @@ fn is_arn_of_service(arn: &str, service: &str) -> bool {
     is_arn_of(arn, service, ArnField::Present, ArnField::Present, "")
 }
 
+/// The ARN form a `CloudFunction` notification destination has to be in, as the refusal of a
+/// value that is not QUOTES it (recorded behaviour: S3 answers such a value "The ARN failed to
+/// satisfy constraint: Member must satisfy regular expression pattern: <this>").
+///
+/// It says more than "an ARN of Lambda" does: the account field is exactly twelve digits, the
+/// resource is a `function:` followed by a function name of at most 64 characters from the
+/// name alphabet, and the one thing that may follow it is a QUALIFIER — the version or alias
+/// a destination may name. Nothing else about a Lambda ARN is admitted.
+///
+/// Published as the pattern itself rather than as a reading of it, so the sentence a caller
+/// is told to satisfy and the judgement made on the value are the same text
+/// ([`matches_arn_pattern`] applies it).
+pub const CLOUD_FUNCTION_ARN_PATTERN: &str = "^arn:aws[\\p{Alpha}\\-]*:lambda:[\\p{Alnum}\\-]+:\
+                                              [\\p{Digit}]{12}:function:[\\p{Alnum}\\-_]{1,64}\
+                                              (:[\\p{Alnum}\\-_]+)?$";
+
+/// Every ARN pattern a destination member publishes, compiled once.
+///
+/// A pattern is compiled on first use and kept for the process: a request path must not build
+/// a regular expression per value it judges. A pattern this crate's own regular-expression
+/// engine cannot compile would leave the value unjudged rather than taking the serving process
+/// down — `tests` pins that every published pattern does compile, so that arm is unreachable.
+static COMPILED_ARN_PATTERNS: LazyLock<Vec<(&'static str, Option<::regex::Regex>)>> =
+    LazyLock::new(|| {
+        [CLOUD_FUNCTION_ARN_PATTERN]
+            .into_iter()
+            .map(|pattern| {
+                (
+                    pattern,
+                    ::regex::Regex::new(&in_the_engines_spelling(pattern)).ok(),
+                )
+            })
+            .collect()
+    });
+
+/// Each POSIX character class the published patterns name, as AWS writes it and as this
+/// crate's regular-expression engine spells the SAME class.
+///
+/// AWS publishes its patterns in Java's syntax, where `\p{Alnum}` and its siblings are the
+/// POSIX classes (Java, `java.util.regex.Pattern`, *POSIX character classes (US-ASCII
+/// only)*); the `regex` crate spells those classes `[[:alnum:]]` and knows no Unicode property
+/// of that name (the `regex` crate's own *ASCII character classes*). Both are the same
+/// US-ASCII set, so this is a spelling difference and nothing more — which is why the pattern
+/// a refusal QUOTES stays the published one and only the text handed to the engine is
+/// rewritten.
+const PUBLISHED_POSIX_CLASSES: [(&str, &str); 3] = [
+    ("\\p{Alnum}", "[:alnum:]"),
+    ("\\p{Alpha}", "[:alpha:]"),
+    ("\\p{Digit}", "[:digit:]"),
+];
+
+/// `pattern` as this crate's regular-expression engine spells it: the published text with
+/// each POSIX class re-spelled ([`PUBLISHED_POSIX_CLASSES`]) and nothing else touched.
+fn in_the_engines_spelling(pattern: &str) -> String {
+    PUBLISHED_POSIX_CLASSES
+        .iter()
+        .fold(pattern.to_string(), |rewritten, (published, engine)| {
+            rewritten.replace(published, engine)
+        })
+}
+
+/// Whether `value` satisfies `pattern`, one of the published destination ARN patterns
+/// ([`NotificationDestination::arn_pattern`]).
+///
+/// A pattern the engine could not compile judges nothing, so a value is kept rather than
+/// refused by a constraint this process cannot apply.
+#[must_use]
+pub fn matches_arn_pattern(pattern: &str, value: &str) -> bool {
+    COMPILED_ARN_PATTERNS
+        .iter()
+        .find(|(published, _)| *published == pattern)
+        .and_then(|(_, compiled)| compiled.as_ref())
+        .is_none_or(|compiled| compiled.is_match(value))
+}
+
 /// Whether `value` is the ARN of an S3 bucket: `arn:<partition>:s3:::<name>`.
 ///
 /// A bucket ARN carries neither a Region nor an account id, because a bucket name is
@@ -2639,6 +3035,28 @@ pub fn is_s3_access_point_arn(value: &str) -> bool {
 /// name: the resource kind, as AWS spells it in the ARN of an access point
 /// (`arn:aws:s3:<region>:<account-id>:accesspoint/<name>`).
 const ACCESS_POINT_RESOURCE_PREFIX: &str = "accesspoint/";
+
+/// Whether `value` is the ARN of a KMS KEY:
+/// `arn:<partition>:kms:<region>:<account-id>:key/<key-id>`.
+///
+/// A KMS key is a REGIONAL, account-owned resource whose ARN names the resource kind before
+/// the key's own id, so neither an alias ARN nor a bare key id is one however well formed it
+/// is. Read through [`is_arn_of`], the crate's one ARN grammar, so a member that takes a key
+/// ARN is not judged by a rule of its own.
+pub fn is_kms_key_arn(value: &str) -> bool {
+    is_arn_of(
+        value,
+        "kms",
+        ArnField::Present,
+        ArnField::Present,
+        KMS_KEY_RESOURCE_PREFIX,
+    )
+}
+
+/// What a KMS key ARN's resource part begins with, before the key's own id: the resource
+/// kind, as AWS spells it in the ARN of a key
+/// (`arn:aws:kms:<region>:<account-id>:key/<key-id>`).
+const KMS_KEY_RESOURCE_PREFIX: &str = "key/";
 
 /// Why `value` is not an ARN, as AWS states it where a refusal quotes the reason.
 ///
@@ -2695,7 +3113,7 @@ pub fn validate_notification_configuration(
 ) -> Result<(), NotificationConfigurationRejection> {
     let count = configuration.configuration_count();
     if count > MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET {
-        return Err(NotificationConfigurationRejection::TooManyConfigurations { count });
+        return Err(NotificationConfigurationRejection::TooManyConfigurations);
     }
 
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
@@ -2710,13 +3128,42 @@ pub fn validate_notification_configuration(
             });
         }
 
+        // And then against the member's own published ARN FORM, where it publishes one: an
+        // ARN of the right service can still be an ARN of something that is not a
+        // destination, or carry a field in a shape the member does not admit, and S3 answers
+        // that by quoting the pattern rather than by saying the value is no ARN.
+        if let Some(pattern) = destination.arn_pattern() {
+            if !matches_arn_pattern(pattern, &target.arn) {
+                return Err(NotificationConfigurationRejection::DestinationArnPattern {
+                    member,
+                    pattern,
+                    arn: target.arn.clone(),
+                });
+            }
+        }
+
+        // And a destination that is a FIFO queue or a FIFO topic, which S3 publishes to at
+        // all: the ARN is one of the right service and of the right form, and the KIND of
+        // resource it names is one no notification can be delivered to, which is a different
+        // thing from a destination that could not be validated — so it is reported here, with
+        // its own sentence, before the destinations are resolved against the services that own
+        // them.
+        if names_a_fifo_resource(&target.arn) {
+            if let Some(member) = fifo_capable_member(destination) {
+                return Err(NotificationConfigurationRejection::FifoDestination {
+                    member,
+                    destination,
+                    arn: target.arn.clone(),
+                });
+            }
+        }
+
         if target.events.is_empty() {
             return Err(NotificationConfigurationRejection::NoEvents { member });
         }
         for event in &target.events {
             if !EVENT_VALUES.contains(&event.as_str()) {
                 return Err(NotificationConfigurationRejection::UnsupportedEvent {
-                    member,
                     event: event.clone(),
                 });
             }
@@ -2756,19 +3203,38 @@ pub fn validate_notification_configuration(
         }
     }
 
-    // And the document as a WHOLE: no two of its configurations may both be matched by one
-    // object event. WHICH field the conflict is in decides what S3 answers:
+    // And the document as a WHOLE: no two of the RULES it describes may be reached by one
+    // object event. A rule is one `Events` entry under one configuration's key filter, so the
+    // pairs are both the ones across two configurations and the ones INSIDE a single
+    // configuration's `Events` list — two entries of one list share that configuration's
+    // filter, so nothing tells them apart at all. WHICH field such a conflict is in decides
+    // what S3 answers:
     //
-    // * two configurations that name the SAME event value are told apart by their key
-    //   filters alone — "overlapping prefixes and suffixes are not supported"
-    //   ([`filters_overlap`] is that half of the rule) — so a pair whose filters overlap too
-    //   leaves the document ambiguous;
-    // * two that do NOT name the same value and still share an event — one names the
-    //   `s3:<Type>:*` form and the other an event of that type — overlap in the EVENT, and
-    //   that is what S3 reports.
+    // * two rules that name the SAME event value are distinguished by their key filters alone
+    //   — "cannot have overlapping suffixes in two rules if the prefixes are overlapping for
+    //   the same event type" ([`filters_overlap`] is that half of the rule) — so a pair whose
+    //   prefixes are disjoint, or whose suffixes are, is kept, and one whose filters overlap
+    //   leaves the document AMBIGUOUS;
+    // * two that do NOT name the same value and are still both notified of one event — one
+    //   names the `s3:<Type>:*` form, which "stands for every event of that type", and the
+    //   other an event of that type — overlap in the EVENT, which is the field S3 reports.
     //
-    // The check is over every pair across all three lists, since which destination a
-    // configuration publishes to does not make two rules distinguish an object.
+    // Two rules naming two DIFFERENT events of one type (a delete beside a delete marker, a
+    // tag write beside a tag removal) are notified of no event in common and are both kept,
+    // which is what lets one bucket fan the details of a type out to destinations of their
+    // own.
+    //
+    // The walk inside one configuration comes first, so a list that overlaps itself is
+    // reported for the entries that do rather than for whichever other configuration it also
+    // meets.
+    for (_, target) in configuration.targets() {
+        if let Some(events) = self_overlapping_events(target) {
+            return Err(NotificationConfigurationRejection::OverlappingEventTypes { events });
+        }
+    }
+
+    // The pairs ACROSS configurations, over every pair across all three lists, since which
+    // destination a configuration publishes to does not make two rules distinguish an object.
     //
     // Each configuration's events are read ONCE, into the two bit sets [`named_mask`] and
     // [`event_mask`] encode them as, so the pair walk below costs two ANDs per pair: the walk
@@ -2796,6 +3262,51 @@ pub fn validate_notification_configuration(
     }
 
     Ok(())
+}
+
+/// The two `Event` values ONE configuration's own `Events` list overlaps in, as the refusal's
+/// `<ArgumentValue>` carries them — in the order the list named them, separated by `, ` — or
+/// `None` for a list whose entries are notified of no event in common.
+///
+/// A configuration's entries all share that configuration's key filter, so two entries that
+/// are both notified of one event are told apart by nothing: a list naming a type's wildcard
+/// beside an event of that type asks for one object event to be published twice through one
+/// rule. Two entries naming the SAME value are the same rule written twice and name no second
+/// rule to conflict with, so only DIFFERENT values are compared.
+///
+/// Bounded by the published vocabulary rather than by the length of the list: the values are
+/// deduplicated first ([`EVENT_VALUES`] is closed, so at most that many distinct ones survive)
+/// and the pair walk is over what is left, so a request carrying an arbitrarily long `Events`
+/// list costs one pass over it plus a walk over the vocabulary.
+fn self_overlapping_events(target: &NotificationTarget) -> Option<String> {
+    let mut seen = 0_u64;
+    let mut distinct: Vec<&str> = Vec::new();
+    for event in &target.events {
+        let named = named_bit(event);
+        if named & seen != 0 {
+            continue;
+        }
+        seen |= named;
+        distinct.push(event.as_str());
+    }
+    for (position, one) in distinct.iter().enumerate() {
+        for other in &distinct[position + 1..] {
+            if value_mask(one) & value_mask(other) != 0 {
+                return Some(format!("{one}, {other}"));
+            }
+        }
+    }
+    None
+}
+
+/// The bit ONE `Event` value is named by: its own position in the published catalog, and no
+/// bit at all for a value the catalog does not publish — which the validation above has
+/// already refused.
+fn named_bit(event: &str) -> u64 {
+    EVENT_VALUES
+        .iter()
+        .position(|published| *published == event)
+        .map_or(0, |index| 1 << index)
 }
 
 /// The two `Event` values two configurations overlap in, as the refusal's `<ArgumentValue>`
@@ -2862,9 +3373,8 @@ fn named_mask(target: &NotificationTarget) -> u64 {
 /// configuration names covers the event itself, and the `s3:<Type>:*` form "stands for every
 /// event of that type" ([`notifications::event_matches`], the one reading of that rule in
 /// this crate). So a configuration naming the wildcard of a type and another naming one
-/// event of that type both match that event, and the pair is ambiguous for the same reason
-/// two configurations naming the same value are: an object event would be published to both
-/// and S3 could not say which rule it matched.
+/// event of that type are both notified of that event, which is what makes the pair one S3
+/// refuses — while two configurations naming two different events of one type share none.
 fn event_mask(target: &NotificationTarget) -> u64 {
     target
         .events
@@ -2894,13 +3404,17 @@ pub const EVENT_VALUES_FIT_ONE_MASK: usize = u64::BITS as usize;
 /// configuration carrying no rule of that kind restricts nothing, which overlaps every
 /// value. Two configurations whose prefixes are disjoint, or whose suffixes are, can
 /// therefore never both match one key and are both kept, however their events compare.
+///
+/// Read off the values the keys are MATCHED by ([`NotificationTarget::filtered_by`]), not off
+/// the text each rule was spelled with: two rules that restrict to the same keys leave the
+/// document just as unable to say which rule an object matches, whichever spelling each used.
 fn filters_overlap(one: &NotificationTarget, other: &NotificationTarget) -> bool {
     prefixes_overlap(
-        one.filtered_by(FILTER_RULE_PREFIX),
-        other.filtered_by(FILTER_RULE_PREFIX),
+        &one.filtered_by(FILTER_RULE_PREFIX),
+        &other.filtered_by(FILTER_RULE_PREFIX),
     ) && suffixes_overlap(
-        one.filtered_by(FILTER_RULE_SUFFIX),
-        other.filtered_by(FILTER_RULE_SUFFIX),
+        &one.filtered_by(FILTER_RULE_SUFFIX),
+        &other.filtered_by(FILTER_RULE_SUFFIX),
     )
 }
 
@@ -2955,8 +3469,13 @@ pub struct BucketEncryptionRule {
 /// encryption with Amazon S3 managed keys (SSE-S3)" (`GetBucketEncryption`'s own
 /// documentation), and "General purpose buckets - By default, S3 Bucket Key is not
 /// enabled" (`ServerSideEncryptionRule$BucketKeyEnabled`) — so the rule a never-configured
-/// bucket reports is [`DEFAULT_SSE_ALGORITHM`] with the Bucket Key off and
-/// [`DEFAULT_BLOCKED_ENCRYPTION_TYPES`] blocked.
+/// bucket reports is [`DEFAULT_SSE_ALGORITHM`] with the Bucket Key off.
+///
+/// It names the blocked set every general purpose bucket carries
+/// ([`default_blocked_encryption_types`]): `BlockedEncryptionTypes` is "a bucket-level
+/// setting for Amazon S3 general purpose buckets"
+/// (`ServerSideEncryptionRule$BlockedEncryptionTypes`) whose recorded state on a bucket no
+/// request has named it on is the customer-key type blocked.
 ///
 /// COMPUTED rather than stored, so a read of a bucket that was never configured reports
 /// this without writing anything: [`Bucket::encryption`] stays `None` and a later reader
@@ -2970,316 +3489,10 @@ pub fn default_encryption_rule() -> BucketEncryptionRule {
     }
 }
 
-/// The `EncryptionType` values a bucket blocks while no `PutBucketEncryption` has named a
-/// set of its own — [`DEFAULT_BLOCKED_ENCRYPTION_TYPES`], as a stored rule holds them.
-pub fn default_blocked_encryption_types() -> Vec<String> {
-    DEFAULT_BLOCKED_ENCRYPTION_TYPES
-        .iter()
-        .map(|blocked| (*blocked).to_string())
-        .collect()
-}
-
 /// Every value the `Protocol` enum publishes: the two schemes a website redirect may be
 /// made over. Re-exported from the model-generated value list, like [`EVENT_VALUES`], so
 /// there is ONE source of truth for the set.
 pub use crate::ops::types::PROTOCOL_VALUES;
-
-/// How many `CORSRule`s one bucket's cors configuration may carry.
-///
-/// The published limit, from `CORSConfiguration$CORSRules`'s own documentation: "A set of
-/// origins and methods (cross-origin access that you want to allow). You can add up to 100
-/// rules to the configuration." The model bounds the list at neither end
-/// (`smithy_query(query="shape",shape="CORSRules")`), so this check is what enforces it —
-/// and it also bounds what one bucket's record parks in this process's memory. A put past
-/// it is refused rather than recorded.
-pub const MAX_CORS_RULES: usize = 100;
-
-/// The longest `CORSRule$ID` a stored rule may carry, in characters.
-///
-/// That member's own documentation: "Unique identifier for the rule. The value cannot be
-/// longer than 255 characters." `ID` is a plain string with no `@length` in the model
-/// (`smithy_query(query="shape",shape="ID")`), so nothing refuses a longer id before this
-/// check does.
-pub const MAX_CORS_RULE_ID_CHARS: usize = 255;
-
-/// The HTTP methods a `CORSRule$AllowedMethods` entry may name.
-///
-/// That member's own documentation: "An HTTP method that you allow the origin to execute.
-/// Valid values are `GET`, `PUT`, `HEAD`, `POST`, and `DELETE`." `AllowedMethod` is a plain
-/// string in the model (`smithy_query(query="shape",shape="AllowedMethods")`), not an enum,
-/// so this catalog is what refuses a method S3 does not support — including one that names
-/// a supported method in another case, since the published values are upper case.
-pub const CORS_ALLOWED_METHODS: [&str; 5] = ["GET", "PUT", "HEAD", "POST", "DELETE"];
-
-/// The most bytes a bucket's cors configuration document may carry.
-///
-/// `PutBucketCors`'s own documentation: "The cors subresource is an XML document in which
-/// you configure rules that identify origins and the HTTP methods that can be executed on
-/// your bucket. The document is limited to 64 KB in size." Measured over the stored rules by
-/// [`cors_configuration_bytes`], which is also what keeps one bucket's record from parking
-/// an arbitrarily large configuration in this process's memory.
-pub const MAX_CORS_CONFIGURATION_BYTES: usize = 64 * 1024;
-
-/// One `CORSRule` of a bucket's cors configuration: "Specifies a cross-origin access rule
-/// for an Amazon S3 bucket."
-///
-/// Every member is optional exactly where the model makes it so
-/// (`smithy_query(query="shape",shape="CORSRule")`): `AllowedMethods` and `AllowedOrigins`
-/// are REQUIRED, the other three are not. The two optional lists are plain `Vec`s rather
-/// than `Option`s for the reason [`BucketWebsite::routing_rules`] is: both are
-/// `xmlFlattened`, so the XML boundary parses a document naming no `AllowedHeader` to the
-/// same absent list as one naming none at all, and there is nothing for a `None` to mean
-/// that an empty list does not.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BucketCorsRule {
-    /// `CORSRule$ID`, or `None` when the rule names none.
-    pub id: Option<String>,
-    /// `CORSRule$AllowedHeaders`: "Headers that are specified in the
-    /// `Access-Control-Request-Headers` header", in the order the document named them.
-    pub allowed_headers: Vec<String>,
-    /// `CORSRule$AllowedMethods`, a REQUIRED member: each one of
-    /// [`CORS_ALLOWED_METHODS`], in the order the document named them.
-    pub allowed_methods: Vec<String>,
-    /// `CORSRule$AllowedOrigins`, a REQUIRED member: "One or more origins you want
-    /// customers to be able to access the bucket from", in the order the document named
-    /// them.
-    pub allowed_origins: Vec<String>,
-    /// `CORSRule$ExposeHeaders`: "One or more headers in the response that you want
-    /// customers to be able to access from their applications", in document order.
-    pub expose_headers: Vec<String>,
-    /// `CORSRule$MaxAgeSeconds`: "The time in seconds that your browser is to cache the
-    /// preflight response for the specified resource", or `None` when the rule names none.
-    pub max_age_seconds: Option<i32>,
-}
-
-/// The size of the smallest `CORSConfiguration` document that carries `rules`, in bytes.
-///
-/// A LOWER bound on the document the request carried — the markup of each element plus the
-/// text inside it, with no attributes, namespace or whitespace — so a configuration this
-/// reports more than [`MAX_CORS_CONFIGURATION_BYTES`] for could not have arrived in a
-/// document within the published 64 KB. Element names are the `xmlName`s the model puts on
-/// the members (`smithy_query(query="shape",shape="CORSRule")`), which is also how
-/// `GetBucketCors` spells them on the way out.
-pub fn cors_configuration_bytes(rules: &[BucketCorsRule]) -> usize {
-    /// The bytes `<name>text</name>` takes.
-    fn element(name: &str, text: &str) -> usize {
-        name.len() * 2 + "<></>".len() + text.len()
-    }
-    /// The bytes every entry of a flattened list named `name` takes.
-    fn elements(name: &str, texts: &[String]) -> usize {
-        texts.iter().map(|text| element(name, text)).sum()
-    }
-
-    let mut bytes = element("CORSConfiguration", "");
-    for rule in rules {
-        bytes += element("CORSRule", "");
-        if let Some(id) = &rule.id {
-            bytes += element("ID", id);
-        }
-        bytes += elements("AllowedHeader", &rule.allowed_headers);
-        bytes += elements("AllowedMethod", &rule.allowed_methods);
-        bytes += elements("AllowedOrigin", &rule.allowed_origins);
-        bytes += elements("ExposeHeader", &rule.expose_headers);
-        if let Some(max_age_seconds) = rule.max_age_seconds {
-            bytes += element("MaxAgeSeconds", &max_age_seconds.to_string());
-        }
-    }
-    bytes
-}
-
-/// Why a cors configuration is not one S3 would apply to a bucket.
-///
-/// Each variant names the member that is wrong and the published constraint it breaks, so
-/// the refusal's message states the rule the caller has to satisfy rather than one request's
-/// wording. [`Self::code`] is the wire error code each one goes out with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CorsConfigurationRejection {
-    /// A `CORSConfiguration` naming no `CORSRule` at all: `CORSConfiguration$CORSRules` is
-    /// a REQUIRED member, so a document naming none does not validate against the schema
-    /// S3 publishes.
-    NoRules,
-    /// More rules than [`MAX_CORS_RULES`].
-    TooManyRules {
-        /// How many the document carried.
-        count: usize,
-    },
-    /// A rule naming no `AllowedMethod`: `CORSRule$AllowedMethods` is a REQUIRED member.
-    NoAllowedMethods {
-        /// Which rule carries it, counted from 1 as the document orders them.
-        rule: usize,
-    },
-    /// A rule naming no `AllowedOrigin`: `CORSRule$AllowedOrigins` is a REQUIRED member.
-    NoAllowedOrigins {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-    },
-    /// An `AllowedMethod` outside [`CORS_ALLOWED_METHODS`].
-    UnsupportedMethod {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// The value that is not a published method.
-        method: String,
-    },
-    /// An `ID` longer than [`MAX_CORS_RULE_ID_CHARS`] characters.
-    IdTooLong {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// How many characters it carried.
-        length: usize,
-    },
-    /// A `MaxAgeSeconds` below zero, which is no cache time: the member is "the time in
-    /// seconds that your browser is to cache the preflight response".
-    NegativeMaxAgeSeconds {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// The value that is not a time in seconds.
-        seconds: i32,
-    },
-    /// A configuration whose document could not fit in
-    /// [`MAX_CORS_CONFIGURATION_BYTES`]. See [`cors_configuration_bytes`].
-    DocumentTooLarge {
-        /// The size of the smallest document carrying these rules.
-        bytes: usize,
-    },
-}
-
-impl CorsConfigurationRejection {
-    /// The wire error code S3 answers this refusal with.
-    ///
-    /// Two codes from S3's published "Error responses" list, both HTTP 400: a document that
-    /// does not satisfy the schema the API publishes is [`MALFORMED_XML_CODE`] ("The XML
-    /// provided does not match the schema"), and a document that satisfies the schema but
-    /// carries a value or a count the API does not accept — an HTTP method outside the
-    /// published set above all — is [`INVALID_REQUEST_CODE`].
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::NoRules | Self::NoAllowedMethods { .. } | Self::NoAllowedOrigins { .. } => {
-                MALFORMED_XML_CODE
-            }
-            Self::TooManyRules { .. }
-            | Self::UnsupportedMethod { .. }
-            | Self::IdTooLong { .. }
-            | Self::NegativeMaxAgeSeconds { .. }
-            | Self::DocumentTooLarge { .. } => INVALID_REQUEST_CODE,
-        }
-    }
-}
-
-impl std::fmt::Display for CorsConfigurationRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoRules => write!(
-                f,
-                "CORSConfiguration.CORSRules names no CORSRule; a cors configuration \
-                 carries at least one rule"
-            ),
-            Self::TooManyRules { count } => write!(
-                f,
-                "CORSConfiguration.CORSRules carries {count} rules, more than the \
-                 {MAX_CORS_RULES} rules one cors configuration may hold"
-            ),
-            Self::NoAllowedMethods { rule } => write!(
-                f,
-                "CORSRule {rule}: AllowedMethods names no AllowedMethod; a cors rule \
-                 allows at least one method"
-            ),
-            Self::NoAllowedOrigins { rule } => write!(
-                f,
-                "CORSRule {rule}: AllowedOrigins names no AllowedOrigin; a cors rule \
-                 allows at least one origin"
-            ),
-            Self::UnsupportedMethod { rule, method } => write!(
-                f,
-                "CORSRule {rule}: AllowedMethod must be one of {}, got {method:?}",
-                CORS_ALLOWED_METHODS.join(", ")
-            ),
-            Self::IdTooLong { rule, length } => write!(
-                f,
-                "CORSRule {rule}: ID is {length} characters long, more than the \
-                 {MAX_CORS_RULE_ID_CHARS} characters a rule identifier may carry"
-            ),
-            Self::NegativeMaxAgeSeconds { rule, seconds } => write!(
-                f,
-                "CORSRule {rule}: MaxAgeSeconds is a time in seconds to cache the \
-                 preflight response and cannot be negative, got {seconds}"
-            ),
-            Self::DocumentTooLarge { bytes } => write!(
-                f,
-                "the cors configuration takes {bytes} bytes, more than the \
-                 {MAX_CORS_CONFIGURATION_BYTES} bytes a cors document may carry"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CorsConfigurationRejection {}
-
-/// Whether `rules` may be stored as a bucket's cors configuration, reporting the first
-/// published rule they break.
-///
-/// Checked BEFORE anything is written, so a refused put leaves the bucket's current cors
-/// configuration exactly as it was — the order every other bucket subresource put keeps.
-/// The counts are judged before the per-rule values so an oversized document is refused for
-/// what it is rather than for whichever rule happens to come first.
-///
-/// Two of the rules here (both required lists being non-empty) are ALSO what the modelled
-/// `@required` traits express, and the boundary validator refuses a payload missing either
-/// member before any handler runs. They are still checked here because this function, not
-/// the wire, is what guards the STORE: a configuration no reader could report back is never
-/// recorded, whoever writes it.
-pub fn validate_cors_configuration(
-    rules: &[BucketCorsRule],
-) -> Result<(), CorsConfigurationRejection> {
-    if rules.is_empty() {
-        return Err(CorsConfigurationRejection::NoRules);
-    }
-    if rules.len() > MAX_CORS_RULES {
-        return Err(CorsConfigurationRejection::TooManyRules { count: rules.len() });
-    }
-    let bytes = cors_configuration_bytes(rules);
-    if bytes > MAX_CORS_CONFIGURATION_BYTES {
-        return Err(CorsConfigurationRejection::DocumentTooLarge { bytes });
-    }
-
-    for (index, rule) in rules.iter().enumerate() {
-        // Counted the way the document orders the rules, so the message names the rule a
-        // caller can find.
-        let position = index + 1;
-        if rule.allowed_methods.is_empty() {
-            return Err(CorsConfigurationRejection::NoAllowedMethods { rule: position });
-        }
-        if rule.allowed_origins.is_empty() {
-            return Err(CorsConfigurationRejection::NoAllowedOrigins { rule: position });
-        }
-        for method in &rule.allowed_methods {
-            if !CORS_ALLOWED_METHODS.contains(&method.as_str()) {
-                return Err(CorsConfigurationRejection::UnsupportedMethod {
-                    rule: position,
-                    method: method.clone(),
-                });
-            }
-        }
-        if let Some(id) = rule.id.as_deref() {
-            let length = id.chars().count();
-            if length > MAX_CORS_RULE_ID_CHARS {
-                return Err(CorsConfigurationRejection::IdTooLong {
-                    rule: position,
-                    length,
-                });
-            }
-        }
-        if let Some(seconds) = rule.max_age_seconds {
-            if seconds < 0 {
-                return Err(CorsConfigurationRejection::NegativeMaxAgeSeconds {
-                    rule: position,
-                    seconds,
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
 
 /// The lifecycle expiration in force on one stored object: when the rule that applies to
 /// it expires it, and which rule that is.
@@ -3543,12 +3756,6 @@ pub const METADATA_TABLE_BUCKET_NAME: &str = "aws-s3";
 /// nothing but which of the three they are ([`METADATA_JOURNAL_TABLE_NAME`]).
 pub const METADATA_TABLE_NAMESPACE_PREFIX: &str = "b_";
 
-/// The service namespace of a metadata table's (and its table bucket's) ARN, so one reads
-/// `arn:aws:s3tables:<region>:<account>:bucket/<bucket>` and a table's
-/// `…:bucket/<bucket>/table/<table>` — the two forms every S3 Tables request publishes a
-/// pattern for.
-const METADATA_TABLE_ARN_SERVICE: &str = "s3tables";
-
 /// The name of the JOURNAL table of a metadata configuration
 /// (`JournalTableConfigurationResult$TableName`).
 ///
@@ -3745,15 +3952,42 @@ pub enum MetadataInventoryTableUpdate {
     /// has no room left for ([`MAX_METADATA_NAMESPACE_TABLES`]) — this emulator's own
     /// ceiling, with nothing written.
     NamespaceFull,
+    /// The store that OWNS tables would not take the table this enable provisions, so there
+    /// is none to report: nothing is written, and the caller answers what that store refused
+    /// rather than the ceiling above.
+    TableRefused,
+}
+
+/// What enabling or disabling the ANNOTATION table of a bucket's metadata configuration did —
+/// the outcomes the caller of
+/// [`ComAmazonawsS3Amazons3State::update_metadata_annotation_table`] answers differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataAnnotationTableUpdate {
+    /// Recorded: the state the request named is the configuration's and the table behind it
+    /// followed.
+    Recorded,
+    /// This store holds no such general purpose bucket.
+    NoSuchBucket,
+    /// The bucket carries no metadata configuration, so there is no annotation table of one to
+    /// enable or disable and nothing is written.
+    NoConfiguration,
+    /// The enable would provision a table the managed table bucket has no room for
+    /// ([`MAX_METADATA_NAMESPACE_TABLES`]) — this emulator's own ceiling, with nothing
+    /// written.
+    NamespaceFull,
+    /// The store that OWNS tables would not take the table this enable provisions, so there
+    /// is none to report: nothing is written, and the caller answers what that store refused
+    /// rather than the ceiling above.
+    TableRefused,
 }
 
 /// One table of a bucket's S3 Metadata configuration: its name, and when it falls due to
 /// be in service.
 ///
-/// Nothing here is table CONTENT: the Iceberg table itself is an S3 Tables resource this
-/// service owns no part of. What is recorded is what every reader of the configuration
-/// reports about the table — the name S3 created it under and the status it is in
-/// ([`Self::status_at`]).
+/// Nothing here is the table itself: the Iceberg table is an S3 Tables resource, created in
+/// that service's own store ([`metadata_table_provisioning`]) and resolved there by every
+/// read and delete of it. What is recorded here is what a reader of the CONFIGURATION reports
+/// about it — the name S3 created it under and the status it is in ([`Self::status_at`]).
 #[derive(Debug, Clone)]
 pub struct MetadataTable {
     /// Which of the configuration's three tables this is: one of
@@ -3820,6 +4054,13 @@ impl MetadataTable {
     /// bucket, since the three table names repeat in every bucket's namespace.
     pub fn qualified_name(&self) -> String {
         metadata_qualified_table_name(&self.namespace, &self.name)
+    }
+
+    /// Where this table stands in the managed table bucket and what it folds to — the whole
+    /// of what identifies it there ([`MetadataTableIdentity`]), which is what the store that
+    /// owns tables is asked about it with.
+    pub fn identity(&self) -> MetadataTableIdentity {
+        MetadataTableIdentity::new(&self.namespace, &self.name)
     }
 
     /// The `TableStatus` the table is in at `instant`: `FAILED` for a table that could not
@@ -4015,31 +4256,31 @@ pub fn metadata_qualified_table_name(namespace: &str, table: &str) -> String {
 }
 
 /// The ARN of the managed table bucket a metadata configuration's tables live in, in
-/// `region` — see [`METADATA_TABLE_BUCKET_NAME`] for what it does and does not claim.
+/// `region` — see [`METADATA_TABLE_BUCKET_NAME`] for which bucket that is.
+///
+/// Built by the service that OWNS table buckets, from the Region and the bucket's name, so
+/// the ARN this service publishes for it is the one that store answers to rather than a
+/// second derivation of the same string.
 pub fn metadata_table_bucket_arn(region: &str) -> String {
-    ::engine::emulator_arn(
-        METADATA_TABLE_ARN_SERVICE,
+    ::service_com_amazonaws_s3tables_s3tablebuckets::state::table_bucket_arn(
         region,
-        &format!("bucket/{METADATA_TABLE_BUCKET_NAME}"),
+        METADATA_TABLE_BUCKET_NAME,
     )
 }
 
 /// The ARN of the metadata table `table` of the namespace `namespace` in `region`: the table
 /// bucket's own ARN above with the table's id appended, which is the form every S3 Tables
-/// request publishes for a table ARN.
+/// request publishes for a table ARN — built by that same service, so one table has one ARN
+/// in both of them.
 ///
 /// The id is the table's name qualified by its namespace
 /// ([`metadata_qualified_table_name`]), because a table ARN identifies ONE table of the
 /// table bucket: the last segment of an S3 Tables table ARN is the table's own id rather
 /// than its name, and the bare name repeats in every bucket's namespace.
 pub fn metadata_table_arn(region: &str, namespace: &str, table: &str) -> String {
-    ::engine::emulator_arn(
-        METADATA_TABLE_ARN_SERVICE,
-        region,
-        &format!(
-            "bucket/{METADATA_TABLE_BUCKET_NAME}/table/{}",
-            metadata_qualified_table_name(namespace, table)
-        ),
+    ::service_com_amazonaws_s3tables_s3tablebuckets::state::table_arn(
+        &metadata_table_bucket_arn(region),
+        &metadata_qualified_table_name(namespace, table),
     )
 }
 
@@ -4273,6 +4514,12 @@ pub struct DeleteMarker {
 pub mod account_public_access_block;
 // One general purpose bucket and everything it carries.
 mod bucket;
+// The schema an analytics configuration document has to validate against, and how S3
+// refuses one that does not.
+mod analytics_document;
+// The one reading of whether a request document validates against the schema published for
+// it, which each document's own table is walked against.
+mod document_schema;
 // The continuation token every listing of a bucket's id-addressed configurations pages
 // with, and the reading of a token a caller hands back.
 mod configuration_tokens;
@@ -4280,6 +4527,15 @@ mod configuration_tokens;
 mod inline_tagging;
 // What a bucket's stored lifecycle configuration is, and which ones S3 admits.
 mod lifecycle;
+// The schema a lifecycle configuration document has to validate against before any of it is
+// read.
+mod lifecycle_document;
+// Where a metadata configuration's tables are really created: the S3 Tables store that owns
+// them.
+pub mod metadata_table_provisioning;
+// The vocabulary a notification document names — its events and its filter rule names — as
+// Amazon S3 rather than the published schema judges it.
+mod notification_document;
 // One stored object version.
 mod object;
 // The server-side encryption headers a READ of an object may not carry.
@@ -4290,6 +4546,9 @@ mod refusals;
 mod renames;
 // One session `CreateSession` vended, and what it is scoped to.
 mod sessions;
+// The address the request being served was made from, and the condition key a clause about
+// the requester's network is decided against.
+pub mod source_address;
 // The bucket map itself, and the operations the store performs on it.
 mod store;
 // The customer-provided key an SSE-C write supplies, and what a read of such an object must
@@ -4304,10 +4563,17 @@ mod uploads;
 mod website;
 
 pub use account_public_access_block::*;
+pub use analytics_document::*;
 pub use bucket::*;
+pub use document_schema::*;
 pub use configuration_tokens::*;
 pub use inline_tagging::*;
 pub use lifecycle::*;
+pub use lifecycle_document::*;
+pub use metadata_table_provisioning::{
+    managing_service_principal, ManagedTableBucket, MetadataTableIdentity,
+};
+pub use notification_document::*;
 pub use object::*;
 pub use read_encryption_headers::*;
 pub use refusals::*;
@@ -4317,6 +4583,7 @@ pub use sse_customer::{
     customer_key_encryption, read_refusal, requested_customer_key, CustomerKey,
     CustomerKeyRejection, SSE_CUSTOMER_ALGORITHM,
 };
+pub use source_address::*;
 pub use store::*;
 pub use tag_key_origin::*;
 pub use uploads::*;
@@ -4324,3 +4591,5 @@ pub use website::*;
 
 #[cfg(test)]
 mod tests;
+mod cors;
+pub use cors::*;

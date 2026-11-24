@@ -190,18 +190,32 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let catalog_id = crate::state::resolve_catalog_id(input.catalog_id.as_ref());
         // Whether the caller may address this catalog at all is decided BEFORE the entity
         // lookup: a `CatalogId` of another account is reachable only through that
-        // catalog's own resource policy (see `crate::state::foreign_catalog_refusal`).
-        if let Some(message) = crate::state::foreign_catalog_refusal(
+        // catalog's own resource policy (see `crate::state::catalog_refusal`).
+        let catalog_refusal = crate::state::catalog_refusal(
+            &state.lock(),
             &catalog_id,
             &crate::state::request_region(ctx.parts()),
             Self::NAME,
-        ) {
-            return Err(BatchDeleteTableVersionErrorModeled::AccessDeniedException(
-                AccessDeniedException {
-                    message: Some(message),
-                },
-            )
-            .into());
+        );
+        match catalog_refusal {
+            None => {}
+            Some(crate::state::CatalogRefusal::NotFound(message)) => {
+                return Err(BatchDeleteTableVersionErrorModeled::EntityNotFoundException(
+                    EntityNotFoundException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
+            Some(crate::state::CatalogRefusal::NotAuthorized(message)) => {
+                return Err(BatchDeleteTableVersionErrorModeled::AccessDeniedException(
+                    AccessDeniedException {
+                        message: Some(message),
+                    },
+                )
+                .into())
+            }
         }
 
         let mut store = state.lock();
@@ -219,13 +233,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Read off the database before the table is borrowed out of it, so the log line
         // below names the database this batch was served out of.
         let database_name = database.name.clone();
+        // The table is named ONCE for the whole batch, so a table this database does not
+        // hold refuses the whole call with the catalog's table miss, worded over the table
+        // the request addressed (`crate::state::messages::table_not_found`) like every
+        // other operation that resolves a table by name — the single-version delete and
+        // the version reads included.
         let Some(entry) = database
             .tables
             .get_mut(&crate::state::fold_name(&input.table_name))
         else {
             return Err(BatchDeleteTableVersionErrorModeled::EntityNotFoundException(
                 EntityNotFoundException {
-                    message: Some(crate::state::messages::TABLE_ENTITY_NOT_FOUND.to_string()),
+                    message: Some(crate::state::messages::table_not_found(&input.table_name)),
                     from_federation_source: None,
                 },
             )
@@ -264,9 +283,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         deleted += 1;
                         None
                     } else {
+                        // `TableVersionError` reports this miss IN BAND at 200 rather than
+                        // as an exception, and the batch's own recorded sentence states the
+                        // version the item addressed
+                        // (`crate::state::TableEntry::batch_version_miss_message`), over the
+                        // same split the single-version read and delete are worded by.
                         Some((
                             "EntityNotFoundException",
-                            crate::state::messages::batch_table_version_not_found(requested),
+                            entry.batch_version_miss_message(Some(counter), requested),
                         ))
                     }
                 }

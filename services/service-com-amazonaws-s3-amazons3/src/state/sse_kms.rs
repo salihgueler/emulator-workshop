@@ -36,6 +36,17 @@
 //! against when request authentication is on, and from the account this service serves; a read
 //! presenting any other credential is decided as above.
 //!
+//! A refusal S3 answers such a call with is worded in S3's OWN published text
+//! ([`super::ACCESS_DENIED_MESSAGE`]) rather than in the sentence KMS words for it: that
+//! sentence is about the principal the decision was taken against and names it, the key and
+//! the action it was refused, and no IAM identity of a caller's made the call — whoever reads
+//! the answer (a viewer at another service's edge, not the principal) is told that the request
+//! was refused and nothing more. It is the wording this service's own authorization gate
+//! already answers a service principal's call with
+//! ([`crate::service::request_authorization::denial`]), so the two halves of one decision
+//! cannot word S3's refusal of one call differently. Every other caller reads KMS's sentence,
+//! which is about that caller's own identity.
+//!
 //! Both halves are the KMS service's OWN ([`kms_store::authorization`]), made against the
 //! key policy, caller identity policies and grants that KMS's and IAM's handlers wrote, so
 //! this service and KMS cannot disagree about a key and the refusal a caller sees is the
@@ -55,6 +66,19 @@
 //! the write when KMS holds no key for the reference, or will not mint a data key under the
 //! one it holds, for want of a key rather than of permission.
 //!
+//! Which ACTION is asked of the key is the call's own: a write that stores new bytes mints a
+//! data key, a read opens one, and a call that re-encrypts an object S3 ALREADY holds does
+//! neither — it moves that object's envelope onto another key, which is `kms:Encrypt`
+//! ([`encrypt_refusal`]). Each goes through the one decision below, so the sentence a refused
+//! caller reads names the action that was actually asked of the key rather than another of
+//! the three.
+//!
+//! Permission is not the only thing KMS answers about a key. A key's own KEY STATE decides
+//! whether it runs cryptographic operations AT ALL, so a read that would serve an SSE-KMS
+//! object's bytes while its key is in a state that runs none has no plaintext to serve: S3
+//! relays KMS's own failure rather than the body ([`decrypt_key_state_relay`], the read's
+//! half of the relay [`write_key`] makes for a write, under the same two exceptions).
+//!
 //! What is NOT decided here: a read that serves no bytes. "A HEAD request has the same
 //! options as a GET operation on an object" (`HeadObject`'s own documentation) except that
 //! it answers no body at all, and the metadata it reports is S3's own record of the object
@@ -64,7 +88,7 @@
 
 use std::collections::HashMap;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 
 /// The KMS operation a read that serves an SSE-KMS object's bytes performs on its key.
@@ -78,6 +102,17 @@ const DECRYPT_OPERATION: &str = "Decrypt";
 /// documentation of what an SSE-KMS object needs), the first of the two being what the write
 /// side of that pair performs.
 const GENERATE_DATA_KEY_OPERATION: &str = "GenerateDataKey";
+
+/// The KMS operation a re-encryption of an ALREADY STORED object performs on the key it is
+/// re-encrypted TO.
+///
+/// Such a call mints no data key: the object's bytes stay as they are and what moves under
+/// the new key is the envelope, so the key operation performed is `kms:Encrypt` rather than
+/// the `kms:GenerateDataKey` behind a fresh write — "to use this operation, you must have
+/// the following permissions: s3:UpdateObjectEncryption kms:Encrypt kms:Decrypt
+/// kms:GenerateDataKey kms:ReEncrypt*" (`UpdateObjectEncryption`'s own documentation), and
+/// the denial a key's authorities answer names the action that was asked of them.
+const ENCRYPT_OPERATION: &str = "Encrypt";
 
 /// This service's endpoint prefix, the first label of its regional endpoint
 /// (`smithy_query(query="service_info")` reports `endpointPrefix: "s3"`) — which is what
@@ -104,6 +139,62 @@ pub struct EncryptedObject<'a> {
     pub key: &'a str,
     /// What [`super::Object::encryption`] records for it.
     pub encryption: &'a super::ObjectEncryption,
+}
+
+/// Why KMS runs NO cryptographic operation on the key `object` is stored under, whoever
+/// asks — the key's own key state refuses them all — or `None` when that state runs them.
+///
+/// The `kms:Decrypt` behind serving an SSE-KMS object's bytes is a cryptographic operation
+/// on that object's key, and a key whose `KeyState` is outside the states that run them
+/// fails such a call inside KMS before any question of permission: a DISABLED key raises
+/// `DisabledException` and a key in any other unusable state `KMSInvalidStateException`,
+/// which is the split KMS's own `Decrypt` makes ([`unusable`] words both and
+/// [`kms_store::Cmk::is_usable`] decides which states run them). So the read has no
+/// plaintext to serve and S3 relays KMS's failure, under the exception's name qualified by
+/// the service that raised it and with KMS's own sentence, exactly as a WRITE relays the
+/// same failure of its own envelope call ([`write_key`]) — one key state, one relay, for
+/// both halves of the envelope. The refusal lifts the moment the key's state runs
+/// cryptographic operations again, because nothing about the object changed.
+///
+/// Asked only where BYTES are served: a read answering metadata alone has nothing for the
+/// key to open, so it asks KMS nothing (the module header carries that half).
+///
+/// Nothing is relayed for an object that is not SSE-KMS, for an engine carrying no KMS
+/// service to ask, or for a reference this endpoint resolves no key for — the absence of a
+/// key is the object-write path's subject, as it is for [`decrypt_refusal`].
+///
+/// `region` is the Region the request was signed for, which is where the object's key is
+/// resolved: an object and the key it is encrypted under live at the same endpoint.
+///
+/// Reading a key state changes nothing about the key: this resolves the reference the object
+/// already records and materialises no alias, so a read decided here leaves every later
+/// caller seeing exactly what it would have seen.
+pub fn decrypt_key_state_relay<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    region: &str,
+    object: EncryptedObject<'_>,
+) -> Option<Relay> {
+    if !object.encryption.uses_kms() {
+        return None;
+    }
+    let key_id = object.encryption.kms_key_id.as_deref()?;
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store in the browser build.
+    {
+        let _ = (engine, region, key_id);
+        None
+    }
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+    {
+    let kms = kms_store::service_state(engine)?;
+    let store = kms.lock();
+    match store.resolve(region, key_id) {
+        kms_store::KeyRef::Found(key) if !key.is_usable() => Some(unusable(key)),
+        kms_store::KeyRef::Found(_)
+        | kms_store::KeyRef::NotFound
+        | kms_store::KeyRef::MalformedArn
+        | kms_store::KeyRef::UnauthorizedAccount => None,
+    }
+    }
 }
 
 /// Why KMS refuses to open `object` for the principal this request speaks for, or `None`
@@ -168,6 +259,29 @@ pub fn data_key_refusal<Eng: Send + Sync + 'static>(
     key_use_refusal(engine, ctx, region, object, GENERATE_DATA_KEY_OPERATION)
 }
 
+/// Why KMS refuses to encrypt `object`'s envelope under the key it would be RE-ENCRYPTED to
+/// for the principal this request speaks for, or `None` when the re-encryption may be
+/// applied.
+///
+/// The read's and the fresh write's halves of this module ask about the action each of them
+/// performs — `kms:Decrypt` for the one, `kms:GenerateDataKey` for the other — and a call
+/// that re-encrypts an object ALREADY stored performs neither: no new data key is minted and
+/// no plaintext is served, so what it asks of the target key is `kms:Encrypt`
+/// ([`ENCRYPT_OPERATION`]). Asked through the same one decision, so the refusal a caller
+/// sees is KMS's own sentence and names the action that was actually asked of the key.
+///
+/// `object` is the object as the re-encryption WOULD leave it, so the encryption context the
+/// decision is taken under is the one the stored object would be read back under — exactly as
+/// it is for the write side ([`data_key_refusal`]).
+pub fn encrypt_refusal<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    object: EncryptedObject<'_>,
+) -> Option<String> {
+    key_use_refusal(engine, ctx, region, object, ENCRYPT_OPERATION)
+}
+
 /// Why the authorities in force on `object`'s KMS key refuse `operation` to the principal
 /// this request speaks for, or `None` when the call may be served.
 ///
@@ -182,12 +296,12 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
     object: EncryptedObject<'_>,
     operation: &str,
 ) -> Option<String> {
-    #[cfg(target_family = "wasm")] // WASM SPIKE: the browser build mounts no KMS.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: the browser build mounts no KMS.
     {
         let _ = (engine, ctx, region, object, operation);
         None
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     if !object.encryption.uses_kms() {
         return None;
@@ -196,7 +310,7 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
     let kms = kms_store::service_state(engine)?;
     // The caller is resolved before the KMS store is locked, because resolving it reads
     // the STS and IAM stores.
-    let caller = caller(engine, ctx);
+    let asked = caller(engine, ctx);
     let store = kms.lock();
     let key = match store.resolve(region, key_id) {
         kms_store::KeyRef::Found(key) => key,
@@ -204,7 +318,7 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
         // permission before any key is looked up, with KMS's own sentence for it, so the
         // object's bytes cannot be opened under it at all.
         kms_store::KeyRef::UnauthorizedAccount => {
-            return Some(kms_store::unauthorized_account_message(operation))
+            return Some(asked.worded(kms_store::unauthorized_account_message(operation)))
         }
         kms_store::KeyRef::NotFound | kms_store::KeyRef::MalformedArn => return None,
     };
@@ -212,7 +326,7 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
         return None;
     }
     kms_store::authorization::authorize_use(
-        &caller,
+        &asked.caller,
         &store,
         region,
         key,
@@ -221,6 +335,10 @@ fn key_use_refusal<Eng: Send + Sync + 'static>(
         None,
     )
     .err()
+    // Worded as S3 words a refusal of THIS caller, which for a call another service made as
+    // its own service principal is S3's own published text rather than KMS's sentence (the
+    // module header carries the rule).
+    .map(|sentence| asked.worded(sentence))
     }
 }
 
@@ -362,12 +480,12 @@ pub fn write_key<Eng: Send + Sync + 'static>(
     if !encryption.uses_kms() {
         return WriteKey::Unasked;
     }
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS service to ask.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS service to ask.
     {
         let _ = (engine, region);
         WriteKey::Unasked
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let Some(kms) = kms_store::service_state(engine) else {
         return WriteKey::Unasked;
@@ -417,12 +535,12 @@ pub fn resolves_an_owned_key<Eng: Send + Sync + 'static>(
     region: &str,
     reference: &str,
 ) -> bool {
-    #[cfg(target_family = "wasm")] // WASM SPIKE: no KMS store, nothing contradicts it.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store, nothing contradicts it.
     {
         let _ = (engine, region, reference);
         true
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
     {
     let Some(kms) = kms_store::service_state(engine) else {
         return true;
@@ -440,7 +558,7 @@ pub fn resolves_an_owned_key<Eng: Send + Sync + 'static>(
 /// material — with `KMSInvalidStateException` ([`KMS_INVALID_STATE_CODE`]), which is the same
 /// split KMS's own data-key handler makes. The sentence is KMS's for the state the key is
 /// actually in, whichever of the two it is.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn unusable(key: &kms_store::Cmk) -> Relay {
     let disabled = key.key_state == kms_store::KEY_STATE_DISABLED;
     Relay {
@@ -460,7 +578,7 @@ fn unusable(key: &kms_store::Cmk) -> Relay {
 
 /// The relay for a reference this endpoint holds no key for, worded by KMS for the form the
 /// reference took.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn not_found(region: &str, reference: &str) -> Relay {
     Relay {
         code: KMS_NOT_FOUND_CODE,
@@ -480,11 +598,14 @@ fn not_found(region: &str, reference: &str) -> Relay {
 /// credential and the account the record is kept to). Every other read is the principal of the
 /// credential it presents, which is KMS's own resolution
 /// ([`kms_store::authorization::caller`]).
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+///
+/// Answered beside WHICH of the two it is ([`AskedAbout`]), because that decides how S3 words
+/// a refusal of the call: one resolution of who is calling serves both.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn caller<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
-) -> kms_store::authorization::Caller {
+) -> AskedAbout {
     if let Some(call) = crate::service::request_authorization::service_principal_call(engine, ctx) {
         ::tracing::debug!(
             principal = %call.principal,
@@ -492,12 +613,50 @@ fn caller<Eng: Send + Sync + 'static>(
             "this read is one another service is making as its own service principal, so \
              the object's key is asked about that principal"
         );
-        return kms_store::authorization::Caller::service_principal(
-            &call.principal,
-            &call.source_arn,
-        );
+        return AskedAbout {
+            caller: kms_store::authorization::Caller::service_principal(
+                &call.principal,
+                &call.source_arn,
+            ),
+            of_a_service_principal: true,
+        };
     }
-    kms_store::authorization::caller(engine, ctx)
+    AskedAbout {
+        caller: kms_store::authorization::caller(engine, ctx),
+        of_a_service_principal: false,
+    }
+}
+
+/// The principal a key's authorities are asked about ([`caller`]), and whether it is another
+/// SERVICE's own rather than an IAM identity the request's credential speaks for.
+///
+/// The pair travels together because the second half decides how S3 WORDS whatever the first
+/// half is refused (the module header carries the rule): one resolution of who is calling, one
+/// wording of the refusal it reads.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+struct AskedAbout {
+    /// Whose call this is, as the key's authorities decide it.
+    caller: kms_store::authorization::Caller,
+    /// Whether [`Self::caller`] is another service's own service principal.
+    of_a_service_principal: bool,
+}
+
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+impl AskedAbout {
+    /// How S3 words a refusal of this call, given `sentence` — the one KMS worded for the
+    /// principal the decision was taken against.
+    ///
+    /// A call another service made as its own service principal reads S3's own published text
+    /// ([`super::ACCESS_DENIED_MESSAGE`]): KMS's sentence is about an identity that made no
+    /// such call and names the key and the action it was refused, neither of which S3 reports
+    /// to whoever reads the answer. Every other caller reads KMS's sentence unchanged, since it
+    /// is about that caller's own identity.
+    fn worded(&self, sentence: String) -> String {
+        if self.of_a_service_principal {
+            return super::ACCESS_DENIED_MESSAGE.to_string();
+        }
+        sentence
+    }
 }
 
 /// The encryption context the data key of `object` is bound to, which is what a key policy
@@ -521,6 +680,39 @@ fn encryption_context(object: &EncryptedObject<'_>) -> HashMap<String, String> {
         object.encryption.kms_encryption_context.as_deref(),
     ));
     context
+}
+
+/// The encryption context an answer REPORTS for `object`, as
+/// `x-amz-server-side-encryption-context` carries it, or `None` for an object whose write
+/// supplied none.
+///
+/// The header reports the context the object's data key is actually bound to, which is the
+/// entry S3 itself adds naming the encrypted resource ([`ARN_CONTEXT_KEY`]) beside the pairs
+/// the write supplied — the very context [`encryption_context`] decrypts under, so a caller
+/// reproducing the context out of band, or a key policy written over
+/// `kms:EncryptionContext:aws:s3:arn`, reads the context S3 used rather than half of it.
+///
+/// A write that supplied no context of its own is reported no context at all: the member is
+/// the encoding of "the encryption context as key-value pairs"
+/// (`PutObjectOutput$SSEKMSEncryptionContext`) a request named, and an object inheriting a
+/// bucket's default encryption names none.
+///
+/// The pairs are serialized in key order, so every answer about one object reports the same
+/// string.
+pub fn reported_encryption_context(
+    bucket: &str,
+    key: &str,
+    encryption: &super::ObjectEncryption,
+) -> Option<String> {
+    encryption.kms_encryption_context.as_ref()?;
+    let context = encryption_context(&EncryptedObject {
+        bucket,
+        key,
+        encryption,
+    });
+    let ordered: ::std::collections::BTreeMap<String, String> = context.into_iter().collect();
+    let document = ::serde_json::to_vec(&ordered).ok()?;
+    Some(::aws_smithy_types::base64::encode(&document))
 }
 
 /// The pairs an object's stored `SSEKMSEncryptionContext` names: "a Base64-encoded string

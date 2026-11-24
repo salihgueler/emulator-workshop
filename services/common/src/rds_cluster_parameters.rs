@@ -39,6 +39,12 @@ pub const APPLY_METHOD_IMMEDIATE: &str = "immediate";
 /// `Parameter$ApplyMethod` ("indicates when to apply parameter updates") carries it back.
 pub const APPLY_METHOD_PENDING_REBOOT: &str = "pending-reboot";
 
+/// `Parameter$DataType` ("the valid data type for the parameter") of a parameter that is a
+/// SWITCH: the engines publish its two values as that parameter's `AllowedValues`, and a
+/// value outside them failed the data type rather than an enumeration, so it is refused as
+/// such ([`invalid_boolean_value_message`]).
+pub const DATA_TYPE_BOOLEAN: &str = "boolean";
+
 /// `Parameter$ApplyType` for a parameter that takes effect only after the instances in the
 /// cluster are rebooted.
 pub const APPLY_TYPE_STATIC: &str = "static";
@@ -65,7 +71,8 @@ pub enum ParameterSourceFilter {
     Customer,
     /// The parameters the engine family publishes, with their default values.
     Engine,
-    /// The parameters the service itself sets; this emulator sets none.
+    /// The parameters the managed service itself supplies the value of, rather than the
+    /// engine's own build: the ones a report carries under [`PARAMETER_SOURCE_SYSTEM`].
     Service,
     /// A value naming no source this service knows: it selects nothing.
     Unknown,
@@ -74,16 +81,29 @@ pub enum ParameterSourceFilter {
 /// The source a describe's `Source` names, by either of that source's two names, defaulting
 /// to the group's own parameters when the caller names none; see [`PARAMETER_SOURCE_USER`]
 /// for where the two vocabularies come from.
+///
+/// The value is read WITHOUT case, the way every other published name these front doors
+/// resolve is: AWS publishes each source lowercase, so a differently-cased value still names
+/// the one source it can only have meant.
 pub fn parameter_source_filter(source: Option<&str>) -> ParameterSourceFilter {
     match source {
         None => ParameterSourceFilter::Customer,
-        Some(value) if value == "customer" || value == PARAMETER_SOURCE_USER => {
+        Some(value)
+            if value.eq_ignore_ascii_case("customer")
+                || value.eq_ignore_ascii_case(PARAMETER_SOURCE_USER) =>
+        {
             ParameterSourceFilter::Customer
         }
-        Some(value) if value == "engine" || value == PARAMETER_SOURCE_ENGINE_DEFAULT => {
+        Some(value)
+            if value.eq_ignore_ascii_case("engine")
+                || value.eq_ignore_ascii_case(PARAMETER_SOURCE_ENGINE_DEFAULT) =>
+        {
             ParameterSourceFilter::Engine
         }
-        Some(value) if value == "service" || value == PARAMETER_SOURCE_SYSTEM => {
+        Some(value)
+            if value.eq_ignore_ascii_case("service")
+                || value.eq_ignore_ascii_case(PARAMETER_SOURCE_SYSTEM) =>
+        {
             ParameterSourceFilter::Service
         }
         Some(_) => ParameterSourceFilter::Unknown,
@@ -98,8 +118,9 @@ pub struct ClusterParameterSpec {
     pub name: &'static str,
     /// `Parameter$ApplyType`; see [`APPLY_TYPE_STATIC`].
     pub apply_type: &'static str,
-    /// `Parameter$DataType`: `string`, `integer` or `float`, which is also how
-    /// [`Self::admits`] reads [`Self::allowed_values`].
+    /// `Parameter$DataType`: `string`, `integer`, `float` or [`DATA_TYPE_BOOLEAN`], which is
+    /// also how [`Self::admits`] reads [`Self::allowed_values`] and which of the refusal
+    /// wordings a value outside them carries ([`validate_known_setting`]).
     pub data_type: &'static str,
     /// `Parameter$AllowedValues`: either a comma-separated enumeration of the admitted
     /// values, or a `<low>-<high>` range for a numeric parameter.
@@ -147,6 +168,11 @@ impl ClusterParameterSpec {
     /// `<low>-<high>` range ([`Self::range`]) is parsed as the numeric type and
     /// bounds-checked inclusively.
     ///
+    /// An integer bound is read as a WIDE integer, because an engine's published domain can
+    /// reach past the largest signed 64-bit value: a cache size in bytes on a 64-bit build is
+    /// bounded by the unsigned 64-bit range, and reading such a bound as a narrower integer
+    /// would fail to parse and refuse every value the engine admits.
+    ///
     /// A parameter the engine publishes NO allowed values for admits every value: the empty
     /// column is how a catalog writes "the engine publishes none" — a parameter whose value is
     /// a free-form string, an ARN among them, is bounded by nothing the API publishes — and
@@ -165,9 +191,9 @@ impl ClusterParameterSpec {
         match self.range() {
             Some((low, high)) if self.data_type == "integer" => {
                 match (
-                    value.parse::<i64>(),
-                    low.trim().parse::<i64>(),
-                    high.trim().parse::<i64>(),
+                    value.parse::<i128>(),
+                    low.trim().parse::<i128>(),
+                    high.trim().parse::<i128>(),
                 ) {
                     (Ok(value), Ok(low), Ok(high)) => (low..=high).contains(&value),
                     _ => false,
@@ -193,10 +219,13 @@ impl ClusterParameterSpec {
 /// catalog covers the family a group was created with.
 pub const DOCDB_PARAMETER_GROUP_FAMILY_PREFIX: &str = "docdb";
 
-/// The cluster parameter group families Amazon DocumentDB publishes, as the Amazon
-/// DocumentDB Developer Guide lists them (one per engine major version: 3.6, 4.0 and 5.0).
-/// A `docdb`-prefixed family outside this set names no DocumentDB engine version.
-pub const DOCDB_PARAMETER_GROUP_FAMILIES: [&str; 3] = ["docdb3.6", "docdb4.0", "docdb5.0"];
+/// The cluster parameter group families Amazon DocumentDB publishes, one per engine major
+/// version, as the engine catalog of the one `rds` front door publishes those versions
+/// ([`crate::docdb_engine_catalog::parameter_group_families`], which the test below holds
+/// this list to): a family exists exactly for a major line that door serves. A
+/// `docdb`-prefixed family outside this set names no DocumentDB engine version.
+pub const DOCDB_PARAMETER_GROUP_FAMILIES: [&str; 4] =
+    ["docdb3.6", "docdb4.0", "docdb5.0", "docdb8.0"];
 
 /// The cluster parameters the Amazon DocumentDB families publish.
 ///
@@ -480,13 +509,16 @@ pub fn validate_setting_in_catalog(
 /// [`parameter_cannot_be_modified_message`] is that refusal, and it names the parameter
 /// alone.
 ///
-/// There are TWO such wordings, and which one a refusal carries is decided by the FORM of
-/// the domain the value fell outside ([`ClusterParameterSpec::publishes_a_range`]): a value
+/// Which WORDING a refusal carries is decided by what the value fell outside of. A
+/// parameter whose published `DataType` is [`DATA_TYPE_BOOLEAN`] is bounded by that type —
+/// its domain is the two values a switch has — so the refusal is about the TYPE and names
+/// nothing else: [`invalid_boolean_value_message`]. For every other data type the FORM of
+/// the published domain decides ([`ClusterParameterSpec::publishes_a_range`]): a value
 /// outside a numeric range is "outside of range", while a value that is not one of an
 /// enumerated set is an invalid parameter value for which the admitted values are listed.
-/// Both name the same three things — the rejected value, the parameter and its published
-/// `AllowedValues` — and both come from the request and from that parameter's own catalog
-/// entry.
+/// Those two name the same three things — the rejected value, the parameter and its
+/// published `AllowedValues` — and all three wordings come from the request and from that
+/// parameter's own catalog entry.
 pub fn validate_known_setting(
     catalog: Option<&'static [ClusterParameterSpec]>,
     name: &str,
@@ -499,7 +531,9 @@ pub fn validate_known_setting(
         return Err(parameter_cannot_be_modified_message(name));
     }
     if !spec.admits(value) {
-        return Err(if spec.publishes_a_range() {
+        return Err(if spec.data_type == DATA_TYPE_BOOLEAN {
+            invalid_boolean_value_message(value)
+        } else if spec.publishes_a_range() {
             format!(
                 "Value: {value} is outside of range: {} for parameter: {name}",
                 spec.allowed_values
@@ -512,6 +546,18 @@ pub fn validate_known_setting(
         });
     }
     Ok(())
+}
+
+/// How this front door refuses a value a parameter whose published `DataType` is
+/// [`DATA_TYPE_BOOLEAN`] cannot carry: it states that the value is not a boolean one and
+/// echoes the value the request carried, and says nothing about the parameter, its group or
+/// the two values it admits — a boolean parameter's domain IS its data type, so what the
+/// caller got wrong is the type.
+///
+/// Everything but the value is fixed text, and the value is the one the request carried,
+/// verbatim. The caller answers it with the Query API's `InvalidParameterValue`.
+pub fn invalid_boolean_value_message(value: &str) -> String {
+    format!("Invalid boolean value: {value}")
 }
 
 /// How this front door refuses a request that would SET a parameter the engine does not let
@@ -686,7 +732,7 @@ mod tests {
             &'static str,
             &'static str,
         );
-        let rows: [Row; 5] = [
+        let rows: [Row; 7] = [
             ("a positive range", "1-100", Some(("1", "100")), "100", "101"),
             (
                 "a negative low bound",
@@ -698,6 +744,22 @@ mod tests {
             ("two negative bounds", "-15--2", Some(("-15", "-2")), "-15", "-16"),
             ("a single admitted value", "8192", None, "8192", "8193"),
             ("an enumeration", "0,1", None, "1", "2"),
+            // A bound past the largest signed 64-bit value: the unsigned 64-bit maximum a
+            // cache size in bytes is published up to, at the bound and one step past it.
+            (
+                "an unsigned 64-bit upper bound",
+                "4096-18446744073709547520",
+                Some(("4096", "18446744073709547520")),
+                "18446744073709547520",
+                "18446744073709547521",
+            ),
+            (
+                "an unsigned 64-bit upper bound, at its low end",
+                "4096-18446744073709547520",
+                Some(("4096", "18446744073709547520")),
+                "4096",
+                "4095",
+            ),
         ];
 
         for (case, allowed_values, halves, inside, outside) in rows {
@@ -805,6 +867,142 @@ mod tests {
         }
     }
 
+    /// One parameter of the table below: `parameter` builds a spec of the given data type
+    /// and domain, so one catalog carries a parameter per data type under test.
+    const fn probe(
+        name: &'static str,
+        data_type: &'static str,
+        allowed_values: &'static str,
+    ) -> ClusterParameterSpec {
+        ClusterParameterSpec {
+            name,
+            apply_type: APPLY_TYPE_DYNAMIC,
+            data_type,
+            allowed_values,
+            default_value: "",
+            is_modifiable: true,
+            minimum_engine_version: "",
+            description: "a parameter under test",
+        }
+    }
+
+    /// A catalog carrying one parameter per data type a published entry can have, which the
+    /// wording table below reads.
+    const WORDING_CATALOG: &[ClusterParameterSpec] = &[
+        probe("a_boolean_parameter", DATA_TYPE_BOOLEAN, "0,1"),
+        probe("a_string_parameter", "string", "none,ddl,mod,all"),
+        probe("an_integer_parameter", "integer", "1-100"),
+        probe("a_float_parameter", "float", "0.0-1.0"),
+    ];
+
+    /// A refused value is worded by what it fell outside of: a boolean parameter's own data
+    /// type, a numeric range, or an enumeration of admitted values.
+    ///
+    /// The table spans the data types a published parameter carries, each with a value its
+    /// domain does not admit, and asserts both the wording — as the LITERAL sentence, so a
+    /// wrong text cannot assert itself — and that every value the domain DOES publish is
+    /// taken.
+    #[test]
+    fn a_refused_value_is_worded_by_the_domain_it_fell_outside() {
+        // (case, parameter, a refused value, the expected refusal)
+        let rows: [(&str, &str, &str, &str); 6] = [
+            (
+                "a boolean parameter, a value of no type",
+                "a_boolean_parameter",
+                "not-a-valid-value",
+                "Invalid boolean value: not-a-valid-value",
+            ),
+            (
+                "a boolean parameter, a value past the switch",
+                "a_boolean_parameter",
+                "2",
+                "Invalid boolean value: 2",
+            ),
+            (
+                "a boolean parameter, another engine's spelling of it",
+                "a_boolean_parameter",
+                "on",
+                "Invalid boolean value: on",
+            ),
+            (
+                "a string enumeration",
+                "a_string_parameter",
+                "some",
+                "Invalid parameter value: some for: a_string_parameter allowed values are: \
+                 none,ddl,mod,all",
+            ),
+            (
+                "an integer range",
+                "an_integer_parameter",
+                "101",
+                "Value: 101 is outside of range: 1-100 for parameter: an_integer_parameter",
+            ),
+            (
+                "a float range",
+                "a_float_parameter",
+                "1.5",
+                "Value: 1.5 is outside of range: 0.0-1.0 for parameter: a_float_parameter",
+            ),
+        ];
+
+        for (case, name, refused, expected) in rows {
+            let answered = validate_known_setting(Some(WORDING_CATALOG), name, refused);
+            assert_eq!(
+                answered,
+                Err(expected.to_string()),
+                "case {case:?}: expected the refusal {expected:?}, got {answered:?}"
+            );
+            // Every value the published domain names is still taken.
+            let spec = spec_in_catalog(Some(WORDING_CATALOG), name)
+                .unwrap_or_else(|| panic!("case {case:?}: {name} must be in the catalog"));
+            if spec.allowed_values.contains(',') {
+                for admitted in spec.allowed_values.split(',') {
+                    let answered = validate_known_setting(Some(WORDING_CATALOG), name, admitted);
+                    assert_eq!(
+                        answered,
+                        Ok(()),
+                        "case {case:?}: {admitted:?} is published for it, so it must be \
+                         admitted, got {answered:?}"
+                    );
+                }
+            }
+        }
+
+        // The helper the handlers word that refusal with carries exactly that sentence.
+        assert_eq!(
+            invalid_boolean_value_message("not-a-valid-value"),
+            "Invalid boolean value: not-a-valid-value",
+            "the boolean refusal's fixed text is \"Invalid boolean value: \" and the value"
+        );
+    }
+
+    /// The families this catalog publishes are the ones the shared engine catalog's major
+    /// lines name: a family of a line that door does not serve would publish parameters for
+    /// an engine version nothing can run, and a line with no family would refuse the default
+    /// group of a version the door does serve.
+    #[test]
+    fn the_published_families_are_the_engine_catalogs_major_lines() {
+        let from_engine_catalog = crate::docdb_engine_catalog::parameter_group_families();
+        assert_eq!(
+            DOCDB_PARAMETER_GROUP_FAMILIES.to_vec(),
+            from_engine_catalog,
+            "the published families must be the engine catalog's own, got {:?} against {:?}",
+            DOCDB_PARAMETER_GROUP_FAMILIES,
+            from_engine_catalog
+        );
+        for family in DOCDB_PARAMETER_GROUP_FAMILIES {
+            let earliest = family_earliest_engine_version(family);
+            assert!(
+                earliest.is_some_and(|version| crate::docdb_engine_catalog::engine_version(
+                    &version
+                )
+                .is_some()),
+                "case {family}: its earliest engine version must be one the engine catalog \
+                 publishes"
+            );
+        }
+    }
+
     /// A family the catalog covers validates values; one it does not covers nothing, so it
     /// admits any parameter and any value. The two predicates agree about which families
     /// exist: a `docdb` family the engine does not have is refused at create time AND
@@ -812,10 +1010,11 @@ mod tests {
     #[test]
     fn only_a_published_family_validates_a_value() {
         // (case, family, publishes a catalog)
-        let rows: [(&str, &str, bool); 6] = [
+        let rows: [(&str, &str, bool); 7] = [
             ("the 3.6 family", "docdb3.6", true),
             ("the 4.0 family", "docdb4.0", true),
             ("the 5.0 family", "docdb5.0", true),
+            ("the 8.0 family", "docdb8.0", true),
             ("a family the engine does not have", "docdb9.9", false),
             ("another engine's family", "aurora-mysql8.0", false),
             ("a neptune family", "neptune1.3", false),

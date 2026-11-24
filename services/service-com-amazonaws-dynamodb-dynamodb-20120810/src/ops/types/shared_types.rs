@@ -25,7 +25,9 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-dynamodb-dynamodb-20120
 /// fix. Everything else below — the member schemas, their indices, the write and read
 /// arms — mirrors what that macro emits for this union, member for member; only
 /// [`EMPTY_ATTRIBUTE_VALUE_MESSAGE`] and [`AMBIGUOUS_ATTRIBUTE_VALUE_MESSAGE`] replace
-/// its two `SerdeError::custom` texts.
+/// its two `SerdeError::custom` texts, and the read carries the nesting bound its own
+/// recursion needs ([`MAX_ATTRIBUTE_VALUE_READ_DEPTH`]) and this service's own refusal of
+/// a `null` listed as a SET member ([`null_set_member_message`]).
 ///
 /// The cost of the copy: this declaration no longer tracks the model automatically, so
 /// a model change to `AttributeValue` (a renamed, added or `@jsonName`d member) has to
@@ -58,6 +60,61 @@ pub const EMPTY_ATTRIBUTE_VALUE_MESSAGE: &str =
 /// constraint, stated for the other way to break it.
 pub const AMBIGUOUS_ATTRIBUTE_VALUE_MESSAGE: &str = "Supplied AttributeValue has more than one \
      datatypes set, must contain exactly one of the supported datatypes";
+
+/// Why a SET a request carries a `null` MEMBER in is refused: AWS's fixed sentence for
+/// that parameter-value defect, one per set type.
+///
+/// A `null` INSIDE a collection states no member's absence — no member of the model stands
+/// at that position for it to be about — so it is not a defect of the body the request was
+/// carried in but a value the caller listed as a set member and DynamoDB admits no set
+/// member of: the parameter-value class ("One or more parameter values were invalid: …")
+/// every other rule about a value a request carried is stated in. Each of the three set
+/// members the model declares (`smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#AttributeValue")` gives `SS` as a String Set, `NS` as a
+/// Number Set and `BS` as a Binary Set) carries its OWN sentence, exactly as that class's
+/// empty-set clauses do (`crate::state::check_collection_rules` words those), so the three
+/// are written out here rather than generated from one template. None of them carries any
+/// part of the request: they name neither the attribute nor the position in the set.
+const STRING_SET_NULL_MEMBER_CLAUSE: &str = "An string set may not have a null string as a member";
+const NUMBER_SET_NULL_MEMBER_CLAUSE: &str = "Numeric sets may not contain null";
+const BINARY_SET_NULL_MEMBER_CLAUSE: &str = "Binary sets may not contain null or empty values";
+
+/// One of those sentences as the whole refusal: the parameter-value class in front of the
+/// clause for the set type that carried the `null`.
+fn null_set_member_message(clause: &str) -> String {
+    format!("One or more parameter values were invalid: {clause}")
+}
+
+/// Why a value nesting past the levels DynamoDB supports is refused: AWS's fixed clause
+/// for that quota, which every surface that holds a value to it states
+/// ([`crate::state::nesting_levels_exceeded`] wraps this same sentence in the envelope a
+/// member's clause is reported in).
+pub const NESTING_LEVELS_EXCEEDED_MESSAGE: &str =
+    "Nesting Levels have exceeded supported limits: Attributes in the item have nested \
+     levels beyond supported limit";
+
+/// How deep a value READ FROM THE WIRE may nest before this reader refuses it.
+///
+/// `M` and `L` nest, so the reader below descends once per level and the levels are the
+/// CALLER's: without a bound the frames one request takes would be a function of the
+/// request, and a Rust stack overflow aborts the whole process rather than failing that
+/// one call. The bound is this reader's OWN — stated here so this function's stack use
+/// follows from this constant alone, whatever the codec underneath admits (it counts
+/// nested SHAPES, two per level of this union, so in practice it refuses a document
+/// shallower than this).
+///
+/// It sits ABOVE the documented item ceiling (32 levels — "DynamoDB supports nested
+/// attributes up to 32 levels deep", "Service, Account, and Table Quotas", held as
+/// [`crate::state::MAX_ATTRIBUTE_DEPTH`]) rather than at it, so every value a surface
+/// could accept is still READ and the surfaces that hold a value to that quota are the
+/// ones that state it, in the envelope each member's clause carries. What is refused here
+/// is only a document no surface would have admitted anyway, and it is refused with that
+/// same quota's sentence ([`NESTING_LEVELS_EXCEEDED_MESSAGE`]).
+///
+/// The WRITE path recurses over the same two datatypes and needs no bound of its own: a
+/// value it writes was either read through this reader or held to the documented ceiling
+/// before it was stored, so its depth is bounded before it is ever serialized.
+const MAX_ATTRIBUTE_VALUE_READ_DEPTH: usize = 64;
 
 #[allow(non_upper_case_globals)]
 impl AttributeValue {
@@ -246,6 +303,27 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
     fn deserialize(
         deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
     ) -> ::std::result::Result<Self, ::aws_smithy_schema::serde::SerdeError> {
+        // The value a request carries is the first level of nesting.
+        Self::read_at_depth(deserializer, 1)
+    }
+}
+
+impl AttributeValue {
+    /// Read one value that sits `depth` levels deep, refusing past
+    /// [`MAX_ATTRIBUTE_VALUE_READ_DEPTH`] so the frames this reader takes are bounded by
+    /// that constant rather than by how deep the request nested.
+    ///
+    /// Every arm but `M` and `L` reads a scalar or a set of scalars and cannot descend; the
+    /// two that do pass `depth + 1` to the values inside them.
+    fn read_at_depth(
+        deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+        depth: usize,
+    ) -> ::std::result::Result<Self, ::aws_smithy_schema::serde::SerdeError> {
+        if depth > MAX_ATTRIBUTE_VALUE_READ_DEPTH {
+            return ::std::result::Result::Err(::aws_smithy_schema::serde::SerdeError::custom(
+                NESTING_LEVELS_EXCEEDED_MESSAGE,
+            ));
+        }
         let mut out: ::std::option::Option<Self> = ::std::option::Option::None;
         deserializer.read_struct(&Self::SCHEMA, &mut |member, deserializer| {
             match member.member_index() {
@@ -271,6 +349,17 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
                 ::std::option::Option::Some(3) => {
                     let mut members: Vec<String> = Vec::new();
                     deserializer.read_list(&Self::M_SS, &mut |element| {
+                        // A `null` where a MEMBER stands is the parameter-value refusal
+                        // this service words for it ([`null_set_member_message`]), raised
+                        // before the member is read: the reader's own complaint about the
+                        // class it found names neither the parameter nor the set.
+                        if element.is_null() {
+                            return ::std::result::Result::Err(
+                                ::aws_smithy_schema::serde::SerdeError::custom(
+                                    null_set_member_message(STRING_SET_NULL_MEMBER_CLAUSE),
+                                ),
+                            );
+                        }
                         members.push(element.read_string(&Self::M_SS)?);
                         Ok(())
                     })?;
@@ -279,6 +368,13 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
                 ::std::option::Option::Some(4) => {
                     let mut members: Vec<String> = Vec::new();
                     deserializer.read_list(&Self::M_NS, &mut |element| {
+                        if element.is_null() {
+                            return ::std::result::Result::Err(
+                                ::aws_smithy_schema::serde::SerdeError::custom(
+                                    null_set_member_message(NUMBER_SET_NULL_MEMBER_CLAUSE),
+                                ),
+                            );
+                        }
                         members.push(element.read_string(&Self::M_NS)?);
                         Ok(())
                     })?;
@@ -287,6 +383,13 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
                 ::std::option::Option::Some(5) => {
                     let mut members: Vec<Vec<u8>> = Vec::new();
                     deserializer.read_list(&Self::M_BS, &mut |element| {
+                        if element.is_null() {
+                            return ::std::result::Result::Err(
+                                ::aws_smithy_schema::serde::SerdeError::custom(
+                                    null_set_member_message(BINARY_SET_NULL_MEMBER_CLAUSE),
+                                ),
+                            );
+                        }
                         members.push(element.read_blob(&Self::M_BS)?.into_inner());
                         Ok(())
                     })?;
@@ -296,8 +399,7 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
                     let mut entries: std::collections::HashMap<String, AttributeValue> =
                         ::std::default::Default::default();
                     deserializer.read_map(&Self::M_M, &mut |name, entry| {
-                        let value = <Self as ::aws_smithy_schema_server::DeserializableStruct>
-                            ::deserialize(entry)
+                        let value = Self::read_at_depth(entry, depth + 1)
                             .map_err(|error| {
                                 ::aws_smithy_schema_server::within_map_entry(error, &name)
                             })?;
@@ -312,10 +414,7 @@ impl ::aws_smithy_schema_server::DeserializableStruct for AttributeValue {
                     deserializer
                         .read_list(&Self::M_L, &mut |element| {
                             position += 1;
-                            members.push(
-                                <Self as ::aws_smithy_schema_server::DeserializableStruct>
-                                    ::deserialize(element)?,
-                            );
+                            members.push(Self::read_at_depth(element, depth + 1)?);
                             Ok(())
                         })
                         .map_err(|error| {
@@ -360,11 +459,136 @@ pub struct Capacity {
     pub capacity_units: Option<f64>,
 }
 
-#[smithy_macros::smithy(shape = "com.amazonaws.dynamodb#VectorCapacity")]
+/// `VectorCapacity` — hand-written rather than expanded from the model, because a
+/// recorded `ConsumedCapacity$VectorIndexes` entry carries one member more than this
+/// snapshot of the model declares.
+///
+/// The model declares the two BYTE figures (`VectorSearchRequestBytes` and
+/// `VectorWriteRequestBytes`, `smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#VectorCapacity")`); every recorded entry of a write to a
+/// table carrying vector indexes reports `VectorWriteRequestUnits` beside the byte member,
+/// carrying the same metered figure — the write-request figure a capacity-aware client
+/// budgets and throttles from, which it reads as absent while only the byte member is
+/// written. The `#[smithy_macros::smithy(shape = …)]` expansion derives every member from
+/// the model and cannot be told about one the model does not declare, and the model itself
+/// is codegen input this emulator leaves exactly as shipped.
+///
+/// Everything below is what that expansion emits for a structure of scalar members — the
+/// member statics, the `SCHEMA` an enclosing member writes it with, `SerializableStruct`
+/// and `DeserializableStruct` — plus the one member the model does not declare.
 #[derive(Debug, Clone, Default)]
 pub struct VectorCapacity {
     pub vector_search_request_bytes: Option<f64>,
     pub vector_write_request_bytes: Option<f64>,
+    /// NOT a modelled member: the write-request figure every recorded entry carries beside
+    /// [`Self::vector_write_request_bytes`], which is the same meter
+    /// ([`crate::state::VectorIndex::write_request_bytes`]).
+    pub vector_write_request_units: Option<f64>,
+}
+
+static VECTOR_CAPACITY_M_SEARCH_REQUEST_BYTES: ::aws_smithy_schema::Schema =
+    ::aws_smithy_schema::Schema::new_member(
+        ::aws_smithy_schema::ShapeId::from_static(
+            "com.amazonaws.dynamodb#VectorCapacity$VectorSearchRequestBytes",
+            "com.amazonaws.dynamodb",
+            "VectorSearchRequestBytes",
+        ),
+        ::aws_smithy_schema::ShapeType::Double,
+        "VectorSearchRequestBytes",
+        0,
+    );
+
+static VECTOR_CAPACITY_M_WRITE_REQUEST_BYTES: ::aws_smithy_schema::Schema =
+    ::aws_smithy_schema::Schema::new_member(
+        ::aws_smithy_schema::ShapeId::from_static(
+            "com.amazonaws.dynamodb#VectorCapacity$VectorWriteRequestBytes",
+            "com.amazonaws.dynamodb",
+            "VectorWriteRequestBytes",
+        ),
+        ::aws_smithy_schema::ShapeType::Double,
+        "VectorWriteRequestBytes",
+        1,
+    );
+
+/// The schema of the member the model does not declare, spelled the way the expansion
+/// spells a modelled one: the member NAME is the wire key the awsJson codec writes.
+static VECTOR_CAPACITY_M_WRITE_REQUEST_UNITS: ::aws_smithy_schema::Schema =
+    ::aws_smithy_schema::Schema::new_member(
+        ::aws_smithy_schema::ShapeId::from_static(
+            "com.amazonaws.dynamodb#VectorCapacity$VectorWriteRequestUnits",
+            "com.amazonaws.dynamodb",
+            "VectorWriteRequestUnits",
+        ),
+        ::aws_smithy_schema::ShapeType::Double,
+        "VectorWriteRequestUnits",
+        2,
+    );
+
+/// The members of [`VectorCapacity`], as the one `'static` slice its `SCHEMA` borrows (an
+/// associated `const` cannot borrow a temporary one).
+static VECTOR_CAPACITY_MEMBERS: &[&::aws_smithy_schema::Schema] = &[
+    &VECTOR_CAPACITY_M_SEARCH_REQUEST_BYTES,
+    &VECTOR_CAPACITY_M_WRITE_REQUEST_BYTES,
+    &VECTOR_CAPACITY_M_WRITE_REQUEST_UNITS,
+];
+
+impl VectorCapacity {
+    /// The schema an enclosing member writes this structure with.
+    pub const SCHEMA: ::aws_smithy_schema::Schema = ::aws_smithy_schema::Schema::new_struct(
+        ::aws_smithy_schema::ShapeId::from_static(
+            "com.amazonaws.dynamodb#VectorCapacity",
+            "com.amazonaws.dynamodb",
+            "VectorCapacity",
+        ),
+        ::aws_smithy_schema::ShapeType::Structure,
+        VECTOR_CAPACITY_MEMBERS,
+    );
+}
+
+impl ::aws_smithy_schema_server::DeserializableStruct for VectorCapacity {
+    fn deserialize(
+        deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+    ) -> ::std::result::Result<Self, ::aws_smithy_schema::serde::SerdeError> {
+        let mut out = Self::default();
+        deserializer.read_struct(&Self::SCHEMA, &mut |member, deserializer| {
+            match member.member_index() {
+                ::std::option::Option::Some(0) => {
+                    out.vector_search_request_bytes = Some(
+                        deserializer.read_double(&VECTOR_CAPACITY_M_SEARCH_REQUEST_BYTES)?,
+                    );
+                }
+                ::std::option::Option::Some(1) => {
+                    out.vector_write_request_bytes =
+                        Some(deserializer.read_double(&VECTOR_CAPACITY_M_WRITE_REQUEST_BYTES)?);
+                }
+                ::std::option::Option::Some(2) => {
+                    out.vector_write_request_units =
+                        Some(deserializer.read_double(&VECTOR_CAPACITY_M_WRITE_REQUEST_UNITS)?);
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+impl ::aws_smithy_schema::serde::SerializableStruct for VectorCapacity {
+    fn serialize_members(
+        &self,
+        serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer,
+    ) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        if let Some(bytes) = self.vector_search_request_bytes {
+            serializer.write_double(&VECTOR_CAPACITY_M_SEARCH_REQUEST_BYTES, bytes)?;
+        }
+        if let Some(bytes) = self.vector_write_request_bytes {
+            serializer.write_double(&VECTOR_CAPACITY_M_WRITE_REQUEST_BYTES, bytes)?;
+        }
+        if let Some(units) = self.vector_write_request_units {
+            serializer.write_double(&VECTOR_CAPACITY_M_WRITE_REQUEST_UNITS, units)?;
+        }
+        Ok(())
+    }
 }
 
 #[smithy_macros::smithy(shape = "com.amazonaws.dynamodb#InternalServerError")]
@@ -916,6 +1140,10 @@ pub struct ContinuousBackupsDescription {
 #[derive(Debug, Clone, Default)]
 pub struct PointInTimeRecoveryDescription {
     pub point_in_time_recovery_status: Option<String>,
+    /// The recovery window DynamoDB reports the setting under, beside the member the
+    /// published model names the same setting by: both carry the number of preceding days
+    /// the table's continuous backups cover.
+    pub point_in_time_recovery_window_days: Option<i32>,
     pub recovery_period_in_days: Option<i32>,
     pub earliest_restorable_date_time: Option<::aws_smithy_types::DateTime>,
     pub latest_restorable_date_time: Option<::aws_smithy_types::DateTime>,
@@ -943,6 +1171,7 @@ pub struct ExportDescription {
     pub export_format: Option<String>,
     pub billed_size_bytes: Option<i64>,
     pub item_count: Option<i64>,
+    pub destination_type: Option<String>,
     pub export_type: Option<String>,
     pub incremental_export_specification: Option<IncrementalExportSpecification>,
     pub filter_specification: Option<FilterSpecification>,

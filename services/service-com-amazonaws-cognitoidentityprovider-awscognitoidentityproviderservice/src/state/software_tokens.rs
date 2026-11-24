@@ -36,20 +36,34 @@ const SOFTWARE_TOKEN_CODE_DIGITS: u32 = 6;
 /// from being rejected.
 const SOFTWARE_TOKEN_DRIFT_STEPS: u64 = 1;
 
-/// The message a software-token call owes a request that does not carry EXACTLY
-/// ONE of the two credentials it may be authorized with.
+/// The message a software-token call owes a request that carries BOTH of the two
+/// credentials it may be authorized with.
 ///
 /// Both `AccessToken` and `Session` are optional in the model and each
 /// identifies the user on its own — "you can provide either an access token or a
 /// session ID in the request" (`AssociateSoftwareToken.AccessToken` in this
-/// service's model) — so a request carrying neither names no user to set a
-/// factor up for, and one carrying both names the user twice over. Either way
-/// the request's parameters are what is wrong with it, which is what
+/// service's model) — so a request carrying both names the user twice over: the
+/// request's parameters are what is wrong with it, which is what
 /// `InvalidParameterException` reports ("thrown when the Amazon Cognito service
 /// encounters an invalid parameter"), and the sentence names no value from the
-/// request.
+/// request. A request carrying NEITHER presents no credential at all, which is an
+/// authorization failure rather than a request-shape complaint
+/// ([`NO_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE`]).
 pub const ONE_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE: &str =
     "Invalid request. You can provide either an access token or a session ID in the request.";
+
+/// The message a software-token call owes a request that carries NEITHER of the
+/// two credentials it may be authorized with.
+///
+/// Such a call "can [be] authorize[d] ... with either the user's access token, or
+/// a session string from a challenge response" (`AssociateSoftwareToken` in this
+/// service's model), so the access token is the credential it is authorized with
+/// unless a session stands in for it, and a request that carries neither presents
+/// no access token — the same rejection of the credential itself that an access
+/// token naming no signed-in user gets ([`TokenRejection::NotAnAccessToken`]),
+/// reported as the authorization failure it is. The sentence names no value from
+/// the request.
+pub const NO_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE: &str = "Invalid Access Token";
 
 /// A fresh `SecretCode`: "a unique generated shared secret code that is used by
 /// the TOTP algorithm to generate a one-time code"
@@ -92,24 +106,25 @@ pub fn mint_software_token_secret(store: &::emulator_server::CredentialStore) ->
 }
 
 /// Whether an authenticator provisioned with `secret_code` emits `user_code`
-/// around `at`.
+/// around `at`, and which time step's one-time password it is.
 ///
 /// RFC 6238's TOTP over RFC 4226's HOTP, computed by the `totp-lite` crate rather
 /// than here: SHA-1 is the algorithm an authenticator app uses when the key it was
 /// provisioned with names none, and the code has to be byte-identical to the one
 /// that app shows. Decided against the steps within [`SOFTWARE_TOKEN_DRIFT_STEPS`]
-/// of the one `at` falls in. A key that is not base32, or an instant no counter
-/// counts from, emits nothing.
-fn software_token_emits(secret_code: &str, user_code: &str, at: SystemTime) -> bool {
-    let Some(key) = software_token_key(secret_code) else {
-        return false;
-    };
-    let Some(step) = software_token_time_step(at) else {
-        return false;
-    };
+/// of the one `at` falls in, the EARLIEST matching step first, so a code is
+/// attributed to the step it was generated in. A key that is not base32, or an
+/// instant no counter counts from, emits nothing.
+fn software_token_emitting_step(
+    secret_code: &str,
+    user_code: &str,
+    at: SystemTime,
+) -> Option<u64> {
+    let key = software_token_key(secret_code)?;
+    let step = software_token_time_step(at)?;
     (step.saturating_sub(SOFTWARE_TOKEN_DRIFT_STEPS)
         ..=step.saturating_add(SOFTWARE_TOKEN_DRIFT_STEPS))
-        .any(|step| software_token_code(&key, step) == user_code)
+        .find(|step| software_token_code(&key, *step) == user_code)
 }
 
 /// The key material a `SecretCode` spells, or `None` for text that is not base32
@@ -170,10 +185,18 @@ impl SoftwareTokenKey {
     }
 
     /// Whether the authenticator provisioned with this key emits `user_code`
-    /// around `at` ([`software_token_emits`]).
+    /// around `at` ([`software_token_emitting_step`]).
     #[must_use]
     pub fn emits(&self, user_code: &str, at: SystemTime) -> bool {
-        software_token_emits(&self.0, user_code, at)
+        self.emitting_step(user_code, at).is_some()
+    }
+
+    /// The time step whose one-time password `user_code` is, for the
+    /// authenticator provisioned with this key as of `at`
+    /// ([`software_token_emitting_step`]).
+    #[must_use]
+    pub fn emitting_step(&self, user_code: &str, at: SystemTime) -> Option<u64> {
+        software_token_emitting_step(&self.0, user_code, at)
     }
 }
 
@@ -196,9 +219,13 @@ pub struct SoftwareTokenCaller {
 /// The operation that asked maps each one to a modelled error IT declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SoftwareTokenRefusal {
-    /// The request carries neither credential, or both
+    /// The request carries NEITHER credential, so it presents nothing this call
+    /// could be authorized with
+    /// ([`NO_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE`]).
+    NoCredential,
+    /// The request carries BOTH credentials, which names the user twice over
     /// ([`ONE_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE`]).
-    NotOneCredential,
+    BothCredentials,
     /// The `AccessToken` identifies no signed-in user, for the reason the
     /// rejection names.
     AccessToken(TokenRejection),
@@ -209,7 +236,8 @@ pub enum SoftwareTokenRefusal {
     /// already answered ([`SESSION_ALREADY_USED_MESSAGE`]).
     SessionAlreadyUsed,
     /// The `Session` resolves no session of this request: a value this emulator
-    /// never handed out, or one started for a user its pool no longer holds
+    /// never handed out, one a call this operation's `Session` does not come
+    /// from handed out, or one started for a user its pool no longer holds
     /// ([`SESSION_NOT_FOR_THIS_REQUEST_MESSAGE`]).
     SessionNotForThisRequest,
 }
@@ -235,9 +263,67 @@ impl User {
     /// `user_code` around `at`. A user that has associated none emits no code,
     /// so nothing presented for it matches.
     pub fn software_token_emits(&self, user_code: &str, at: SystemTime) -> bool {
+        self.software_token_step_of(user_code, at).is_some()
+    }
+
+    /// The time step whose one-time password `user_code` is, for the
+    /// authenticator this user associated a private key for as of `at`, and
+    /// `None` for a code that key emits in no step of the window — a user that
+    /// has associated no key emits none at all.
+    pub fn software_token_step_of(&self, user_code: &str, at: SystemTime) -> Option<u64> {
         self.software_token_key
             .as_ref()
-            .is_some_and(|key| key.emits(user_code, at))
+            .and_then(|key| key.emitting_step(user_code, at))
+    }
+
+    /// Whether this user holds a software token at all: a registered
+    /// authenticator, the private key of a setup that got that far, or
+    /// `SOFTWARE_TOKEN_MFA` among the factors it has activated.
+    pub fn holds_software_token(&self) -> bool {
+        self.software_token_registered
+            || self.software_token_key.is_some()
+            || self
+                .mfa_setting_list
+                .iter()
+                .any(|setting| setting == SOFTWARE_TOKEN_MFA_SETTING)
+    }
+
+    /// Delete the software token this user set up, as of `now`, reporting
+    /// whether it held one at all ([`User::holds_software_token`]).
+    ///
+    /// Everything the factor consists of goes, because "after this operation,
+    /// the user can no longer sign in with TOTP MFA, and can register a new TOTP
+    /// factor with `AssociateSoftwareToken`" (`AdminDeleteSoftwareToken` in this
+    /// service's model): the registration that is the delivery configuration
+    /// TOTP MFA is delivered with ([`User::holds_mfa_delivery_config`]), the
+    /// private key a presented one-time password is checked against — a new
+    /// setup mints its own ([`ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::associate_software_token`]) —
+    /// and the time step that key spent
+    /// ([`User::software_token_authenticated_step`]), which belongs to a key
+    /// nothing reads from any more.
+    ///
+    /// A factor the user can no longer receive is not one it has activated, so
+    /// `SOFTWARE_TOKEN_MFA` leaves `UserMFASettingList` exactly as deactivating
+    /// it does ([`User::set_mfa_preference`]) — and a factor that is not
+    /// activated is not one the user prefers, so a preference for it goes with
+    /// it. A user that holds no software token is left untouched, its
+    /// `UserLastModifiedDate` included: there was nothing to delete.
+    pub fn delete_software_token(&mut self, now: SystemTime) -> bool {
+        if !self.holds_software_token() {
+            return false;
+        }
+        self.software_token_registered = false;
+        self.software_token_key = None;
+        self.software_token_authenticated_step = None;
+        self.mfa_setting_list
+            .retain(|setting| setting != SOFTWARE_TOKEN_MFA_SETTING);
+        if self.preferred_mfa_setting.as_deref() == Some(SOFTWARE_TOKEN_MFA_SETTING) {
+            self.preferred_mfa_setting = None;
+        }
+        // The user record itself changed: it holds one fewer MFA delivery
+        // configuration than before.
+        self.user_last_modified_date = now;
+        true
     }
 }
 
@@ -255,10 +341,17 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// identifies the user whose sign-in started it whatever challenge that
     /// sign-in is waiting on; which challenge it is decides what ANSWERS the
     /// challenge, not who the factor is being set up for.
+    ///
+    /// Only a session one of the calls in `accepted` handed out resolves a
+    /// caller: an operation's `Session` names the call the session it takes
+    /// comes from ([`SESSIONS_OF_A_SIGN_IN`] and
+    /// [`SESSIONS_OF_AN_ASSOCIATION`]), so a live session of a different
+    /// exchange is no session of this request whoever it names.
     pub fn software_token_caller(
         &mut self,
         access_token: Option<&str>,
         session: Option<&str>,
+        accepted: &[SessionIssuer],
         now: SystemTime,
     ) -> Result<SoftwareTokenCaller, SoftwareTokenRefusal> {
         match (access_token, session) {
@@ -285,6 +378,11 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
                         return Err(SoftwareTokenRefusal::SessionNotForThisRequest);
                     }
                 };
+                // A session this operation's `Session` does not come from
+                // maintains the state of an exchange this call is not part of.
+                if !accepted.contains(&stored.issued_by) {
+                    return Err(SoftwareTokenRefusal::SessionNotForThisRequest);
+                }
                 // The user the session was started for may have been deleted
                 // since, in which case the session resolves no user of this
                 // request either.
@@ -300,7 +398,8 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
                     session: Some(stored),
                 })
             }
-            _ => Err(SoftwareTokenRefusal::NotOneCredential),
+            (None, None) => Err(SoftwareTokenRefusal::NoCredential),
+            (Some(_), Some(_)) => Err(SoftwareTokenRefusal::BothCredentials),
         }
     }
 
@@ -325,6 +424,11 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         {
             Some(user) => {
                 user.software_token_key = Some(SoftwareTokenKey::spelled(secret_code));
+                // The key the one-time passwords are read from is a NEW one, so
+                // no step of it has authenticated anything yet: what the user's
+                // previous key spent is not spent on this one
+                // ([`User::software_token_authenticated_step`]).
+                user.software_token_authenticated_step = None;
                 true
             }
             None => false,
@@ -335,13 +439,17 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// one-time password `user_code` presented as proof the authenticator holds
     /// that key, as of `now`.
     ///
-    /// A code the key emits around `now` ([`User::software_token_emits`]) "marks
-    /// the user's software token MFA status as verified" (`VerifySoftwareToken` in
-    /// this service's model), which is the delivery configuration TOTP MFA is
-    /// delivered with ([`User::holds_mfa_delivery_config`]), so from here the user
-    /// can activate `SOFTWARE_TOKEN_MFA`. Any other code registers nothing and
-    /// leaves the user exactly as it was, so the setup can be completed with the
-    /// next code the authenticator shows.
+    /// A code the key emits around `now` ([`User::software_token_step_of`])
+    /// "marks the user's software token MFA status as verified"
+    /// (`VerifySoftwareToken` in this service's model), which is the delivery
+    /// configuration TOTP MFA is delivered with
+    /// ([`User::holds_mfa_delivery_config`]), so from here the user can activate
+    /// `SOFTWARE_TOKEN_MFA`. The registration proves the authenticator holds the
+    /// key rather than authenticating a sign-in, so the code it presents is not
+    /// one of the sign-in passwords a later challenge response may not reuse
+    /// ([`User::software_token_authenticated_step`]). Any other code registers
+    /// nothing and leaves the user exactly as it was, so the setup can be
+    /// completed with the next code the authenticator shows.
     pub fn register_software_token(
         &mut self,
         caller: &SoftwareTokenCaller,
@@ -384,6 +492,7 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     pub fn continue_software_token_session(
         &mut self,
         caller: &SoftwareTokenCaller,
+        issued_by: SessionIssuer,
         now: SystemTime,
     ) -> Option<String> {
         let session = caller.session.clone()?;
@@ -402,6 +511,9 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
                 // The challenge it maintains the state of is answered by
                 // registering a factor, not with a code anything delivered.
                 code: None,
+                // The call handing it out is what the next call of the setup
+                // takes a session from.
+                issued_by,
                 ..session
             },
         ))

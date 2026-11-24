@@ -32,11 +32,41 @@ pub const POINT_IN_TIME_RECOVERY_DISABLED: &str = "DISABLED";
 /// (`PointInTimeRecoverySpecification$RecoveryPeriodInDays`).
 pub const DEFAULT_RECOVERY_PERIOD_IN_DAYS: i32 = 35;
 
-/// How far behind the present the newest restorable point sits:
-/// "`LatestRestorableDateTime` is typically 5 minutes before the current time" (the
-/// `UpdateContinuousBackups` doc and
-/// `PointInTimeRecoveryDescription$LatestRestorableDateTime`).
-pub const RESTORE_WINDOW_LAG: Duration = Duration::from_secs(5 * 60);
+/// How far behind the present the newest restorable point sits.
+///
+/// The window's newest point TRAILS the clock — "`LatestRestorableDateTime` is typically
+/// 5 minutes before the current time" (the `UpdateContinuousBackups` doc and
+/// `PointInTimeRecoveryDescription$LatestRestorableDateTime`) — so a point in time only
+/// becomes restorable once the recovery that has to reproduce it has caught up with it.
+/// AWS states no figure it holds to ("typically"), and the figure is not what a caller
+/// can act on: what it acts on is that the newest point ADVANCES with the clock and
+/// REACHES an instant the caller has already observed, so a restore to that instant stops
+/// being refused. That catching up is a progression the clock owes, so it takes this
+/// emulator's ONE span for such a progression ([`STATUS_TRANSITION`]) rather than a wait
+/// no client of an emulator can sit out: a caller that records an instant now, and polls
+/// the window the way a backup runbook does, sees the window pass it and the restore
+/// accepted. The span is never zero, so a caller that reads the window and immediately
+/// names a LATER instant still meets the modelled refusal of a point the window has not
+/// reached.
+pub const RESTORE_WINDOW_LAG: Duration = STATUS_TRANSITION;
+
+/// How long after point-in-time recovery is turned on the restorable window spans the
+/// recovery period in force.
+///
+/// A table's window DEEPENS as its continuous backups accumulate — "you can restore your
+/// table to any point in time in the last 35 days" is what the window reaches once they
+/// have, and a recovery that has just been turned on has nothing behind it yet — so the
+/// depth a table reports is a progression the clock owes, exactly as the newest point
+/// catching up with the present is ([`RESTORE_WINDOW_LAG`]). Real continuous backups take
+/// the whole recovery period of wall clock to reach it, which is a wait no client of an
+/// emulator can sit out and is not what a caller acts on: what it acts on is that the
+/// window reaches the period its settings name, so that the windows the export and restore
+/// surfaces hold a request to — an incremental export's own period among them — are
+/// windows a client can pick. So the catch-up takes this emulator's ONE span for a
+/// clock-owed progression ([`STATUS_TRANSITION`]). The span is never zero, so a caller that
+/// turns recovery on and immediately reads the window still sees the narrow one a recovery
+/// with nothing behind it has, and the refusals that go with it.
+pub const RESTORE_WINDOW_DEPTH_DUE: Duration = STATUS_TRANSITION;
 
 /// One day, the unit `RecoveryPeriodInDays` counts the recovery window in.
 pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -167,8 +197,29 @@ impl RecoveryJournal {
         current: &BTreeMap<ItemKey, Item>,
         point: SystemTime,
     ) -> BTreeMap<ItemKey, Item> {
+        self.items_undoing(current, |landed| landed > point)
+    }
+
+    /// `current` as it stood JUST BEFORE `point`: the writes that landed AT that instant
+    /// are undone too, which is the state an interval STARTING at `point` is measured from
+    /// and the state an interval ENDING at it exclusively ends in.
+    fn items_before(
+        &self,
+        current: &BTreeMap<ItemKey, Item>,
+        point: SystemTime,
+    ) -> BTreeMap<ItemKey, Item> {
+        self.items_undoing(current, |landed| landed >= point)
+    }
+
+    /// `current` with every version a write `undo` selects by the instant it landed put
+    /// back, newest first — the one walk both of the readings above are made with.
+    fn items_undoing(
+        &self,
+        current: &BTreeMap<ItemKey, Item>,
+        undo: impl Fn(SystemTime) -> bool,
+    ) -> BTreeMap<ItemKey, Item> {
         let mut items = current.clone();
-        for version in self.versions.iter().rev().filter(|held| held.at > point) {
+        for version in self.versions.iter().rev().filter(|held| undo(held.at)) {
             match &version.before {
                 Some(before) => items.insert(version.key.clone(), before.clone()),
                 None => items.remove(&version.key),
@@ -176,16 +227,76 @@ impl RecoveryJournal {
         }
         items
     }
+
+    /// What CHANGED between `from` (inclusive) and `to` (exclusive): one record per item a
+    /// write landed on inside that interval whose value differs across it, carrying the
+    /// images on either side.
+    ///
+    /// The images come from the two states the interval runs between
+    /// ([`Self::items_before`]), so an item written several times inside it yields ONE
+    /// record — what changed over the interval, not each write that made it — and an item
+    /// whose writes left it exactly as it was yields none, by the same comparison a feed of
+    /// item-level changes uses ([`same_item`]). The instant each record carries is the last
+    /// write inside the interval that touched that item.
+    ///
+    /// `key_attributes` names the key of a stored item the way its table's key schema does
+    /// ([`Table::key_attributes`]), which is what a record reports as the keys of the item
+    /// it is about: the journal holds a key's VALUES, and only the table knows the
+    /// attributes they are the values of.
+    fn changes_between(
+        &self,
+        current: &BTreeMap<ItemKey, Item>,
+        from: SystemTime,
+        to: SystemTime,
+        key_attributes: impl Fn(&Item) -> Item,
+    ) -> Vec<ItemChange> {
+        let mut written: BTreeMap<ItemKey, SystemTime> = BTreeMap::new();
+        for version in self
+            .versions
+            .iter()
+            .filter(|held| held.at >= from && held.at < to)
+        {
+            written
+                .entry(version.key.clone())
+                .and_modify(|at| *at = (*at).max(version.at))
+                .or_insert(version.at);
+        }
+        let before = self.items_before(current, from);
+        let after = self.items_before(current, to);
+        written
+            .into_iter()
+            .filter_map(|(key, at)| {
+                let old_image = before.get(&key).cloned();
+                let new_image = after.get(&key).cloned();
+                let changed = match (&old_image, &new_image) {
+                    (Some(old), Some(new)) => !same_item(old, new),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let keys = new_image
+                    .as_ref()
+                    .or(old_image.as_ref())
+                    .map(&key_attributes)
+                    .unwrap_or_default();
+                changed.then_some(ItemChange {
+                    at,
+                    keys,
+                    old_image,
+                    new_image,
+                })
+            })
+            .collect()
+    }
 }
 
 /// A table's point-in-time recovery settings: what `UpdateContinuousBackups` writes and
 /// what both it and `DescribeContinuousBackups` report.
 ///
 /// Only the SETTINGS are stored. The restorable window is DERIVED from them at every
-/// read, because it moves with the clock rather than with any call: its newest point is
-/// one [`RESTORE_WINDOW_LAG`] behind now and its oldest the configured period behind
-/// that, bounded below by the instant recovery started — before which there is nothing
-/// to restore from.
+/// read, because it moves with the clock: its newest point is one [`RESTORE_WINDOW_LAG`]
+/// behind now, and its oldest is as old as the recovery itself until the recovery has
+/// caught up with the period in force ([`RESTORE_WINDOW_DEPTH_DUE`]) and the configured
+/// period deep once it has.
 ///
 /// What a point inside that window ANSWERS WITH is the journal beside the settings
 /// ([`RecoveryJournal`]): recovery being on is what makes an item version worth keeping,
@@ -238,11 +349,18 @@ impl PointInTimeRecovery {
     /// time to restore to.
     ///
     /// DERIVED at every read rather than stored, because it moves with the clock: the
-    /// newest point is one [`RESTORE_WINDOW_LAG`] behind now ("LatestRestorableDateTime
-    /// is typically 5 minutes before the current time") and the oldest the configured
-    /// period behind now, each held at or after the instant recovery started — before
-    /// which there is nothing to restore from. The bounds are ordered by construction,
-    /// so the window is never empty.
+    /// newest point is one [`RESTORE_WINDOW_LAG`] behind now ("LatestRestorableDateTime"
+    /// trails the present), so it ADVANCES, and the oldest is as old as the recovery itself
+    /// while the recovery is still catching up and the configured period deep once it has
+    /// ([`RESTORE_WINDOW_DEPTH_DUE`]), so the window WIDENS. The bounds are ordered by
+    /// construction, so the window is never empty.
+    ///
+    /// The deep bound is measured from where the newest point stood when the catch-up fell
+    /// due rather than from `now`, so it is an instant that STAYS PUT while the window's
+    /// newest point goes on advancing. That is what makes the bound one a client can act
+    /// on: a caller reads the oldest restorable point and then names it — to restore to it,
+    /// or as one end of an export period — and a bound that slid forward between the read
+    /// and the call could never be named back.
     pub fn restorable_window(&self, now: SystemTime) -> Option<(SystemTime, SystemTime)> {
         let enabled_at = self.enabled_at?;
         let latest = now
@@ -250,10 +368,20 @@ impl PointInTimeRecovery {
             .unwrap_or(now)
             .max(enabled_at);
         let period = u32::try_from(self.recovery_period_in_days).unwrap_or_default();
-        let earliest = now
-            .checked_sub(DAY * period)
-            .unwrap_or(now)
-            .clamp(enabled_at, latest);
+        // Where the newest point stood when the recovery's depth fell due, which is what
+        // the configured period is measured back from once it has.
+        let caught_up_at = enabled_at
+            .checked_add(RESTORE_WINDOW_DEPTH_DUE)
+            .unwrap_or(enabled_at);
+        let deepest_from = caught_up_at
+            .checked_sub(RESTORE_WINDOW_LAG)
+            .unwrap_or(enabled_at);
+        let earliest = if now >= caught_up_at {
+            deepest_from.checked_sub(DAY * period).unwrap_or(enabled_at)
+        } else {
+            enabled_at
+        }
+        .min(latest);
         // A window is only offered over the item versions the journal still holds: where
         // it had to drop the oldest of them, its horizon is the oldest point the table can
         // still be reproduced at, so that is where the window starts.
@@ -308,6 +436,30 @@ impl PointInTimeRecovery {
         self.journal.items_at(current, point)
     }
 
+    /// What CHANGED in a table that HOLDS `current` between `from` (inclusive) and `to`
+    /// (exclusive): what an INCREMENTAL export of that period writes.
+    ///
+    /// "The incremental export will reflect the table's state including and after this
+    /// point in time" (`IncrementalExportSpecification$ExportFromTime`) and "just prior to
+    /// this point in time" (`$ExportToTime`), so the period is half-open and one record
+    /// carries the item as it stood on either side of it
+    /// ([`RecoveryJournal::changes_between`]). Computed from the versions this recovery
+    /// kept, so an item nothing wrote inside the period is no part of the answer and one
+    /// written back to the value it already held is not a change.
+    /// `key_attributes` names the key of a stored item the way its table's key schema does
+    /// ([`Table::key_attributes`]) — the journal holds a key's VALUES, and only the table
+    /// knows the attributes they are the values of.
+    pub fn changes_between(
+        &self,
+        current: &BTreeMap<ItemKey, Item>,
+        from: SystemTime,
+        to: SystemTime,
+        key_attributes: impl Fn(&Item) -> Item,
+    ) -> Vec<ItemChange> {
+        self.journal
+            .changes_between(current, from, to, key_attributes)
+    }
+
     /// The continuous-backups settings as the two continuous-backups operations report
     /// them: the table's continuous-backups status, and the point-in-time recovery
     /// description — the window only while recovery is on, since a table with recovery
@@ -316,6 +468,11 @@ impl PointInTimeRecovery {
         let recovery = match self.restorable_window(now) {
             Some((earliest, latest)) => PointInTimeRecoveryDescription {
                 point_in_time_recovery_status: Some(POINT_IN_TIME_RECOVERY_ENABLED.to_string()),
+                // The window in force, which the continuous-backups readers report BESIDE
+                // the period the public model names it by: the two members carry the one
+                // setting, so a client reading either learns how far back this table may be
+                // restored or exported from.
+                point_in_time_recovery_window_days: Some(self.recovery_period_in_days),
                 recovery_period_in_days: Some(self.recovery_period_in_days),
                 earliest_restorable_date_time: Some(super::reported_date(earliest)),
                 latest_restorable_date_time: Some(super::reported_date(latest)),
@@ -329,6 +486,83 @@ impl PointInTimeRecovery {
             continuous_backups_status: CONTINUOUS_BACKUPS_STATUS.to_string(),
             point_in_time_recovery_description: Some(recovery),
         }
+    }
+}
+
+// =============================================================================
+// TABLE CLASS
+//
+// One setting per table, plus how often it has been changed: `CreateTable` seeds the
+// class, `UpdateTable` moves it, `TableClassSummary` reports the class and the instant
+// of the last move, and the quota below bounds how many moves one table may be given.
+// =============================================================================
+
+/// How many times one table's class may be CHANGED inside [`TABLE_CLASS_CHANGE_WINDOW`]:
+/// "You can update the table class of a table twice in a 30-day trailing period"
+/// ("Service, account, and table quotas in Amazon DynamoDB", the table-class entry).
+pub const MAX_TABLE_CLASS_CHANGES: usize = 2;
+
+/// The trailing period that quota counts over, 30 days.
+pub const TABLE_CLASS_CHANGE_WINDOW: Duration = Duration::from_secs(30 * DAY.as_secs());
+
+/// How a table-class change past that quota is refused.
+///
+/// The control plane's modelled limit error is what carries it ("Subscriber limit
+/// exceeded", the wording every quota of this service is refused with), and the sentence
+/// states the quota — how many changes, over how long — and nothing of the table or of the
+/// class the request asked for: the caller cannot fix the request, only wait out the
+/// window.
+pub fn table_class_change_limit_message() -> String {
+    format!(
+        "Subscriber limit exceeded: Updates to TableClass are limited to \
+         {MAX_TABLE_CLASS_CHANGES} times in {} day(s).",
+        TABLE_CLASS_CHANGE_WINDOW.as_secs() / DAY.as_secs()
+    )
+}
+
+/// The table-class changes one table has been given: the instant of each, oldest first.
+///
+/// Only the instants inside the window are kept ([`Self::record`]), so the record of one
+/// table stays bounded by the quota however many changes a caller asks for over the life of
+/// the store. A table whose class has only ever been the one its create named carries none,
+/// which is what makes `TableClassSummary$LastUpdateDateTime` absent for it — "the date and
+/// time at which the table class was last updated" (that member's doc): that class was
+/// never updated.
+#[derive(Debug, Clone, Default)]
+pub struct TableClassChanges {
+    changed_at: Vec<SystemTime>,
+}
+
+impl TableClassChanges {
+    /// When the class was last changed, which is what `TableClassSummary` reports.
+    pub fn last_update(&self) -> Option<SystemTime> {
+        self.changed_at.last().copied()
+    }
+
+    /// Record one accepted change, forgetting the ones the window has left behind.
+    pub fn record(&mut self, now: SystemTime) {
+        self.changed_at.retain(|at| inside_window(*at, now));
+        self.changed_at.push(now);
+    }
+
+    /// Whether this table's changes for the window ending at `now` are already spent, so
+    /// the next one is refused ([`table_class_change_limit_message`]).
+    pub fn exhausted(&self, now: SystemTime) -> bool {
+        self.changed_at
+            .iter()
+            .filter(|at| inside_window(**at, now))
+            .count()
+            >= MAX_TABLE_CLASS_CHANGES
+    }
+}
+
+/// Whether a change recorded at `at` is still inside the trailing window ending at `now`.
+fn inside_window(at: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(at) {
+        Ok(elapsed) => elapsed < TABLE_CLASS_CHANGE_WINDOW,
+        // A change recorded at an instant later than `now` is inside every window that
+        // ends at `now`: nothing has elapsed since it.
+        Err(_) => true,
     }
 }
 
@@ -347,11 +581,32 @@ impl PointInTimeRecovery {
 /// `FAILED` is not among them: that status stands for a failure of the CloudWatch rules
 /// behind the feature ("the most common exceptions for a FAILED status are:
 /// LimitExceededException ... AccessDeniedException ..." — the `FailureException` doc),
-/// and this store runs none, so no setting is ever reported in it.
+/// and this store runs none, so no setting is ever reported in it. `DISABLING` is not
+/// among them either: DynamoDB answers a `DISABLE` with the SETTLED status, so a disable
+/// leaves no move owed and nothing is ever read between the two
+/// ([`ContributorInsights::apply`]).
 pub const CONTRIBUTOR_INSIGHTS_ENABLING: &str = "ENABLING";
 pub const CONTRIBUTOR_INSIGHTS_ENABLED: &str = "ENABLED";
-pub const CONTRIBUTOR_INSIGHTS_DISABLING: &str = "DISABLING";
 pub const CONTRIBUTOR_INSIGHTS_DISABLED: &str = "DISABLED";
+
+/// How DynamoDB opens its refusal of an `UpdateContributorInsights` whose action the
+/// addressed resource cannot be in the state it is in; the reason follows the colon.
+const CONTRIBUTOR_INSIGHTS_INVALID_STATE: &str =
+    "Table or Index is not in a valid state to update Key Access Insights";
+
+/// How a `DISABLE` is refused when the resource it addresses is not in a status that action
+/// can be performed from ([`ContributorInsights::disableable`]).
+///
+/// The refusal is stated over the statuses the action REQUIRES — the same way the Kinesis
+/// streaming commands state theirs ([`kinesis_destination_not_active_to_disable`]) — and
+/// names neither the table nor the index: what is wrong is the state the addressed
+/// resource's key access insights are in, not which resource was addressed.
+pub fn contributor_insights_not_disableable() -> RequestError {
+    RequestError::Validation(format!(
+        "{CONTRIBUTOR_INSIGHTS_INVALID_STATE}: ContributorInsights Status must be ENABLED or \
+         FAILED to perform DISABLE operation."
+    ))
+}
 
 /// The two values `ContributorInsightsAction` declares
 /// ([`crate::ops::types::CONTRIBUTOR_INSIGHTS_ACTION_VALUES`]), named one per meaning.
@@ -394,11 +649,11 @@ pub fn contributor_insights_key(table: &str, index: Option<&str>) -> String {
 /// `UpdateContributorInsights` asked for, and when.
 ///
 /// Only the REQUEST is stored; the status is derived at every read, because turning
-/// insights on or off is asynchronous — the call leaves the setting `ENABLING` /
-/// `DISABLING` and the clock owes it the move to `ENABLED` / `DISABLED` one
-/// [`STATUS_TRANSITION`] later. A resource no request has ever named is `DISABLED` with
-/// no timestamp at all: this API is the only way to turn insights on, and `CreateTable`
-/// carries no contributor insights member.
+/// insights ON is asynchronous — the call leaves the setting `ENABLING` and the clock owes
+/// it the move to `ENABLED` one [`STATUS_TRANSITION`] later. Turning them off is not: the
+/// call that asks for it answers `DISABLED`. A resource no request has ever named is
+/// `DISABLED` with no timestamp at all: this API is the only way to turn insights on, and
+/// `CreateTable` carries no contributor insights member.
 #[derive(Debug, Clone, Default)]
 pub struct ContributorInsights {
     /// Whether the last accepted action was `ENABLE`.
@@ -406,40 +661,75 @@ pub struct ContributorInsights {
     /// When that action was accepted, or `None` while no request has named this
     /// resource.
     pub(super) requested_at: Option<SystemTime>,
-    /// When the clock owes the move out of the transient status.
+    /// When the clock owes an accepted enable the move out of `ENABLING`, and `None` for a
+    /// setting with no move owed: one whose enable has settled, and every disabled one.
     pub(super) settles_at: Option<SystemTime>,
-    /// The mode in force while insights are on, as the request named it (or
-    /// [`DEFAULT_CONTRIBUTOR_INSIGHTS_MODE`] where it named none). A `DISABLE` clears
-    /// it: a setting that tracks nothing is tracking neither kind of event.
+    /// The mode last configured, as an enable named it (or
+    /// [`DEFAULT_CONTRIBUTOR_INSIGHTS_MODE`] where it named none). A `DISABLE` does NOT
+    /// clear it: the mode is the configuration of the resource's key access insights, which
+    /// DynamoDB keeps reporting once they are turned off, so the disable itself and every
+    /// later read answer the mode that was in force. Only a resource no enable has ever
+    /// named carries none.
     pub(super) mode: Option<String>,
 }
 
 impl ContributorInsights {
     /// Apply one `ContributorInsightsAction`, with the mode an enable names.
     ///
-    /// The action is accepted whether or not it changes anything — re-stating `ENABLE`
-    /// re-states the mode and starts the span again — so what a later read reports is
-    /// always the last request's.
+    /// An `ENABLE` is accepted whether or not it changes anything — re-stating it re-states
+    /// the mode and starts the span again — so what a later read reports is always the last
+    /// accepted request's.
+    ///
+    /// An enable has the resource's CloudWatch rules to create, so it leaves the setting in
+    /// the transient `ENABLING` and the clock owes the move to `ENABLED`; a disable deletes
+    /// those rules there and then, so it leaves no move owed and the status it answers is
+    /// already the settled one.
     pub fn apply(&mut self, enable: bool, mode: Option<&str>, now: SystemTime) {
         self.enabled = enable;
         self.requested_at = Some(now);
-        self.settles_at = Some(now + STATUS_TRANSITION);
-        self.mode = enable.then(|| {
-            mode.unwrap_or(DEFAULT_CONTRIBUTOR_INSIGHTS_MODE)
-                .to_string()
-        });
+        self.settles_at = enable.then(|| now + STATUS_TRANSITION);
+        if enable {
+            self.mode = Some(
+                mode.unwrap_or(DEFAULT_CONTRIBUTOR_INSIGHTS_MODE)
+                    .to_string(),
+            );
+        }
     }
 
-    /// The status at `now`: the transient one until the clock has made the move due,
-    /// then the settled one.
+    /// The status at `now`: `ENABLING` until the clock has made an accepted enable's move
+    /// due, then the settled status of the last accepted action.
     pub fn status(&self, now: SystemTime) -> &'static str {
-        let settled = self.settles_at.is_none_or(|due| now >= due);
-        match (self.enabled, settled) {
-            (true, true) => CONTRIBUTOR_INSIGHTS_ENABLED,
-            (true, false) => CONTRIBUTOR_INSIGHTS_ENABLING,
-            (false, true) => CONTRIBUTOR_INSIGHTS_DISABLED,
-            (false, false) => CONTRIBUTOR_INSIGHTS_DISABLING,
+        match (self.enabled, self.settles_at) {
+            (true, Some(due)) if now < due => CONTRIBUTOR_INSIGHTS_ENABLING,
+            (true, _) => CONTRIBUTOR_INSIGHTS_ENABLED,
+            (false, _) => CONTRIBUTOR_INSIGHTS_DISABLED,
         }
+    }
+
+    /// Whether a `DISABLE` may be performed on this setting at `now`.
+    ///
+    /// The action is admitted only from a status it can be performed FROM, which the refusal
+    /// itself names: a resource whose key access insights are still being turned on reports the
+    /// transient `ENABLING`, and a `DISABLE` issued then is refused — "ContributorInsights
+    /// Status must be ENABLED or FAILED to perform DISABLE operation"
+    /// ([`contributor_insights_not_disableable`]) — because the rules the action deletes are
+    /// not in place yet. So is a `DISABLE` addressed to a resource no enable has ever named,
+    /// which carries no CONFIGURATION for the action to turn off at all.
+    ///
+    /// What the configuration admits is wider than the status alone: one recorded fixture
+    /// issues two disables against the same table, the first before any enable (refused) and a
+    /// later one AFTER an accepted disable had already turned the insights off — served,
+    /// answering the settled status and the mode still in force. So a resource an enable has
+    /// configured and whose move out of `ENABLING` the clock has already made is disableable
+    /// whether the last accepted action was the enable or a disable, and only the in-flight
+    /// enable and the never-configured resource are refused.
+    ///
+    /// The configuration is what [`Self::mode`] reports, which an enable sets and a disable
+    /// deliberately does not clear, so it is the record of ever having been configured.
+    /// `FAILED` is never reported by this store, so the other half of the requirement the
+    /// refusal names is never what admits a disable here.
+    pub fn disableable(&self, now: SystemTime) -> bool {
+        self.mode.is_some() && self.status(now) != CONTRIBUTOR_INSIGHTS_ENABLING
     }
 
     /// "Timestamp of the last time the status was changed"
@@ -454,7 +744,8 @@ impl ContributorInsights {
         }
     }
 
-    /// The mode in force, which a setting that is off carries none of.
+    /// The mode last configured, which only a resource no enable has ever named carries
+    /// none of.
     pub fn mode(&self) -> Option<String> {
         self.mode.clone()
     }
@@ -471,11 +762,11 @@ impl ContributorInsights {
     /// Whether this setting is one `ListContributorInsights` reports a summary for.
     ///
     /// The listing enumerates the contributor insights CONFIGURATIONS that exist — the
-    /// resources insights are being turned on for, are on for, or are still being turned
-    /// off for. A resource whose status has settled `DISABLED` has no configuration, so
-    /// it carries no summary: it drops out of the listing once a `DISABLE` settles, and a
-    /// resource no update has ever named was never in it. `DescribeContributorInsights`
-    /// is what answers for a named resource either way, and reports `DISABLED` for it.
+    /// resources insights are being turned on for, or are on for. A resource whose insights
+    /// are off has none, so it carries no summary: it drops out of the listing when a
+    /// `DISABLE` turns them off, and a resource no update has ever named was never in it.
+    /// `DescribeContributorInsights` is what answers for a named resource either way, and
+    /// reports `DISABLED` for it.
     pub fn listed(&self, now: SystemTime) -> bool {
         self.status(now) != CONTRIBUTOR_INSIGHTS_DISABLED
     }

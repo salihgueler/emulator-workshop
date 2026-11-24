@@ -226,6 +226,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         };
 
+        // `registryId` names the registry this call addresses ("If you do not specify a
+        // registry, the default registry is assumed"), and a registry belongs to ONE
+        // account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`), which answers it with the audit record every
+        // refusal of that gate leaves.
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+
         // A private registry's layers are private: whether any policy in force lets this
         // caller reach this repository is decided before an upload is opened
         // (`crate::state::authorization`).
@@ -238,21 +252,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(denied);
         }
 
-        // Request metadata is used for the audit record only: the upload is held in
-        // this registry's state, not in the signing region.
+        // Request metadata: the audit record below, and the Region whose registry holds
+        // the repository this upload is opened against.
         let caller_akid = ::engine::extract_akid(&ctx.parts().headers);
-
-        // "If you do not specify a registry, the default registry is assumed" — and the
-        // only registry served here is this emulator's own.
-        crate::state::check_registry(input.registry_id.as_ref())
-            .map_err(|fault| refusal("another registry", &caller_akid, fault_error(fault)))?;
+        let region = crate::state::request_region(ctx.parts());
 
         let mut store = state.lock();
 
         // The layer is uploaded into a repository, so there has to be one: an upload
         // against a repository that does not exist is refused rather than opened.
         store
-            .repository(&input.repository_name)
+            .repository(&region, &input.repository_name)
             .map_err(|fault| refusal("no such repository", &caller_akid, fault_error(fault)))?;
 
         // An upload a client opened and abandoned otherwise holds its slot — and the bytes
@@ -290,6 +300,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         store.uploads.insert(
             upload_id.clone(),
             crate::state::LayerUpload {
+                region,
                 repository_name: input.repository_name,
                 part_size,
                 started_at: ::std::time::SystemTime::now(),

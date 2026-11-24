@@ -17,14 +17,16 @@
 //! * the operand of each stage: a command the language writes with one
 //!   ([`COMMANDS_TAKING_AN_OPERAND`]) is not a command without it, so a query that ends — or
 //!   reaches the next stage separator — before the operand it owes does not compile;
-//! * the regular expression a `parse` or `filter` command carries: it is compiled with the
-//!   `regex` crate, so an expression that is not a regular expression at all — an unclosed
-//!   group, a dangling quantifier — is refused where it stands;
+//! * the regular expression a `parse` or `filter` command carries: it is parsed in the form
+//!   the compiler reads it in ([`regex_diagnostic`]), so an expression that is not a regular
+//!   expression at all — an unclosed group, a dangling quantifier — is refused with the
+//!   compile failure of that expression;
 //! * the ephemeral fields the pipeline defines: a command may not DEFINE a field name an
-//!   earlier command of the same pipeline already defined — whether it defines it with an
-//!   `as` clause or with a named capture group of a `parse` expression — because the two
-//!   definitions would name one field. LISTING a field a stage already produced (`fields
-//!   @timestamp, lat`) defines nothing: it selects it, which is what those commands are for;
+//!   earlier command of the same pipeline already defined — with an `as` clause, with a named
+//!   capture group of a `parse` expression, or by naming it as an item of a `fields`
+//!   projection, which declares the fields of the records that stage produces — because the
+//!   two definitions would name one field. A command that merely READS a field (`display`,
+//!   `stats`, `sort`, `filter`, `dedup`) declares nothing;
 //! * the functions each stage CALLS, which have to be functions the language defines
 //!   ([`functions`]);
 //! * a `limit` command's count, which is a positive integer;
@@ -41,8 +43,8 @@
 //! handler runs — so every scan here is linear or near-linear in at most ten thousand
 //! characters, with no recursion anywhere and no state that outlives one call. The one thing
 //! a query could otherwise grow without a bound of its own is the regular expression it
-//! carries, which is compiled under an explicit size limit ([`MAX_COMPILED_REGEX_BYTES`]) and
-//! never run over any data.
+//! carries, which is PARSED — never built into a matcher here, and never run over any data —
+//! under the parser's own nest limit ([`regex_diagnostic`]).
 //!
 //! [`COMMANDS`] is the closed set of commands the query language defines today. A query
 //! using a command the language adds later is refused here until that command is added to
@@ -53,6 +55,10 @@ use std::collections::BTreeSet;
 
 /// The functions a query may call, and finding a call to one the language does not define.
 mod functions;
+
+/// The form the compiler reads a regular-expression literal in, and the compile failure of one
+/// that is not a regular expression.
+mod regex_diagnostic;
 
 /// Why a query string does not compile, and where in the string the compiler stopped.
 ///
@@ -199,7 +205,27 @@ pub fn compile(query: &str) -> Result<CompiledQuery, QueryCompileFailure> {
             .take_while(|character| !character.is_whitespace())
             .collect();
         let lowercased = command.to_lowercase();
+        let arguments = &trimmed[command.len()..];
+        let arguments_offset = command_offset + command.chars().count();
         if !COMMANDS.contains(&lowercased.as_str()) {
+            // A query is a PIPELINE of commands, and the compiler stops on the first symbol
+            // that cannot continue the pipeline it has read. A query whose OPENING word is no
+            // command leaves it with no command read at all, so a stage separator standing in
+            // that opening stage is a symbol the query cannot carry — there is nothing before
+            // it for the pipeline to continue from — and that separator is where the compiler
+            // stops. A query that opens with a command IS reading a pipeline, so a later word
+            // that is no command is what it stops on, whether that word opens its own stage or
+            // follows a separator inside one ([`unseparated_command`]).
+            if compiled.commands.is_empty() {
+                if let Some((separator, _, _)) = unseparated_pipe(arguments, arguments_offset) {
+                    return Err(QueryCompileFailure {
+                        message: "The query does not open with a query command.".to_string(),
+                        refusal: None,
+                        start_char_offset: separator,
+                        end_char_offset: separator + 1,
+                    });
+                }
+            }
             return Err(QueryCompileFailure {
                 message: format!("The command {command} is not a valid query command."),
                 refusal: None,
@@ -207,8 +233,6 @@ pub fn compile(query: &str) -> Result<CompiledQuery, QueryCompileFailure> {
                 end_char_offset: command_offset + command.chars().count(),
             });
         }
-        let arguments = &trimmed[command.len()..];
-        let arguments_offset = command_offset + command.chars().count();
         // A `|` left INSIDE a stage separates this command from a word that is no command of
         // the query language — the split above only separates stages at a command — so the
         // word after it is what the query got wrong.
@@ -251,20 +275,29 @@ pub fn compile(query: &str) -> Result<CompiledQuery, QueryCompileFailure> {
                 return Err(failure);
             }
         }
+        // A `fields` command DECLARES the fields of the records its stage produces, so an item
+        // of its projection that names an EPHEMERAL field an earlier command of the pipeline
+        // created declares that one field a second time. The fields of the log events
+        // themselves are not declared by naming them: only a name the pipeline itself created
+        // is already defined.
+        //
+        // The text at fault is the whole COMMAND that declares the name a second time — the
+        // command word through the last character of what it acts on — which is the clause such
+        // a refusal points at ([`already_defined_failure`]).
+        let clause = (command_offset, command_offset + trimmed.chars().count());
+        for field in projected_fields(&lowercased, arguments) {
+            if compiled.defined_fields.contains(&field) {
+                return Err(already_defined_failure(&field, clause));
+            }
+        }
         // A command DEFINES an ephemeral field by naming it in an `as` clause, or with a named
         // capture group of a `parse` expression — and a field an earlier command of the same
         // pipeline already defined cannot be defined again, because the two definitions would
-        // name one field. A command that LISTS a field (`fields @timestamp, lat`, `display`,
-        // `stats`, `sort`, `filter`) selects or reads the one the pipeline already carries and
-        // defines nothing.
-        for (field, offset) in defined_fields(&lowercased, arguments, arguments_offset) {
+        // name one field. A command that only READS a field (`display`, `stats`, `sort`,
+        // `filter`, `dedup`) reads the one the pipeline already carries and declares nothing.
+        for field in defined_fields(&lowercased, arguments) {
             if !compiled.defined_fields.insert(field.clone()) {
-                return Err(QueryCompileFailure {
-                    message: format!("The field {field} is already defined."),
-                    refusal: None,
-                    start_char_offset: offset,
-                    end_char_offset: offset + field.chars().count(),
-                });
+                return Err(already_defined_failure(&field, clause));
             }
         }
         compiled.stages.push(CompiledStage {
@@ -387,6 +420,22 @@ fn split_pipeline_of(query: &str, commands: &[&str]) -> Vec<Stage> {
             index = next;
             continue;
         }
+        // A regular-expression literal travels whole too, and the quotes INSIDE one are
+        // characters of the expression rather than string delimiters — a pattern that matches
+        // quoted text (`/"tag": "(?<tg>[^"]+)"/`) carries an odd number of them, so reading
+        // them as a string would leave one open and swallow every separator after it, and a
+        // `|` inside one is the expression's own alternation rather than a stage separator. A
+        // `/` opens a literal exactly where the command carrying it writes its pattern
+        // ([`opens_a_pattern`], the same places [`command_regex_literals`] reads one), so a `/`
+        // the query means as DIVISION opens none and cannot pair with a `/` standing later in
+        // the stage.
+        if character == REGEX_DELIMITER && opens_a_pattern(&current) {
+            if let Some(close) = closing_slash(&characters, index) {
+                current.extend(characters[index..=close].iter());
+                index = close + 1;
+                continue;
+            }
+        }
         if character == '|' && command_follows(&characters, index + 1, commands) {
             stages.push(Stage {
                 text: current.clone(),
@@ -410,6 +459,45 @@ fn split_pipeline_of(query: &str, commands: &[&str]) -> Vec<Stage> {
     }
     stages
 }
+
+/// Whether a regular-expression literal opens at the END of `stage_so_far` — the text of the
+/// stage read up to the `/` in question.
+///
+/// Each command that carries a pattern writes it in ONE place, which is the same place
+/// [`command_regex_literals`] reads one from, so the splitter and the per-stage reader cannot
+/// disagree about what is a pattern:
+///
+/// * `parse <field> <pattern>` — the pattern is the command's second operand, so a literal
+///   opens where the command word and the field have been read and nothing else has;
+/// * `filter <expression>` — an expression matches against a pattern with one of the match
+///   operators the query language defines, so a literal opens right after `like` or `=~`.
+///
+/// Everywhere else a `/` is the division operator (`filter (duration/1000) > 1`), which opens
+/// no literal at all.
+fn opens_a_pattern(stage_so_far: &str) -> bool {
+    let mut words = stage_so_far.split_whitespace();
+    let Some(command) = words.next().map(str::to_lowercase) else {
+        return false;
+    };
+    if command == PARSE {
+        // The field has been read, and the pattern is what follows it.
+        return words.next().is_some()
+            && words.next().is_none()
+            && stage_so_far.ends_with(char::is_whitespace);
+    }
+    if command != FILTER {
+        return false;
+    }
+    let before = stage_so_far.trim_end();
+    before.ends_with(MATCH_OPERATOR)
+        || before
+            .rsplit(char::is_whitespace)
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(LIKE))
+}
+
+/// The match operator written as a symbol, which a pattern may follow with no space.
+const MATCH_OPERATOR: &str = "=~";
 
 /// Whether a command of the language begins at `from`, after any blank space: the test a `|`
 /// is a stage separator by.
@@ -461,11 +549,39 @@ pub fn split_stages(query: &str, commands: &[&str]) -> Vec<CompiledStage> {
 
 /// The `|` a stage still holds, and the word after it, when that word is no command of the
 /// language — the only way a `|` survives [`split_pipeline`].
+fn unseparated_command(arguments: &str, arguments_offset: usize) -> Option<QueryCompileFailure> {
+    let (_, word_at, word) = unseparated_pipe(arguments, arguments_offset)?;
+    let end_of_arguments = arguments_offset + arguments.chars().count();
+    let (start, end) = if word.is_empty() {
+        // Nothing follows the separator: the compiler ran out of input where a command was
+        // required, so it stopped at the end of what it had read (see the empty-stage branch
+        // of `compile`).
+        (end_of_arguments, end_of_arguments)
+    } else {
+        (word_at, word_at + word.chars().count())
+    };
+    Some(QueryCompileFailure {
+        message: if word.is_empty() {
+            "The query has an empty command.".to_string()
+        } else {
+            format!("The command {word} is not a valid query command.")
+        },
+        refusal: None,
+        start_char_offset: start,
+        end_char_offset: end,
+    })
+}
+
+/// The first `|` of `arguments` that separates no stage — its character offset, the offset of
+/// the word that follows it and that word — or `None` when the stage holds no such separator.
+///
+/// The offsets are absolute, counted from `arguments_offset`. The word is empty when nothing
+/// but blank space follows the separator.
 ///
 /// A `|` inside a regular-expression literal is part of that expression, so the scan skips a
 /// `/…/` literal; a `/` with no closing `/` in the same stage is a division operator rather
-/// than the start of one.
-fn unseparated_command(arguments: &str, arguments_offset: usize) -> Option<QueryCompileFailure> {
+/// than the start of one. So is a `|` inside a quoted string.
+fn unseparated_pipe(arguments: &str, arguments_offset: usize) -> Option<(usize, usize, String)> {
     let characters: Vec<char> = arguments.chars().collect();
     let mut index = 0usize;
     while index < characters.len() {
@@ -500,24 +616,11 @@ fn unseparated_command(arguments: &str, arguments_offset: usize) -> Option<Query
                 .iter()
                 .take_while(|character| !character.is_whitespace())
                 .collect();
-            let (start, end) = if word.is_empty() {
-                // Nothing follows the separator: the compiler ran out of input where a
-                // command was required, so it stopped at the end of what it had read (see
-                // the empty-stage branch of `compile`).
-                (characters.len(), characters.len())
-            } else {
-                (after, after + word.chars().count())
-            };
-            return Some(QueryCompileFailure {
-                message: if word.is_empty() {
-                    "The query has an empty command.".to_string()
-                } else {
-                    format!("The command {word} is not a valid query command.")
-                },
-                refusal: None,
-                start_char_offset: arguments_offset + start,
-                end_char_offset: arguments_offset + end,
-            });
+            return Some((
+                arguments_offset + index,
+                arguments_offset + after,
+                word,
+            ));
         }
         index += 1;
     }
@@ -590,38 +693,30 @@ fn check_regex_pattern(
 }
 
 /// Check one regular-expression literal.
+///
+/// A literal that is not a regular expression at all is refused with the COMPILE FAILURE of
+/// the expression ([`regex_diagnostic`]) rather than as a symbol the parser stopped on: the
+/// literal parses as the literal it is, and what is wrong is inside it — which construct
+/// broke, and at which index of the expression the compiler stopped, is the only thing that
+/// tells the author where to look.
 fn check_one_regex_literal(literal: &RegexLiteral) -> Result<(), QueryCompileFailure> {
-    // The expression comes from the request, so what compiling it may allocate is bounded
-    // here rather than left at the engine's default: the expression is only COMPILED — to
-    // decide whether it is an expression at all — and never run over any data.
-    let compiled = ::regex::RegexBuilder::new(&literal.pattern)
-        .size_limit(MAX_COMPILED_REGEX_BYTES)
-        .build();
-    if let Err(error) = compiled {
-        let unsupported_construct = error.to_string().contains("not supported");
-        if !unsupported_construct {
-            // The text at fault is the literal and the slashes that delimit it: two of them
-            // for a literal a `/` closed, one for a literal that runs to the end of the
-            // command.
-            let slashes = if literal.closed { 2 } else { 1 };
-            return Err(QueryCompileFailure {
-                message: format!(
-                    "The regular expression /{}/ is not valid.",
-                    literal.pattern
-                ),
-                refusal: None,
-                start_char_offset: literal.offset,
-                end_char_offset: literal.offset + literal.pattern.chars().count() + slashes,
-            });
-        }
-    }
-    Ok(())
+    let Some(invalid) = regex_diagnostic::invalid_expression(&literal.pattern) else {
+        return Ok(());
+    };
+    // The text at fault is the literal and the slashes that delimit it: two of them for a
+    // literal a `/` closed, one for a literal that runs to the end of the command.
+    let slashes = if literal.closed { 2 } else { 1 };
+    let detail = invalid.diagnostic();
+    Err(QueryCompileFailure {
+        refusal: Some(format!("{COMPILE_ERROR_PREFIX}{detail}")),
+        message: detail,
+        start_char_offset: literal.offset,
+        end_char_offset: literal.offset + literal.pattern.chars().count() + slashes,
+    })
 }
 
-/// How large a compiled expression this module will build from a request's query string.
-/// THE EMULATOR'S OWN BOUND: the query string is already `@length(0..10000)`, and this caps
-/// what compiling the expression inside it may allocate.
-const MAX_COMPILED_REGEX_BYTES: usize = 1 << 20;
+/// The fixed text a refusal for a query the compiler could not build opens with.
+pub const COMPILE_ERROR_PREFIX: &str = "Compile Error - ";
 
 /// A regular-expression literal a command carries.
 struct RegexLiteral {
@@ -783,16 +878,15 @@ fn lookup_table_name(
     Ok(name.to_string())
 }
 
-/// The text of a `lookup` command's `OUTPUT` list and the character offset that text starts
-/// at, or `None` when the command carries no `OUTPUT` clause — which is optional, a `lookup`
-/// without one joining every column of the table.
-fn output_clause(arguments: &str, arguments_offset: usize) -> Option<(String, usize)> {
+/// The text of a `lookup` command's `OUTPUT` list, or `None` when the command carries no
+/// `OUTPUT` clause — which is optional, a `lookup` without one joining every column of the
+/// table.
+fn output_clause(arguments: &str) -> Option<String> {
     let keyword = tokens(arguments)
         .into_iter()
         .find(|token| token.text.to_lowercase() == OUTPUT)?;
     let after = keyword.offset + keyword.text.chars().count();
-    let text: String = arguments.chars().skip(after).collect();
-    Some((text, arguments_offset + after))
+    Some(arguments.chars().skip(after).collect())
 }
 
 /// Check a `limit` command's count: "limit — Specify the number of log events returned", so
@@ -817,7 +911,7 @@ fn check_limit_count(
     })
 }
 
-/// The ephemeral fields the stage DEFINES, each with the character offset of its name.
+/// The ephemeral fields the stage DEFINES.
 ///
 /// A field is defined by an `as <name>` clause — which `fields`, `parse`, `stats` and
 /// `pattern` all take — and by a named capture group of a `parse` command's regular
@@ -829,15 +923,11 @@ fn check_limit_count(
 /// OF ITEMS, each item an expression with an `as` clause of its own (`fields duration / 1000
 /// as seconds, svc`), so a comma there ends the clause and starts the next item — the names
 /// after the first are the items they belong to, which the stage reads rather than defines.
-fn defined_fields(
-    command: &str,
-    arguments: &str,
-    arguments_offset: usize,
-) -> Vec<(String, usize)> {
-    let mut defined: Vec<(String, usize)> = Vec::new();
+fn defined_fields(command: &str, arguments: &str) -> Vec<String> {
+    let mut defined: Vec<String> = Vec::new();
     if command == PARSE {
-        for literal in command_regex_literals(PARSE, arguments, arguments_offset) {
-            defined.extend(capture_group_names(&literal.pattern, literal.offset + 1));
+        for literal in command_regex_literals(PARSE, arguments, 0) {
+            defined.extend(capture_group_names(&literal.pattern));
         }
     }
     // A `lookup` command's two halves name different things. Before `OUTPUT` an `as` clause
@@ -846,28 +936,89 @@ fn defined_fields(
     // columns the `OUTPUT` list itself names are the table's own, joined onto each record, so
     // a pipeline that already names one of them is not defining it twice.
     if command == LOOKUP {
-        if let Some((output, offset)) = output_clause(arguments, arguments_offset) {
-            defined.extend(item_alias_names(&output, offset));
+        if let Some(output) = output_clause(arguments) {
+            defined.extend(item_alias_names(&output));
         }
         return defined;
     }
     if command == PARSE {
         // The glob form's one clause names every field the pattern extracts.
-        defined.extend(alias_names(arguments, arguments_offset));
+        defined.extend(alias_names(arguments));
         return defined;
     }
-    defined.extend(item_alias_names(arguments, arguments_offset));
+    defined.extend(item_alias_names(arguments));
     defined
 }
 
-/// The named capture groups of `literal`, each with the character offset of its name.
+/// The failure a query that names one ephemeral field twice over is refused with: the RULE it
+/// broke, the field's name, and the span of the CLAUSE that declares it a second time — the
+/// command word through the last character of what that command acts on.
+///
+/// Such a query PARSES: the duplicated name is a legal name where it stands. Naming a symbol
+/// the compiler stopped on would point the author at a legal token and state no rule at all, so
+/// the diagnostic states the rule and then the span, in the punctuation this service's compile
+/// diagnostics state one with: the clause's FIRST and LAST character, so the pair spans exactly
+/// the characters the clause occupies. The modelled detail carries the same place in the
+/// structure the model declares for it (`QueryCompileError$location`), where the second offset
+/// is one PAST the last character, the way every compile failure of this service reports one.
+fn already_defined_failure(field: &str, clause: (usize, usize)) -> QueryCompileFailure {
+    let (start_char_offset, end_char_offset) = clause;
+    QueryCompileFailure {
+        message: format!("{EPHEMERAL_FIELD_DEFINED_PREFIX}{field}"),
+        refusal: Some(format!(
+            "{EPHEMERAL_FIELD_DEFINED_PREFIX}{field} ([{start_char_offset},{}])",
+            end_char_offset.saturating_sub(1)
+        )),
+        start_char_offset,
+        end_char_offset,
+    }
+}
+
+/// The fixed text such a refusal opens with, the name the pipeline already carries following
+/// it.
+const EPHEMERAL_FIELD_DEFINED_PREFIX: &str = "Ephemeral field is already defined: ";
+
+/// The fields a stage DECLARES by projecting them.
+///
+/// Only `fields` declares its projection: it "retrieves the specified fields from log events
+/// for display", so each item of its comma-separated list is a field of the records that stage
+/// produces. An item is a declaration only where it is a BARE NAME — an item that COMPUTES a
+/// value declares the name its own `as` clause gives it ([`defined_fields`]) and reads
+/// whatever fields its expression names.
+fn projected_fields(command: &str, arguments: &str) -> Vec<String> {
+    if command != FIELDS {
+        return Vec::new();
+    }
+    let mut projected: Vec<String> = Vec::new();
+    let mut item = String::new();
+    for character in arguments.chars() {
+        if character == ',' {
+            push_projected_item(&mut projected, &item);
+            item.clear();
+            continue;
+        }
+        item.push(character);
+    }
+    push_projected_item(&mut projected, &item);
+    projected
+}
+
+/// Add `item` to `projected` when it is one bare field name.
+fn push_projected_item(projected: &mut Vec<String>, item: &str) {
+    let name = item.trim();
+    if is_field_name(name) {
+        projected.push(name.to_string());
+    }
+}
+
+/// The named capture groups of `literal`.
 ///
 /// A named group is written `(?<name>` — the form `StartQuery`'s own `parse` examples use —
 /// or `(?P<name>`, the form the Python flavour spells the same group with; a group with no
 /// name defines no field.
-fn capture_group_names(literal: &str, literal_offset: usize) -> Vec<(String, usize)> {
+fn capture_group_names(literal: &str) -> Vec<String> {
     let characters: Vec<char> = literal.chars().collect();
-    let mut names: Vec<(String, usize)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     let mut index = 0usize;
     while index < characters.len() {
         if characters[index] == '\\' {
@@ -897,23 +1048,21 @@ fn capture_group_names(literal: &str, literal_offset: usize) -> Vec<(String, usi
             .take_while(|character| **character != '>')
             .collect();
         if !name.is_empty() {
-            names.push((name.clone(), literal_offset + name_at));
+            names.push(name.clone());
         }
         index = name_at + name.chars().count();
     }
     names
 }
 
-/// The names the `as` clauses of `arguments` assign to, each with the character offset of the
-/// name.
+/// The names the `as` clauses of `arguments` assign to.
 ///
 /// One clause may name several fields, as a glob `parse` does (`parse @message "* *" as a,
 /// b`), so the names of a comma-separated list are all defined by it.
-fn alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, usize)> {
-    let mut names: Vec<(String, usize)> = Vec::new();
+fn alias_names(arguments: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
     let mut after_as = false;
     for token in tokens(arguments) {
-        let token_offset = arguments_offset + token.offset;
         if token.text.to_lowercase() == AS {
             after_as = true;
             continue;
@@ -927,7 +1076,7 @@ fn alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, usize)>
             continue;
         }
         if is_field_name(name) {
-            names.push((name.to_string(), token_offset));
+            names.push(name.to_string());
         }
         // A token that does not end in a comma ends the list it belongs to.
         if !token.text.ends_with(',') {
@@ -937,8 +1086,7 @@ fn alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, usize)>
     names
 }
 
-/// The name each `as` clause of a LIST OF ITEMS assigns to, with the character offset of the
-/// name.
+/// The name each `as` clause of a LIST OF ITEMS assigns to.
 ///
 /// One `as` clause of such a list names ONE field — the item it belongs to is one expression
 /// under one name — so the clause ends at its name and whatever follows the comma after it
@@ -946,11 +1094,10 @@ fn alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, usize)>
 /// reads `svc`). This is the form `fields`, `display`, `stats`, `pattern` and a `lookup`
 /// command's `OUTPUT` list are written in; a glob `parse`, whose single clause names several
 /// fields, is read by [`alias_names`].
-fn item_alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, usize)> {
-    let mut names: Vec<(String, usize)> = Vec::new();
+fn item_alias_names(arguments: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
     let mut after_as = false;
     for token in tokens(arguments) {
-        let token_offset = arguments_offset + token.offset;
         if token.text.to_lowercase() == AS {
             after_as = true;
             continue;
@@ -961,7 +1108,7 @@ fn item_alias_names(arguments: &str, arguments_offset: usize) -> Vec<(String, us
         after_as = false;
         let name = token.text.trim_matches(',');
         if is_field_name(name) {
-            names.push((name.to_string(), token_offset));
+            names.push(name.to_string());
         }
     }
     names

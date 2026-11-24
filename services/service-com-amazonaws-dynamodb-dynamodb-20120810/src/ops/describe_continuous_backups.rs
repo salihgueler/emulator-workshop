@@ -153,6 +153,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let name = crate::state::resolve_table_name_in(&input.table_name, &region)
             .map_err(|error| lift(&input.table_name, error))?;
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         // Finish any transition the clock already made due before reporting: a table
         // whose DeleteTable span has elapsed is gone, and this is a read, so that is the
@@ -161,6 +165,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let table = store
             .table(&region, &name)
             .map_err(|error| lift(&name, error))?;
+        // A caller the policies in force do not let read this setting is answered the
+        // denial rather than the table's backup description.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            table,
+            "dynamodb:DescribeContinuousBackups",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
 
         Ok(DescribeContinuousBackupsOutput {
             continuous_backups_description: Some(table.point_in_time_recovery.describe(now)),
@@ -182,8 +196,10 @@ fn store_unavailable() -> DescribeContinuousBackupsError {
 /// source table with the name TableName does not currently exist within the
 /// subscriber's account or the subscriber is operating in the wrong Amazon Web Services
 /// Region" — which is the miss this operation models, rather than the control plane's
-/// `ResourceNotFoundException`, which it does not. The message is built from the
-/// request: the table it asked for.
+/// `ResourceNotFoundException`, which it does not. The message names the TABLE the
+/// request's `TableName` resolved to, for the reason `crate::ops::create_backup`'s does:
+/// that member carries either documented form of the table, so the refusal is about the
+/// table the value resolves to and not about the form it was sent in.
 fn lift(table_name: &str, error: crate::state::RequestError) -> DescribeContinuousBackupsError {
     match error {
         crate::state::RequestError::NotFound(_) => {

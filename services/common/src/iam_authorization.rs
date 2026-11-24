@@ -95,11 +95,14 @@
 //! ## The keys a decision needed a value for
 //!
 //! A caller that must report which keys the request should have carried — the IAM policy
-//! simulator's `MissingContextValues` — reads them off the decision
-//! ([`Outcome::required_context_keys`]) rather than off the documents: a key is reported
-//! when a clause reached by the request needed a value for it and the request carried
-//! none, so a clause the ABSENCE itself satisfies (a negated operator, an `IfExists`
-//! spelling, `Null` asking for absence) needs nothing and names no key.
+//! simulator's `MissingContextValues` — reads them off the documents
+//! ([`required_context_keys`]): a key is reported when a statement of a document included in
+//! the simulation TESTS it and the request carried no value for it, whether or not the
+//! decision reached that statement. A caller that needs only the keys ONE DECISION was left
+//! unable to settle reads those off the decision instead
+//! ([`Outcome::required_context_keys`]), where a clause the ABSENCE itself satisfies (a
+//! negated operator, an `IfExists` spelling, `Null` asking for absence) needs nothing and
+//! names no key.
 //!
 //! ## Policy variables
 //!
@@ -129,13 +132,19 @@
 /// statement undecided (see the module
 /// docs). Each of them may be written under a set qualifier; see [`split_set_qualifier`].
 const STRING_OPERATORS: &[&str] = &[
-    "StringEquals",
+    STRING_EQUALS_OPERATOR,
     "StringNotEquals",
     "StringEqualsIgnoreCase",
     "StringNotEqualsIgnoreCase",
     "StringLike",
     "StringNotLike",
 ];
+
+/// IAM's string EQUALITY operator, the one spelling this evaluator decides it under.
+///
+/// Named so the catalog above and the comparison [`clause_holds`] performs carry one
+/// spelling of it rather than two.
+pub(crate) const STRING_EQUALS_OPERATOR: &str = "StringEquals";
 
 /// IAM's existence operator: "`Null` — check if a condition key is present at the time of
 /// authorization", where `true` holds when the request carries NO value for the key and
@@ -541,6 +550,47 @@ pub fn resource_outcome_prepared(document: &PreparedDocument, request: &Request<
     )
 }
 
+/// The condition keys the policy `documents` TEST and `request` carries no value for, over
+/// every statement of theirs — identity-based or resource-based alike.
+///
+/// What the IAM policy simulator reports as missing context values: "a list of context keys
+/// that are required by the included input policies but that were not provided by one of
+/// the input parameters … to discover the context keys used by a set of policies, you can
+/// call GetContextKeysForCustomPolicy or GetContextKeysForPrincipalPolicy"
+/// (`EvaluationResult$MissingContextValues`). A key is REQUIRED because a statement of an
+/// included document tests it — the set those operations answer for the same documents —
+/// and PROVIDED because the request carries a value for it. So the answer is a fact about
+/// those documents and that request, and not about what the DECISION reached: a clause the
+/// absent value itself settles, one in a statement scoped to another resource and one in a
+/// statement about another action all still name a key the included policies require and
+/// the caller did not supply.
+///
+/// The list is bounded exactly as a decision's own is ([`MAX_REQUIRED_CONTEXT_KEYS`]), and
+/// its names are folded by case the same way.
+#[must_use]
+pub fn required_context_keys(documents: &[PreparedDocument], request: &Request<'_>) -> Vec<String> {
+    let mut required = RequiredKeys::reported();
+    for document in documents {
+        for statement in statements(document) {
+            let Some(clauses) = statement["Condition"].as_object() else {
+                continue;
+            };
+            for keys in clauses.values().filter_map(|keys| keys.as_object()) {
+                for key in keys.keys() {
+                    let actual: Vec<&str> = request
+                        .context
+                        .iter()
+                        .filter(|(known, _)| known.eq_ignore_ascii_case(key))
+                        .map(|(_, value)| value.as_str())
+                        .collect();
+                    required.note(key, &actual);
+                }
+            }
+        }
+    }
+    required.into_reported()
+}
+
 /// Whether the request is allowed, given the two decisions.
 ///
 /// IAM's order: an explicit `Deny` from either side refuses; otherwise, within one
@@ -586,6 +636,118 @@ pub fn identity_may_allow_action(documents: &[PreparedDocument], action: &str) -
     })
 }
 
+/// Whether a statement of the resource-based `document` that is ABOUT `request` narrows its
+/// grant with a `Condition` over `key` — "is the decision this document took about this
+/// request one that TURNS ON that condition key?".
+///
+/// A caller asks it to word a refusal: AWS attributes a refused request to the permission the
+/// deciding statement gates, and where a document grants an action only `when` a key holds a
+/// value, that key is what the refusal is about rather than the action the caller named. So
+/// the question is about the statements that are about the request — their `Action`,
+/// `Principal` and `Resource` elements cover it — whatever their `Condition` then decides:
+/// the clause's own verdict is [`resource_decision`]'s to give, and a caller reaches here
+/// only once that verdict refused.
+///
+/// `Allow` statements only: a `Deny` is already attributable on its own, and this answers
+/// which grant the request did not satisfy. The key is compared the way a condition key's
+/// name is compared everywhere here, and a statement whose `Condition` this cannot read as a
+/// map of clauses narrows nothing it can name.
+#[must_use]
+pub fn grant_turns_on_condition_key(document: &str, request: &Request<'_>, key: &str) -> bool {
+    let prepared = PreparedDocument::read(document);
+    statements(&prepared).into_iter().any(|statement| {
+        statement["Effect"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("Allow")
+            && covers(statement, request, Flavor::Resource) != Some(false)
+            && names_condition_key(statement, key)
+    })
+}
+
+/// Whether one statement's `Condition` element names `key`, under any operator.
+fn names_condition_key(statement: &::serde_json::Value, key: &str) -> bool {
+    statement["Condition"]
+        .as_object()
+        .is_some_and(|clauses| {
+            clauses.values().any(|keys| {
+                keys.as_object()
+                    .is_some_and(|keys| keys.keys().any(|named| named.eq_ignore_ascii_case(key)))
+            })
+        })
+}
+
+/// Whether a request carrying `value` for condition key `key` satisfies the grants of
+/// `document` that condition on that key, for `action`.
+///
+/// The companion of [`grant_turns_on_condition_key`], which answers WHETHER a grant turns on
+/// a key: this answers whether what the request carries for it SATISFIES those grants, for a
+/// surface whose own input member is "conditionally required when the resource's policy
+/// includes" the key and which therefore has to hold that member to the document. `value` is
+/// `None` for a request carrying nothing for the key, which is exactly the case IAM's
+/// `…IfExists`, `ForAllValues:` and `Null` readings turn on.
+///
+/// The clause is DECIDED, not enumerated: every grant of `action` whose `Condition` names
+/// the key is evaluated through this module's own clause reading ([`conditions_hold`]) over a
+/// request that carries `value` for the key and DECLARES the key modelled, so a pattern, a
+/// case-insensitive comparison, a set qualifier, an `IfExists` spelling and an existence
+/// assertion each decide the way this evaluator decides them everywhere else. `true` when at
+/// least one such grant is satisfiable — a document is satisfied by any one of its grants —
+/// and `true` as well when no grant of the action conditions on the key at all, which is the
+/// document that asks nothing of it. A grant whose OTHER clauses this evaluator cannot decide
+/// is not what withholds the answer here: only a clause it decides to be FALSE is.
+///
+/// The `Principal` and `Resource` elements are NOT read: the question is what the document
+/// attached to one resource asks of this key, not whether a particular principal is granted —
+/// which is [`resource_decision`], and which a caller asks alongside this where the grant
+/// itself is in question.
+#[must_use]
+pub fn key_value_satisfies_grants(
+    document: &str,
+    action: &str,
+    key: &str,
+    value: Option<&str>,
+) -> bool {
+    let prepared = PreparedDocument::read(document);
+    let context: Vec<(String, String)> = value
+        .map(|carried| vec![(key.to_string(), carried.to_string())])
+        .unwrap_or_default();
+    let published = [key];
+    // The resource is not part of this question (see the docs): the statements are selected
+    // by their action element and judged on their condition alone.
+    let request = Request::new(action, "", &[])
+        .with_context(&context)
+        .with_published_keys(&published);
+    let mut conditioned = false;
+    for statement in statements(&prepared) {
+        let grants = statement["Effect"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("Allow");
+        if !grants || !names_action(statement, action) || !names_condition_key(statement, key) {
+            continue;
+        }
+        conditioned = true;
+        if conditions_hold(statement, &request, &mut RequiredKeys::unreported()) != Some(false) {
+            return true;
+        }
+    }
+    !conditioned
+}
+
+/// Whether this evaluator decides a COMPARISON written under `operator` at all — the
+/// operator catalogs above, the existence operator excluded (it compares no value; see
+/// [`NULL_OPERATOR`]). An operator outside them leaves its clause undecided, which is what
+/// [`conditions_hold`] reads fail-closed in both directions.
+fn decides_comparison(operator: &str) -> bool {
+    operator == BOOL_OPERATOR
+        || STRING_OPERATORS.contains(&operator)
+        || ARN_OPERATORS.contains(&operator)
+        || NUMERIC_OPERATORS.contains(&operator)
+        || DATE_OPERATORS.contains(&operator)
+        || IP_ADDRESS_OPERATORS.contains(&operator)
+}
+
 /// The spellings a policy's `Principal`/`NotPrincipal` element names a whole ACCOUNT by:
 /// that account's root ARN and its bare account id.
 ///
@@ -618,6 +780,22 @@ pub fn account_principals(arn: &str) -> Vec<String> {
         format!("arn:{}:iam::{}:root", parsed.partition, parsed.account),
         parsed.account.to_string(),
     ]
+}
+
+/// The fully qualified IAM action an operation of a service asks for: that service's action
+/// namespace — its ARN namespace, which is its SigV4 signing name — then the operation's own
+/// name, which is how every AWS action is published
+/// (`<service action namespace>:<ApiName>`).
+///
+/// Stated here beside the sentences that NAME an action
+/// ([`not_authorized_to_perform`] and its siblings), because each of them takes the action
+/// already qualified and the qualification is one rule: a refusal of two services must spell
+/// an action the same way. `namespace` is the caller's to supply, read off its own vended
+/// identity rather than restated, so the action a refusal names cannot drift from the name the
+/// request signed with.
+#[must_use]
+pub fn iam_action(namespace: &str, operation: &str) -> String {
+    format!("{namespace}:{operation}")
 }
 
 /// The sentence AWS refuses a request with when the RESOURCE it names grants the calling
@@ -696,10 +874,39 @@ pub fn not_authorized_to_perform(principal: &str, action: &str, resource: &str) 
     format!("User: {principal} is not authorized to perform: {action} on resource: {resource}")
 }
 
+/// The same sentence again with NO colon after `perform`, and no reason clause either.
+///
+/// Stated beside [`not_authorized_to_perform`] rather than in the one gate that needs it, so
+/// the family of this refusal's wordings stays in one place. A service reaches for this form
+/// only where a recording of its own refusal shows the colon absent — the observed case is a
+/// request addressing a resource the account cannot resolve to an entity, which no document
+/// withheld and no statement denied, so there is nothing after the resource either. Every
+/// other refusal takes [`not_authorized_to_perform`] or
+/// [`not_authorized_by_identity_policy`].
+///
+/// `action` is the fully qualified IAM action and `resource` what the request addressed, as in
+/// [`not_authorized_to_perform`].
+#[must_use]
+pub fn not_authorized_to_perform_unpunctuated(
+    principal: &str,
+    action: &str,
+    resource: &str,
+) -> String {
+    format!("User: {principal} is not authorized to perform {action} on resource: {resource}")
+}
+
 /// The reason clause for a request an explicit `Deny` in one of the principal's own
 /// identity-based documents refuses: a fact about that document, so the sentence names it
 /// rather than the action.
 pub const IDENTITY_POLICY_EXPLICIT_DENY: &str = "with an explicit deny in an identity-based policy";
+
+/// The reason clause for a request an explicit `Deny` in the RESOURCE-BASED policy of the
+/// resource it addresses refuses: the deny is a fact about THAT document, so the sentence
+/// names it rather than the principal's own. The counterpart of
+/// [`IDENTITY_POLICY_EXPLICIT_DENY`] for the resource-based half of the decision, stated here
+/// for the same reason the sentences around it are: two services that reach the same decision
+/// must word it the same way.
+pub const RESOURCE_POLICY_EXPLICIT_DENY: &str = "with an explicit deny in a resource-based policy";
 
 /// The reason clause for a request an explicit `Deny` in the principal's PERMISSIONS BOUNDARY
 /// refuses.
@@ -753,6 +960,44 @@ pub fn no_session_policy_allows(action: &str) -> String {
 #[must_use]
 pub fn not_authorized_to_access_resource(principal: &str) -> String {
     format!("User: {principal} is not authorized to access this resource")
+}
+
+/// How many trailing digits of the account a refusal that masks it reports unmasked.
+const UNMASKED_ACCOUNT_DIGITS: usize = 4;
+
+/// The character the masked part of an account id is reported as.
+const ACCOUNT_MASK: char = '*';
+
+/// `arn` with all but the last [`UNMASKED_ACCOUNT_DIGITS`] of its ACCOUNT field replaced by
+/// [`ACCOUNT_MASK`].
+///
+/// WHAT IT IS FOR: an `execute-api` endpoint REPORTS the resource of an authorization refusal
+/// with the account masked that way, so the sentence it hands an unauthorized caller does not
+/// publish the whole account id to whoever reached the endpoint. Only what a refusal reports
+/// is masked: the ARN a DECISION is taken about carries the account itself, because that is
+/// the ARN a policy statement names the resource by.
+///
+/// The account is the fifth of the six fields an ARN is written in, so the resource that
+/// follows it — which may carry colons of its own — is left exactly as it was, and a value
+/// that is not an ARN at all is answered unchanged.
+#[must_use]
+pub fn with_masked_account(arn: &str) -> String {
+    let mut fields: Vec<&str> = arn.splitn(6, ':').collect();
+    let Some(account) = fields.get(4).copied() else {
+        return arn.to_string();
+    };
+    let masked: String = account
+        .char_indices()
+        .map(|(index, digit)| {
+            if index + UNMASKED_ACCOUNT_DIGITS < account.len() {
+                ACCOUNT_MASK
+            } else {
+                digit
+            }
+        })
+        .collect();
+    fields[4] = &masked;
+    fields.join(":")
 }
 
 /// Whether `pattern` matches `value`, with IAM's `*` (any run of characters, including
@@ -1317,12 +1562,7 @@ fn conditions_hold(
         let implemented = if existence {
             !absence_holds
         } else {
-            operator == BOOL_OPERATOR
-                || STRING_OPERATORS.contains(&operator)
-                || ARN_OPERATORS.contains(&operator)
-                || NUMERIC_OPERATORS.contains(&operator)
-                || DATE_OPERATORS.contains(&operator)
-                || IP_ADDRESS_OPERATORS.contains(&operator)
+            decides_comparison(operator)
         };
         for (key, expected) in keys {
             let actual: Vec<&str> = request
@@ -2614,6 +2854,41 @@ mod tests {
         }
     }
 
+    /// RULE: masking replaces every digit of the ACCOUNT field but the last four, and leaves
+    /// every other field — including a resource carrying colons and slashes of its own —
+    /// exactly as it was.
+    #[test]
+    fn masking_an_arn_hides_all_but_the_last_four_account_digits() {
+        // The rows span what the rule generalises over: the resource form after the account,
+        // an account shorter than the unmasked tail, an empty account field, and a value that
+        // is not an ARN at all.
+        let rows: &[(&str, &str, &str)] = &[
+            (
+                "a resource with slashes",
+                "arn:aws:execute-api:us-west-2:123456789012:abc123/dev/GET/@connections/{connectionId}",
+                "arn:aws:execute-api:us-west-2:********9012:abc123/dev/GET/@connections/{connectionId}",
+            ),
+            (
+                "a resource with colons of its own",
+                "arn:aws:logs:eu-west-1:000000000000:log-group:/aws/lambda/fn:*",
+                "arn:aws:logs:eu-west-1:********0000:log-group:/aws/lambda/fn:*",
+            ),
+            (
+                "an account shorter than the unmasked tail",
+                "arn:aws:s3:::bucket/key",
+                "arn:aws:s3:::bucket/key",
+            ),
+            ("not an ARN at all", "execute-api:/dev/GET/x", "execute-api:/dev/GET/x"),
+        ];
+        for (case, arn, expected) in rows {
+            let masked = with_masked_account(arn);
+            assert_eq!(
+                masked, *expected,
+                "case {case:?}: expected {expected:?}, got {masked:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_accounts_spellings_come_from_the_principals_own_arn() {
         let rows: [(&str, &str, Vec<String>); 6] = [
@@ -2729,6 +3004,282 @@ mod tests {
                 could, expected,
                 "case {case:?}: expected identity_may_allow_action {expected}, got {could}"
             );
+        }
+    }
+
+    /// RULE: a grant TURNS ON a condition key exactly when a statement that is about the
+    /// request — its action, principal and resource elements cover it — narrows an `Allow`
+    /// with a `Condition` naming that key, whatever the clause then decides and whichever
+    /// operator it is written under.
+    #[test]
+    fn a_grant_turns_on_the_condition_keys_its_own_statements_name() {
+        let named = "sts:SourceIdentity";
+        let other = "sts:ExternalId";
+        // (case, the statements of the resource-based document, whether the grant of
+        // `sts:AssumeRole` to this principal turns on `sts:SourceIdentity`)
+        let rows: [(&str, &str, bool); 9] = [
+            ("no statement at all", "", false),
+            (
+                "an unconditioned grant",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\"}",
+                false,
+            ),
+            (
+                "a grant narrowed by the key, which the request satisfies",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:SourceIdentity\":\"alice\"}}}",
+                true,
+            ),
+            (
+                "the same grant under another operator",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringLike\":{\"STS:SOURCEIDENTITY\":\"a*\"}}}",
+                true,
+            ),
+            (
+                "a grant narrowed by ANOTHER key",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"shared\"}}}",
+                false,
+            ),
+            (
+                "a grant of ANOTHER action narrowed by the key",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:TagSession\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:SourceIdentity\":\"alice\"}}}",
+                false,
+            ),
+            (
+                "a grant to ANOTHER principal narrowed by the key",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/reader\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:SourceIdentity\":\"alice\"}}}",
+                false,
+            ),
+            (
+                "a DENY narrowed by the key",
+                "{\"Effect\":\"Deny\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:SourceIdentity\":\"alice\"}}}",
+                false,
+            ),
+            (
+                "an unconditioned grant beside one narrowed by the key",
+                "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:TagSession\"},\
+                 {\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/writer\"},\
+                 \"Action\":\"sts:AssumeRole\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:SourceIdentity\":\"alice\"}}}",
+                true,
+            ),
+        ];
+        let principals = vec!["arn:aws:iam::000000000000:role/writer".to_string()];
+        let role = "arn:aws:iam::000000000000:role/target";
+        for (case, text, expected) in rows {
+            let document = identity(text);
+            let request = Request::new("sts:AssumeRole", role, &principals);
+            let turns_on = grant_turns_on_condition_key(&document, &request, named);
+            assert_eq!(
+                turns_on, expected,
+                "case {case:?}: expected the grant to turn on {named:?} = {expected}, got \
+                 {turns_on}"
+            );
+            // The key asked about is the one answered: a document narrowed by one key does
+            // not answer for another unless it names that one too.
+            if expected && !text.contains(other) {
+                let turns_on = grant_turns_on_condition_key(&document, &request, other);
+                assert!(
+                    !turns_on,
+                    "case {case:?}: expected the grant not to turn on {other:?}, got {turns_on}"
+                );
+            }
+        }
+    }
+
+    /// RULE: whether a request's value for a condition key satisfies a document's grants is
+    /// decided by the clause itself, through the same reading this evaluator applies
+    /// everywhere: an equality (case-sensitive), a case-insensitive one, a pattern, a set
+    /// qualifier, an `…IfExists` spelling, a negated comparison and a `Null` existence
+    /// assertion each decide their own way, a request carrying no value for the key is the
+    /// case IAM's absence readings turn on, and a document whose grants of the action
+    /// condition on the key not at all asks nothing of it — as do a `Deny` and a grant of
+    /// another action.
+    #[test]
+    fn whether_a_keys_value_satisfies_a_grant_is_decided_by_the_clause() {
+        let key = "sts:ExternalId";
+        let action = "cloudtrail-data:PutAuditEvents";
+        let grant = |condition: &str| {
+            format!(
+                "{{\"Effect\":\"Allow\",\
+                 \"Principal\":{{\"AWS\":\"arn:aws:iam::000000000000:root\"}},\
+                 \"Action\":\"cloudtrail-data:PutAuditEvents\"{condition}}}"
+            )
+        };
+        // (case, the statements of the resource-based document, the values probed and
+        // whether each satisfies the grants)
+        type Probed<'a> = (&'a str, String, Vec<(Option<&'a str>, bool)>);
+        let rows: Vec<Probed<'_>> = vec![
+            (
+                "no statement at all",
+                String::new(),
+                vec![(None, true), (Some("one"), true)],
+            ),
+            (
+                "a grant stating no condition",
+                grant(""),
+                vec![(None, true), (Some("one"), true)],
+            ),
+            (
+                "an equality, which is case-sensitive",
+                grant(",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"one\"}}"),
+                vec![
+                    (None, false),
+                    (Some("one"), true),
+                    (Some("ONE"), false),
+                    (Some("other"), false),
+                ],
+            ),
+            (
+                "two values in one clause, either of which satisfies it",
+                grant(",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":[\"a\",\"b\"]}}"),
+                vec![
+                    (None, false),
+                    (Some("a"), true),
+                    (Some("b"), true),
+                    (Some("c"), false),
+                ],
+            ),
+            (
+                "the key named in another case",
+                grant(",\"Condition\":{\"StringEquals\":{\"STS:EXTERNALID\":\"cased\"}}"),
+                vec![(None, false), (Some("cased"), true), (Some("other"), false)],
+            ),
+            (
+                "a value stated as a JSON number",
+                grant(",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":42}}"),
+                vec![(None, false), (Some("42"), true), (Some("4"), false)],
+            ),
+            (
+                "the clause under a ForAnyValue qualifier",
+                grant(
+                    ",\"Condition\":{\"ForAnyValue:StringEquals\":\
+                     {\"sts:ExternalId\":\"any\"}}",
+                ),
+                vec![(None, false), (Some("any"), true), (Some("other"), false)],
+            ),
+            (
+                // "returns true if there are no values in the request".
+                "the clause under a ForAllValues qualifier",
+                grant(
+                    ",\"Condition\":{\"ForAllValues:StringEquals\":\
+                     {\"sts:ExternalId\":\"all\"}}",
+                ),
+                vec![(None, true), (Some("all"), true), (Some("other"), false)],
+            ),
+            (
+                // "if the key is not present … evaluate the condition element as true".
+                "the clause under an IfExists spelling",
+                grant(
+                    ",\"Condition\":{\"StringEqualsIfExists\":\
+                     {\"sts:ExternalId\":\"maybe\"}}",
+                ),
+                vec![(None, true), (Some("maybe"), true), (Some("other"), false)],
+            ),
+            (
+                "a pattern comparison",
+                grant(",\"Condition\":{\"StringLike\":{\"sts:ExternalId\":\"pre*\"}}"),
+                vec![
+                    (None, false),
+                    (Some("pre"), true),
+                    (Some("prefixed"), true),
+                    (Some("other"), false),
+                ],
+            ),
+            (
+                "a case-insensitive equality",
+                grant(
+                    ",\"Condition\":{\"StringEqualsIgnoreCase\":\
+                     {\"sts:ExternalId\":\"Mixed\"}}",
+                ),
+                vec![
+                    (None, false),
+                    (Some("mixed"), true),
+                    (Some("MIXED"), true),
+                    (Some("other"), false),
+                ],
+            ),
+            (
+                // A negated comparison HOLDS on a key the request carries no value for.
+                "a negated comparison",
+                grant(",\"Condition\":{\"StringNotEquals\":{\"sts:ExternalId\":\"nope\"}}"),
+                vec![(None, true), (Some("other"), true), (Some("nope"), false)],
+            ),
+            (
+                "a Null clause asserting the key is present",
+                grant(",\"Condition\":{\"Null\":{\"sts:ExternalId\":\"false\"}}"),
+                vec![(None, false), (Some("anything"), true)],
+            ),
+            (
+                "a Null clause asserting the key is absent",
+                grant(",\"Condition\":{\"Null\":{\"sts:ExternalId\":\"true\"}}"),
+                vec![(None, true), (Some("anything"), false)],
+            ),
+            (
+                // A clause this evaluator cannot decide does not withhold the answer: only
+                // one it decides to be FALSE does.
+                "a comparison this evaluator does not decide",
+                grant(",\"Condition\":{\"BinaryEquals\":{\"sts:ExternalId\":\"QQ==\"}}"),
+                vec![(None, true), (Some("anything"), true)],
+            ),
+            (
+                "a DENY conditioned on the key, which grants nothing",
+                "{\"Effect\":\"Deny\",\"Principal\":\"*\",\
+                 \"Action\":\"cloudtrail-data:PutAuditEvents\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"denied\"}}}"
+                    .to_string(),
+                vec![(None, true), (Some("denied"), true)],
+            ),
+            (
+                "a grant of ANOTHER action conditioned on the key",
+                "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"cloudtrail:GetChannel\",\
+                 \"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"other\"}}}"
+                    .to_string(),
+                vec![(None, true), (Some("other"), true)],
+            ),
+            (
+                "two grants, each conditioned on its own value",
+                format!(
+                    "{},{}",
+                    grant(",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"a\"}}"),
+                    grant(",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"b\"}}")
+                ),
+                vec![
+                    (None, false),
+                    (Some("a"), true),
+                    (Some("b"), true),
+                    (Some("c"), false),
+                ],
+            ),
+            (
+                "a document that is not a policy at all",
+                "not a statement".to_string(),
+                vec![(None, true), (Some("anything"), true)],
+            ),
+        ];
+        for (case, text, probes) in rows {
+            let document = identity(&text);
+            for (value, expected) in probes {
+                let satisfied = key_value_satisfies_grants(&document, action, key, value);
+                assert_eq!(
+                    satisfied, expected,
+                    "case {case:?} with {key} {value:?}: expected the grants to be satisfied \
+                     = {expected}, got {satisfied}"
+                );
+            }
         }
     }
 }

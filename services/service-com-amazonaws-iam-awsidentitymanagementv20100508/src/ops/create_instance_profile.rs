@@ -179,15 +179,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid … the entire request fails and the resource is not created" (`$Tags`),
-        // which is why this is checked before anything is written.
+        // "If any one of the tags is invalid … the entire request fails and the resource is
+        // not created" (`$Tags`), so the whole supplied list is judged before anything is
+        // written, through the one validation of a tag list this crate holds
+        // (`crate::state::supplied_tags`), which every `Tag*` and `Create*` call shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if crate::state::has_reserved_tag_key(tags.iter().flatten().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
+        {
             return Err(CreateInstanceProfileErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -210,15 +212,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
         // IAM authorizes its own API: the caller's identity-based policies are evaluated
         // before the profile is created and before the store is consulted, on the ARN the
-        // profile WOULD carry, with the tags this request attaches handed to the gate — the
-        // same decision the other creates in this crate make. Nothing is created when it
+        // profile WOULD carry — which the refusal names too, because the profile does not
+        // exist yet — with the tags this request attaches handed to the gate: the same
+        // decision the other creates in this crate make. Nothing is created when it
         // refuses.
+        let created_arn = crate::state::instance_profile_arn(&path, &input.instance_profile_name);
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::CREATE_INSTANCE_PROFILE,
-            &crate::state::instance_profile_arn(&path, &input.instance_profile_name),
-            &format!("instance profile {}", input.instance_profile_name),
+            &created_arn,
+            &created_arn,
             crate::state::authorization::WrittenTags::Pairs(tags.as_deref().unwrap_or_default()),
         )?;
 
@@ -262,15 +266,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // "The role associated with the instance profile" (`$Roles`): a freshly created
             // profile has none until `AddRoleToInstanceProfile` binds one.
             roles: Vec::new(),
-            // An empty `Tags` list is the same as none: report the member only when the
-            // profile actually carries tags.
+            // An empty `Tags` list is HELD as none, the one spelling a record keeps for
+            // an empty tag set; every reader of the profile reports the member either way
+            // (`crate::state::reported_tags`).
             tags,
             instance_profile_name: input.instance_profile_name,
         };
 
-        // The response is the record that was stored, so a caller sees exactly what a
-        // later `GetInstanceProfile` reports. The profile is stored holding NO binding:
-        // a role is bound to it only by `AddRoleToInstanceProfile`.
+        // The response is the record that was stored, reported as every reader of a profile
+        // reports one (`crate::state::reported_instance_profile`), so a caller sees exactly
+        // what a later `GetInstanceProfile` reports. The profile is stored holding NO
+        // binding: a role is bound to it only by `AddRoleToInstanceProfile`.
         store.instance_profiles.insert(
             key,
             crate::state::InstanceProfileRecord {
@@ -278,6 +284,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 role_keys: Vec::new(),
             },
         );
-        Ok(CreateInstanceProfileOutput { instance_profile })
+        Ok(CreateInstanceProfileOutput {
+            instance_profile: crate::state::reported_instance_profile(instance_profile),
+        })
     }
 }

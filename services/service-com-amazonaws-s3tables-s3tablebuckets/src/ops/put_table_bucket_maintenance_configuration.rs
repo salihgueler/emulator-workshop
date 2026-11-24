@@ -178,9 +178,7 @@ fn stored_settings(
         }
     };
     if stored.maintenance_type() != kind {
-        return Err(bad_request(
-            "The maintenance settings must be the settings of the maintenance type.".to_string(),
-        ));
+        return Ok(None);
     }
     Ok(Some(stored))
 }
@@ -231,20 +229,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
         })?;
 
-        // The task this configuration settles. A value outside the modeled enum
-        // is refused at the boundary, so reaching here with an unknown one would
-        // mean the model changed under us; it is refused as client input rather
-        // than silently stored.
+        // The task this configuration settles. A type the resource does not have
+        // is refused in front of dispatch with the sentence this service states
+        // that class with, so reaching here with an unknown one would mean the
+        // model changed under us; it is refused as the same class rather than
+        // silently stored.
         let kind = TableBucketMaintenanceType::from_wire(&input.r#type).ok_or_else(|| {
-            bad_request(format!(
-                "The maintenance type {wire} is not supported.",
-                wire = input.r#type
+            bad_request(crate::state::invalid_maintenance_type_message(
+                &input.r#type,
             ))
         })?;
         let status = match input.value.status.as_deref() {
             None => None,
             Some(wire) => Some(MaintenanceStatus::from_wire(wire).ok_or_else(|| {
-                bad_request(format!("The maintenance status {wire} is not supported."))
+                bad_request(crate::state::INVALID_CONFIGURATION_STATUS_MESSAGE.to_string())
             })?),
         };
         let settings = stored_settings(kind, input.value.settings.as_ref())?;
@@ -258,9 +256,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The operation REPLACES the configuration of the task it names and
         // leaves every other task's alone, so what a read reports for this task
         // afterwards is exactly this request's configuration.
+        let schedule = crate::state::bucket_task_schedule(bucket, kind);
         bucket
             .maintenance
             .insert(kind, TableBucketMaintenance { status, settings });
+        // Turning a task on starts the period it runs in, and turning it off
+        // ends it, so the job this task runs on each of the bucket's tables
+        // reports against the configuration now in force. A put that leaves the
+        // task's status where it was leaves its schedule alone.
+        let enabled = crate::state::bucket_task_is_enabled(bucket, kind);
+        bucket
+            .maintenance_schedules
+            .insert(kind, schedule.with_status(enabled, ::std::time::SystemTime::now()));
         // The lock covers the state change only; everything below is owned.
         drop(store);
 

@@ -173,44 +173,81 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             })
             .into());
         };
-        let _ = ctx;
+        let region = crate::state::request_region(ctx.parts());
 
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
-
-        let mut store = state.lock();
-        let repo = store
-            .repository(&input.repository_name)
-            .map_err(fault_error)?;
-
-        // "If true, deleting the repository force deletes the contents of the
-        // repository": without it a repository that still holds images is left alone.
-        if !input.force && !repo.images.is_empty() {
-            return Err(DeleteRepositoryErrorModeled::RepositoryNotEmptyException(
-                RepositoryNotEmptyException {
-                    message: Some(format!(
-                        "The repository with name '{}' in registry with id '{}' cannot be \
-                         deleted because it still contains images",
-                        repo.name, repo.registry_id
-                    )),
-                },
-            )
-            .into());
+        // `registryId` names the registry holding the repository, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources rather than a malformed parameter
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+        // And whether any policy in force lets this caller perform this action on this
+        // repository is decided before anything is read or written
+        // (`crate::state::authorization`).
+        if let Some(denied) = crate::state::authorization::denied_on_repository(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &input.repository_name,
+        ) {
+            return Err(denied);
         }
 
-        // The repository the caller gets back is the one that was stored, including the
-        // images' own removal: the record and every image in it leaves the store.
-        let removed = store.repositories.remove(&input.repository_name);
-        let Some(removed) = removed else {
-            return Err(DeleteRepositoryErrorModeled::ServerException(ServerException {
-                message: Some(format!(
-                    "the repository '{}' vanished while being deleted",
-                    input.repository_name
-                )),
-            })
-            .into());
+        // The record leaves the store under the lock, and the lock is RELEASED before KMS is
+        // reached below: that call runs another service's handler.
+        let removed = {
+            let mut store = state.lock();
+            let repo = store
+                .repository(&region, &input.repository_name)
+                .map_err(fault_error)?;
+
+            // "If true, deleting the repository force deletes the contents of the
+            // repository": without it a repository that still holds images is left alone.
+            if !input.force && !repo.images.is_empty() {
+                return Err(DeleteRepositoryErrorModeled::RepositoryNotEmptyException(
+                    RepositoryNotEmptyException {
+                        message: Some(format!(
+                            "The repository with name '{}' in registry with id '{}' cannot be \
+                             deleted because it still contains images",
+                            repo.name, repo.registry_id
+                        )),
+                    },
+                )
+                .into());
+            }
+
+            // The repository the caller gets back is the one that was stored, including the
+            // images' own removal: the record and every image in it leaves the store.
+            let removed = store
+                .repositories
+                .remove(&crate::state::repository_key(&region, &input.repository_name));
+            let Some(removed) = removed else {
+                return Err(DeleteRepositoryErrorModeled::ServerException(ServerException {
+                    message: Some(format!(
+                        "the repository '{}' vanished while being deleted",
+                        input.repository_name
+                    )),
+                })
+                .into());
+            };
+            removed
         };
 
+        // The grants this repository held on the account's key were taken FOR this
+        // repository, so the delete that removes it RETIRES those authorizations
+        // (`crate::state::key_grant`): nothing is left holding permission on the key for a
+        // repository that is gone.
+        crate::state::key_grant::retire(ctx, &region, &removed.key_grants).await;
+
         Ok(DeleteRepositoryOutput {
+            // The echoed repository carries the same URI every read of it carried: the
+            // endpoint this emulator answers this caller's registry requests at, followed by
+            // the repository's name (`crate::state::registry_address`).
             repository: Some(
                 removed.to_repository(&crate::state::announced_registry_endpoint(ctx)),
             ),

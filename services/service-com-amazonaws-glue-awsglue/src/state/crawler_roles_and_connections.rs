@@ -155,8 +155,23 @@ pub async fn glue_role_is_unassumable(
     region: &str,
     role: &str,
 ) -> bool {
-    ::service_common::iam_role::role_is_unassumable(
-        ctx,
+    glue_role_is_unassumable_through(ctx.callback(), region, role).await
+}
+
+/// [`glue_role_is_unassumable`] asked through the emulator's own callback rather than through
+/// a request's context, for work this service performs on a task of its own — a job run's
+/// script, which is executed past the life of the call that started the run
+/// ([`super::job_script`]).
+///
+/// The question, the grounds and the answer are [`glue_role_is_unassumable`]'s; only who is
+/// asking differs ([`::service_common::iam_role::role_is_unassumable_through`]).
+pub async fn glue_role_is_unassumable_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role: &str,
+) -> bool {
+    ::service_common::iam_role::role_is_unassumable_through(
+        callback,
         region,
         &glue_role_reference(role).arn,
         GLUE_SERVICE_PRINCIPAL,
@@ -166,12 +181,79 @@ pub async fn glue_role_is_unassumable(
 
 /// The Amazon SQS actions a crawler performs against the event queue of an S3 target it
 /// crawls in event mode: it RECEIVES the change messages, reads the queue's attributes to
-/// learn what is pending, and DELETES each message it has processed.
+/// learn what is pending, and DELETES each message it has processed. Listed in the order
+/// the crawl makes them, which is the order a refusal states the grant it needs in
+/// ([`event_queue_actions_clause`]).
+///
+/// Each is qualified the way the queue's OWN service qualifies its actions — `SQS:` before
+/// the API name, the spelling its policies and its authorization refusals carry (see that
+/// service's `state::permissions::POLICY_ACTION_PREFIX`) — so the action a refusal names is
+/// spelled as the service that owns it spells it. IAM compares an action name without
+/// regard to case, so a role whose document grants `sqs:ReceiveMessage` grants exactly
+/// this.
 pub const EVENT_QUEUE_ACTIONS: [&str; 3] = [
-    "sqs:ReceiveMessage",
-    "sqs:GetQueueAttributes",
-    "sqs:DeleteMessage",
+    "SQS:ReceiveMessage",
+    "SQS:GetQueueAttributes",
+    "SQS:DeleteMessage",
 ];
+
+/// The queue calls a crawl makes, as a refusal lists them: each action in the order the crawl
+/// makes them ([`EVENT_QUEUE_ACTIONS`]), comma-separated and closed by `and`.
+///
+/// The REQUIREMENT clause of [`messages::event_queue_grant_missing`] states the whole grant
+/// the crawl needs rather than the one call that happened to be withheld first, because every
+/// one of them has to be admitted for the crawl to read the queue at all — so a caller is told
+/// what to grant, whichever of them its policies are missing.
+pub fn event_queue_actions_clause() -> String {
+    actions_clause(&EVENT_QUEUE_ACTIONS)
+}
+
+/// The Amazon DynamoDB actions a crawl of a DynamoDB target performs against the table it
+/// names: it READS the table's definition, to learn the key attributes the dataset's columns
+/// are declared from, and then SCANS its items to read those columns off the data. Listed in
+/// the order the crawl makes them, which is the order a refusal states the grant it needs in
+/// ([`dynamodb_target_actions_clause`]).
+///
+/// Each is qualified the way the table's OWN service qualifies its actions — the API name
+/// behind `dynamodb:`, the spelling its own authorization decisions carry — so the action a
+/// refusal names is spelled as the service that owns it spells it. IAM compares an action
+/// name without regard to case.
+pub const DYNAMODB_TARGET_ACTIONS: [&str; 2] = ["dynamodb:DescribeTable", "dynamodb:Scan"];
+
+/// The table calls a crawl makes, as a refusal lists them: each action in the order the crawl
+/// makes them ([`DYNAMODB_TARGET_ACTIONS`]), comma-separated and closed by `and`.
+///
+/// The REQUIREMENT clause of [`messages::dynamodb_target_grant_missing`] states the whole
+/// grant the crawl needs rather than the one call that happened to be withheld first, for the
+/// reason [`event_queue_actions_clause`] gives: every one of them has to be admitted for the
+/// crawl to read the table at all.
+pub fn dynamodb_target_actions_clause() -> String {
+    actions_clause(&DYNAMODB_TARGET_ACTIONS)
+}
+
+/// `actions` as a refusal lists them: comma-separated, with the last one closed by `and`.
+///
+/// ONE renderer, shared by every grant clause this crate states, so two refusals cannot list
+/// the calls they need in two different shapes.
+fn actions_clause(actions: &[&str]) -> String {
+    match actions.split_last() {
+        Some((last, [])) => (*last).to_string(),
+        Some((last, leading)) => format!("{} and {last}", leading.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// Every action name a policy may state about a queue, as the service that OWNS the queue
+/// publishes them.
+///
+/// Read from that service rather than listed here, so the question [`queue_is_disclosed`]
+/// asks — may this role touch that queue AT ALL? — leaves out no call it serves, and a name
+/// added to or withdrawn from its API changes this with it. Each is asked about qualified with
+/// that service's own action prefix, which IAM compares without regard to case, so it decides
+/// exactly as the `SQS:`-spelled [`EVENT_QUEUE_ACTIONS`] do.
+fn queue_action_names() -> Vec<&'static str> {
+    ::service_com_amazonaws_sqs_amazonsqs::state::authorization::policy_action_names()
+}
 
 /// The most policy documents this check reads for ONE role.
 ///
@@ -190,6 +272,39 @@ pub const MAX_ROLE_DOCUMENTS: usize = 32;
 /// rather than left to the request. A create past the ceiling is refused with the
 /// operation's own modelled `InvalidInputException`.
 pub const MAX_CHECKED_EVENT_QUEUES: usize = 32;
+
+/// The most Amazon DynamoDB tables one crawler write may have decided about.
+///
+/// CHOSEN, not documented, for the reason [`MAX_CHECKED_EVENT_QUEUES`] gives: the target
+/// lists carry no modelled length, so the number of distinct tables a request can name — and
+/// with it the number of policy evaluations the write pays for, each over at most
+/// [`MAX_ROLE_DOCUMENTS`] documents — is bounded here rather than left to the request. A
+/// write past the ceiling is refused with the operation's own modelled
+/// `InvalidInputException`.
+pub const MAX_CHECKED_DYNAMODB_TARGETS: usize = 32;
+
+/// Every DISTINCT Amazon DynamoDB table the crawl of `targets` reads, in order: the `Path` of
+/// each DynamoDB target, which is "the name of the DynamoDB table to crawl"
+/// (`DynamoDBTarget$Path`).
+///
+/// The list is DEDUPLICATED: the same table named by two targets is one table to decide
+/// about, and the number of decisions one request can ask for is what
+/// [`MAX_CHECKED_DYNAMODB_TARGETS`] bounds. A target naming no table at all names nothing to
+/// decide about.
+pub fn crawl_dynamodb_tables(targets: &CrawlerTargets) -> Vec<String> {
+    let mut tables: Vec<String> = targets
+        .dynamo_db_targets
+        .iter()
+        .flatten()
+        .filter_map(|target| target.path.as_deref())
+        .map(str::trim)
+        .filter(|table| !table.is_empty())
+        .map(str::to_string)
+        .collect();
+    tables.sort();
+    tables.dedup();
+    tables
+}
 
 /// The identity-based policy documents in force on the role a crawler's `Role` names: its
 /// inline role policies plus the documents of the managed policies attached to it.
@@ -244,10 +359,23 @@ pub fn role_policy_documents(role: &str, iam: &IamState) -> Option<Vec<String>> 
 ///
 /// A crawler that crawls an S3 target from an event queue runs AS its `Role`, so the
 /// policies in force on that role must admit the queue operations the crawl makes
-/// ([`EVENT_QUEUE_ACTIONS`]) on that queue. The decision is made against the account's own
+/// ([`EVENT_QUEUE_ACTIONS`]). The decision is made against the account's own
 /// IAM records — the ones `CreateRole`/`PutRolePolicy`/`AttachRolePolicy` wrote, collected
 /// by [`role_policy_documents`] — through the shared evaluator every service that decides
 /// authorization uses, so no two services answer differently.
+///
+/// EVERY action the crawl makes has to be admitted, so one the documents do not admit settles
+/// THAT the create is refused; which of IAM's rules withheld it (an explicit `Deny`, or no
+/// grant at all) decides nothing, because Glue states its own refusal rather than the queue
+/// service's authorization answer.
+///
+/// WHICH of Glue's two refusals it is, is settled by what those same documents show the role
+/// about the queue ITSELF ([`queue_is_disclosed`]): a role they admit some call on that queue
+/// to is refused with the grant the crawl needs named, since a queue it may touch is a queue
+/// that is there and a missing grant is the only thing left to report
+/// ([`messages::event_queue_grant_missing`]); a role they admit no call on it to is shown
+/// nothing that tells an absent queue from one it may not reach, and is refused with the
+/// sentence that conflates exactly those two ([`messages::event_queue_inaccessible`]).
 ///
 /// The documents are PREPARED once per request and passed in, so a request naming several
 /// queues parses them once rather than once per queue, and the caller holds no IAM guard
@@ -256,16 +384,149 @@ pub fn event_queue_refusal(
     prepared: &[::service_common::iam_authorization::PreparedDocument],
     queue_arn: &str,
 ) -> Option<String> {
-    let withheld = EVENT_QUEUE_ACTIONS.iter().any(|action| {
-        let request = ::service_common::iam_authorization::Request::new(action, queue_arn, &[]);
-        let stated =
-            ::service_common::iam_authorization::identity_decision_prepared(prepared, &request);
-        // Nothing stated is an implicit deny in IAM, and the documents in force on the
-        // role ARE the authority on what it may do: a role whose policies say nothing
-        // about the call may not make it.
-        stated != ::service_common::iam_authorization::Decision::Allowed
-    });
-    withheld.then(|| messages::event_queue_inaccessible(queue_arn))
+    if EVENT_QUEUE_ACTIONS
+        .iter()
+        .all(|action| admits_call(prepared, action, queue_arn))
+    {
+        return None;
+    }
+    Some(if queue_is_disclosed(prepared, queue_arn) {
+        messages::event_queue_grant_missing(queue_arn)
+    } else {
+        messages::event_queue_inaccessible(queue_arn)
+    })
+}
+
+/// Why the crawler role whose policies are `prepared` cannot read a target the crawl of
+/// `targets` would walk, or `None` when those documents admit every read it makes.
+///
+/// A crawl runs AS the crawler's `Role`, so the policies in force on that role must admit the
+/// calls the crawl makes on each store it reads through: the queue operations of an S3 target
+/// crawled in event mode ([`event_queue_refusal`]) and the table reads of a DynamoDB target
+/// ([`dynamodb_target_refusal`]). The targets are decided about in that order, and the first
+/// one the documents do not admit is the refusal — the whole decision is made against the
+/// account's own IAM records through the shared evaluator, so no two services answer
+/// differently.
+///
+/// The documents are PREPARED once per request and passed in, so a request naming several
+/// targets parses them once rather than once per target, and the caller holds no IAM guard
+/// while this runs.
+pub fn crawl_target_grant_refusal(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    region: &str,
+    targets: &CrawlerTargets,
+) -> Option<String> {
+    crawl_event_queues(targets)
+        .iter()
+        .find_map(|queue| event_queue_refusal(prepared, queue))
+        .or_else(|| {
+            crawl_dynamodb_tables(targets)
+                .iter()
+                .find_map(|table| dynamodb_target_refusal(prepared, region, table))
+        })
+}
+
+/// Why the crawler role whose policies are `prepared` cannot read the Amazon DynamoDB table
+/// `table`, or `None` when those documents admit the whole crawl of it.
+///
+/// A crawler with a DynamoDB target reads that table AS its `Role`, so the policies in force
+/// on the role must admit the table calls the crawl makes ([`DYNAMODB_TARGET_ACTIONS`]) on the
+/// table itself ([`dynamodb_table_arn`]). The decision is made against the account's own IAM
+/// records — the ones `CreateRole`/`PutRolePolicy`/`AttachRolePolicy` wrote, collected by
+/// [`role_policy_documents`] — through the shared evaluator every service that decides
+/// authorization uses.
+///
+/// EVERY action the crawl makes has to be admitted, so one the documents do not admit settles
+/// that the write is refused; which of IAM's rules withheld it (an explicit `Deny`, or no
+/// grant at all) decides nothing, because Glue states its own refusal rather than the table
+/// service's authorization answer ([`messages::dynamodb_target_grant_missing`]).
+///
+/// A role the account holds NO document for is shown nothing about the table, so it is not
+/// refused: a role is routinely provisioned with its grant out of band, and a call no document
+/// is in force over is decided by nothing — the reading the crawl's own read authorization
+/// makes of the same records ([`CrawlReadAuthorization::withholds_table_read`]).
+pub fn dynamodb_target_refusal(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    region: &str,
+    table: &str,
+) -> Option<String> {
+    if prepared.is_empty() {
+        return None;
+    }
+    let resource = dynamodb_table_arn(region, table);
+    if DYNAMODB_TARGET_ACTIONS
+        .iter()
+        .all(|action| admits_call(prepared, action, &resource))
+    {
+        return None;
+    }
+    Some(messages::dynamodb_target_grant_missing(table))
+}
+
+/// The resource a policy statement about the Amazon DynamoDB table `table` names:
+/// `arn:aws:dynamodb:<region>:<account>:table/<name>`, in the Region the request reached and
+/// with this emulator's own account segment ([`::engine::emulator_arn`]) — the form that
+/// service mints every table ARN of this account in.
+pub fn dynamodb_table_arn(region: &str, table: &str) -> String {
+    ::engine::emulator_arn(
+        DYNAMODB_ARN_NAMESPACE,
+        region,
+        &format!("{DYNAMODB_TABLE_ARN_SEGMENT}/{table}"),
+    )
+}
+
+/// The ARN vendor field of an Amazon DynamoDB resource.
+const DYNAMODB_ARN_NAMESPACE: &str = "dynamodb";
+
+/// The ARN resource-type segment of an Amazon DynamoDB table.
+const DYNAMODB_TABLE_ARN_SEGMENT: &str = "table";
+
+/// Whether the policies `prepared` admit the role the call `action` on the resource
+/// `resource`.
+///
+/// Nothing stated is an implicit deny in IAM, and the documents in force on the role ARE the
+/// authority on what it may do: a role whose policies say nothing about the call may not make
+/// it. The one reading of that question in this module, so what a refusal is decided on and
+/// what it is WORDED from cannot drift apart.
+fn admits_call(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    action: &str,
+    resource: &str,
+) -> bool {
+    use ::service_common::iam_authorization as authorization;
+
+    let request = authorization::Request::new(action, resource, &[]);
+    matches!(
+        authorization::identity_decision_prepared(prepared, &request),
+        authorization::Decision::Allowed
+    )
+}
+
+/// Whether the policies `prepared` show the role ANYTHING about the queue `queue_arn`: whether
+/// they admit it so much as one of that queue's own service's calls on it
+/// ([`queue_action_names`]).
+///
+/// This is the question that tells Glue's two refusals apart, and it is NOT a requirement on
+/// the create — what an event-mode crawl has to be admitted is [`EVENT_QUEUE_ACTIONS`], and a
+/// role holding that whole grant is never refused. A role admitted any call on the queue has
+/// been shown the queue is there, so the refusal can name the grant it still needs; a role
+/// admitted none has been shown nothing that tells a queue that is not there from one it may
+/// not reach, which is what the other refusal says. A grant of some OTHER service's action on
+/// the same ARN shows nothing about this queue: only the owning service's calls reach it.
+///
+/// The decision is the role's DOCUMENTS alone, exactly as the refusal beside it is: whether a
+/// queue of that ARN is there is the queue service's own answer, and this check does not ask
+/// it — it refuses only what the account's IAM records SHOW, so the two refusals differ by
+/// what the role may do and never by what another service holds.
+fn queue_is_disclosed(
+    prepared: &[::service_common::iam_authorization::PreparedDocument],
+    queue_arn: &str,
+) -> bool {
+    let prefix = ::service_com_amazonaws_sqs_amazonsqs::state::authorization::ACTION_PREFIX;
+
+    queue_action_names()
+        .into_iter()
+        .any(|name| admits_call(prepared, &format!("{prefix}:{name}"), queue_arn))
 }
 
 /// The default version's document of the managed policy `arn` names, or `None` when the

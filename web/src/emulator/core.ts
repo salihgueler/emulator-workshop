@@ -2,6 +2,7 @@
 // synchronously. The page never calls this directly; it runs inside the worker
 // (worker.ts), so a request the emulator waits on cannot freeze the page.
 import { ConsoleStdout, File, OpenFile, WASI } from "@bjorn3/browser_wasi_shim";
+import { controlBuffer, importedMemory, spawnThread, startPool, wasiImports, type WorkerLike } from "./threads.ts";
 import type { TimedResponse, WireRequest, WireResponse } from "./wire.ts";
 
 /** The exports the Rust side defines (see emulator-wasm/src/lib.rs). */
@@ -52,18 +53,59 @@ export async function readModuleBytes(
   return { bytes: bytes.buffer, downloaded };
 }
 
-export async function instantiateCore(bytes: ArrayBuffer): Promise<EmulatorCore> {
-  const fds = [
-    new OpenFile(new File([])),
-    ConsoleStdout.lineBuffered((line) => console.log(`[emulator] ${line}`)),
-    ConsoleStdout.lineBuffered((line) => console.warn(`[emulator] ${line}`)),
-  ];
-  const wasi = new WASI([], [], fds, { debug: false });
-  const { instance } = await WebAssembly.instantiate(bytes, {
-    wasi_snapshot_preview1: wasi.wasiImport,
-  });
-  const exp = instance.exports as unknown as EmulatorExports;
-  wasi.initialize({ exports: exp });
+/** How the full build starts its thread pool. The default is the page's own Web Worker
+ * (thread-worker.ts); the Node scripts pass a `worker_threads` one. */
+export interface CoreOptions {
+  createWorker?: () => WorkerLike;
+  /** How many threads can run at once. */
+  threads?: number;
+}
+
+function browserWorker(): WorkerLike {
+  return new Worker(new URL("./thread-worker.ts", import.meta.url), { type: "module" });
+}
+
+export async function instantiateCore(
+  bytes: ArrayBuffer,
+  options: CoreOptions = {},
+): Promise<EmulatorCore> {
+  const shared = importedMemory(new Uint8Array(bytes));
+  let exp: EmulatorExports;
+  let memory: WebAssembly.Memory;
+  if (shared) {
+    // The full build: one shared memory, and a pool of workers for the threads it starts.
+    // Node defines no `crossOriginIsolated`; a page that is not isolated has it `false`.
+    if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) {
+      throw new Error("this emulator build needs SharedArrayBuffer: serve the page cross-origin isolated (COOP and COEP headers)");
+    }
+    memory = new WebAssembly.Memory(shared);
+    const module = await WebAssembly.compile(bytes);
+    // The main instance first: the first instance to start initializes the shared memory,
+    // including the main thread's thread-local storage. The pool after it.
+    const buffer = controlBuffer(options.threads ?? 16);
+    const control = new Int32Array(buffer);
+    const instance = await WebAssembly.instantiate(module, {
+      env: { memory },
+      wasi: { "thread-spawn": (arg: number) => spawnThread(control, arg) },
+      wasi_snapshot_preview1: wasiImports(memory),
+    });
+    exp = instance.exports as unknown as EmulatorExports;
+    await startPool(module, memory, options.createWorker ?? browserWorker, buffer);
+  } else {
+    const fds = [
+      new OpenFile(new File([])),
+      ConsoleStdout.lineBuffered((line) => console.log(`[emulator] ${line}`)),
+      ConsoleStdout.lineBuffered((line) => console.warn(`[emulator] ${line}`)),
+    ];
+    const wasi = new WASI([], [], fds, { debug: false });
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      wasi_snapshot_preview1: wasi.wasiImport,
+    });
+    exp = instance.exports as unknown as EmulatorExports;
+    wasi.inst = instance as unknown as typeof wasi.inst;
+    memory = exp.memory;
+  }
+  exp._initialize?.();
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -72,11 +114,11 @@ export async function instantiateCore(bytes: ArrayBuffer): Promise<EmulatorCore>
       const wire = encoder.encode(JSON.stringify(request));
       const t0 = performance.now();
       const ptr = exp.input_buffer(wire.length);
-      new Uint8Array(exp.memory.buffer, ptr, wire.length).set(wire);
+      new Uint8Array(memory.buffer, ptr, wire.length).set(wire);
       const len = exp.handle();
-      const response = JSON.parse(
-        decoder.decode(new Uint8Array(exp.memory.buffer, exp.output_ptr(), len)),
-      ) as WireResponse;
+      // `slice` copies: TextDecoder refuses a view of shared memory.
+      const out = new Uint8Array(memory.buffer, exp.output_ptr(), len).slice();
+      const response = JSON.parse(decoder.decode(out)) as WireResponse;
       return { response, ms: performance.now() - t0 };
     },
     reset() {

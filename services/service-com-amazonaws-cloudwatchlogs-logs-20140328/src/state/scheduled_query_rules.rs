@@ -314,12 +314,20 @@ impl Schedule {
         }
     }
 
-    /// How long after `instant_ms` the next instant this schedule names falls — the PERIOD of
-    /// a schedule that names instants at regular intervals, which is what a query stating no
-    /// lookback of its own reads back over.
+    /// The PERIOD of this schedule around `instant_ms`: the gap between the first instant it
+    /// names after that one and the instant it names after THAT — which for a schedule naming
+    /// instants at regular intervals is the interval itself, whatever instant it is asked
+    /// about. `None` when the schedule names no two further instants.
+    ///
+    /// It is the lookback a query stating none of its own reads back over, so it has to be the
+    /// schedule's period rather than the time still to run until the next instant: a run
+    /// triggered at an instant the schedule does NOT name — the first run of a query, which
+    /// falls a short span after the create — would otherwise read back only as far as the next
+    /// named instant is away, a window the time of day decides rather than the schedule.
     pub fn interval_after(&self, instant_ms: i64, timezone: Option<&str>) -> Option<i64> {
-        self.next_after(instant_ms, timezone)
-            .map(|next| next.saturating_sub(instant_ms))
+        let next = self.next_after(instant_ms, timezone)?;
+        self.next_after(next, timezone)
+            .map(|following| following.saturating_sub(next))
     }
 }
 
@@ -367,8 +375,60 @@ pub fn effective_end_time_offset(stated: Option<i64>) -> Option<i64> {
 mod tests {
     use super::{
         effective_end_time_offset, execution_role_arn_refusal, schedule_expression_refusal,
-        DEFAULT_END_TIME_OFFSET_SECONDS, EXECUTION_ROLE_ARN_PATTERN,
+        schedule_of, DEFAULT_END_TIME_OFFSET_SECONDS, EXECUTION_ROLE_ARN_PATTERN,
     };
+
+    /// The PERIOD of a schedule is the gap between the instants it names, whatever instant it
+    /// is read at — which is the lookback a scheduled query stating none of its own reads back
+    /// over, so two consecutive runs of it tile the time line.
+    #[test]
+    fn a_schedules_period_is_the_gap_between_the_instants_it_names() {
+        let hour = 60 * 60 * 1_000i64;
+        let day = 24 * hour;
+        // 2026-01-01T00:00:00Z, so every row's instants are stated against one known day.
+        let midnight = 1_767_225_600_000i64;
+        // (case, the expression, the instant it is read at, the period in milliseconds)
+        let cases: [(&str, &str, i64, i64); 8] = [
+            ("a daily cron read at midnight", "cron(0 3 * * ? *)", midnight, day),
+            (
+                "the same cron read an hour before the instant it names",
+                "cron(0 3 * * ? *)",
+                midnight + 2 * hour,
+                day,
+            ),
+            (
+                "the same cron read a minute after that instant",
+                "cron(0 3 * * ? *)",
+                midnight + 3 * hour + 60_000,
+                day,
+            ),
+            (
+                "an hourly cron read on the hour",
+                "cron(0 * * * ? *)",
+                midnight,
+                hour,
+            ),
+            (
+                "an hourly cron read mid-hour",
+                "cron(0 * * * ? *)",
+                midnight + hour / 2,
+                hour,
+            ),
+            ("a rate of five minutes", "rate(5 minutes)", midnight, 5 * 60 * 1_000),
+            ("a rate of twelve hours", "rate(12 hours)", midnight + 7 * hour, 12 * hour),
+            ("a rate of one day", "rate(1 day)", midnight + 7 * hour, day),
+        ];
+        for (case, expression, read_at, expected) in cases {
+            let schedule = schedule_of(expression)
+                .unwrap_or_else(|| panic!("case {case:?}: {expression} is a schedule"));
+            let actual = schedule.interval_after(read_at, None);
+            assert_eq!(
+                actual,
+                Some(expected),
+                "case {case:?}: expected a period of {expected} ms, got {actual:?}"
+            );
+        }
+    }
 
     /// A schedule expression parses as a six-field `cron(...)` or a well-formed `rate(...)`, and
     /// every value that is neither is refused with the one sentence this class is stated with.
@@ -475,6 +535,58 @@ mod tests {
         }
     }
 
+    /// A schedule's PERIOD is the gap between two CONSECUTIVE instants it names, the same
+    /// span wherever in the cycle it is measured from — which is what a query stating no
+    /// lookback reads back over. Measuring from an instant inside a cycle, where a query's
+    /// first run falls, must not answer the REMAINDER of that cycle.
+    ///
+    /// Every instant below is a fixed epoch value, so no row depends on the wall clock.
+    #[test]
+    fn a_schedules_period_is_the_gap_between_two_instants_it_names() {
+        /// 2026-01-01T00:00:00Z.
+        const MIDNIGHT_MS: i64 = 1_767_225_600_000;
+        const MINUTE_MS: i64 = 60 * 1_000;
+        const HOUR_MS: i64 = 60 * MINUTE_MS;
+        const DAY_MS: i64 = 24 * HOUR_MS;
+
+        // (case, the expression, the period it names)
+        let schedules: [(&str, &str, i64); 5] = [
+            ("a daily cron", "cron(0 3 * * ? *)", DAY_MS),
+            ("an hourly cron", "cron(0 * * * ? *)", HOUR_MS),
+            ("a cron every five minutes", "cron(*/5 * * * ? *)", 5 * MINUTE_MS),
+            ("a rate of five minutes", "rate(5 minutes)", 5 * MINUTE_MS),
+            ("a rate of one day", "rate(1 day)", DAY_MS),
+        ];
+        // Where the measurement is taken from: the top of the day, just after and just before
+        // the instant the daily row names, and the middle of its cycle.
+        let measured_from: [(&str, i64); 4] = [
+            ("at midnight", MIDNIGHT_MS),
+            (
+                "one millisecond after the daily instant",
+                MIDNIGHT_MS + 3 * HOUR_MS + 1,
+            ),
+            ("halfway through the day", MIDNIGHT_MS + 15 * HOUR_MS),
+            (
+                "one minute before the daily instant",
+                MIDNIGHT_MS + 3 * HOUR_MS - MINUTE_MS,
+            ),
+        ];
+        for (schedule_case, expression, period) in schedules {
+            let schedule = schedule_of(expression).unwrap_or_else(|| {
+                panic!("case {schedule_case:?}: {expression:?} names a schedule")
+            });
+            for (from_case, instant_ms) in measured_from {
+                let actual = schedule.interval_after(instant_ms, None);
+                assert_eq!(
+                    actual,
+                    Some(period),
+                    "case {schedule_case:?} measured {from_case:?}: expected a period of \
+                     {period} ms, got {actual:?}"
+                );
+            }
+        }
+    }
+
     /// A write that states no end offset resolves to the documented one; a write that states
     /// one resolves to exactly it, including the boundary values.
     #[test]
@@ -493,6 +605,56 @@ mod tests {
                 Some(expected),
                 "case {case:?}: expected {expected}, got {actual:?}"
             );
+        }
+    }
+
+    /// A schedule's period — what a query stating no lookback of its own reads back over — is
+    /// the span between two consecutive instants the schedule names, and it does not depend on
+    /// the instant it is asked about: two runs of one query read windows of the same length
+    /// however long is left until the next instant when each was triggered.
+    #[test]
+    fn a_schedules_period_is_the_span_between_two_of_its_instants() {
+        const MINUTE_MS: i64 = 60 * 1_000;
+        const HOUR_MS: i64 = 60 * MINUTE_MS;
+        const DAY_MS: i64 = 24 * HOUR_MS;
+
+        // (case, the expression, the timezone it is evaluated in, its period)
+        let schedules: [(&str, &str, Option<&str>, i64); 6] = [
+            ("a daily cron", "cron(0 3 * * ? *)", None, DAY_MS),
+            (
+                "a daily cron in a named timezone",
+                "cron(0 3 * * ? *)",
+                Some("America/New_York"),
+                DAY_MS,
+            ),
+            ("an hourly cron", "cron(0 * * * ? *)", None, HOUR_MS),
+            ("a five-minute cron", "cron(*/5 * * * ? *)", None, 5 * MINUTE_MS),
+            ("a rate of one day", "rate(1 day)", None, DAY_MS),
+            ("a rate of five minutes", "rate(5 minutes)", None, 5 * MINUTE_MS),
+        ];
+        // The instants span what the period must NOT depend on: a moment after an instant the
+        // daily cron names, a moment before the next one, the middle of the gap between two,
+        // and a date in another month.
+        let instants = [
+            "2026-06-01T03:00:01Z",
+            "2026-06-01T02:59:59Z",
+            "2026-06-01T14:17:23Z",
+            "2026-11-09T00:00:00Z",
+        ];
+        for (case, expression, timezone, period) in schedules {
+            let schedule = schedule_of(expression)
+                .unwrap_or_else(|| panic!("case {case:?}: {expression:?} names a schedule"));
+            for instant in instants {
+                let at = ::chrono::DateTime::parse_from_rfc3339(instant)
+                    .expect("a fixed instant")
+                    .timestamp_millis();
+                let actual = schedule.interval_after(at, timezone);
+                assert_eq!(
+                    actual,
+                    Some(period),
+                    "case {case:?} at {instant}: expected a period of {period} ms, got {actual:?}"
+                );
+            }
         }
     }
 }

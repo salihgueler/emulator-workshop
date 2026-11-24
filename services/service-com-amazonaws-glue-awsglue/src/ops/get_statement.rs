@@ -7,13 +7,21 @@
 //! Reports the statement a session minted an `Id` for
 //! ([`crate::state::SessionEntry::statements`]): the code the run submitted, the state it
 //! has reached and the instants it moved between all come from that record, so this read
-//! and the `RunStatement` that wrote it agree. A session this Region never created, or an
-//! id that session never minted, is a miss rather than an invented statement.
+//! and the `RunStatement` that wrote it agree. A session this Region never created is a miss
+//! rather than an invented statement, and so is an `Id` outside the id space of the session
+//! it was asked for; an `Id` INSIDE that space the session does not hold is refused as a
+//! state of the session, not as a statement that does not exist
+//! ([`crate::state::SessionEntry::statement_id_in_live_space`]).
 //!
 //! The one write this read makes is the state change the CLOCK had already made due: a
 //! statement leaves the state its run put it in at an instant that run recorded, whether
 //! or not anybody called, so materialising it here reports the state the clock had already
 //! reached instead of a stale one.
+//!
+//! The statements of a session are held by the remote Spark runtime environment it IS, so a
+//! session that has ENDED ([`crate::state::session_has_ended`]) has no runtime a statement of
+//! it could be read from: the read is then refused as invalid input rather than reporting a
+//! record no runtime holds any more.
 //!
 //! ## Shape of an operation
 //!
@@ -172,6 +180,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the session id and the statement id together are the whole address this read
         // resolves.
         let region = crate::state::request_region(ctx.parts());
+        // The EXECUTION a statement of this session is still owed was owed the instant that
+        // statement was submitted, whoever submitted it, so this read hands off what was
+        // already owed before it reports — exactly as a read of a job's runs performs the
+        // script a run was owed ([`crate::state::perform_owed_session_statements`]). The code
+        // is run only inside the contained, bounded interpreter that module states the
+        // containment and the bounds of; this read applies no host capability to it. Awaited
+        // with no store guard held; nothing of the code itself is waited for.
+        crate::state::perform_owed_session_statements(
+            &*self.engine,
+            ctx,
+            &region,
+            &input.session_id,
+        )
+        .await;
         let now = ::std::time::SystemTime::now();
         let mut store = state.lock();
         let Some(session) = store.session_mut(&region, &input.session_id) else {
@@ -185,17 +207,55 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        // The only write a read makes: the state changes the clock had already made due.
+        // The only writes a read makes: the status and the states the clock had already made
+        // due. The session's own status decides whether this read has a runtime to report a
+        // statement of at all, so it is materialised rather than read stale.
+        session.settle_if_due(now);
         session.settle_due_statements(now);
 
+        // The statements of a session are held by the remote Spark runtime environment it
+        // IS, so a session that has ENDED — its environment never came up, its own timeout
+        // ended it, or a stop took it down — has no runtime a statement of it could be read
+        // from, and the read is refused as invalid input rather than reporting a record no
+        // runtime holds any more. The same reading `ListStatements` takes of the same
+        // statuses.
+        if crate::state::session_has_ended(&session.status) {
+            return Err(GetStatementErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(crate::state::messages::session_not_ready(
+                        &input.session_id,
+                        &session.status,
+                    )),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
+
         let Some(statement) = session.statement(input.id) else {
+            // Which refusal an id this session does not hold answers follows from whether
+            // the id is one of this session's own at all: an `Id` the session has minted, or
+            // the one it would mint next, names a statement slot of this session's runtime
+            // ([`crate::state::SessionEntry::statement_id_in_live_space`]), so what the read
+            // cannot serve is reported as a state of the SESSION; an id outside that space
+            // names no statement of any session, which is the statement miss.
+            if session.statement_id_in_live_space(input.id) {
+                return Err(GetStatementErrorModeled::IllegalSessionStateException(
+                    IllegalSessionStateException {
+                        // The service's fixed sentence for this refusal, which has no
+                        // variable part: neither the session nor the id appears in it.
+                        message: Some(
+                            crate::state::messages::STATEMENT_ILLEGAL_SESSION_STATUS.to_string(),
+                        ),
+                    },
+                )
+                .into());
+            }
             return Err(GetStatementErrorModeled::EntityNotFoundException(
                 EntityNotFoundException {
-                    // The refusal names the pair that resolved to nothing.
-                    message: Some(crate::state::messages::statement_not_found(
-                        &input.session_id,
-                        input.id,
-                    )),
+                    // The refusal names the statement id that resolved to nothing, and
+                    // nothing else.
+                    message: Some(crate::state::messages::statement_not_found(input.id)),
                     from_federation_source: None,
                 },
             )

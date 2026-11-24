@@ -185,9 +185,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        // `registryId` names the registry holding the repository; this emulator serves
-        // exactly one registry — its own account's.
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
+        // `registryId` names the registry holding the repository, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources rather than a malformed parameter
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+        // And whether any policy in force lets this caller perform this action on this
+        // repository is decided before anything is read or written
+        // (`crate::state::authorization`).
+        if let Some(denied) = crate::state::authorization::denied_on_repository(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &input.repository_name,
+        ) {
+            return Err(denied);
+        }
 
         // A value outside `ImageTagMutability`, and a filter list outside
         // `@length(1..5)` or the filter alphabet, were already refused at the boundary.
@@ -200,9 +219,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         crate::state::check_exclusion_filters(&input.image_tag_mutability, &filters)
             .map_err(fault_error)?;
 
+        let region = crate::state::request_region(ctx.parts());
         let mut store = state.lock();
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(&region, &input.repository_name)
             .map_err(fault_error)?;
 
         // A put REPLACES the configuration: the setting and the filters this request
@@ -219,7 +239,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             operation = Self::NAME,
             repository = %repo.name,
             registry_id = %repo.registry_id,
-            region = %crate::state::request_region(ctx.parts()),
+            region = %region,
             previous_image_tag_mutability = %previous,
             image_tag_mutability = %repo.image_tag_mutability,
             exclusion_filters = repo.image_tag_mutability_exclusion_filters.len(),

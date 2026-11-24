@@ -38,14 +38,16 @@ impl StoredAlarm {
     }
 }
 
-/// The `CreationId` a write that CREATES a metric alarm mints for it: `<uuid>/<epoch-millis>`
-/// — a uuid identifying the write, and the instant it happened at in milliseconds.
+/// The `CreationId` a write that CREATES a resource of this service mints for it:
+/// `<uuid>/<epoch-millis>` — a uuid identifying the write, and the instant it happened at in
+/// milliseconds. One minting for every resource whose reads carry a creation identity (a metric
+/// alarm, an alarm mute rule), so no two of them report the identity in different forms.
 ///
 /// The uuid is minted from this process's own opaque bytes ([`minted_bytes`]) and rendered by
 /// the workspace's ONE rendering of 16 opaque bytes as a version-4 uuid, so neither the version
 /// and variant bits nor the hyphenated layout is spelled out here. Nothing in it comes from the
-/// request: two alarms created with identical configuration carry different creation
-/// identities, and re-creating one alarm never reproduces the id it had.
+/// request: two resources created with identical configuration carry different creation
+/// identities, and re-creating one never reproduces the id it had.
 pub fn alarm_creation_id(now_secs: f64) -> String {
     format!(
         "{}/{}",
@@ -73,10 +75,15 @@ fn epoch_millis(secs: f64) -> i64 {
 /// not derivable from the clock). Nothing here comes from the request, so a creation identity
 /// is never a function of client input.
 ///
+/// Shared by every identity this service MINTS — a creation identity, and the identifier a write
+/// mints for an anomaly detection model
+/// ([`super::anomaly_detector_reads::minted_anomaly_detector_id`]) — so one mixing serves them
+/// all.
+///
 /// This is adequate for an emulator's opaque values but it is not an OS CSPRNG: if
 /// `getrandom`/`rand` is ever declared in the workspace manifest, mint from it and delete this
 /// mixing.
-fn minted_bytes() -> [u8; 16] {
+pub(crate) fn minted_bytes() -> [u8; 16] {
     use ::sha2::{Digest, Sha256};
     use std::hash::{BuildHasher, Hasher};
 

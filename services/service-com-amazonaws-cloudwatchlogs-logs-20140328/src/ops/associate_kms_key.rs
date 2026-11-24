@@ -5,8 +5,9 @@
 //! account's query results — once the key itself is resolved in KMS
 //! ([`crate::state::kms_key_reference`]) and the KEY's own key policy lets CloudWatch Logs
 //! encrypt that resource's data with it ([`crate::state::kms_key_grant`]); an identifier that
-//! is not a key's ARN, a key KMS reports no usable key for, and an association the key policy
-//! does not cover are each refused and nothing is recorded. The association lives in the
+//! is not a key's ARN, a key ARN naming another Region than this one, a key KMS reports no
+//! usable key for, and an association the key policy does not cover are each refused and
+//! nothing is recorded. The association lives in the
 //! shared store, where `DescribeLogGroups` projects a log group's as `LogGroup$kmsKeyId`. This
 //! is the ONLY file to touch for this operation.
 //!
@@ -224,14 +225,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ))
         };
 
-        // "The Amazon Resource Name (ARN) of the KMS key to use when encrypting log
-        // data": an identifier that names no key KMS can find, and a key KMS reports in a
-        // state it cannot be used in, are each refused before anything is recorded
-        // ([`crate::state::kms_key_reference`]). Asked of KMS with no lock held.
-        if let Some(message) =
-            crate::state::kms_key_reference::refusal_for(ctx, &region, &input.kms_key_id).await
+        // "The Amazon Resource Name (ARN) of the KMS key to use when encrypting log data":
+        // a value that is not a key's ARN names no key this member takes, and a key ARN naming
+        // another Region than the one this request resolves keys in names no key findable here
+        // — both are the identifier itself being wrong, and both are judged FIRST, because
+        // they need neither the store nor KMS ([`crate::state::kms_key_reference::is_key_arn`],
+        // [`crate::state::kms_key_reference::names_another_region`]).
+        if !crate::state::kms_key_reference::is_key_arn(&input.kms_key_id)
+            || crate::state::kms_key_reference::names_another_region(&input.kms_key_id, &region)
         {
-            return Err(invalid(message));
+            return Err(invalid(
+                crate::state::kms_key_reference::KEY_NOT_FOUND_MESSAGE.to_string(),
+            ));
         }
 
         // "you specify either the logGroupName parameter or the resourceIdentifier
@@ -270,6 +275,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::query_results_arn(&region)
             }
         };
+
+        // What KMS answers about the key the request names, asked with no lock held. A key KMS
+        // holds none of is one this service cannot encrypt the named resource with, which is
+        // how it reports a key whose own policy does not cover that resource too: from the
+        // caller's side the two are one condition — the key cannot be used here — so one
+        // sentence states both possibilities, around the ARN of the resource the key was asked
+        // to encrypt ([`crate::state::kms_key_grant::key_not_usable_message`]). A key KMS DOES
+        // report, in a state it cannot encrypt in, is the VALUE of `kmsKeyId` being wrong
+        // instead: "if you attempt to associate a KMS key with a log group but [...] the KMS
+        // key is disabled, you receive an InvalidParameterException error".
+        match crate::state::kms_key_reference::usability(ctx, &region, &input.kms_key_id).await {
+            crate::state::kms_key_reference::KeyUsability::NoSuchKey => {
+                return Err(AssociateKmsKeyError::access_denied(
+                    crate::state::kms_key_grant::key_not_usable_message(&encrypted_resource_arn),
+                ));
+            }
+            crate::state::kms_key_reference::KeyUsability::Disabled => {
+                return Err(invalid(
+                    crate::state::kms_key_reference::KEY_DISABLED_MESSAGE.to_string(),
+                ));
+            }
+            // The two answers decided from the identifier alone are refused above, before
+            // anything is read or asked, so reaching here with one of them is impossible.
+            crate::state::kms_key_reference::KeyUsability::OutOfRegion
+            | crate::state::kms_key_reference::KeyUsability::NotAKeyReference
+            | crate::state::kms_key_reference::KeyUsability::NotRefused => {}
+        }
 
         // "After a KMS key is associated with a log group, all newly ingested data for the
         // log group is encrypted using the KMS key": whether this key MAY encrypt that data

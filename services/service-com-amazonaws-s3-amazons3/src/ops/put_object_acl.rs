@@ -166,9 +166,12 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-s3-amazons3.json");
 // The model lists `NoSuchKey` for this operation, and `Bucket` is an @httpLabel too, so a
 // request can name a bucket this emulator does not hold — AWS answers the service-wide
 // `NoSuchBucket` ("The specified bucket does not exist", `httpError 404`) for that. A
-// request naming its ACL in two of the three ways at once is one whose "parameter or
-// header in your request isn't valid", which is `InvalidRequest` (`httpError 400`) — the
-// same two widenings `PutBucketAcl` takes, for the same two causes.
+// request naming its ACL in two HEADER forms at once is one whose "parameter or header in
+// your request isn't valid", which is `InvalidRequest` (`httpError 400`) — worded through
+// the unmodelled channel, because the sentence S3 states for that pair is its own
+// (`crate::scaffolded::Scaffolded::both_acl_forms`), while a BODY beside a header form is
+// the different class `UnexpectedContent` names. The same two widenings `PutBucketAcl`
+// takes, for the same two causes.
 #[smithy_macros::operation_error(
     "com.amazonaws.s3#PutObjectAcl",
     extra_errors = ["NoSuchBucket", "InvalidRequest"]
@@ -369,15 +372,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObjectAcl<Eng>
         };
         // A delete marker has no object behind it to carry an ACL: 405, the status S3
         // answers an object-level call on a marker with, as `GetObjectAcl` answers it for
-        // the same cause.
-        if version_id.is_some_and(|named| {
-            bucket
-                .stored_version(&input.key, named)
-                .is_some_and(|stored| stored.as_delete_marker().is_some())
-        }) {
-            return Err(crate::scaffolded::Scaffolded::method_not_allowed(
+        // the same cause — naming the marker in the refusal's two headers (see
+        // `crate::service::wire`'s delete-marker note).
+        if let Some(marker) =
+            version_id.and_then(|named| bucket.delete_marker_version(&input.key, named))
+        {
+            return Err(crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
                 OBJECT_ACL_WRITE_METHOD,
-                crate::state::DELETE_MARKER_RESOURCE_TYPE,
+                marker,
             ));
         }
         // "Version ID used to reference a specific version of the object"
@@ -395,13 +397,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObjectAcl<Eng>
                 None => PutObjectAclErrorModeled::NoSuchKey(NoSuchKey {}).into(),
             });
         }
-        // The version this write sets the ACL of: the id the store holds for the address
-        // resolved just above, and none for a version that has none (the current object of
-        // a bucket whose versioning was never enabled, and the null version of a suspended
-        // one). Read before the write, which changes no version's id.
-        let acted_on = bucket
-            .addressed_object(&input.key, version_id)
-            .and_then(|object| object.version_id.clone());
+        // The version this write sets the ACL of: the id the store minted for the address
+        // resolved just above, and `null` for the version a bucket that carries a versioning
+        // configuration stored while its status was not `Enabled`
+        // ([`crate::state::Bucket::reported_version_id`]) — none at all for a bucket whose
+        // versioning was never set. Read before the write, which changes no version's id.
+        let acted_on = bucket.reported_version_id(
+            bucket
+                .addressed_object(&input.key, version_id)
+                .and_then(|object| object.version_id.as_deref()),
+        );
 
         // The ACL the request names becomes the object version's ACL in full, whether it
         // had one already or still carried the default. The store reports what the write
@@ -543,7 +548,12 @@ fn requested_grants(
         return Err(crate::scaffolded::Scaffolded::both_acl_forms());
     }
     if policy.is_some() && (input.acl.is_some() || headers_name_an_acl) {
-        return Err(PutObjectAclErrorModeled::InvalidRequest(InvalidRequest {}).into());
+        // The ACL is named in the headers AND a payload came with it: "you can choose to set
+        // the ACL on an object using either the request body or the headers" (this
+        // operation's own documentation) is an either/or, so the body is content this call
+        // does not take — which S3 refuses as such rather than as a bad argument
+        // ([`crate::scaffolded::Scaffolded::unexpected_content`]).
+        return Err(crate::scaffolded::Scaffolded::unexpected_content());
     }
 
     if let Some(policy) = policy {

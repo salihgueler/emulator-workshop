@@ -14,6 +14,12 @@
 //! here named after an operation would make that operation's own module name
 //! ambiguous inside `ops` (`E0659`).
 
+// The schema and serializer macros a structure needs when the wire carries a member the
+// on-disk model does not declare — see that module's own note. `#[macro_use]`, and
+// declared FIRST, so the macros are in the textual scope of every `*_types` module below.
+#[macro_use]
+pub mod recorded_member_wire;
+
 pub mod accept_delegation_request_types;
 pub mod acquire_role_types;
 pub mod add_client_id_to_open_id_connect_provider_types;
@@ -80,6 +86,7 @@ pub mod get_access_key_last_used_types;
 pub mod get_account_authorization_details_types;
 pub mod get_account_password_policy_types;
 pub mod get_account_properties_types;
+pub mod get_account_summary_types;
 pub mod get_context_keys_for_custom_policy_types;
 pub mod get_context_keys_for_principal_policy_types;
 pub mod get_credential_report_types;
@@ -325,6 +332,8 @@ pub use get_account_authorization_details_types::*;
 pub use get_account_password_policy_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_account_properties_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use get_account_summary_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_context_keys_for_custom_policy_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]

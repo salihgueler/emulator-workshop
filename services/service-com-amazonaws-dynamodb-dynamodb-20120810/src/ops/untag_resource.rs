@@ -196,6 +196,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(lift)?;
 
+        // A tag removal states the keys it removes in a list, so a list with no entries
+        // states no removal: it is refused as INPUT, before the resource it addressed is
+        // looked up, whichever resource that would have been
+        // ([`crate::state::check_tag_entries_stated`]).
+        crate::state::check_tag_entries_stated(
+            crate::state::TAG_KEY_LIST_ENTRY,
+            input.tag_keys.len(),
+        )
+        .map_err(lift)?;
+
         // The key list is caller-sized, so it is bounded BEFORE anything walks it: a
         // table carries at most `MAX_TAGS_PER_TABLE` tags, so a request naming more
         // keys than that names keys no resource can hold.
@@ -203,19 +213,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(too_many_keys());
         }
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         // Finish the transition the clock already made due, so a table whose
         // DeleteTable span has elapsed is not edited after it is gone.
         store.apply_due_transitions(now);
         let table = store.table_by_arn_mut(&resource).map_err(lift)?;
+        // A caller the policies in force do not let edit this table's tags is refused
+        // before anything is written.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            table,
+            "dynamodb:UntagResource",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
         // "The operation conflicts with the resource's availability" — a table being
         // deleted cannot take a configuration change.
         if table.status(now) == crate::state::TableStatus::Deleting {
             return Err(UntagResourceErrorModeled::ResourceInUseException(
                 ResourceInUseException {
-                    message: Some(format!(
-                        "Resource {} is being deleted and cannot be untagged",
-                        resource.arn
+                    message: Some(crate::state::being_deleted_message(
+                        &resource.arn,
+                        crate::state::TAG_REMOVAL_ACTION,
                     )),
                 },
             )

@@ -12,8 +12,15 @@
 //! error it is.
 
 use super::*;
+use std::collections::HashSet;
+mod key_paths;
+pub use key_paths::*;
 mod operands;
 pub use operands::*;
+mod request_shape;
+mod legacy_conditions;
+pub use legacy_conditions::*;
+use request_shape::*;
 
 /// The most any one expression member may carry: "Maximum length of any expression
 /// string is 4 KB" ("Service, Account, and Table Quotas"), plus the ceilings on the
@@ -23,6 +30,17 @@ pub use operands::*;
 pub const MAX_EXPRESSION_BYTES: usize = 4096;
 pub const MAX_EXPRESSION_TOKENS: usize = 1024;
 pub const MAX_EXPRESSION_DEPTH: usize = 16;
+
+/// The most OPERATORS AND FUNCTIONS one expression may state: "the maximum number of
+/// operators or functions allowed in an expression is 300" ("Service, Account, and Table
+/// Quotas", the expression-parameter entry), which that entry states with the example that
+/// the expression `a IN (b, c, d)` contains ONE operator — the `IN` — however many values
+/// its list carries.
+///
+/// A quota of the EXPRESSION LANGUAGE rather than of one member, so it is held wherever an
+/// expression is read ([`tokenize_expression_spanned`]): a filter, a condition, a key
+/// condition and an update are each refused past it.
+pub const MAX_EXPRESSION_OPERATORS: usize = 300;
 
 /// The most actions one update may state, whichever member states them.
 ///
@@ -48,13 +66,16 @@ pub const MAX_UPDATE_ACTIONS: usize = MAX_EXPRESSION_TOKENS / 3;
 /// `ValidationException`.
 pub const MAX_LEGACY_CONDITIONS: usize = MAX_EXPRESSION_TOKENS / 3;
 
-/// The most values one `IN` comparison may list: "The list can contain up to 100
-/// values, separated by commas" (the Developer Guide's comparison-operator reference
-/// for `IN`).
+/// The most values one `IN` OPERATOR of the expression language may list: "The list can
+/// contain up to 100 values, separated by commas" (the Developer Guide's
+/// comparison-operator reference for `IN`).
 ///
-/// One ceiling for the legacy spelling of that comparison, whose `AttributeValueList`
-/// has no modelled length, so what one `IN` entry costs per item read is a constant of
-/// the service rather than of the request body.
+/// A ceiling of that OPERATOR, so it binds the expression spelling alone. The legacy
+/// `Condition$AttributeValueList` the pre-expression filters compare through states no such
+/// count — "AttributeValueList can contain one or more AttributeValue elements of type
+/// String, Number, or Binary" (`ComparisonOperator`, the `IN` entry) — so a legacy entry is
+/// served however many values it lists, held only to the ceiling every collection a request
+/// carries is held to ([`MAX_COLLECTION_MEMBERS`]).
 pub const MAX_IN_OPERANDS: usize = 100;
 
 /// The most members one COLLECTION attribute — a set, a list or a map — may carry,
@@ -101,6 +122,16 @@ impl CompareOp {
             Self::GreaterOrEqual => ">=",
         }
     }
+
+    /// Whether this comparison ORDERS its two operands rather than only asking whether
+    /// they denote the same value.
+    ///
+    /// DynamoDB documents an order for the three scalar types alone, so only these
+    /// comparisons hold their operands to it ([`check_orderable_operand`]); equality is
+    /// defined between values of every type.
+    fn orders(self) -> bool {
+        !matches!(self, Self::Equal | Self::NotEqual)
+    }
 }
 
 /// One lexical token of a DynamoDB expression.
@@ -133,7 +164,11 @@ pub enum ExprToken {
 /// expression, or a keyword. A name outside this set is reachable only through
 /// `ExpressionAttributeNames`, which is what that member is for ("To prevent special
 /// characters in an attribute name from being misinterpreted in an expression").
-fn is_expression_word_char(character: char) -> bool {
+///
+/// One alphabet for every expression grammar of this service, the
+/// `KeyConditionExpression` one the `Query` handler reads included, so a name a request
+/// has to alias is the same name in all of them.
+pub fn is_expression_word_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
 }
 
@@ -153,13 +188,35 @@ fn is_expression_word_char(character: char) -> bool {
 pub fn expression_size_exceeded(member: &str) -> RequestError {
     expression_refusal(
         envelopes_expression_refusals(member),
-        format!("Invalid {member}: Expression size has exceeded the maximum allowed size;"),
+        expression_clause(member, "Expression size has exceeded the maximum allowed size;"),
     )
+}
+
+/// The MEMBER a PartiQL statement's expressions are read as: the statement itself is what
+/// the request carries, so it is the one "member" that is not an expression member of a
+/// request at all ([`super::partiql`] renders a statement's clauses into this grammar and
+/// parses them under this name).
+pub(super) const STATEMENT_MEMBER: &str = "Statement";
+
+/// One clause about an expression, stated for the member it travelled in.
+///
+/// Every refusal the expression languages raise names the member that carried the text —
+/// `Invalid <member>: <clause>` — because that is what tells a caller which member of its
+/// request holds the mistake. The PartiQL surface has no such member: the request carries
+/// a `Statement`, whose clauses are lowered onto this grammar, so AWS states those
+/// refusals as the bare clause and a client reading one gets the defect class without a
+/// member name in front of it ([`STATEMENT_MEMBER`]).
+fn expression_clause(member: &str, detail: &str) -> String {
+    if member == STATEMENT_MEMBER {
+        return detail.to_string();
+    }
+    format!("Invalid {member}: {detail}")
 }
 
 /// One clause of the validation envelope for a refusal the EXPRESSION language raises:
 /// AWS states the detail behind the expression member it came from, so a caller reading
-/// the message knows which member of the request carried the mistake.
+/// the message knows which member of the request carried the mistake — except on the
+/// statement surface, whose refusals are stated bare ([`expression_clause`]).
 ///
 /// Whether the clause is wrapped in the `<N> validation error(s) detected: ` envelope
 /// follows the MEMBER: the members a WRITE states its intent through are validated
@@ -168,7 +225,7 @@ pub fn expression_size_exceeded(member: &str) -> RequestError {
 fn invalid_expression_member(member: &str, detail: &str) -> RequestError {
     expression_refusal(
         envelopes_expression_refusals(member),
-        format!("Invalid {member}: {detail}"),
+        expression_clause(member, detail),
     )
 }
 
@@ -228,6 +285,168 @@ pub fn undefined_value(member: &str, placeholder: &str) -> RequestError {
     invalid_expression_member(member, &undefined_value_clause(placeholder))
 }
 
+/// The refusal for an expression member that carries no expression at all: AWS names the
+/// member and states that fact, rather than pointing at a token there is none of.
+///
+/// One wording for every expression member of this service, whichever grammar reads it —
+/// a member holding nothing (or nothing but whitespace) states no expression, which is a
+/// different fact from one whose text a parser stopped inside.
+pub fn expression_is_empty(member: &str) -> RequestError {
+    invalid_expression_member(member, "The expression can not be empty;")
+}
+
+/// The refusal for a document path naming more levels than a stored attribute may nest
+/// ([`MAX_ATTRIBUTE_DEPTH`]): AWS states the quota was broken and reports how deep the
+/// offending path actually went, counted off the path the request wrote, rather than
+/// restating the limit.
+///
+/// One wording for every expression member a path can be written in — a projection, a
+/// filter, a condition, a key condition and an update all address the item through the same
+/// path grammar — so the sentence cannot drift between them, and it carries the validation
+/// envelope exactly where every other refusal about that member's expression does
+/// ([`invalid_expression_member`]).
+fn too_many_nesting_levels(member: &str, levels: usize) -> RequestError {
+    invalid_expression_member(
+        member,
+        &format!("The document path has too many nesting levels; nesting levels: {levels}"),
+    )
+}
+
+/// The refusal for an operand position a function reads an item LOCATION through, given
+/// anything other than a document path: AWS names the function and that it takes a path.
+///
+/// The functions that read an attribute of the item — `attribute_exists`,
+/// `attribute_type`, `begins_with`, `contains`, `size`, `if_not_exists` — take a PATH
+/// first ("attribute_exists (path)" and the rest of the `ConditionExpression` function
+/// reference spell it), so a `:placeholder` written there names no location at all. Worded
+/// the same way the statement surface words that defect.
+fn requires_document_path(member: &str, operator_or_function: &str) -> RequestError {
+    invalid_expression_member(member, &document_path_required_clause(operator_or_function))
+}
+
+/// That defect's CLAUSE, stated once for every surface of this service that reads a call:
+/// the expression members below state it behind the member that carried the expression, and
+/// the statement surface states it on its own ([`super::partiql`]), so the sentence cannot
+/// drift between the two.
+pub(super) fn document_path_required_clause(operator_or_function: &str) -> String {
+    format!(
+        "Operator or function requires a document path; operator or function: \
+         {operator_or_function}"
+    )
+}
+
+/// The refusal for a call carrying a number of operands its function does not take: AWS
+/// names the function and how many operands the call carried, both read off the request.
+///
+/// The arity is a fact of the call's own TEXT, so it is settled where the expression is
+/// read rather than reported as the position the grammar stopped at.
+fn incorrect_operand_count(
+    member: &str,
+    operator_or_function: &str,
+    operands: usize,
+) -> RequestError {
+    invalid_expression_member(
+        member,
+        &operand_count_clause(operator_or_function, operands),
+    )
+}
+
+/// That defect's CLAUSE, stated once for both surfaces, like the one above.
+pub(super) fn operand_count_clause(operator_or_function: &str, operands: usize) -> String {
+    format!(
+        "Incorrect number of operands for operator or function; operator or function: \
+         {operator_or_function}, number of operands: {operands}"
+    )
+}
+
+/// One attribute value as a refusal about an OPERAND echoes it: its type tag and the text
+/// it carries, in the shape this family of messages states an operand in.
+/// Only the three types DynamoDB ORDERS can reach this — the two bounds of a `BETWEEN`
+/// are held to those before they are compared ([`check_orderable_operand`]) — so a
+/// collection carries no text of its own here.
+fn rendered_operand(value: &AttributeValue) -> String {
+    let text = match value {
+        AttributeValue::S(text) | AttributeValue::N(text) => text.clone(),
+        AttributeValue::B(bytes) => ::aws_smithy_types::base64::encode(bytes),
+        _ => String::new(),
+    };
+    format!("AttributeValue: {{{}:{text}}}", attribute_value_type(value))
+}
+
+/// The refusal for a `BETWEEN` whose two bounds the request stated the wrong way round.
+///
+/// "BETWEEN — ... true if a is greater than or equal to b, and less than or equal to c"
+/// (the `ConditionExpression` comparator reference): a lower bound above the upper one
+/// selects nothing whatever the item holds, so it is the request's mistake and not an
+/// unmet condition. AWS echoes both bounds as the operands they are.
+fn between_bounds_out_of_order(
+    member: &str,
+    low: &AttributeValue,
+    high: &AttributeValue,
+) -> RequestError {
+    invalid_expression_member(
+        member,
+        &format!(
+            "The BETWEEN operator requires upper bound to be greater than or equal to lower \
+             bound; lower bound operand: {}, upper bound operand: {}",
+            rendered_operand(low),
+            rendered_operand(high)
+        ),
+    )
+}
+
+/// The refusal for a `BETWEEN` whose two bounds the request stated in DIFFERENT types.
+///
+/// "BETWEEN — ... true if a is greater than or equal to b, and less than or equal to c"
+/// (the `ConditionExpression` comparator reference): the two bounds draw one range, and
+/// DynamoDB orders values only WITHIN a type ("For type Number, value comparisons are
+/// numeric. String value comparisons ... are based on ASCII character code values" — the
+/// `AttributeValueList` doc), so bounds of two types draw no range at all. That is the
+/// request's mistake and not an unmet condition, and AWS echoes both bounds as the
+/// operands they are, exactly as the refusal for two bounds the wrong way round does
+/// ([`between_bounds_out_of_order`]).
+fn between_bounds_of_different_types(
+    member: &str,
+    low: &AttributeValue,
+    high: &AttributeValue,
+) -> RequestError {
+    invalid_expression_member(
+        member,
+        &format!(
+            "The BETWEEN operator requires same data type for lower and upper bounds; lower \
+             bound operand: {}, upper bound operand: {}",
+            rendered_operand(low),
+            rendered_operand(high)
+        ),
+    )
+}
+
+/// Hold one `BETWEEN`'s bounds to the comparator's two rules, where the request stated
+/// both of them as LITERALS — a bound read from the item is known only once the item is
+/// read.
+///
+/// The bounds must be of ONE type, because a range is drawn inside a type
+/// ([`between_bounds_of_different_types`]), and the lower one must not sit above the
+/// upper one ([`between_bounds_out_of_order`]). The type rule is asked first: two bounds
+/// of different types are not in any order to begin with.
+///
+/// The one statement of both rules, for every member a `BETWEEN` can be written in: the
+/// condition and filter grammars this module parses, and the `KeyConditionExpression`
+/// grammar the `Query` handler parses.
+pub fn check_between_bounds(
+    member: &str,
+    low: &AttributeValue,
+    high: &AttributeValue,
+) -> Result<(), RequestError> {
+    if attribute_value_type(low) != attribute_value_type(high) {
+        return Err(between_bounds_of_different_types(member, low, high));
+    }
+    if compare_values(low, high) == Some(Ordering::Greater) {
+        return Err(between_bounds_out_of_order(member, low, high));
+    }
+    Ok(())
+}
+
 /// How a refusal names the position past the last token of an expression.
 pub const END_OF_EXPRESSION_TOKEN: &str = "<EOF>";
 
@@ -281,6 +500,28 @@ pub fn lexical_syntax_error(member: &str, characters: &[char], at: usize) -> Req
     expression_syntax_error_at(member, &token, &near)
 }
 
+/// The refusal for a BRACKETED LIST INDEX the lexer cannot read: the character where the
+/// index stops being one is the token, and the text around it is that character with the
+/// one before and the one after it.
+///
+/// An index is spelled in single characters — the `[`, the digits, the `]` — so the window
+/// the parser's refusals state over the TOKENS around the offending one ([`token_window`])
+/// is stated here over the characters around the offending one: a negative index is refused
+/// at the sign that cannot start one, quoting the bracket, the sign and the digit after it.
+/// Reporting the `[` instead would point at a bracket an index may legitimately open.
+fn malformed_index(member: &str, characters: &[char], at: usize) -> RequestError {
+    let token = characters
+        .get(at)
+        .map_or_else(|| END_OF_EXPRESSION_TOKEN.to_string(), char::to_string);
+    let start = at.saturating_sub(1);
+    let end = (at + 2).min(characters.len()).max(start);
+    let near: String = characters
+        .get(start..end)
+        .map(|window| window.iter().collect())
+        .unwrap_or_default();
+    expression_syntax_error_at(member, &token, &near)
+}
+
 /// The refusal for a DynamoDB RESERVED WORD written out as an attribute name.
 ///
 /// "To access an attribute whose name conflicts with a DynamoDB reserved word" is what
@@ -297,8 +538,60 @@ fn reserved_attribute_name(member: &str, word: &str) -> RequestError {
 /// The refusal for a pair of parentheses that groups what is already grouped: fixed text
 /// with no variable part — the sentence names neither the position of the pair nor the
 /// expression, because the whole expression is the mistake.
-fn redundant_parentheses(member: &str) -> RequestError {
+pub fn redundant_parentheses(member: &str) -> RequestError {
     invalid_expression_member(member, "The expression has redundant parentheses;")
+}
+
+/// One token of an expression, as the REDUNDANT-PARENTHESIS rule reads it
+/// ([`states_redundant_parentheses`]): the rule is about grouping alone, so every token
+/// that neither opens nor closes a group is the same token to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupToken {
+    Open,
+    Close,
+    Other,
+}
+
+/// Whether a token stream holds a pair of parentheses that groups what is already
+/// grouped.
+///
+/// A pair that wraps nothing but another pair states nothing about how the expression is
+/// read, and DynamoDB refuses it rather than reading past it. Stated over the GROUPING
+/// alone, so the condition and filter grammar and the `KeyConditionExpression` grammar —
+/// which tokenize their own text and share no parser — are held to one reading of the rule
+/// rather than two.
+///
+/// The parentheses of a function CALL carry its arguments and are never redundant, which
+/// the walk gets for free: a call's `(` follows the word that names it, so the group it
+/// opens does not begin where the group around it begins.
+pub fn states_redundant_parentheses(tokens: &[GroupToken]) -> bool {
+    // The index of the `(` each `)` closes, filled in as the walk closes each group, so
+    // the group that ends just before a `)` is known when that `)` is reached.
+    let mut opened_by: Vec<Option<usize>> = vec![None; tokens.len()];
+    let mut open_groups: Vec<usize> = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            GroupToken::Open => open_groups.push(at),
+            GroupToken::Close => {
+                // A `)` closing nothing is unbalanced, which the grammar states on its
+                // own: there is no group here to call redundant.
+                let Some(open) = open_groups.pop() else {
+                    return false;
+                };
+                opened_by[at] = Some(open);
+                // This group's content is exactly one group of its own: it begins where
+                // that group begins and ends where it ends.
+                if at > 0
+                    && matches!(tokens.get(at - 1), Some(GroupToken::Close))
+                    && opened_by[at - 1] == Some(open + 1)
+                {
+                    return true;
+                }
+            }
+            GroupToken::Other => {}
+        }
+    }
+    false
 }
 
 /// The refusal for a function name the expression languages do not have.
@@ -332,7 +625,20 @@ pub fn check_reserved_attribute_name(member: &str, word: &str) -> Result<(), Req
 ///
 /// Matched without regard to case, the way the keywords of the expression languages are
 /// ("The operator and section keywords are case-insensitive").
+///
+/// A word the expression language spells as one of its OWN FUNCTIONS is not held to the
+/// list, however: the text names that function ([`function_signature`] holds every one of
+/// them), so where the grammar wants a name the word is read as the attribute it names and
+/// the request is served rather than refused — exactly as an operator keyword written in a
+/// name position is read as the operator it spells ([`is_expression_operator_keyword`])
+/// rather than as a reserved attribute name. The function names are matched AS WRITTEN,
+/// because "These function names are case-sensitive" (the `ConditionExpression` function
+/// reference), so a word that only differs from one in case names no function of this
+/// language and the list above decides it.
 fn is_reserved_word(word: &str) -> bool {
+    if function_signature(word).is_some() {
+        return false;
+    }
     let upper = word.to_ascii_uppercase();
     RESERVED_WORDS.binary_search(&upper.as_str()).is_ok()
 }
@@ -516,11 +822,6 @@ pub fn tokenize_expression_spanned(
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
     while at < characters.len() {
-        if tokens.len() >= MAX_EXPRESSION_TOKENS {
-            return Err(RequestError::Validation(format!(
-                "Invalid {member}: an expression may hold at most {MAX_EXPRESSION_TOKENS} tokens"
-            )));
-        }
         let character = characters[at];
         let opened = tokens.len();
         let start = at;
@@ -573,12 +874,12 @@ pub fn tokenize_expression_spanned(
                     end += 1;
                 }
                 if end == start || characters.get(end) != Some(&']') {
-                    return Err(lexical_syntax_error(member, &characters, at));
+                    return Err(malformed_index(member, &characters, end));
                 }
                 let digits: String = characters[start..end].iter().collect();
                 let index = digits
                     .parse::<usize>()
-                    .map_err(|_| lexical_syntax_error(member, &characters, at))?;
+                    .map_err(|_| malformed_index(member, &characters, start))?;
                 tokens.push(ExprToken::Index(index));
                 at = end + 1;
             }
@@ -616,16 +917,107 @@ pub fn tokenize_expression_spanned(
         // An expression member carrying nothing but whitespace states no expression at
         // all, which is a different fact from one whose text the parser stopped inside:
         // AWS says the member is empty rather than pointing at a token.
-        return Err(invalid_expression_member(
+        return Err(expression_is_empty(member));
+    }
+    // How much the expression ASKS FOR, as the documented quota counts it: the operators and
+    // functions it states ([`MAX_EXPRESSION_OPERATORS`]). Held here, where every expression
+    // member is read, and before any of them is parsed — the count is a fact of the text.
+    //
+    // It is read off the WHOLE token stream, and so before this emulator's own ceiling on
+    // how many tokens it keeps: the operator quota is the documented rule a caller is
+    // answered by, and it REPORTS the count the expression stated, which an expression cut
+    // short at the ceiling could not say. The walk above is bounded whatever the ceiling is
+    // — a token costs at least one character of a text already held to
+    // [`MAX_EXPRESSION_BYTES`] — so nothing unbounded is read to count them.
+    let operators = stated_operators(&tokens);
+    if operators > MAX_EXPRESSION_OPERATORS {
+        return Err(too_many_expression_operators(member, operators));
+    }
+    if tokens.len() > MAX_EXPRESSION_TOKENS {
+        return Err(RequestError::Validation(expression_clause(
             member,
-            "The expression can not be empty;",
-        ));
+            &format!("an expression may hold at most {MAX_EXPRESSION_TOKENS} tokens"),
+        )));
     }
     Ok(TokenizedExpression {
         tokens,
         characters,
         spans,
     })
+}
+
+/// How a member past [`MAX_EXPRESSION_OPERATORS`] is refused: the member it was sent as and
+/// the count it stated, inside the envelope that member's refusals carry
+/// ([`envelopes_expression_refusals`]).
+fn too_many_expression_operators(member: &str, operators: usize) -> RequestError {
+    expression_refusal(
+        envelopes_expression_refusals(member),
+        expression_clause(
+            member,
+            &format!("The expression contains too many operators; operator count: {operators}"),
+        ),
+    )
+}
+
+/// The words this grammar reads as OPERATORS rather than as names: the logical
+/// connectives, the membership test and the range comparator the condition and filter
+/// languages are written with ("AND", "OR", "NOT", "IN", "BETWEEN" — the operators
+/// `Query$FilterExpression` and `ConditionExpression` spell).
+///
+/// An operator keyword is a token of the grammar wherever the text spells it, so it is
+/// never an attribute NAME: a position that wants a name or an operand has no place for
+/// one, and the parse stops AT it ([`ExprParser::path_name`]) rather than reading it as a
+/// name and stopping at whatever follows. That is why they are counted as the operators
+/// they are ([`stated_operators`]) too, and why an attribute actually called one of them
+/// is reached through `ExpressionAttributeNames`, which is what that member is for.
+pub(super) const EXPRESSION_OPERATOR_KEYWORDS: [&str; 5] =
+    ["AND", "OR", "NOT", "IN", BETWEEN_OPERATOR];
+
+/// Whether a bare word is one of those operator keywords. The operator keywords are
+/// case-insensitive, as [`ExprParser::eat_keyword`] matches them.
+pub(super) fn is_expression_operator_keyword(word: &str) -> bool {
+    EXPRESSION_OPERATOR_KEYWORDS
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// How many operators and functions the tokens of one expression state, the way the quota
+/// counts them ([`MAX_EXPRESSION_OPERATORS`]).
+///
+/// One per comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`), per arithmetic operator an update
+/// computes with (`+`, `-`), per logical operator (`AND`, `OR`, `NOT`), per membership or
+/// range operator (`IN`, `BETWEEN`) and per function CALL — a word the text applies to an
+/// operand list, which is what the `(` after it makes it.
+///
+/// The OPERANDS of an operator are not operators: the values an `IN` list carries are
+/// operands separated by commas, so `a IN (b, c, d)` states the one operator the quota's own
+/// example counts in it, however long the list is. For the same reason the `AND` that
+/// separates a `BETWEEN` range's two bounds belongs to that `BETWEEN` rather than being a
+/// logical operator of its own.
+fn stated_operators(tokens: &[ExprToken]) -> usize {
+    let mut operators = 0;
+    // The `BETWEEN`s whose range `AND` has not been read yet, which is what makes each of
+    // them claim exactly one `AND`.
+    let mut ranges = 0usize;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            ExprToken::Compare(_) | ExprToken::Plus | ExprToken::Minus => operators += 1,
+            ExprToken::Word(_) if matches!(tokens.get(at + 1), Some(ExprToken::Open)) => {
+                operators += 1;
+            }
+            ExprToken::Word(word) => match word.to_ascii_uppercase().as_str() {
+                BETWEEN_OPERATOR => {
+                    operators += 1;
+                    ranges += 1;
+                }
+                "AND" if ranges > 0 => ranges -= 1,
+                other if is_expression_operator_keyword(other) => operators += 1,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    operators
 }
 
 /// The substitution tables an expression resolves its names and values through:
@@ -689,8 +1081,74 @@ impl<'a> Substitutions<'a> {
         &self,
         expressions: &[(&str, Option<&str>)],
     ) -> Result<(), RequestError> {
+        self.check_tables_well_formed(expressions)?;
+        self.check_tokens_referenced(expressions)
+    }
+
+    /// The first half of that rule: what each substitution table the request SENT says
+    /// about itself, read without looking at any expression's text — its keys are tokens
+    /// an expression could write, the request carries an expression they could be
+    /// substituted into, and the table defines something.
+    ///
+    /// Split from the second half because the two sit on either side of the bounds the
+    /// request's VALUES are held to: a table that is not a substitution table at all is
+    /// the defect whatever the request's values hold, while a value outside its documented
+    /// limits is outside them whether or not an expression references the entry it sits
+    /// under. The two writers that bound their values themselves call the halves in that
+    /// order; every other caller asks for both at once
+    /// ([`Substitutions::check_all_referenced`]).
+    pub fn check_tables_well_formed(
+        &self,
+        expressions: &[(&str, Option<&str>)],
+    ) -> Result<(), RequestError> {
+        let enveloped = declares_enveloped_expression(expressions);
+        self.check_table_keys(enveloped)?;
         self.check_an_expression_was_sent(expressions)?;
-        self.check_tables_not_empty()?;
+        self.check_tables_not_empty(enveloped)
+    }
+
+    /// The same rules over the expressions of ONE ELEMENT of a multi-item request.
+    ///
+    /// What each table SAYS is held to the same rules wherever the member sits: its keys
+    /// are substitution tokens, it is not empty, and every token it defines is one the
+    /// expressions beside it reference. What differs is the one rule that is about the ASK
+    /// the members state together — that a table was sent with an expression to be
+    /// substituted into at all ([`Substitutions::check_an_expression_was_sent`]): the
+    /// tables of one `TransactItems` action sit beside the expression members of that
+    /// action, which state only PART of what the element does (its condition), so an
+    /// element that states no expression is admitted rather than refused for the
+    /// expression it did not state or for the entries that expression would not have
+    /// referenced.
+    ///
+    /// A `BatchGetItem` entry is such an element too: the members of one `RequestItems`
+    /// entry are that table's own read — its projection, the legacy list that states the
+    /// same ask and the names table that resolves the projection's aliases — and they are
+    /// members of the ENTRY rather than of the call, so the entry is held to the element
+    /// scope through [`Substitutions::check_all_referenced_in_element`] exactly as a
+    /// transactional action's are.
+    pub(super) fn check_referenced_within_element(
+        &self,
+        expressions: &[(&str, Option<&str>)],
+    ) -> Result<(), RequestError> {
+        let enveloped = declares_enveloped_expression(expressions);
+        self.check_table_keys(enveloped)?;
+        self.check_tables_not_empty(enveloped)?;
+        if !names_an_expression(expressions, |_| true) {
+            return Ok(());
+        }
+        self.check_tokens_referenced(expressions)
+    }
+
+    /// Every token either side names must be one the other has: an `#alias` or
+    /// `:placeholder` an expression dereferences defined by the table it reads, and an
+    /// entry a table defines referenced by one of the expressions.
+    ///
+    /// The second half of [`Substitutions::check_all_referenced`], which the two writers
+    /// that bound their values themselves ask for after those values are bounded.
+    pub fn check_tokens_referenced(
+        &self,
+        expressions: &[(&str, Option<&str>)],
+    ) -> Result<(), RequestError> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let mut values: BTreeSet<String> = BTreeSet::new();
         for (member, expression) in expressions {
@@ -760,17 +1218,16 @@ impl<'a> Substitutions<'a> {
     /// refusal about this request's expressions follows ([`envelopes_expression_refusals`]):
     /// the members a WRITE states its intent through carry it and the members a READ narrows
     /// its result with do not — read off the members the OPERATION declares, since none of
-    /// them was sent. The refusal of one ELEMENT's tables is then stated outside the envelope
-    /// like every other refusal about an element
-    /// ([`Substitutions::check_all_referenced_in_element`]). The NAMES table is reported
-    /// first, which is the order the two tables are checked in throughout.
+    /// them was sent. The NAMES table is reported first, which is the order the two tables
+    /// are checked in throughout.
+    ///
+    /// This rule is the REQUEST's own and is not asked of one ELEMENT of a multi-item
+    /// request ([`Substitutions::check_referenced_within_element`]).
     fn check_an_expression_was_sent(
         &self,
         expressions: &[(&str, Option<&str>)],
     ) -> Result<(), RequestError> {
-        let enveloped = expressions
-            .iter()
-            .any(|(member, _)| envelopes_expression_refusals(member));
+        let enveloped = declares_enveloped_expression(expressions);
         if defines_a_token(self.names) && !names_an_expression(expressions, |_| true) {
             return Err(only_with_expressions(enveloped, "ExpressionAttributeNames"));
         }
@@ -778,6 +1235,39 @@ impl<'a> Substitutions<'a> {
             return Err(only_with_expressions(enveloped, "ExpressionAttributeValues"));
         }
         Ok(())
+    }
+
+    /// Every KEY a substitution table defines must BE a substitution token.
+    ///
+    /// Each table is read by the SPELLING of its keys — `ExpressionAttributeNames` holds
+    /// "one or more substitution tokens for attribute names in an expression" and its keys
+    /// "must begin with a `#`", and `ExpressionAttributeValues` the same for values with a
+    /// `:` — so a key spelled any other way is a token no expression can write, and it is
+    /// refused as the invalid key of that member it is. That is its OWN defect: collapsing
+    /// it onto the unused-entry sentence would tell a caller to drop an entry whose
+    /// spelling is the mistake, and collapsing it onto the undefined-token sentence would
+    /// point at the expression instead of at the table.
+    ///
+    /// Asked FIRST, before what the table could be substituted into
+    /// ([`Substitutions::check_an_expression_was_sent`]) and before any expression is read:
+    /// a key that is no token names nothing whichever expressions the request carried. The
+    /// NAMES table is reported first, which is the order the two tables are checked in
+    /// throughout.
+    fn check_table_keys(&self, enveloped: bool) -> Result<(), RequestError> {
+        check_substitution_keys(NAMES_MEMBER, self.names, NAME_TOKEN_PREFIX, enveloped)?;
+        check_substitution_keys(VALUES_MEMBER, self.values, VALUE_TOKEN_PREFIX, enveloped)
+    }
+
+    /// The same check, for a reader that reads an expression BEFORE it holds the request's
+    /// tables to its expressions ([`Substitutions::check_all_referenced`]): a key that is
+    /// no token defines nothing, so it is settled before the expression that would
+    /// dereference one is read.
+    ///
+    /// `members` are the expression members that reader reads, which is what decides
+    /// whether the refusal carries the validation envelope
+    /// ([`envelopes_expression_refusals`]).
+    pub fn check_keys_are_tokens(&self, members: &[&str]) -> Result<(), RequestError> {
+        self.check_table_keys(members.iter().copied().any(envelopes_expression_refusals))
     }
 
     /// A substitution table the request SENT must define something, and every name it
@@ -792,12 +1282,18 @@ impl<'a> Substitutions<'a> {
     /// An entry of the NAMES table whose value is empty names no attribute at all, so
     /// the token could resolve to nothing: the table carries an invalid value, and the
     /// refusal says which key it sits under.
-    fn check_tables_not_empty(&self) -> Result<(), RequestError> {
+    ///
+    /// Both sentences carry the validation envelope exactly where every other refusal
+    /// about this request's expressions does ([`envelopes_expression_refusals`]).
+    fn check_tables_not_empty(&self, enveloped: bool) -> Result<(), RequestError> {
         if self.names.is_some_and(HashMap::is_empty) {
-            return Err(empty_substitution_table("ExpressionAttributeNames"));
+            return Err(empty_substitution_table(enveloped, "ExpressionAttributeNames"));
         }
         if self.values.is_some_and(HashMap::is_empty) {
-            return Err(empty_substitution_table("ExpressionAttributeValues"));
+            return Err(empty_substitution_table(
+                enveloped,
+                "ExpressionAttributeValues",
+            ));
         }
         // One stable order over a map, so the same request earns the same message.
         let mut empty: Vec<&str> = self
@@ -809,13 +1305,26 @@ impl<'a> Substitutions<'a> {
             .collect();
         empty.sort_unstable();
         if let Some(alias) = empty.first() {
-            return Err(RequestError::Validation(format!(
-                "ExpressionAttributeNames contains invalid value: Empty attribute name for key \
-                 {alias}"
-            )));
+            return Err(expression_refusal(
+                enveloped,
+                format!(
+                    "ExpressionAttributeNames contains invalid value: Empty attribute name for \
+                     key {alias}"
+                ),
+            ));
         }
         Ok(())
     }
+}
+
+/// Whether the expression members a request DECLARES carry the
+/// `<N> validation error(s) detected: ` envelope — read off the members the operation
+/// declares rather than off the ones it sent, because the refusals below are about a
+/// request that sent none of them ([`envelopes_expression_refusals`] is the rule).
+fn declares_enveloped_expression(expressions: &[(&str, Option<&str>)]) -> bool {
+    expressions
+        .iter()
+        .any(|(member, _)| envelopes_expression_refusals(member))
 }
 
 /// The refusal for a substitution table sent with no expression to substitute into: AWS's
@@ -826,6 +1335,83 @@ pub(super) fn only_with_expressions(enveloped: bool, member: &str) -> RequestErr
         enveloped,
         format!("{member} can only be specified when using expressions"),
     )
+}
+
+/// The member whose keys stand for attribute NAMES, and the character they are spelled
+/// with.
+const NAMES_MEMBER: &str = "ExpressionAttributeNames";
+const NAME_TOKEN_PREFIX: char = '#';
+
+/// The member whose keys stand for attribute VALUES, and the character they are spelled
+/// with.
+const VALUES_MEMBER: &str = "ExpressionAttributeValues";
+const VALUE_TOKEN_PREFIX: char = ':';
+
+/// The longest a KEY of either substitution table may be, 255 bytes: the documented limit
+/// on a substitution token, counted over the whole key as the request spelled it — the
+/// member's prefix character included, which is why a 255-character name under a `#` is one
+/// byte too long.
+///
+/// It bounds the KEY and not the attribute name or value behind it: the key is the token an
+/// expression writes, so what the limit is about is how long that token may be.
+pub const MAX_SUBSTITUTION_KEY_BYTES: usize = 255;
+
+/// Refuse one substitution table whose keys are not all tokens an expression can write:
+/// each key is inside the length a token may have ([`MAX_SUBSTITUTION_KEY_BYTES`]), and
+/// each is spelled as the token the member substitutes it into.
+///
+/// Both defects are the member's "invalid key", and either is reported ahead of any
+/// expression being read ([`Substitutions::check_table_keys`]): a key that no expression
+/// could write defines nothing, so what the caller is told about is the KEY rather than the
+/// expression that failed to resolve a token it does not define. The keys are walked in one
+/// stable order and the FIRST offending one is named, with the rule it broke: its LENGTH
+/// first, because a key past the limit is past it whatever characters it spells — a caller
+/// that over-ran the limit is told so rather than told about a character inside the text it
+/// has to shorten anyway.
+fn check_substitution_keys<V>(
+    member: &str,
+    table: Option<&HashMap<String, V>>,
+    prefix: char,
+    enveloped: bool,
+) -> Result<(), RequestError> {
+    let mut keys: Vec<&str> = table
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| is_oversized_key(key) || !is_substitution_token(key, prefix))
+        .collect();
+    keys.sort_unstable();
+    let Some(key) = keys.first() else {
+        return Ok(());
+    };
+    let defect = if is_oversized_key(key) {
+        // The one figure the sentence carries is the size of the offending key, measured
+        // off the request: a caller that over-ran the limit is told by how much.
+        format!(
+            "The expression attribute map contains a key that is too long; size of key: {}",
+            key.len()
+        )
+    } else {
+        format!("Syntax error; key: \"{key}\"")
+    };
+    Err(expression_refusal(
+        enveloped,
+        format!("{member} contains invalid key: {defect}"),
+    ))
+}
+
+/// Whether one key of a substitution table is longer than a substitution token may be
+/// ([`MAX_SUBSTITUTION_KEY_BYTES`]), counted in BYTES as the request sent them.
+fn is_oversized_key(key: &str) -> bool {
+    key.len() > MAX_SUBSTITUTION_KEY_BYTES
+}
+
+/// Whether one key of a substitution table is spelled as the token an expression writes
+/// for it: the member's own prefix, and then a name over the alphabet every expression
+/// grammar of this service reads a token's name in ([`is_expression_word_char`]).
+fn is_substitution_token(key: &str, prefix: char) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|name| !name.is_empty() && name.chars().all(is_expression_word_char))
 }
 
 /// Whether this request names an expression member `substitutable` admits, with a value.
@@ -861,10 +1447,11 @@ fn substitutes_values(member: &str) -> bool {
 /// The expression member that names attributes to report rather than values to compare.
 const PROJECTION_EXPRESSION_MEMBER: &str = "ProjectionExpression";
 
-/// The refusal for a substitution table sent with no entries: AWS's own clause, naming
-/// the member, inside the validation envelope every refusal of a member's VALUE carries.
-pub(super) fn empty_substitution_table(member: &str) -> RequestError {
-    refused(format!("{member} must not be empty"))
+/// The refusal for a substitution table sent with no entries: AWS's own sentence, naming
+/// the member, inside the validation envelope where the operation's expression members
+/// carry one ([`expression_refusal`]).
+pub(super) fn empty_substitution_table(enveloped: bool, member: &str) -> RequestError {
+    expression_refusal(enveloped, format!("{member} must not be empty"))
 }
 
 /// Refuse one substitution table that defines a key no expression referenced.
@@ -1003,6 +1590,29 @@ impl DocumentPath {
     /// normal pattern for a constant message — recognises the condition.
     fn invalid(&self) -> RequestError {
         RequestError::Validation(INVALID_DOCUMENT_PATH_MESSAGE.to_string())
+    }
+
+    /// Whether every step of this path BUT THE LAST addresses a container in `item` that
+    /// the last step can read: a map for a name step and a list for an index step.
+    ///
+    /// What tells a location the item does not hold YET — nothing to remove, nothing to
+    /// delete from, a map entry a `SET` creates — from a path that addresses no location at
+    /// all, because a step before the last reaches nothing or reaches a value of the wrong
+    /// kind. Only the second is the request's mistake
+    /// ([`INVALID_DOCUMENT_PATH_MESSAGE`]); a path naming one top-level attribute always
+    /// addresses the item itself, so an attribute that is not there is the first.
+    pub fn addresses_a_location(&self, item: &Item) -> bool {
+        let Some((last, parents)) = self.0.split_last() else {
+            return false;
+        };
+        if parents.is_empty() {
+            return matches!(last, PathStep::Attribute(_));
+        }
+        matches!(
+            (last, Self(parents.to_vec()).get(item)),
+            (PathStep::Attribute(_), Some(AttributeValue::M(_)))
+                | (PathStep::Index(_), Some(AttributeValue::L(_)))
+        )
     }
 
     /// The value at this path, or `None` when the item holds nothing there.
@@ -1232,18 +1842,28 @@ fn operand_type_name(value: &AttributeValue) -> &'static str {
     }
 }
 
+/// The ONE name AWS gives the domain a value operand has to fall in, which every refusal
+/// of an operand outside its operator's domain states.
+///
+/// Both operators that take a value operand are the SET-valued actions — "The ADD action
+/// only supports Number and set data types" and "The DELETE action only supports set data
+/// types" (`UpdateItem$UpdateExpression`) — and the recorded refusals of both name this one
+/// type set, the `ADD` operand's, whichever of them the expression wrote: the message names
+/// the operator separately, so the type set is not what tells the two apart. There is no
+/// second name to state, which is why it is a constant of this module rather than a field
+/// of [`ValueOperand`].
+const SET_OPERAND_TYPE_SET: &str = "ALLOWED_FOR_ADD_OPERAND";
+
 /// What ONE update operator may be given as its value operand: the operator keyword a
-/// refusal names, the name AWS gives the set of types that operator takes, and which
-/// values are in it.
+/// refusal names, and which values are in the domain that operator takes.
 ///
 /// The domain is a property of the OPERATOR, not of the item: an operand outside it
 /// cannot be applied whatever the attribute holds, so it is refused naming the operator
-/// and that type set ([`ValueOperand::check`]), while an operand INSIDE the domain that
-/// does not match the type the item holds is the class refusal
+/// and the type set above ([`ValueOperand::check`]), while an operand INSIDE the domain
+/// that does not match the type the item holds is the class refusal
 /// ([`INCORRECT_UPDATE_OPERAND_TYPE_MESSAGE`]) the two set walkers raise.
 struct ValueOperand {
     operator: &'static str,
-    type_set: &'static str,
     takes: fn(&AttributeValue) -> bool,
 }
 
@@ -1257,7 +1877,7 @@ impl ValueOperand {
         Err(incorrect_update_operand_type_for(
             member,
             self.operator,
-            self.type_set,
+            SET_OPERAND_TYPE_SET,
             value,
         ))
     }
@@ -1267,7 +1887,6 @@ impl ValueOperand {
 /// (`UpdateItem$UpdateExpression`), so a number or one of the three set types.
 const ADD_OPERAND: ValueOperand = ValueOperand {
     operator: "ADD",
-    type_set: "ALLOWED_FOR_ADD_OPERAND",
     takes: |value| {
         matches!(
             value,
@@ -1283,7 +1902,6 @@ const ADD_OPERAND: ValueOperand = ValueOperand {
 /// doc), so one of the three set types and nothing else.
 const DELETE_OPERAND: ValueOperand = ValueOperand {
     operator: "DELETE",
-    type_set: "ALLOWED_FOR_DELETE_OPERAND",
     takes: |value| {
         matches!(
             value,
@@ -1354,6 +1972,25 @@ fn overlapping_paths(member: &str, one: &str, two: &str) -> RequestError {
     )
 }
 
+/// The refusal for two document paths that disagree about the KIND of container one
+/// location is: one steps into it by NAME and the other by INDEX.
+///
+/// A map lookup reads a map and a list index reads a list, so two paths that step through
+/// the same location in both ways cannot both be about one item — the location is a map or
+/// a list and not both — and DynamoDB refuses the pair rather than reading one of them
+/// against a value of the other kind. The two paths are stated WHOLE and in the order the
+/// expression states them, exactly as the overlap sentence beside this one states them
+/// ([`overlapping_paths`]).
+fn conflicting_paths(member: &str, one: &str, two: &str) -> RequestError {
+    invalid_expression_member(
+        member,
+        &format!(
+            "Two document paths conflict with each other; must remove or rewrite one of these \
+             paths; path one: {one}, path two: {two}"
+        ),
+    )
+}
+
 /// Refuse a list of document paths in which one path addresses a location inside — or
 /// the same as — another's, in the order the expression stated them.
 ///
@@ -1364,6 +2001,10 @@ fn overlapping_paths(member: &str, one: &str, two: &str) -> RequestError {
 /// exactly when one is a step-prefix of the other, so each path only has to look its own
 /// prefixes up. The index keeps each path's POSITION in the expression, because that is
 /// what orders the two paths in the refusal ([`overlapping_paths`]).
+///
+/// Two paths that are neither one inside the other can still DISAGREE about one location,
+/// where they step through it in two ways — a name step into a map and an index step into
+/// a list — which is the second rule a pair of paths is held to ([`check_paths_agree`]).
 pub(super) fn check_paths_disjoint(
     member: &'static str,
     paths: &[&DocumentPath],
@@ -1391,6 +2032,41 @@ pub(super) fn check_paths_disjoint(
                     (whole, prefix)
                 };
                 return Err(overlapping_paths(member, &one, &two));
+            }
+        }
+    }
+    check_paths_agree(member, paths)
+}
+
+/// Refuse a list of document paths two of which step through ONE location in two
+/// different ways: by attribute name, which reads a map, and by index, which reads a list.
+///
+/// The paths are indexed by the location each step reaches rather than compared pairwise:
+/// the prefix of steps BEFORE a step is the location that step reads, so a location two
+/// paths disagree about is found by keeping, per prefix, the kind of the step the first
+/// path took from it ([`conflicting_paths`] states the pair). Each path contributes at most
+/// one entry per step, and a path carries at most [`MAX_ATTRIBUTE_DEPTH`] steps.
+fn check_paths_agree(member: &'static str, paths: &[&DocumentPath]) -> Result<(), RequestError> {
+    // Per location — the steps that lead to it — the first path that stepped from it, and
+    // whether it stepped by INDEX. The path stated EARLIER in the expression is `path one`,
+    // which is the one kept here.
+    let mut stepped: BTreeMap<&[PathStep], (&DocumentPath, bool)> = BTreeMap::new();
+    for path in paths {
+        for (steps, step) in path.0.iter().enumerate() {
+            let indexed = matches!(step, PathStep::Index(_));
+            let reached = &path.0[..steps];
+            match stepped.get(reached) {
+                Some((first, stepped_indexed)) if *stepped_indexed != indexed => {
+                    return Err(conflicting_paths(
+                        member,
+                        &first.render_tokens(),
+                        &path.render_tokens(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    stepped.insert(reached, (path, indexed));
+                }
             }
         }
     }
@@ -1432,9 +2108,7 @@ fn incorrect_operand_type(
 /// refused whether the value arrived in an item, in `ExpressionAttributeValues`, in a
 /// statement's `Parameters` or in a key.
 pub fn check_attribute_value(name: &str, value: &AttributeValue) -> Result<(), RequestError> {
-    if attribute_depth_exceeds(value, MAX_ATTRIBUTE_DEPTH) {
-        return Err(nesting_levels_exceeded());
-    }
+    check_value_within_the_item_limits(name, value)?;
     // No ONE value can be larger than the item that would have to hold it, so this is
     // also the bound on the bytes a single substitution can carry into the store: the
     // check PRECEDES every clone of it.
@@ -1442,6 +2116,18 @@ pub fn check_attribute_value(name: &str, value: &AttributeValue) -> Result<(), R
         return Err(RequestError::Validation(
             ITEM_SIZE_EXCEEDED_MESSAGE.to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// Every one of those limits EXCEPT the item ceiling: the documented nesting depth,
+/// [`MAX_COLLECTION_MEMBERS`], and the rules for the value's own type.
+fn check_value_within_the_item_limits(
+    name: &str,
+    value: &AttributeValue,
+) -> Result<(), RequestError> {
+    if attribute_depth_exceeds(value, MAX_ATTRIBUTE_DEPTH) {
+        return Err(nesting_levels_exceeded());
     }
     if value_members(value) > MAX_COLLECTION_MEMBERS {
         return Err(too_many_members(name, value_members(value)));
@@ -1464,16 +2150,26 @@ pub fn check_bare_attribute_value(name: &str, value: &AttributeValue) -> Result<
 
 /// The same limits for a value a STATEMENT carries — a `?` parameter or a literal the
 /// statement spells — stated as its own sentence rather than inside the validation
-/// envelope.
+/// envelope, and WITHOUT the item ceiling.
 ///
-/// The rules are the same ([`check_attribute_value`]); what differs is the FORM the
-/// service states them in, which follows the surface the value arrived through: the
-/// item API validates its members and reports clauses inside the
-/// `<N> validation error(s) detected: ` envelope, while the statement surface answers
-/// the clause on its own, the way it answers every other refusal about a statement, and
-/// states no separator for a value it has nothing to echo after it.
+/// A value a statement carries is not an item: whether it FITS one is decided where the
+/// item it would be written into is sized, which is also what decides how that refusal is
+/// worded — an `INSERT` states the ceiling the way a request carrying an oversized item is
+/// refused, and an `UPDATE` the way a change that would grow the stored item past it is
+/// ([`ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]). A `SELECT` writes no item at all, so a value
+/// it compares against is bounded by what it IS and not by what an item could hold. Every
+/// other rule is the same ([`check_attribute_value`]), and so is the FORM: the statement
+/// surface answers the clause on its own, the way it answers every other refusal about a
+/// statement, and states no separator for a value it has nothing to echo after it.
+///
+/// One rule is this surface's own: the statement surface COERCES a number through a
+/// narrower reader than the item API does, so an exponent outside the integer that reader
+/// uses is a parameter it cannot convert to a numeric value rather than a magnitude outside
+/// the documented range ([`check_statement_number_width`]). It is asked FIRST, because a
+/// text this surface cannot read is not a magnitude it can then range-check.
 pub fn check_statement_value(name: &str, value: &AttributeValue) -> Result<(), RequestError> {
-    check_attribute_value(name, value)
+    check_statement_number_width(value)
+        .and_then(|()| check_value_within_the_item_limits(name, value))
         .map_err(without_envelope)
         .map_err(without_empty_echo)
 }
@@ -1549,6 +2245,10 @@ fn check_members_written(
 /// Whether `item` has room for `value` at `path` — the clamp that PRECEDES the write,
 /// so the item an update builds cannot grow past the documented 400 KB even while it is
 /// being built, however many actions the update states.
+///
+/// Reached only while an update is APPLIED, so the refusal is the one the update path
+/// states for that quota ([`ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]): the item that crossed
+/// it is the one the change would leave behind.
 fn check_room_for(
     item: &Item,
     path: &DocumentPath,
@@ -1560,7 +2260,7 @@ fn check_room_for(
         .saturating_add(attribute_value_size(value));
     if projected > MAX_ITEM_SIZE_BYTES {
         return Err(RequestError::Validation(
-            ITEM_SIZE_EXCEEDED_MESSAGE.to_string(),
+            ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string(),
         ));
     }
     Ok(())
@@ -1892,14 +2592,19 @@ impl ParsedCondition {
         expression: &str,
         substitutions: Substitutions<'_>,
     ) -> Result<Self, RequestError> {
+        // A key of either substitution table that is no substitution TOKEN defines nothing
+        // this condition could dereference, so that defect is settled before the condition
+        // that would dereference one is read ([`Substitutions::check_keys_are_tokens`]).
+        substitutions.check_keys_are_tokens(&[member])?;
         let read = tokenize_expression_spanned(member, expression)?;
         let mut parser = ExprParser::over(member, &read, substitutions);
         let node = parser.disjunction()?;
         if !parser.at_end() {
             return Err(parser.syntax());
         }
-        parser.check_no_reserved_name()?;
         parser.check_no_redundant_parentheses()?;
+        parser.check_distinct_first_operands()?;
+        parser.check_no_reserved_name()?;
         Ok(Self { node })
     }
 
@@ -2206,6 +2911,45 @@ impl ParsedUpdate {
         self.actions.is_empty()
     }
 
+    /// What the SHAPE of this update costs the item-size accounting, on top of the bytes
+    /// the item it leaves behind stores.
+    ///
+    /// An update is sized against the documented 400 KB item ceiling over the stored item
+    /// PLUS a frame for each clause the request states: the ceiling bounds what one write
+    /// may ask for, and a clause asks for work whatever the item ends up holding. So the
+    /// largest operand a write can carry shrinks by a fixed amount for every clause it
+    /// states, and each clause KIND has its own frame ([`SET_CLAUSE_CHARGE`] and the
+    /// constants beside it). Nothing of the request's text, of the attribute names it
+    /// writes or of the values it binds is read here: one clause of a kind costs what that
+    /// kind costs, so two requests stating the same clauses are sized alike.
+    ///
+    /// A `REMOVE` is the one action whose frame depends on the request, because what it
+    /// asks for is the path itself: nothing is written, so the ask IS the path it names,
+    /// charged whether or not the item holds anything there.
+    ///
+    /// The frames are DIFFERENCES, each read off the boundary of a write that already carries
+    /// one assignment ([`super::request_shape`]), so the clause that write carries is the
+    /// baseline and costs nothing: a single-clause update is sized against the item ceiling
+    /// over what the item it leaves is charged and nothing besides
+    /// ([`super::update_charged_size`]). What a frame says is how much SHORTER the operand gets
+    /// when a further clause is stated, which is what [`BASELINE_CLAUSE_CHARGE`] takes back out
+    /// of the sum.
+    pub fn request_shape_charge(&self) -> i64 {
+        let mut charge: i64 = 0;
+        for action in &self.actions {
+            charge = charge.saturating_add(match action {
+                UpdateAction::Set(_, value) => set_clause_charge(value),
+                UpdateAction::Remove(path) => REMOVE_CLAUSE_CHARGE
+                    .saturating_add(i64::try_from(path.render().len()).unwrap_or(i64::MAX)),
+                UpdateAction::Add(..) => ADD_CLAUSE_CHARGE,
+                UpdateAction::Delete(..) => DELETE_CLAUSE_CHARGE,
+            });
+        }
+        // Never below zero: an update whose only clause carries a frame smaller than the
+        // baseline's asks for no more than that baseline does.
+        (charge - BASELINE_CLAUSE_CHARGE).max(0)
+    }
+
     /// Parse one `UpdateExpression`: the `SET`, `REMOVE`, `ADD` and `DELETE` sections,
     /// each at most once, each a comma-separated list of actions.
     pub fn parse(
@@ -2304,32 +3048,66 @@ impl ParsedUpdate {
     /// index where the pre-image had it), then the removals greatest path first (so
     /// removing one location never shifts a smaller one that is still to be removed).
     ///
+    /// Within each phase the order is the PATH's, not the order the expression spells
+    /// its clauses in: the writes smallest path first, the removals greatest path
+    /// first. Which only shows where two clauses write past the end of ONE list — each
+    /// such write appends ("if the index is greater than the list's size, the new
+    /// element is appended"), so the element of the SMALLER index lands first and the
+    /// appended run reads in index order, whichever order the clauses were written in.
+    /// Everywhere else the two orders agree, because one update's paths are disjoint
+    /// ([`check_paths_disjoint`]) and a write to a location the pre-image already holds
+    /// moves no other location.
+    ///
     /// A value an action COMPUTES goes through [`check_attribute_value`] before it is
     /// written, exactly as one a request sent does, and the item is clamped AS IT
     /// GROWS — the room check and the running member count both precede each write —
     /// so a many-action update cannot multiply a per-value bound into an unbounded item
-    /// while it is being built, however many actions the expression states.
+    /// while it is being built, however many actions the expression states. Those checks
+    /// run in the write phase's own order, so an update whose clauses break more than one
+    /// of them is refused for the SMALLEST path that breaks one rather than for the
+    /// first clause written. A value past the documented item ceiling is worded as the
+    /// UPDATE path words that quota ([`stated_for_an_update`]): the item that crossed it
+    /// is the one this change would leave behind.
     pub fn apply(&self, item: &mut Item) -> Result<UpdateOutcome, RequestError> {
         let before = item.clone();
         let mut changed: Vec<DocumentPath> = Vec::new();
         let mut members_written = 0usize;
         let mut removals: Vec<&DocumentPath> = Vec::new();
+        let mut writes: Vec<&UpdateAction> = Vec::new();
         for action in &self.actions {
+            // Every action addresses a location of the item it is applied to, and a path
+            // whose steps before the last reach no container the last step can read
+            // addresses none ([`DocumentPath::addresses_a_location`]) — whichever action
+            // states it, and whether or not applying it would have changed anything. So
+            // the update is refused rather than served as the no-op it would otherwise be.
+            if !action.path().addresses_a_location(&before) {
+                return Err(action.path().invalid());
+            }
+            match action {
+                UpdateAction::Remove(path) => removals.push(path),
+                _ => writes.push(action),
+            }
+        }
+        writes.sort_by(|one, two| one.path().0.cmp(&two.path().0));
+        for action in writes {
             let path = action.path();
             match action {
                 UpdateAction::Set(path, value) => {
                     let value = evaluate_set_value(self.member, value, &before)?;
-                    check_attribute_value(path.attribute(), &value)?;
+                    check_attribute_value(path.attribute(), &value)
+                        .map_err(stated_for_an_update)?;
                     members_written =
                         check_members_written(members_written, path.attribute(), &value)?;
                     check_room_for(item, path, &value)?;
                     path.set(item, value)?;
                     changed.push(path.clone());
                 }
-                UpdateAction::Remove(path) => removals.push(path),
+                // Collected above: a removal is applied in the second phase.
+                UpdateAction::Remove(_) => {}
                 UpdateAction::Add(_, value) => {
                     let added = apply_add(self.member, path, value, &before)?;
-                    check_attribute_value(path.attribute(), &added)?;
+                    check_attribute_value(path.attribute(), &added)
+                        .map_err(stated_for_an_update)?;
                     members_written =
                         check_members_written(members_written, path.attribute(), &added)?;
                     check_room_for(item, path, &added)?;
@@ -2475,6 +3253,41 @@ fn apply_delete(
     Ok(true)
 }
 
+/// One evaluated `SET` operand: the value it stands for, and whether the REQUEST spelled
+/// that value — a `:placeholder` it bound — rather than the item holding it.
+///
+/// Which of the two it is decides how a type the operator cannot take is refused
+/// ([`mismatched_update_operand`]), so it travels with the value rather than being guessed
+/// from the operand's shape afterwards.
+#[derive(Debug, Clone)]
+struct EvaluatedOperand {
+    value: AttributeValue,
+    stated_by_the_request: bool,
+}
+
+/// The refusal an update operand whose type its operator or function cannot take earns,
+/// decided by WHERE that type came from.
+///
+/// A type the REQUEST spelled is a fact of the expression's own text, so AWS names the
+/// operator or function and that type. A type read from the stored ITEM is known only once
+/// the item is read, and AWS states its fixed class sentence for it
+/// ([`INCORRECT_UPDATE_OPERAND_TYPE_MESSAGE`]) — the same sentence `ADD` and `DELETE` state
+/// for a stored attribute their operand cannot be combined with, naming neither operand.
+fn mismatched_update_operand(
+    member: &str,
+    operator_or_function: &str,
+    operand: &EvaluatedOperand,
+) -> RequestError {
+    if operand.stated_by_the_request {
+        return incorrect_operand_type(
+            member,
+            operator_or_function,
+            attribute_value_type(&operand.value),
+        );
+    }
+    incorrect_update_operand_type()
+}
+
 /// The value one `SET` writes, evaluated against the item as it stood before the
 /// update.
 fn evaluate_set_value(
@@ -2483,27 +3296,27 @@ fn evaluate_set_value(
     before: &Item,
 ) -> Result<AttributeValue, RequestError> {
     match value {
-        SetValue::Single(operand) => evaluate_set_operand(member, operand, before),
+        SetValue::Single(operand) => Ok(evaluate_set_operand(member, operand, before)?.value),
         SetValue::Sum(left, right) | SetValue::Difference(left, right) => {
             let subtract = matches!(value, SetValue::Difference(_, _));
             let left = evaluate_set_operand(member, left, before)?;
             let right = evaluate_set_operand(member, right, before)?;
-            match (&left, &right) {
-                (AttributeValue::N(left), AttributeValue::N(right)) => Ok(AttributeValue::N(
-                    number_arithmetic(left, right, subtract)?,
+            match (&left.value, &right.value) {
+                (AttributeValue::N(one), AttributeValue::N(two)) => Ok(AttributeValue::N(
+                    number_arithmetic(one, two, subtract)?,
                 )),
                 // Arithmetic takes two numbers, so the operand that is not one is what
                 // the refusal names — the left one when neither is.
                 _ => {
-                    let offending = if matches!(left, AttributeValue::N(_)) {
+                    let offending = if matches!(left.value, AttributeValue::N(_)) {
                         &right
                     } else {
                         &left
                     };
-                    Err(incorrect_operand_type(
+                    Err(mismatched_update_operand(
                         member,
                         if subtract { "-" } else { "+" },
-                        attribute_value_type(offending),
+                        offending,
                     ))
                 }
             }
@@ -2517,22 +3330,36 @@ fn evaluate_set_operand(
     member: &str,
     operand: &SetOperand,
     before: &Item,
-) -> Result<AttributeValue, RequestError> {
+) -> Result<EvaluatedOperand, RequestError> {
     match operand {
-        SetOperand::Value(value) => Ok(value.clone()),
+        SetOperand::Value(value) => Ok(EvaluatedOperand {
+            value: value.clone(),
+            stated_by_the_request: true,
+        }),
         SetOperand::Path(path) => path
             .get(before)
             .cloned()
+            .map(|value| EvaluatedOperand {
+                value,
+                stated_by_the_request: false,
+            })
             .ok_or_else(|| RequestError::Validation(MISSING_OPERAND_ATTRIBUTE_MESSAGE.to_string())),
         SetOperand::IfNotExists(path, fallback) => match path.get(before) {
-            Some(value) => Ok(value.clone()),
+            Some(value) => Ok(EvaluatedOperand {
+                value: value.clone(),
+                stated_by_the_request: false,
+            }),
             None => evaluate_set_operand(member, fallback, before),
         },
         SetOperand::ListAppend(first, second) => {
             let first = evaluate_set_operand(member, first, before)?;
             let second = evaluate_set_operand(member, second, before)?;
-            match (first, second) {
-                (AttributeValue::L(mut head), AttributeValue::L(tail)) => {
+            // The concatenation states what the request stated only where BOTH its
+            // operands did: a list the item held is what makes the result the item's.
+            let stated_by_the_request =
+                first.stated_by_the_request && second.stated_by_the_request;
+            match (&first.value, &second.value) {
+                (AttributeValue::L(head), AttributeValue::L(tail)) => {
                     // The concatenation is bounded BEFORE it is built, and the result
                     // is held to the documented item size: a `list_append` nested
                     // inside another would otherwise double its operand per level, and
@@ -2541,28 +3368,28 @@ fn evaluate_set_operand(
                     if total > MAX_COLLECTION_MEMBERS {
                         return Err(too_many_members("the list being appended to", total));
                     }
-                    head.extend(tail);
-                    let appended = AttributeValue::L(head);
+                    let mut appended = head.clone();
+                    appended.extend(tail.iter().cloned());
+                    let appended = AttributeValue::L(appended);
                     if attribute_value_size(&appended) > MAX_ITEM_SIZE_BYTES {
                         return Err(RequestError::Validation(
-                            ITEM_SIZE_EXCEEDED_MESSAGE.to_string(),
+                            ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string(),
                         ));
                     }
-                    Ok(appended)
+                    Ok(EvaluatedOperand {
+                        value: appended,
+                        stated_by_the_request,
+                    })
                 }
                 // `list_append` concatenates two lists, so the operand that is not a
                 // list is what the refusal names, whichever position it arrived in.
-                (first, second) => {
-                    let offending = if matches!(first, AttributeValue::L(_)) {
+                _ => {
+                    let offending = if matches!(first.value, AttributeValue::L(_)) {
                         &second
                     } else {
                         &first
                     };
-                    Err(incorrect_operand_type(
-                        member,
-                        "list_append",
-                        attribute_value_type(offending),
-                    ))
+                    Err(mismatched_update_operand(member, "list_append", offending))
                 }
             }
         }
@@ -2591,6 +3418,10 @@ pub(crate) struct ExprParser<'a> {
     /// The first word a name position held that is one of DynamoDB's reserved words,
     /// kept rather than refused on the spot — see [`Self::check_no_reserved_name`].
     reserved: Option<String>,
+    /// The first operator or function whose first operand is not distinct from the rest,
+    /// as the operator the expression wrote and that operand rendered — kept rather than
+    /// refused on the spot, see [`Self::check_distinct_first_operands`].
+    non_distinct: Option<(String, String)>,
     /// The expression's own characters and the span of each token in them, when the
     /// caller read the expression through [`tokenize_expression_spanned`]: what lets a
     /// refusal quote the text the request sent.
@@ -2610,6 +3441,7 @@ impl<'a> ExprParser<'a> {
             depth: 0,
             substitutions,
             reserved: None,
+            non_distinct: None,
             source: None,
         }
     }
@@ -2628,7 +3460,10 @@ impl<'a> ExprParser<'a> {
     }
 
     /// The refusal a reserved word written out as an attribute name earns, raised ONCE
-    /// THE EXPRESSION HAS PARSED.
+    /// THE EXPRESSION HAS PARSED, and after the two rules above it: a name is the LAST
+    /// thing an expression is read for, so a pair of parentheses that groups what is
+    /// already grouped and an operator whose operands relate one location to itself are
+    /// each the mistake whatever the names inside them are.
     ///
     /// A reserved word is a keyword of the expression language, so in an expression that
     /// does not parse it is not yet an attribute name at all: the parse stops where the
@@ -2641,6 +3476,35 @@ impl<'a> ExprParser<'a> {
     pub(crate) fn check_no_reserved_name(&self) -> Result<(), RequestError> {
         match &self.reserved {
             Some(word) => Err(reserved_attribute_name(self.member, word)),
+            None => Ok(()),
+        }
+    }
+
+    /// Note that one operator or function states a first operand that is not distinct from
+    /// its remaining ones ([`non_distinct_first_operand`]), keeping the FIRST such defect
+    /// the expression states.
+    fn note_non_distinct(&mut self, operator: &str, first: &Operand, rest: &[&Operand]) {
+        if self.non_distinct.is_some() {
+            return;
+        }
+        if let Some(path) = non_distinct_first_operand(first, rest) {
+            self.non_distinct = Some((operator.to_string(), path.render_tokens()));
+        }
+    }
+
+    /// The refusal an operator or function whose first operand is not distinct from the
+    /// remaining ones earns, raised ONCE THE EXPRESSION HAS PARSED.
+    ///
+    /// Asked after the parentheses and before the names, for the same reason both of those
+    /// are asked after the parse: AWS states a rule about an expression's OPERANDS only of
+    /// text whose grammar it accepts and whose parentheses say something — an expression
+    /// the parse cannot complete is the syntax error it is, and one that groups what is
+    /// already grouped is refused for those parentheses whatever its operands then relate.
+    pub(crate) fn check_distinct_first_operands(&self) -> Result<(), RequestError> {
+        match &self.non_distinct {
+            Some((operator, first_operand)) => {
+                Err(non_distinct_operands(self.member, operator, first_operand))
+            }
             None => Ok(()),
         }
     }
@@ -2658,64 +3522,78 @@ impl<'a> ExprParser<'a> {
     /// that grammar is parsed ([`ParsedCondition::parse`]) — the parentheses of a function
     /// call carry its arguments and are never redundant, which is why a group around a
     /// whole call (`(attribute_exists(a))`) is not one.
+    ///
+    /// The rule itself is stated once for every grammar of this service that groups with
+    /// parentheses ([`states_redundant_parentheses`]); this is where this grammar's tokens
+    /// are read as grouping.
     pub(crate) fn check_no_redundant_parentheses(&self) -> Result<(), RequestError> {
-        // The index of the `(` each `)` closes, filled in as the walk closes each group,
-        // so the group that ends just before a `)` is known when that `)` is reached.
-        let mut opened_by: Vec<Option<usize>> = vec![None; self.tokens.len()];
-        let mut open_groups: Vec<usize> = Vec::new();
-        for (at, token) in self.tokens.iter().enumerate() {
-            match token {
-                ExprToken::Open => open_groups.push(at),
-                ExprToken::Close => {
-                    // A `)` closing nothing is unbalanced, which the grammar states on its
-                    // own: there is no group here to call redundant.
-                    let Some(open) = open_groups.pop() else {
-                        return Ok(());
-                    };
-                    opened_by[at] = Some(open);
-                    // This group's content is exactly one group of its own: it begins where
-                    // that group begins and ends where it ends.
-                    if at > 0
-                        && matches!(self.tokens.get(at - 1), Some(ExprToken::Close))
-                        && opened_by[at - 1] == Some(open + 1)
-                    {
-                        return Err(redundant_parentheses(self.member));
-                    }
-                }
-                _ => {}
-            }
+        let grouping: Vec<GroupToken> = self
+            .tokens
+            .iter()
+            .map(|token| match token {
+                ExprToken::Open => GroupToken::Open,
+                ExprToken::Close => GroupToken::Close,
+                _ => GroupToken::Other,
+            })
+            .collect();
+        if states_redundant_parentheses(&grouping) {
+            return Err(redundant_parentheses(self.member));
         }
         Ok(())
     }
 
+    /// The refusal the position the parse stopped at earns.
+    ///
+    /// Where the parse stopped at a `(` the grammar has no place for, and the expression
+    /// never CLOSES that group, the refusal is stated at the END of the expression
+    /// instead: a group-opener standing where no group can start is one token the
+    /// expression should not carry, and with it out of the way the expression runs out of
+    /// text — which is what is wrong with it. `attribute_exists((` is the syntax error at
+    /// its end, while `attribute_exists(pk AND` stops at the `AND` it does carry, because
+    /// that token is not a stray opener. A group the expression does close is read as the
+    /// group it is, so the parse reports it where it stands.
     pub(crate) fn syntax(&self) -> RequestError {
-        expression_syntax_error_at(self.member, &self.stopped_token(), &self.near_text())
+        let at = if self.stopped_at_a_stray_group_opener() {
+            self.tokens.len()
+        } else {
+            self.at
+        };
+        expression_syntax_error_at(self.member, &self.stopped_token(at), &self.near_text_at(at))
     }
 
-    /// The token the parse stopped at, as the expression wrote it, or the end-of-input
-    /// marker when it ran out of tokens.
-    fn stopped_token(&self) -> String {
+    /// Whether the parse stopped at a `(` that opens a group the expression never closes.
+    fn stopped_at_a_stray_group_opener(&self) -> bool {
+        if !matches!(self.tokens.get(self.at), Some(ExprToken::Open)) {
+            return false;
+        }
+        let count = |wanted: &ExprToken| self.tokens.iter().filter(|token| *token == wanted).count();
+        count(&ExprToken::Open) > count(&ExprToken::Close)
+    }
+
+    /// The token at `at`, as the expression wrote it, or the end-of-input marker when it
+    /// is past the last token.
+    fn stopped_token(&self, at: usize) -> String {
         self.tokens
-            .get(self.at)
+            .get(at)
             .map_or_else(|| END_OF_EXPRESSION_TOKEN.to_string(), token_text)
     }
 
-    /// The expression text around that token: the token before it, the token itself
-    /// (there is none past the end) and the token after.
+    /// The expression text around the position the parse stopped at: the token before it,
+    /// the token itself (there is none past the end) and the token after.
     ///
     /// Quoted from the expression's OWN TEXT where the caller kept it, so the spacing
     /// is the request's: `a == :v` reads back as `== :v` rather than as the two `=`
     /// tokens re-rendered with a space between them. Without the text the window is
     /// rendered from the tokens ([`token_window`]).
-    pub(super) fn near_text(&self) -> String {
+    fn near_text_at(&self, at: usize) -> String {
         let Some(ExpressionSource { characters, spans }) = self.source else {
-            return token_window(self.tokens, self.at);
+            return token_window(self.tokens, at);
         };
         let Some(last_token) = spans.len().checked_sub(1) else {
             return String::new();
         };
-        let first = self.at.saturating_sub(1).min(last_token);
-        let last = (self.at + 1).min(last_token);
+        let first = at.saturating_sub(1).min(last_token);
+        let last = (at + 1).min(last_token);
         let start = spans.get(first).map_or(0, |span| span.0);
         let end = spans.get(last).map_or(start, |span| span.1);
         characters
@@ -2747,10 +3625,13 @@ impl<'a> ExprParser<'a> {
         self.tokens.get(self.at)
     }
 
-    fn next_token(&mut self) -> Result<ExprToken, RequestError> {
-        let token = self.peek().cloned().ok_or_else(|| self.syntax())?;
-        self.at += 1;
-        Ok(token)
+    /// The token the parse is AT, left where it is: a grammar position that cannot
+    /// accept it has not consumed it, so its refusal names that token
+    /// ([`Self::syntax`]) rather than the one after it. A caller that DOES accept the
+    /// token advances past it itself. Running out of tokens is the same syntax error at
+    /// the end of the expression.
+    fn token_here(&self) -> Result<ExprToken, RequestError> {
+        self.peek().cloned().ok_or_else(|| self.syntax())
     }
 
     /// Consume `token` if that is what comes next.
@@ -2795,24 +3676,26 @@ impl<'a> ExprParser<'a> {
     fn descend(&mut self) -> Result<(), RequestError> {
         self.depth += 1;
         if self.depth > MAX_EXPRESSION_DEPTH {
-            return Err(RequestError::Validation(format!(
-                "Invalid {}: an expression may nest at most {MAX_EXPRESSION_DEPTH} levels deep",
-                self.member
+            return Err(RequestError::Validation(expression_clause(
+                self.member,
+                &format!("an expression may nest at most {MAX_EXPRESSION_DEPTH} levels deep"),
             )));
         }
         Ok(())
     }
 
     /// `path := (name | #alias) ('.' (name | #alias) | '[' index ']')*`
+    ///
+    /// The whole path is read before its depth is judged, because the refusal REPORTS the
+    /// depth the request wrote ([`too_many_nesting_levels`]): a reader that stopped at the
+    /// first step past the ceiling could not say how deep the path went. Reading it costs
+    /// nothing unbounded — every step consumes at least one token and the token count is
+    /// already capped ([`MAX_EXPRESSION_TOKENS`]) — and the path a caller gets back is
+    /// still at most [`MAX_ATTRIBUTE_DEPTH`] steps long, which is what bounds every walk
+    /// over one.
     pub(crate) fn path(&mut self) -> Result<DocumentPath, RequestError> {
         let mut steps = vec![PathStep::Attribute(self.path_name()?)];
         loop {
-            if steps.len() >= MAX_ATTRIBUTE_DEPTH {
-                return Err(RequestError::Validation(format!(
-                    "Invalid {}: a document path may name at most {MAX_ATTRIBUTE_DEPTH} levels",
-                    self.member
-                )));
-            }
             match self.peek().cloned() {
                 Some(ExprToken::Dot) => {
                     self.at += 1;
@@ -2824,6 +3707,9 @@ impl<'a> ExprParser<'a> {
                 }
                 _ => break,
             }
+        }
+        if steps.len() > MAX_ATTRIBUTE_DEPTH {
+            return Err(too_many_nesting_levels(self.member, steps.len()));
         }
         Ok(DocumentPath(steps))
     }
@@ -2844,8 +3730,20 @@ impl<'a> ExprParser<'a> {
         {
             return Err(self.syntax());
         }
-        match self.next_token()? {
+        // Nor is a word this grammar reads as an OPERATOR a name
+        // ([`EXPRESSION_OPERATOR_KEYWORDS`]): the text spells the operator it spells, so a
+        // name position holding one is a position the grammar cannot take that token at,
+        // and the parse stops there — which is what makes a dangling `AND` report the
+        // `AND` the operand should have followed rather than the token after it.
+        if self
+            .peek()
+            .is_some_and(|token| matches!(token, ExprToken::Word(word) if is_expression_operator_keyword(word)))
+        {
+            return Err(self.syntax());
+        }
+        match self.token_here()? {
             ExprToken::Word(word) => {
+                self.at += 1;
                 // Noted, not refused: the refusal is this parser's to raise once the
                 // whole expression has parsed ([`Self::check_no_reserved_name`]).
                 if is_reserved_word(&word) && self.reserved.is_none() {
@@ -2853,7 +3751,10 @@ impl<'a> ExprParser<'a> {
                 }
                 Ok(word)
             }
-            ExprToken::Alias(alias) => self.alias_name(&alias),
+            ExprToken::Alias(alias) => {
+                self.at += 1;
+                self.alias_name(&alias)
+            }
             _ => Err(self.syntax()),
         }
     }
@@ -2897,7 +3798,11 @@ impl<'a> ExprParser<'a> {
 
     /// `primary := '(' disjunction ')' | function | comparison`
     fn condition_primary(&mut self) -> Result<ConditionNode, RequestError> {
-        if self.eat(&ExprToken::Open) {
+        // A group the grammar reads as a CONDITION. A group whose closing `)` a
+        // comparison's own operator follows groups an OPERAND of that comparison instead
+        // ([`Self::group_states_an_operand`]), so it is left for the comparison below.
+        if matches!(self.peek(), Some(ExprToken::Open)) && !self.group_states_an_operand() {
+            self.at += 1;
             self.descend()?;
             let node = self.disjunction()?;
             self.depth -= 1;
@@ -2906,30 +3811,40 @@ impl<'a> ExprParser<'a> {
         }
         // `size (path)` is an OPERAND rather than a condition of its own, so it falls
         // through to the comparison below.
-        if let Some(name) = self.peek_call().filter(|name| name != "size") {
+        if let Some(name) = self.peek_call().filter(|name| name != SIZE_FUNCTION) {
             return self.condition_function(&name);
         }
-        let left = self.operand()?;
+        let left = self.comparison_operand()?;
         if self.eat_keyword("BETWEEN") {
-            let low = self.operand()?;
+            let low = self.comparison_operand()?;
             if !self.eat_keyword("AND") {
                 return Err(self.syntax());
             }
-            let high = self.operand()?;
+            let high = self.comparison_operand()?;
+            // `BETWEEN` orders its operands, so each literal one is held to the types
+            // DynamoDB orders, and the two bounds to the order the comparator requires —
+            // both facts of the REQUEST, settled before any item is read.
+            for operand in [&left, &low, &high] {
+                check_orderable_operand(self.member, BETWEEN_OPERATOR, operand)?;
+            }
+            // And the range it states is a range BETWEEN its bounds, so neither bound may
+            // be the location it is measured against
+            // ([`Self::check_distinct_first_operands`]).
+            self.note_non_distinct(BETWEEN_OPERATOR, &left, &[&low, &high]);
+            check_between_operands(self.member, &low, &high)?;
             return Ok(ConditionNode::Between(left, low, high));
         }
         if self.eat_keyword("IN") {
             self.expect(&ExprToken::Open)?;
-            let mut candidates = vec![self.operand()?];
+            let mut candidates = vec![self.comparison_operand()?];
             while self.eat(&ExprToken::Comma) {
-                candidates.push(self.operand()?);
+                candidates.push(self.comparison_operand()?);
             }
             self.expect(&ExprToken::Close)?;
             // "IN — ... The IN operator can have up to 100 comparison values"
-            // (`ConditionExpression` comparator and function reference), the same
-            // ceiling the legacy `IN` comparison is held to ([`MAX_IN_OPERANDS`]): a
-            // longer list is refused as the expression it is, before anything is read,
-            // naming how many operands the expression gave it.
+            // (`ConditionExpression` comparator and function reference): a longer list is
+            // refused as the expression it is, before anything is read, naming how many
+            // operands the expression gave it ([`MAX_IN_OPERANDS`]).
             if candidates.len() > MAX_IN_OPERANDS {
                 return Err(invalid_expression_member(
                     self.member,
@@ -2940,11 +3855,28 @@ impl<'a> ExprParser<'a> {
                     ),
                 ));
             }
+            // A membership test asks whether the first operand is one of the rest, so the
+            // rest may not name the location it reads
+            // ([`Self::check_distinct_first_operands`]).
+            self.note_non_distinct(
+                IN_OPERATOR,
+                &left,
+                &candidates.iter().collect::<Vec<&Operand>>(),
+            );
             return Ok(ConditionNode::In(left, candidates));
         }
-        match self.next_token()? {
+        match self.token_here()? {
             ExprToken::Compare(operator) => {
-                let right = self.operand()?;
+                self.at += 1;
+                let right = self.comparison_operand()?;
+                if operator.orders() {
+                    for operand in [&left, &right] {
+                        check_orderable_operand(self.member, operator.as_str(), operand)?;
+                    }
+                }
+                // A comparison relates two operands, so the second may not name the
+                // location the first reads ([`Self::check_distinct_first_operands`]).
+                self.note_non_distinct(operator.as_str(), &left, &[&right]);
                 Ok(ConditionNode::Compare(left, operator, right))
             }
             _ => Err(self.syntax()),
@@ -2953,34 +3885,178 @@ impl<'a> ExprParser<'a> {
 
     /// One of the documented condition functions: `attribute_exists`,
     /// `attribute_not_exists`, `attribute_type`, `begins_with` and `contains`.
+    ///
+    /// The call is held to its documented SIGNATURE before any of it is read against an
+    /// item: the number of operands it carries ([`Self::check_operand_count`]) and the
+    /// kind each position takes ([`check_operand_kind`]) are facts of the expression's own
+    /// text, so a malformed call is refused naming the rule it broke rather than reported
+    /// as the grammar position the parse stopped at.
     fn condition_function(&mut self, name: &str) -> Result<ConditionNode, RequestError> {
+        let Some(signature) = condition_function_signature(name) else {
+            return Err(unknown_function(self.member, name));
+        };
         self.at += 2;
+        self.check_operand_count(name, signature.len())?;
         let node = match name {
-            "attribute_exists" => ConditionNode::Exists(self.path()?, true),
-            "attribute_not_exists" => ConditionNode::Exists(self.path()?, false),
+            "attribute_exists" => ConditionNode::Exists(self.function_path(name)?, true),
+            "attribute_not_exists" => ConditionNode::Exists(self.function_path(name)?, false),
             "attribute_type" => {
-                let path = self.path()?;
+                let path = self.function_path(name)?;
                 self.expect(&ExprToken::Comma)?;
-                let wanted = self.operand()?;
+                let wanted = self.function_operand(name, signature, 1)?;
                 check_attribute_type_name(self.member, &wanted)?;
                 ConditionNode::AttributeType(path, wanted)
             }
             "begins_with" => {
-                let value = self.operand()?;
+                let value = Operand::Path(self.function_path(name)?);
                 self.expect(&ExprToken::Comma)?;
-                let prefix = self.operand()?;
+                let prefix = self.function_operand(name, signature, 1)?;
                 check_begins_with_prefix(self.member, &prefix)?;
+                // A prefix read from the very location it is tested against is no prefix
+                // test ([`Self::check_distinct_first_operands`]).
+                self.note_non_distinct(name, &value, &[&prefix]);
                 ConditionNode::BeginsWith(value, prefix)
             }
-            "contains" => {
-                let haystack = self.operand()?;
+            // The closed set above holds nothing else: `contains`, whose searched operand
+            // is read at the kind its signature declares like every other position — a
+            // location the item holds, or a collection the REQUEST carried.
+            _ => {
+                let searched = self.function_operand(name, signature, 0)?;
                 self.expect(&ExprToken::Comma)?;
-                ConditionNode::Contains(haystack, self.operand()?)
+                let needle = self.function_operand(name, signature, 1)?;
+                // The one rule beyond the operand kinds: the two operands address
+                // different locations ([`Self::check_distinct_first_operands`]).
+                self.note_non_distinct(name, &searched, &[&needle]);
+                ConditionNode::Contains(searched, needle)
             }
-            other => return Err(unknown_function(self.member, other)),
         };
         self.expect(&ExprToken::Close)?;
         Ok(node)
+    }
+
+    /// Hold the call the parse has just entered to the number of operands its function
+    /// takes.
+    ///
+    /// A call that carries NO operand at all is not held to this: there is nothing there
+    /// to be the wrong number OF. An expression that ends inside a call
+    /// (`attribute_exists(`), or that closes one straight away (`attribute_exists()`), is
+    /// text the grammar cannot complete — so it is the syntax error the parse stops at,
+    /// naming the position the expression ran out, which is what the parse below reports
+    /// once the operand position is read. The arity sentence is for a call whose operands
+    /// are THERE and are too many or too few.
+    fn check_operand_count(&self, function: &str, takes: usize) -> Result<(), RequestError> {
+        let supplied = self.operands_in_call();
+        if supplied == takes || supplied == 0 {
+            return Ok(());
+        }
+        Err(incorrect_operand_count(self.member, function, supplied))
+    }
+
+    /// How many operands the call the parse has just entered carries: one per `,` at this
+    /// call's own bracket depth plus one for the last, and none at all for a call that
+    /// closes straight away.
+    ///
+    /// Counted off the TOKENS rather than by parsing them, because the count belongs in
+    /// the refusal and a call this parser has already rejected is not read any further.
+    /// The walk is bounded by [`MAX_EXPRESSION_TOKENS`], like every other pass over an
+    /// expression's tokens, so what one request can ask this for is a constant of this
+    /// service rather than a function of its text.
+    fn operands_in_call(&self) -> usize {
+        let mut depth = 0usize;
+        let mut separators = 0usize;
+        let mut written = false;
+        for token in self.tokens.iter().skip(self.at) {
+            match token {
+                ExprToken::Open => {
+                    depth += 1;
+                    written = true;
+                }
+                ExprToken::Close if depth == 0 => break,
+                ExprToken::Close => depth -= 1,
+                ExprToken::Comma if depth == 0 => separators += 1,
+                _ => written = true,
+            }
+        }
+        if !written && separators == 0 {
+            return 0;
+        }
+        separators + 1
+    }
+
+    /// One operand position the signature declares as a document PATH: a `:placeholder`
+    /// written there names no location at all.
+    fn function_path(&mut self, function: &str) -> Result<DocumentPath, RequestError> {
+        if matches!(self.peek(), Some(ExprToken::Placeholder(_))) {
+            return Err(requires_document_path(self.member, function));
+        }
+        self.path()
+    }
+
+    /// One operand of a call, held to the kind the signature declares for that position.
+    fn function_operand(
+        &mut self,
+        function: &str,
+        signature: &[OperandKind],
+        at: usize,
+    ) -> Result<Operand, RequestError> {
+        let operand = self.operand()?;
+        if let Some(kind) = signature.get(at) {
+            check_operand_kind(self.member, function, *kind, &operand)?;
+        }
+        Ok(operand)
+    }
+
+    /// Whether the group that starts here states an OPERAND of a comparison rather than a
+    /// condition: the token after its closing `)` is a comparison's own operator.
+    ///
+    /// Parentheses group what the grammar reads at the position they stand in, and both a
+    /// condition and an operand can stand where a condition primary begins, so the two are
+    /// told apart by what FOLLOWS the group: a comparator, `BETWEEN` or `IN` after it makes
+    /// the group one side of that comparison, since a condition is not compared against
+    /// anything. A group the expression never closes is no group to read either way, so it
+    /// is left to the condition reading, which reports where the text ran out.
+    fn group_states_an_operand(&self) -> bool {
+        let mut depth = 0usize;
+        for (at, token) in self.tokens.iter().enumerate().skip(self.at) {
+            match token {
+                ExprToken::Open => depth += 1,
+                ExprToken::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return match self.tokens.get(at + 1) {
+                            Some(ExprToken::Compare(_)) => true,
+                            Some(ExprToken::Word(word)) => {
+                                word.eq_ignore_ascii_case(BETWEEN_OPERATOR)
+                                    || word.eq_ignore_ascii_case("IN")
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// One operand of a comparison, which the grammar also reads inside a group:
+    /// `comparison_operand := '(' comparison_operand ')' | operand`.
+    ///
+    /// A pair of parentheses around an operand groups what the comparison reads at that
+    /// position, so it states the operand it wraps. The parentheses of a FUNCTION CALL
+    /// carry that call's arguments instead, so an argument is read at the kind its
+    /// signature declares ([`Self::function_operand`]) and a group written there is the
+    /// syntax error it is.
+    fn comparison_operand(&mut self) -> Result<Operand, RequestError> {
+        if matches!(self.peek(), Some(ExprToken::Open)) {
+            self.at += 1;
+            self.descend()?;
+            let operand = self.comparison_operand()?;
+            self.depth -= 1;
+            self.expect(&ExprToken::Close)?;
+            return Ok(operand);
+        }
+        self.operand()
     }
 
     /// `operand := :value | size '(' path ')' | path`
@@ -2989,9 +4065,10 @@ impl<'a> ExprParser<'a> {
             self.at += 1;
             return Ok(Operand::Value(self.placeholder_value(&placeholder)?));
         }
-        if self.peek_call().as_deref() == Some("size") {
+        if self.peek_call().as_deref() == Some(SIZE_FUNCTION) {
             self.at += 2;
-            let path = self.path()?;
+            self.check_operand_count(SIZE_FUNCTION, 1)?;
+            let path = self.function_path(SIZE_FUNCTION)?;
             self.expect(&ExprToken::Close)?;
             return Ok(Operand::Size(path));
         }
@@ -3014,9 +4091,9 @@ impl<'a> ExprParser<'a> {
                 .copied()
                 .ok_or_else(|| self.syntax())?;
             if !seen.insert(section) {
-                return Err(RequestError::Validation(format!(
-                    "Invalid {}: the {section} section can only be used once in an expression",
-                    self.member
+                return Err(RequestError::Validation(expression_clause(
+                    self.member,
+                    &format!("the {section} section can only be used once in an expression"),
                 )));
             }
             loop {
@@ -3044,14 +4121,30 @@ impl<'a> ExprParser<'a> {
     /// The value operand `ADD` and `DELETE` take, which is a `:placeholder` — both
     /// actions take a value, not another of the item's attributes.
     fn action_value(&mut self) -> Result<AttributeValue, RequestError> {
-        match self.next_token()? {
-            ExprToken::Placeholder(placeholder) => self.placeholder_value(&placeholder),
+        match self.token_here()? {
+            ExprToken::Placeholder(placeholder) => {
+                self.at += 1;
+                self.placeholder_value(&placeholder)
+            }
             _ => Err(self.syntax()),
         }
     }
 
-    /// `set_value := set_operand (('+' | '-') set_operand)?`
+    /// `set_value := '(' set_value ')' | set_operand (('+' | '-') set_operand)?`
+    ///
+    /// A group states the WHOLE value, so a value that already states an arithmetic
+    /// operation is not an operand of another one: an update computes "PLUS or MINUS to an
+    /// attribute" (`UpdateItem$UpdateExpression`), one operation per value, and an operator
+    /// written after a group is where the chain the expression spells breaks — which is the
+    /// token the refusal names, rather than the parenthesis the clause opened.
     fn set_value(&mut self) -> Result<SetValue, RequestError> {
+        if self.eat(&ExprToken::Open) {
+            self.descend()?;
+            let value = self.set_value()?;
+            self.depth -= 1;
+            self.expect(&ExprToken::Close)?;
+            return Ok(value);
+        }
         let left = self.set_operand()?;
         if self.eat(&ExprToken::Plus) {
             return Ok(SetValue::Sum(left, self.set_operand()?));
@@ -3066,20 +4159,25 @@ impl<'a> ExprParser<'a> {
     ///              | list_append '(' set_operand ',' set_operand ')' | path`
     fn set_operand(&mut self) -> Result<SetOperand, RequestError> {
         if let Some(name) = self.peek_call() {
+            // The two functions a `SET` value may call, each held to its documented
+            // signature like every other call this service reads.
+            if !matches!(name.as_str(), "if_not_exists" | "list_append") {
+                return Err(unknown_function(self.member, &name));
+            }
             self.at += 2;
             self.descend()?;
+            self.check_operand_count(&name, 2)?;
             let operand = match name.as_str() {
                 "if_not_exists" => {
-                    let path = self.path()?;
+                    let path = self.function_path(&name)?;
                     self.expect(&ExprToken::Comma)?;
                     SetOperand::IfNotExists(path, Box::new(self.set_operand()?))
                 }
-                "list_append" => {
+                _ => {
                     let first = self.set_operand()?;
                     self.expect(&ExprToken::Comma)?;
                     SetOperand::ListAppend(Box::new(first), Box::new(self.set_operand()?))
                 }
-                other => return Err(unknown_function(self.member, other)),
             };
             self.depth -= 1;
             self.expect(&ExprToken::Close)?;
@@ -3323,6 +4421,34 @@ pub const EXPECTED_MEMBER: &str = "Expected";
 /// for the two generations' expression members.
 const ENVELOPED_LEGACY_MEMBERS: [&str; 1] = [EXPECTED_MEMBER];
 
+/// Whether a refusal about the SHAPE of one legacy `Expected` entry — which of the members
+/// an expectation is stated through the entry carried, rather than the operands of a
+/// comparison it named — is stated inside the `<N> validation error(s) detected: `
+/// envelope.
+///
+/// Recorded behaviour, and a property of the OPERATION the map arrived on rather than of the
+/// entry: a write that carries the item or the update its condition guards states these
+/// clauses inside the envelope ([`Self::Enveloped`] — `PutItem`, `UpdateItem` and the
+/// transaction items carrying the same payloads), while `DeleteItem`, whose request carries
+/// only the key the condition guards, states the clause on its own ([`Self::Bare`]). The
+/// sentence is the same on every write; only the envelope follows the operation, as it does
+/// for the expression members ([`envelopes_expression_refusals`]) and for the clause a value
+/// of a legacy map earns ([`ENVELOPED_LEGACY_MEMBERS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedShapeRefusals {
+    /// Inside the envelope: the writes that carry a payload beside the key.
+    Enveloped,
+    /// On its own: the write that carries only the key its condition guards.
+    Bare,
+}
+
+impl ExpectedShapeRefusals {
+    /// Whether the clause is stated inside the envelope.
+    pub fn states_the_envelope(self) -> bool {
+        matches!(self, Self::Enveloped)
+    }
+}
+
 /// Whether a `ConditionalOperator` request fits the map it was sent to combine: the
 /// member combines the ENTRIES of that map, so it needs two or more of them, and the
 /// sentence a request that does not provide them earns is selected on the count the
@@ -3351,487 +4477,31 @@ pub fn check_conditional_operator_companion(
     ))
 }
 
-/// Hold every VALUE one legacy condition map compares against to the documented value
-/// rules, exactly as a value a write stores or an expression binds is held to them.
+/// The clause a legacy `AttributeValueList` whose members are not all of one
+/// `AttributeValue` type earns.
 ///
-/// The rules belong to the value's TYPE and to this service's own ceilings on the work
-/// one value can ask for ([`check_attribute_value`] — the documented nesting depth, the
-/// item ceiling, the members a collection may carry, the numeric domain and the set
-/// rules), so they hold wherever a request carries a value: an `Expected` entry's
-/// `Value` or `AttributeValueList`, and a `ScanFilter`/`QueryFilter` entry's
-/// `AttributeValueList`, are values a request carries like any other.
+/// "AttributeValueList must contain two AttributeValue elements of the same type, either
+/// String, Number, or Binary" (`BETWEEN` in the `ComparisonOperator` doc) and
+/// "AttributeValueList can contain one or more AttributeValue elements of type String,
+/// Number, or Binary" (`IN`): the list holds the operands of ONE comparison, so members of
+/// two different types state a comparison the service makes against no single value,
+/// whatever the addressed item holds. AWS's sentence is fixed and names neither the
+/// attribute, the operator nor the types.
+const MIXED_OPERAND_TYPES_CLAUSE: &str =
+    "AttributeValues inside AttributeValueList must be of same type";
+
+/// The clause a legacy `BETWEEN` whose two bounds the request stated the wrong way round
+/// earns.
 ///
-/// `member` is the map they arrived in, which decides only whether the clause is stated
-/// inside the validation envelope ([`ENVELOPED_LEGACY_MEMBERS`]).
-pub fn check_legacy_condition_values<'v>(
-    member: &str,
-    values: impl Iterator<Item = (&'v str, &'v AttributeValue)>,
-) -> Result<(), RequestError> {
-    let enveloped = ENVELOPED_LEGACY_MEMBERS.contains(&member);
-    for (name, value) in values {
-        check_attribute_value(name, value).map_err(|error| {
-            if enveloped {
-                error
-            } else {
-                without_envelope(error)
-            }
-        })?;
-    }
-    Ok(())
-}
-
-/// Hold every value the legacy `Expected` map carries — each entry's `Value` and every
-/// element of its `AttributeValueList` — to the documented value rules.
-///
-/// `Expected` is the THIRD place one write request can carry an attribute value, beside
-/// the `Item` it stores and the `ExpressionAttributeValues` its expression binds, and
-/// every one of them bounds the work the request can ask for, so the three are held to
-/// one bound ([`check_attribute_value`]) before anything walks them. Stated here as the
-/// one reader of that map's values, so a handler bounding its own request's values and
-/// [`check_write_condition`] cannot read them two different ways.
-pub fn check_expected_condition_values(
-    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
-) -> Result<(), RequestError> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    check_legacy_condition_values(
-        EXPECTED_MEMBER,
-        expected.iter().flat_map(|(name, condition)| {
-            condition
-                .value
-                .iter()
-                .chain(condition.attribute_value_list.iter().flatten())
-                .map(move |value| (name.as_str(), value))
-        }),
-    )
-}
-
-/// Whether the condition a conditional write states is satisfied by the stored item.
-///
-/// One entry point for all three single-item writes: each states its condition the
-/// same two ways — the `ConditionExpression` language, or the legacy `Expected` map
-/// combined by `ConditionalOperator` — and they are incompatible with each other
-/// ("Use ConditionExpression instead"; a request may not use both).
-pub fn write_condition_satisfied(
-    condition_expression: Option<&str>,
-    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
-    conditional_operator: Option<&str>,
-    substitutions: Substitutions<'_>,
-    item: Option<&Item>,
-) -> Result<bool, RequestError> {
-    // Every fact of the REQUEST its condition carries is settled first, by the same
-    // check the handlers make before they look the table up, so one condition cannot be
-    // judged by two different readings of its own members.
-    check_write_condition(
-        condition_expression,
-        expected,
-        conditional_operator,
-        substitutions,
-    )?;
-    let expected = expected.filter(|map| !map.is_empty());
-    match (condition_expression, expected) {
-        (Some(expression), None) => {
-            ParsedCondition::parse("ConditionExpression", expression, substitutions)?.evaluate(item)
-        }
-        (None, Some(expected)) => expected_satisfied(expected, conditional_operator, item),
-        // A request stating its condition both ways was refused above, and one stating
-        // it neither way asks for nothing to be checked.
-        (Some(_), Some(_)) | (None, None) => Ok(true),
-    }
-}
-
-/// Settle every fact of a conditional write's CONDITION that the request alone
-/// decides: which members it stated the condition through, whether the expression
-/// parses, whether each `Expected` entry states something checkable, and whether the
-/// values it compares against are values this service accepts.
-///
-/// None of it depends on the table or on the item, so the three single-item writes
-/// call it BEFORE they look their table up: a request that cannot be served however
-/// the store looks is refused as the malformed request it is, rather than reported as
-/// a missing table. [`write_condition_satisfied`] runs the same check, so the two
-/// readings of the same members cannot drift apart.
-pub fn check_write_condition(
-    condition_expression: Option<&str>,
-    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
-    conditional_operator: Option<&str>,
-    substitutions: Substitutions<'_>,
-) -> Result<(), RequestError> {
-    let expected = expected.filter(|map| !map.is_empty());
-    match (condition_expression, expected) {
-        (Some(_), Some(_)) => Err(expression_conflict("Expected", "ConditionExpression")),
-        (Some(expression), None) => {
-            if conditional_operator.is_some() {
-                return Err(expression_conflict(
-                    "ConditionalOperator",
-                    "ConditionExpression",
-                ));
-            }
-            ParsedCondition::parse("ConditionExpression", expression, substitutions)?;
-            Ok(())
-        }
-        (None, Some(expected)) => {
-            // The member combines the entries of `Expected`, so the map it was sent with
-            // has to hold two or more of them.
-            check_conditional_operator_companion(
-                EXPECTED_MEMBER,
-                conditional_operator,
-                expected.len(),
-            )?;
-            // Every value the map compares against is held to the documented value rules,
-            // before the stored item is read against any of them.
-            check_expected_condition_values(Some(expected))?;
-            conditional_operator_any(conditional_operator)?;
-            for (name, condition) in expected {
-                // Read against NO item: every refusal an entry earns is a fact of the
-                // entry, so the walk that evaluates one surfaces exactly those.
-                expected_entry_satisfied(name, condition, None)?;
-            }
-            Ok(())
-        }
-        (None, None) => check_conditional_operator_companion(EXPECTED_MEMBER, conditional_operator, 0),
-    }
-}
-
-/// How the entries of a legacy condition map are combined: "AND - If all of the
-/// conditions evaluate to true ... OR - If at least one of the conditions evaluate to
-/// true" (`ConditionalOperator`), with `AND` the default — answering whether ANY entry
-/// holding is enough.
-///
-/// One reading for every legacy surface that carries the member (`Expected`,
-/// `ScanFilter`), so a value outside the model's enum is refused in one wording.
-pub fn conditional_operator_any(conditional_operator: Option<&str>) -> Result<bool, RequestError> {
-    match conditional_operator {
-        None | Some("AND") => Ok(false),
-        Some("OR") => Ok(true),
-        Some(other) => Err(RequestError::Validation(format!(
-            "ConditionalOperator must be AND or OR, got {other}"
-        ))),
-    }
-}
-
-/// Whether the legacy `Expected` map holds for the stored item.
-fn expected_satisfied(
-    expected: &HashMap<String, ExpectedAttributeValue>,
-    conditional_operator: Option<&str>,
-    item: Option<&Item>,
-) -> Result<bool, RequestError> {
-    let any = conditional_operator_any(conditional_operator)?;
-    let absent = Item::new();
-    let item = item.unwrap_or(&absent);
-    let mut satisfied = !any;
-    for (name, condition) in expected {
-        let held = item.get(name);
-        let holds = expected_entry_satisfied(name, condition, held)?;
-        if any {
-            satisfied |= holds;
-        } else {
-            satisfied &= holds;
-        }
-    }
-    Ok(satisfied)
-}
-
-/// One entry of the legacy `Expected` map.
-///
-/// "Value and Exists are incompatible with AttributeValueList and ComparisonOperator.
-/// Note that if you use both sets of parameters at once, DynamoDB will return a
-/// ValidationException"; with neither set, there is nothing to check.
-fn expected_entry_satisfied(
-    name: &str,
-    condition: &ExpectedAttributeValue,
-    held: Option<&AttributeValue>,
-) -> Result<bool, RequestError> {
-    let comparison = condition.comparison_operator.as_deref();
-    let operands = condition
-        .attribute_value_list
-        .as_deref()
-        .filter(|values| !values.is_empty());
-    if (comparison.is_some() || operands.is_some())
-        && (condition.value.is_some() || condition.exists.is_some())
-    {
-        // The two generations of this member are incompatible, and AWS names the pair
-        // the request stated its condition through twice: the EXISTENCE form is
-        // `Exists` beside `ComparisonOperator`, and the VALUE form is `Value` beside
-        // `AttributeValueList`, so the legacy member the request carried decides which
-        // pair the sentence names.
-        let (legacy, newer) = if condition.exists.is_some() {
-            ("Exists", "ComparisonOperator")
-        } else {
-            ("Value", "AttributeValueList")
-        };
-        return Err(refused(format!(
-            "One or more parameter values were invalid: {legacy} and {newer} cannot be used \
-             together for Attribute: {name}"
-        )));
-    }
-    if let Some(operator) = comparison {
-        // An operator that compares a value needs one to compare, and an `Expected`
-        // entry can carry it in either of two members: AWS names both as what the
-        // entry has to state beside the operator it named.
-        if operands.is_none() && condition.value.is_none() && takes_operands(operator) {
-            return Err(refused(format!(
-                "{INVALID_PARAMETER_CLAUSE}: Value or AttributeValueList must be used with \
-                 ComparisonOperator: {operator} for Attribute: {name}"
-            )));
-        }
-        return legacy_comparison_matches(operator, held, operands.unwrap_or(&[]));
-    }
-    match (condition.value.as_ref(), condition.exists) {
-        // "If you supply a Value all by itself, DynamoDB assumes the attribute exists"
-        // — the attribute must be there AND match.
-        (Some(value), None | Some(true)) => {
-            Ok(held.is_some_and(|held| attribute_values_equal(held, value)))
-        }
-        // "Exists is false but you also provide a Value" is refused, as is an `Exists`
-        // of true with nothing to check.
-        (Some(_), Some(false)) => Err(refused(format!(
-            "One or more parameter values were invalid: Value cannot be used when Exists is false \
-             for Attribute: {name}"
-        ))),
-        (None, Some(true)) => Err(refused(format!(
-            "One or more parameter values were invalid: Value must be provided when Exists is \
-             true for Attribute: {name}"
-        ))),
-        (None, Some(false)) => Ok(held.is_none()),
-        // An entry that states NEITHER member expects nothing: `Exists` defaults to
-        // true — "If you supply a Value all by itself, DynamoDB assumes the attribute
-        // exists" — and an expectation that the attribute exists needs the value it is
-        // expected to hold. AWS names `Exists` as the member that was left out.
-        (None, None) => Err(refused(format!(
-            "One or more parameter values were invalid: Value must be provided when Exists is \
-             null for Attribute: {name}"
-        ))),
-    }
-}
-
-/// Whether one legacy `ComparisonOperator` holds between the stored attribute and the
-/// request's `AttributeValueList`, as the `ComparisonOperator` doc defines each one.
-pub fn legacy_comparison_matches(
-    operator: &str,
-    held: Option<&AttributeValue>,
-    operands: &[AttributeValue],
-) -> Result<bool, RequestError> {
-    check_legacy_comparison(operator, operands)?;
-    Ok(match operator {
-        // "NOT_NULL : the attribute exists"; "NULL : the attribute does not exist".
-        "NOT_NULL" => held.is_some(),
-        "NULL" => held.is_none(),
-        _ => {
-            let Some(held) = held else {
-                // Every other operator compares a value, and the item holds none here.
-                // A comparison needs something to compare, so an item that does not
-                // carry the attribute at all satisfies none of them — the one documented
-                // exception is `NE`: "NE : Not equal ... If the item contains an
-                // AttributeValue of a different type than the one provided in the
-                // request, the value does not match" (`ComparisonOperator`), and an item
-                // carrying no value for the name is not equal to the one compared
-                // against. Every other operator — the negated `NOT_CONTAINS` included —
-                // selects only the items that HAVE the attribute, which is what makes a
-                // legacy filter answer the item set `attribute_exists` plus the
-                // expression form of the comparator answers.
-                return Ok(operator == "NE");
-            };
-            match operator {
-                "EQ" => attribute_values_equal(held, &operands[0]),
-                "NE" => !attribute_values_equal(held, &operands[0]),
-                "LT" => compare_values(held, &operands[0]) == Some(Ordering::Less),
-                "LE" => matches!(
-                    compare_values(held, &operands[0]),
-                    Some(Ordering::Less | Ordering::Equal)
-                ),
-                "GT" => compare_values(held, &operands[0]) == Some(Ordering::Greater),
-                "GE" => matches!(
-                    compare_values(held, &operands[0]),
-                    Some(Ordering::Greater | Ordering::Equal)
-                ),
-                "CONTAINS" => contains_value(held, &operands[0]),
-                "NOT_CONTAINS" => !contains_value(held, &operands[0]),
-                "BEGINS_WITH" => begins_with_value(held, &operands[0]),
-                "IN" => operands
-                    .iter()
-                    .any(|candidate| attribute_values_equal(held, candidate)),
-                _ => matches!(
-                    compare_values(held, &operands[0]),
-                    Some(Ordering::Greater | Ordering::Equal)
-                ) && matches!(
-                    compare_values(held, &operands[1]),
-                    Some(Ordering::Less | Ordering::Equal)
-                ),
-            }
-        }
-    })
-}
-
-/// How many operands one legacy comparison takes, as the `ComparisonOperator` doc
-/// defines each one: none for the two existence tests, two for `BETWEEN`, as many as
-/// the request chooses for `IN` ([`usize::MAX`] standing for that), and one for every
-/// other comparison. `None` for an operator this service does not serve at all.
-fn required_operands(operator: &str) -> Option<usize> {
-    Some(match operator {
-        "NULL" | "NOT_NULL" => 0,
-        "BETWEEN" => 2,
-        "IN" => usize::MAX,
-        "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "CONTAINS" | "NOT_CONTAINS" | "BEGINS_WITH" => 1,
-        _ => return None,
-    })
-}
-
-/// Whether a comparison this service serves compares a VALUE, so an entry naming it
-/// has to state one — which is what tells an `Expected` entry that named an operator
-/// and no value apart from the two existence tests, which state the whole condition in
-/// the operator alone.
-fn takes_operands(operator: &str) -> bool {
-    required_operands(operator).is_some_and(|required| required > 0)
-}
-
-/// Whether one legacy comparison is one the service serves at all, and whether it was
-/// given the operands its operator takes — the facts of the REQUEST, so a reader that
-/// evaluates a legacy condition map against many items settles them once, before it
-/// reads anything.
-///
-/// The operand count is part of each operator's definition in the `ComparisonOperator`
-/// doc, so a request that gives the wrong number of them is refused rather than guessed
-/// at.
-pub fn check_legacy_comparison(
-    operator: &str,
-    operands: &[AttributeValue],
-) -> Result<(), RequestError> {
-    let Some(required) = required_operands(operator) else {
-        return Err(RequestError::Validation(format!(
-            "ComparisonOperator must be one of EQ, NE, IN, LE, LT, GE, GT, BETWEEN, NOT_NULL, \
-             NULL, CONTAINS, NOT_CONTAINS or BEGINS_WITH, got {operator}"
-        )));
-    };
-    let count_ok = if required == usize::MAX {
-        !operands.is_empty()
-    } else {
-        operands.len() == required
-    };
-    if !count_ok {
-        return Err(RequestError::Validation(invalid_argument_count(operator)));
-    }
-    // The one operator whose operand count the request chooses, held to the documented
-    // ceiling on that list ([`MAX_IN_OPERANDS`]).
-    if required == usize::MAX && operands.len() > MAX_IN_OPERANDS {
-        return Err(RequestError::Validation(invalid_argument_count(operator)));
-    }
-    check_legacy_operand_types(operator, operands)?;
-    Ok(())
-}
-
-/// Hold a legacy comparison's operands to the TYPES that comparison can compare.
-///
-/// "BEGINS_WITH : Checks for a prefix. ... AttributeValueList can contain only one
-/// AttributeValue of type String or Binary (not a Number or a set type)"
-/// (`ComparisonOperator`): only those two types have a prefix, so an operand of any
-/// other type is refused as the request defect it is — before anything is read, like
-/// every other fact of the request. The ordering comparisons are not held here: they
-/// compare whatever two values DynamoDB documents an order between, and a type that has
-/// none simply does not match.
-fn check_legacy_operand_types(
-    operator: &str,
-    operands: &[AttributeValue],
-) -> Result<(), RequestError> {
-    if operator != "BEGINS_WITH" {
-        return Ok(());
-    }
-    for operand in operands {
-        if !matches!(operand, AttributeValue::S(_) | AttributeValue::B(_)) {
-            return Err(RequestError::Validation(format!(
-                "{INVALID_PARAMETER_CLAUSE}: ComparisonOperator {operator} is not valid for {} \
-                 AttributeValue type",
-                attribute_value_type(operand)
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// How a legacy comparison given the wrong number of `AttributeValueList` entries is
-/// refused: AWS's sentence for that defect, over the operator the entry named.
-///
-/// "AttributeValueList - One or more values to evaluate against the supplied attribute.
-/// The number of values in the list depends on the ComparisonOperator being used"
-/// (`Condition$AttributeValueList`), so the count is part of the operator's own
-/// definition — which is why the refusal names the operator and neither the count it
-/// takes nor the count that was sent.
-fn invalid_argument_count(operator: &str) -> String {
-    format!(
-        "{INVALID_PARAMETER_CLAUSE}: Invalid number of argument(s) for the {operator} \
-         ComparisonOperator"
-    )
-}
-
-/// Hold a legacy condition MAP to what one request may ask the service to evaluate for
-/// every item it reads, and settle every fact of the request its entries carry: how many
-/// entries there are ([`MAX_LEGACY_CONDITIONS`]), whether each names a comparison this
-/// service serves with the operands that comparison takes
-/// ([`check_legacy_comparison`]), and whether the `ConditionalOperator` combining them is
-/// one the model declares.
-///
-/// Settled ONCE, before anything is read, so the work the evaluator below does per item
-/// is a function of this service's constants rather than of the request body.
-pub fn check_legacy_conditions(
-    conditions: &HashMap<String, Condition>,
-    conditional_operator: Option<&str>,
-) -> Result<(), RequestError> {
-    if conditions.len() > MAX_LEGACY_CONDITIONS {
-        return Err(RequestError::Validation(format!(
-            "One or more parameter values were invalid: a filter may state at most \
-             {MAX_LEGACY_CONDITIONS} conditions, got {}",
-            conditions.len()
-        )));
-    }
-    for condition in conditions.values() {
-        check_legacy_comparison(
-            &condition.comparison_operator,
-            legacy_operands(condition),
-        )?;
-    }
-    conditional_operator_any(conditional_operator)?;
-    Ok(())
-}
-
-/// The operands one entry of a legacy condition map compares against.
-pub fn legacy_operands(condition: &Condition) -> &[AttributeValue] {
-    condition
-        .attribute_value_list
-        .as_deref()
-        .unwrap_or_default()
-}
-
-/// Whether a legacy CONDITION MAP — the pre-expression filter surface (`ScanFilter`,
-/// `QueryFilter`) — selects `item`, its entries combined by `ConditionalOperator`.
-///
-/// Each entry is read by the same comparison the legacy conditional writes are read by
-/// ([`legacy_comparison_matches`]), which is what makes a `NOT_NULL` or `NULL` entry
-/// select exactly the items `attribute_exists` and `attribute_not_exists` select: both
-/// forms ask one question of one attribute, through one evaluator.
-///
-/// The walk stops as soon as the answer is settled — the first entry that fails an `AND`
-/// or holds for an `OR` — so what one item costs is bounded by the first decisive entry
-/// rather than by the whole map. Whether an entry is one this service can evaluate at all
-/// is settled before any item is read ([`check_legacy_conditions`]), so stopping early
-/// cannot hide a refusal the request had coming.
-pub fn legacy_conditions_match(
-    conditions: &HashMap<String, Condition>,
-    conditional_operator: Option<&str>,
-    item: &Item,
-) -> Result<bool, RequestError> {
-    let any = conditional_operator_any(conditional_operator)?;
-    for (name, condition) in conditions {
-        let holds = legacy_comparison_matches(
-            &condition.comparison_operator,
-            item.get(name),
-            legacy_operands(condition),
-        )?;
-        if holds == any {
-            return Ok(any);
-        }
-    }
-    Ok(!any)
-}
+/// "BETWEEN : Greater than or equal to the first value, and less than or equal to the
+/// second value" (`ComparisonOperator`): a lower bound above the upper one selects nothing
+/// whatever the item holds, so the RANGE is malformed and the condition is never evaluated
+/// — the request's own mistake rather than an unmet condition. The expression spelling of
+/// the same comparator states the rule in its own member's words
+/// ([`check_between_bounds`]); this is the legacy members' sentence, which echoes neither
+/// bound.
+const REVERSED_BETWEEN_CLAUSE: &str = "The BETWEEN condition was provided a range where \
+     the lower bound is greater than the upper bound";
 
 /// The `Attributes` a write reports, by the `ReturnValues` the request asked for.
 ///
@@ -3871,4 +4541,3 @@ pub fn project_attributes(item: &Item, names: &BTreeSet<String>) -> Item {
         })
         .collect()
 }
-

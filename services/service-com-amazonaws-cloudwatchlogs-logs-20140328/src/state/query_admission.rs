@@ -18,6 +18,12 @@
 //! group (`CreateLogGroup$logGroupClass`) and invisible in `StartQuery`'s input, so the rule
 //! can only be applied where the named groups are resolved against state — here.
 //!
+//! The fourth relates the request's TIME RANGE to the same resolved groups: a range that
+//! closes before a log group it reads was created covers no instant of that group's lifetime,
+//! and such a query is refused rather than run over a period in which the group did not exist.
+//! Like the log class, a group's `creationTime` is invisible in the input, so this rule too
+//! belongs where the groups are resolved.
+//!
 //! Each refusal states the sentence CloudWatch Logs states for its class, inside the SDK
 //! envelope every refusal of this service carries
 //! ([`crate::state::with_sdk_error_envelope`]), so the status and code stated in the text are
@@ -57,18 +63,21 @@ pub fn mixed_log_class_refusal() -> String {
 /// following: Either exactly one of the following parameters … Or the queryString must
 /// include a SOURCE command"), and for the SQL language the statement's own source clause is
 /// that place — so a request carrying one of the members that name log groups BY NAME beside
-/// such a statement names them twice. Fixed text for the class, naming the places a request
-/// may name them in and nothing of the request itself.
+/// such a statement names them twice. Fixed text for the class: it QUOTES the three members
+/// that may name the log groups and carries nothing of the request itself.
 pub const LOG_GROUP_SOURCE_CONFLICT_MESSAGE: &str =
-    "Only one of logGroupName, logGroupNames, logGroupIdentifiers, or a source named in the \
-     queryString can be specified";
+    "Only one of the parameters 'logGroupName', 'logGroupNames' or 'logGroupIdentifiers' may \
+     be specified in a request";
 
-/// That sentence inside the envelope of the `InvalidParameterException` it is refused under.
+/// That sentence, which is the whole message.
+///
+/// The fault is in the SHAPE of the request — two places naming the log groups — and not in
+/// anything a query backend answered, so the refusal states the sentence ALONE: the SDK
+/// envelope this service appends to a refusal relayed from the query backend
+/// ([`super::with_sdk_error_envelope`]) would make an input-validation refusal read as such a
+/// relayed failure.
 pub fn log_group_source_conflict_refusal() -> String {
-    super::with_sdk_error_envelope(
-        LOG_GROUP_SOURCE_CONFLICT_MESSAGE,
-        super::ENVELOPE_INVALID_PARAMETER,
-    )
+    LOG_GROUP_SOURCE_CONFLICT_MESSAGE.to_string()
 }
 
 /// The sentence a query over a log group this account does not hold is refused with: the
@@ -82,6 +91,73 @@ pub fn log_group_not_found_refusal(log_group_name: &str) -> String {
         ),
         super::ENVELOPE_RESOURCE_NOT_FOUND,
     )
+}
+
+/// The sentence a query asked over a time range that does not reach the log data a group it
+/// reads holds is refused with — the class CloudWatch Logs words in one sentence: a range that
+/// closes before the group came into existence, and one that closes outside what the group
+/// retains.
+///
+/// `StartQuery`'s range is "the end of the time range to query … specified as epoch time, the
+/// number of seconds since January 1, 1970" and "the range is inclusive", so a range whose end
+/// lies before a log group's own `creationTime` covers no instant of that group's lifetime:
+/// there was no log group to query for the whole of it, and CloudWatch Logs will not run such
+/// a query. Fixed text for the class — it names neither the group nor either end of the range.
+pub const RANGE_OUTSIDE_GROUP_DATA_MESSAGE: &str =
+    "Query's end date and time is either before the log groups creation time or exceeds the \
+     log groups log retention settings";
+
+/// What this service prints where a refusal of this class would otherwise state the SPAN of the
+/// text at fault: a range that does not reach a group's log data is a fault of the range and not
+/// of any part of the submitted query string, so there is no span of it to name.
+///
+/// It is part of the message this class is worded with, not a choice: the RECORDED refusal of
+/// this class states the sentence above, then this marker, then the SDK envelope — the replay
+/// of the recorded unit reports that whole text as the message it expects, and a response
+/// stating the sentence alone diverges from it. Its own compile diagnostics state a span the
+/// same way, as the character range of the text at fault
+/// ([`crate::state::insights::sql::NO_AGGREGATE_IN_FILTER_PREFIX`]'s refusal, which appends
+/// `([first,last])`), so the marker is what stands in that place for a fault with no span.
+pub const NO_SPAN_MARKER: &str = "<no span>";
+
+/// The whole body of such a refusal: the sentence, then the marker that stands for the span of
+/// the query string a fault in the text would have named.
+pub fn range_outside_group_data_message() -> String {
+    format!("{RANGE_OUTSIDE_GROUP_DATA_MESSAGE} {NO_SPAN_MARKER}")
+}
+
+/// That body inside the envelope of the `MalformedQueryException` it is refused under, so
+/// the status and the code stated in the text are the ones the response answers with.
+pub fn range_outside_group_data_refusal() -> String {
+    super::with_sdk_error_envelope(
+        &range_outside_group_data_message(),
+        super::ENVELOPE_MALFORMED_QUERY,
+    )
+}
+
+/// Whether the query range ending at `end_time_secs` closes before one of the log groups the
+/// query reads was created — the condition [`range_outside_group_data_refusal`] words.
+///
+/// The range is stated in whole epoch SECONDS and a log group's `creationTime` in epoch
+/// milliseconds, and the end is INCLUSIVE ("the range is inclusive, so the specified end time
+/// is included in the query"): the second the end names is part of the range, so the range
+/// reaches the LAST instant of that second ([`super::MILLIS_PER_SECOND`]). A range whose end
+/// names the second a group was created IN therefore covers the creation instant and is
+/// served, however far into that second the group was created; only a range that closes before
+/// that second began covers no instant of the group's lifetime. Groups this account does not
+/// hold have no creation instant and count for nothing here.
+pub fn window_ends_before_a_group_existed(
+    store: &State,
+    names: &[String],
+    end_time_secs: i64,
+) -> bool {
+    let last_instant_ms = end_time_secs
+        .saturating_mul(super::MILLIS_PER_SECOND)
+        .saturating_add(super::MILLIS_PER_SECOND - 1);
+    names
+        .iter()
+        .filter_map(|name| store.log_groups.get(name))
+        .any(|group| last_instant_ms < group.creation_time_ms)
 }
 
 /// Whether `names` names log groups of more than one log class, which is what one query may
@@ -159,20 +235,16 @@ mod tests {
         }
     }
 
-    /// The conflict sentence names the places a request may name its log groups in, and
-    /// nothing of the request.
+    /// The conflict sentence QUOTES each of the three members that may name the log groups,
+    /// and carries nothing of the request.
     #[test]
-    fn the_conflict_sentence_names_the_places_the_log_groups_may_be_named_in() {
-        for place in [
-            "logGroupName",
-            "logGroupNames",
-            "logGroupIdentifiers",
-            "queryString",
-        ] {
+    fn the_conflict_sentence_quotes_the_members_the_log_groups_may_be_named_by() {
+        for member in ["logGroupName", "logGroupNames", "logGroupIdentifiers"] {
+            let quoted = format!("'{member}'");
             assert!(
-                LOG_GROUP_SOURCE_CONFLICT_MESSAGE.contains(place),
-                "case {place}: the sentence names every place the log groups may be named in, \
-                 got {LOG_GROUP_SOURCE_CONFLICT_MESSAGE:?}"
+                LOG_GROUP_SOURCE_CONFLICT_MESSAGE.contains(&quoted),
+                "case {member}: the sentence quotes every member the log groups may be named \
+                 by, got {LOG_GROUP_SOURCE_CONFLICT_MESSAGE:?}"
             );
         }
     }

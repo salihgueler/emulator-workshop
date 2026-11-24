@@ -4,9 +4,10 @@
 //!
 //! Reports the basic image scan one image carries: the record `StartImageScan` wrote on
 //! it. An image nothing has scanned answers `ScanNotFoundException`, an identifier that
-//! names no stored image `ImageNotFoundException`, and a scan the clock has not yet made
-//! due is reported `IN_PROGRESS` with no findings — the findings are readable once it has
-//! completed, paged like every other list this service serves.
+//! names no stored image `ImageNotFoundException`, and a scan the clock has not yet
+//! carried to its completion is reported `PENDING` while it is still queued and
+//! `IN_PROGRESS` once its run is due, with no findings in either state — the findings are
+//! readable once it has completed, paged like every other list this service serves.
 //!
 //! This is the one API that reports a basic scan's results: "The new version of Amazon
 //! ECR Basic Scanning doesn't use the ImageDetail$imageScanFindingsSummary and
@@ -227,6 +228,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read
         // (`crate::state::authorization`).
@@ -239,14 +252,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(denied);
         }
 
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
-
         let now = ::std::time::SystemTime::now();
         // A read: the store is locked immutably, so reporting a scan cannot change what a
         // later caller sees.
         let store = state.lock();
+        let region = crate::state::request_region(ctx.parts());
         let repo = store
-            .repository(&input.repository_name)
+            .repository(&region, &input.repository_name)
             .map_err(fault_error)?;
         let stored = repo.resolve_image(&input.image_id).map_err(fault_error)?;
 

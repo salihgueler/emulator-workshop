@@ -469,19 +469,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // continues (`crate::state::execution::trace_context`). Read once, off this
         // request.
         let supplied_trace = crate::state::supplied_trace_header(ctx);
-        // The resource an INVOCATION addresses is a function AT a version, so the refusal
-        // for a pair that resolves to nothing names that QUALIFIED resource — the ARN this
-        // invocation resolved, built from the request by the one construction every
-        // invoking operation shares (`crate::state::addressed_function_arn`).
-        let addressed_arn = crate::state::addressed_function_arn(
-            &region,
-            &input.function_name,
-            input.qualifier.as_deref(),
-        );
+        // The chains of the RECORDS this invocation is being handed, where it is a delivery an
+        // event source mapping's poller is making: a batch may carry records of many chains, so
+        // the invocation runs under a chain of its own and LINKS back to each of theirs
+        // (`crate::state::execution::trace_context`). Read once, off this request.
+        let supplied_links = crate::state::supplied_event_source_links(ctx);
+        // The resource an INVOCATION says it could not find, built from the request alone.
+        // Which of the two readings of it applies is what the INVOCATION TYPE decides: a
+        // synchronous caller is waiting on the version that would have run, so the refusal
+        // names the version the pair RESOLVED — the unpublished version's own label where the
+        // request named no qualifier (`crate::state::resolved_invocation_arn`). An
+        // asynchronous invocation is handed on rather than run for the caller, so no version
+        // is resolved on its behalf and the refusal names the identifier the request
+        // ADDRESSED, unqualified where it named no qualifier
+        // (`crate::state::addressed_arn_of`) — which is also how the asynchronous entry
+        // point `InvokeAsync` and every LOOKUP of a function spell it.
+        let not_found_arn = match crate::state::parse_function_reference(&input.function_name) {
+            Some(reference) if invocation_type == INVOCATION_TYPE_EVENT => {
+                crate::state::addressed_arn_of(&region, &reference, input.qualifier.as_deref())
+            }
+            Some(reference) => crate::state::resolved_invocation_arn(
+                &region,
+                &reference,
+                input.qualifier.as_deref(),
+            ),
+            // A `FunctionName` that names no function at all: the resolution refuses it as
+            // malformed, so there is no resource of this service to name.
+            None => None,
+        };
         // The store guard lives in THIS block and no longer: everything the run needs is
         // copied out of the record here, and the run below happens with no guard held, so
         // one caller's handler cannot stall another caller's request.
-        let (invocation, slot, function_name, resource, kms_key_arn, version) = {
+        let (invocation, slot, function_name, metered, kms_key_arn, version) = {
             let mut store = state.lock();
         let (record, version) = crate::state::resolve_function(
             &mut store,
@@ -503,7 +522,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 InvokeErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
                     r#type: None,
                     message: Some(
-                        addressed_arn
+                        not_found_arn
                             .as_ref()
                             .map_or(message, |arn| format!("Function not found: {arn}")),
                     ),
@@ -560,7 +579,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let executed_version = record
             .routed_version(&version)
             .unwrap_or_else(|| version.clone());
-        let function_arn = record.versioned_arn(&version);
+        // The ARN the handler is told it was invoked through: the one the CALL addressed,
+        // carrying exactly the qualifier the call named ($LATEST included) and unqualified
+        // only where the call named none (`crate::state::invoked_function_arn`) — so a call
+        // that named the unpublished version reads that name back rather than an ARN with no
+        // qualifier on it.
+        let invoked_arn = crate::state::invoked_function_arn(
+            &record.arn,
+            crate::state::named_qualifier(&input.function_name, input.qualifier.as_deref())
+                .as_deref(),
+        );
         // The configuration the invocation RESOLVED — a published version's frozen one, or
         // the unpublished version's — which is what the run is performed under. It is read
         // for the version this invocation resolved to, so the configuration the run happens
@@ -569,6 +597,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .config_of(&executed_version)
             .cloned()
             .unwrap_or_else(|| record.config.clone());
+
+        // "Tenant isolation mode allows for invocation to be sent to a corresponding
+        // execution environment dedicated to a specific tenant ID": a function configured
+        // that way has no un-tenanted environment to run in, so an invocation of it that
+        // names no tenant is refused here — before the run, before an environment is chosen
+        // and before the invocation is metered — rather than served with no tenant context.
+        // The requirement is the FUNCTION's and conditional on its stored configuration,
+        // which no input constraint can state, so Lambda words it itself — the sentence this
+        // service words every other conditionally required member's refusal in — carried by
+        // the modelled 400 AWS answers this refusal with (see
+        // [`crate::state::untenanted_invocation_refusal`]). The DRY RUN
+        // returns below this point deliberately: it "validate[s] parameter values", and this
+        // is one of them.
+        if let Some(message) = crate::state::untenanted_invocation_refusal(
+            resolved_config.tenancy_config.as_ref(),
+            input.tenant_id.as_deref(),
+        ) {
+            return Err(InvokeErrorModeled::InvalidParameterValueException(
+                InvalidParameterValueException {
+                    r#type: None,
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
 
         if invocation_type == INVOCATION_TYPE_DRY_RUN {
             // "DryRun – Validate parameter values and verify that the user or role has
@@ -610,14 +663,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             == crate::state::Guardrail::Stopped;
         let function_name = record.config.name.clone();
         // An invocation the guardrail did not stop is one Lambda ADMITS to the function, and
-        // every admitted invocation is metered as one `Invocations` datapoint of the function
-        // and of the resource this call addressed (`crate::state::metrics`). The count is of
-        // invocation requests that reached the function, whatever the execution each one
-        // started comes to, so it is published for the run this emulator refuses below as
-        // much as for one it serves — and never for a request refused before the function is
-        // reached (an unresolvable name, a function that cannot be invoked yet, a payload
-        // over the limit or not JSON, the dry run that returns above, a stopped invocation).
-        let resource = crate::state::invoked_resource(&function_name, &version);
+        // every admitted invocation is metered as one `Invocations` datapoint of the function,
+        // of the resource this call addressed and of the version that served it
+        // (`crate::state::metrics`). The count is of invocation requests that reached the
+        // function, whatever the execution each one started comes to, so it is published for
+        // the run this emulator refuses below as much as for one it serves — and never for a
+        // request refused before the function is reached (an unresolvable name, a function that
+        // cannot be invoked yet, a payload over the limit or not JSON, the dry run that returns
+        // above, a stopped invocation).
+        let metered =
+            crate::state::InvokedTarget::new(&function_name, &version, &executed_version);
 
         if invocation_type == INVOCATION_TYPE_EVENT {
             // An accepted event whose invocation the guardrail stopped is still ACCEPTED —
@@ -671,6 +726,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 input.durable_execution_name.as_deref(),
                 &version,
                 &payload,
+                input.tenant_id.as_deref(),
                 now,
             )?;
             // A repeat that named an execution already started is the SAME invocation,
@@ -685,20 +741,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 let invocation = crate::state::Invocation {
                     function_name: function_name.clone(),
                     executed_version: executed_version.clone(),
-                    invoked_function_arn: function_arn.clone(),
+                    invoked_function_arn: invoked_arn.clone(),
                     region: region.clone(),
                     runtime: resolved_config.runtime.clone(),
                     handler: resolved_config.handler.clone(),
-                    code_revision: resolved_config.revision_id.clone(),
+                    code_revision: record
+                        .serving_revision_of(&executed_version, &resolved_config.revision_id),
                     variables: resolved_config.environment.clone(),
                     memory_size: resolved_config.memory_size,
+                    ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
                     timeout: resolved_config.timeout,
                     architecture: resolved_config
                         .architectures
                         .first()
                         .cloned()
                         .unwrap_or_default(),
-                    zip_bytes: record.code_of(&executed_version).zip_bytes.clone(),
+                    zip_bytes: record
+                        .serving_code_of(&executed_version)
+                        .zip_bytes
+                        .clone(),
                     layer_zips: crate::state::layer_archives(&resolved_config.layers),
                     payload: payload.clone(),
                     client_context: client_context.clone(),
@@ -706,13 +767,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     request_id: crate::service::request_id_header::starting_invocation(),
                     // The X-Ray trace context the queued invocation runs with: the chain
                     // its CALLER named, read off this request's own tracing header, under
-                    // the rule the function's `TracingConfig` mode gives
+                    // the rule the function's `TracingConfig` mode gives, linking back to
+                    // the chains of the records it was handed
                     // (`crate::state::execution::trace_context`).
-                    trace: Some(crate::state::invocation_trace_context(
-                        supplied_trace.as_deref(),
-                        &resolved_config.tracing_mode,
-                        now,
-                    )),
+                    trace: Some(
+                        crate::state::invocation_trace_context(
+                            supplied_trace.as_deref(),
+                            &resolved_config.tracing_mode,
+                            now,
+                        )
+                        .linking_to(supplied_links.clone()),
+                    ),
                     // A queued event is delivered off the response path, so no execution
                     // environment has been chosen for it at this point and none of the
                     // qualifier's provisioned ones is holding it: the delivery runs on an
@@ -724,12 +789,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // this emulator through, built from the callback the framework handed
                     // THIS request and signing as the session of the function's own
                     // execution role — the same seam a synchronous invocation's run gets.
-                    aws: crate::state::function_sdk_access(
+                    aws: crate::state::function_sdk_access_in_vpc(
                         &*self.engine,
                         ctx,
                         &region,
                         &resolved_config.role,
                         &function_name,
+                        &record.vpc_network_interface_ids,
                     ),
                     // Where the run's log is delivered, and what the function's execution
                     // role may do there (`crate::state::execution::log_delivery`).
@@ -743,9 +809,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // path (`crate::state::metrics`).
                     metrics: Some(crate::state::InvocationMetrics::new(
                         &*self.engine,
-                        &function_name,
-                        &resource,
+                        &metered,
                     )),
+                    // An event delivery is the BUFFERED delivery: nothing streams a queued
+                    // event's answer anywhere, so the run answers under that quota.
+                    streamed: false,
                 };
                 record.queue_async_invocation(&version, &invocation.request_id, payload, now);
                 invocation
@@ -763,15 +831,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // The de-duplicated repeat is the SAME invocation answered again rather than a
             // second one, so it is not counted a second time either.
             if let Some(invocation) = delivered {
-                crate::state::publish_invocation(&*self.engine, &function_name, &resource);
+                crate::state::publish_invocation(&*self.engine, &metered);
                 // It is also one asynchronous event ACCEPTED onto the invocation queue,
                 // metered as one `AsyncEventsReceived` datapoint
                 // (`crate::state::metrics`).
-                crate::state::publish_async_event_received(
-                    &*self.engine,
-                    &function_name,
-                    &resource,
-                );
+                crate::state::publish_async_event_received(&*self.engine, &metered);
                 // The run this delivery makes is the durable execution's own run, when the
                 // start above registered one, so the execution it names is settled on what
                 // that run comes to (`crate::state::durable_run`).
@@ -810,8 +874,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // happens with no store guard held: one caller's handler cannot stall another
         // caller's request.
         // The package the run reads is the one of the version this invocation resolved to,
-        // so a weighted alias runs the code of the version it reports.
-        let zip_bytes = record.code_of(&executed_version).zip_bytes.clone();
+        // so a weighted alias runs the code of the version it reports — and, inside a code
+        // update's window, the deployment that is STILL SERVING rather than the one being
+        // applied (`crate::state::FunctionRecord::serving_code_of`).
+        let zip_bytes = record
+            .serving_code_of(&executed_version)
+            .zip_bytes
+            .clone();
+        // ... and the revision that deployment was made at, which is what says which
+        // execution environments may serve this invocation
+        // (`crate::state::FunctionRecord::serving_revision_of`).
+        let code_revision =
+            record.serving_revision_of(&executed_version, &resolved_config.revision_id);
+        // The interfaces Lambda stood up for the function's `VpcConfig`, which ATTACH the run
+        // to a VPC (`crate::state::vpc_interfaces`): copied out with the rest, because the run
+        // happens with no store guard held.
+        let vpc_network_interface_ids = record.vpc_network_interface_ids.clone();
         let kms_key_arn = resolved_config.kms_key_arn.clone();
         drop(store);
         // Lambda ADMITS the invocation to the function only while the function's own
@@ -829,7 +907,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         {
             Ok(admitted) => admitted,
             Err(refused) => {
-                crate::state::publish_throttle(&*self.engine, &function_name, &resource);
+                crate::state::publish_throttle(&*self.engine, &metered);
                 return Err(throttled(refused));
             }
         };
@@ -843,16 +921,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             admitted.concurrent_executions,
             now,
         );
+        // The admission also decided which kind of execution environment serves this
+        // invocation, and an invocation of a qualifier with provisioned concurrency is metered
+        // on the provisioned-concurrency family for it: the side of the split that served it,
+        // and how much of the allocation that left in use (`crate::state::metrics`).
+        crate::state::publish_provisioned_concurrency(
+            &*self.engine,
+            &metered,
+            &admitted.provisioned,
+        );
         let invocation = crate::state::Invocation {
             function_name: function_name.clone(),
             executed_version: executed_version.clone(),
-            invoked_function_arn: function_arn.clone(),
+            invoked_function_arn: invoked_arn.clone(),
             region: region.clone(),
             runtime: resolved_config.runtime.clone(),
             handler: resolved_config.handler.clone(),
-            code_revision: resolved_config.revision_id.clone(),
+            code_revision,
             variables: resolved_config.environment.clone(),
             memory_size: resolved_config.memory_size,
+            ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
             architecture: resolved_config
                 .architectures
@@ -871,24 +959,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             request_id: crate::service::request_id_header::starting_invocation(),
             // The X-Ray trace context this invocation runs with, which the run reports to
             // the handler in `_X_AMZN_TRACE_ID`: the chain this caller named, continued or
-            // started under the rule the function's `TracingConfig` mode gives
+            // started under the rule the function's `TracingConfig` mode gives, linking back
+            // to the chains of the records it was handed
             // (`crate::state::execution::trace_context`).
-            trace: Some(crate::state::invocation_trace_context(
-                supplied_trace.as_deref(),
-                &resolved_config.tracing_mode,
-                now,
-            )),
+            trace: Some(
+                crate::state::invocation_trace_context(
+                    supplied_trace.as_deref(),
+                    &resolved_config.tracing_mode,
+                    now,
+                )
+                .linking_to(supplied_links.clone()),
+            ),
             initialization_type: admitted.initialization_type,
             // The AWS SDK this runtime supplies the handler reaches the rest of this
             // emulator through the callback the framework handed THIS request, signing
             // every call the handler makes as the session of the function's own execution
             // role (`crate::state::execution_role_session`).
-            aws: crate::state::function_sdk_access(
+            aws: crate::state::function_sdk_access_in_vpc(
                 &*self.engine,
                 ctx,
                 &region,
                 &resolved_config.role,
                 &function_name,
+                &vpc_network_interface_ids,
             ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`).
@@ -901,15 +994,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // the failure it came to (`crate::state::metrics`).
             metrics: Some(crate::state::InvocationMetrics::new(
                 &*self.engine,
-                &function_name,
-                &resource,
+                &metered,
             )),
+            // `Invoke` IS the buffered delivery — "BUFFERED … Invocation results are
+            // available when the payload is complete" (`InvokeMode`) — so the run answers
+            // under that quota and not the response-streaming one.
+            streamed: false,
         };
             (
                 invocation,
                 admitted.slot,
                 function_name,
-                resource,
+                metered,
                 kms_key_arn,
                 version,
             )
@@ -921,7 +1017,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The invocation is admitted to the function at this point, so it is metered before
         // the run is attempted: the datapoint counts this invocation request, and reports
         // nothing about what the execution produced.
-        crate::state::publish_invocation(&*self.engine, &function_name, &resource);
+        crate::state::publish_invocation(&*self.engine, &metered);
 
         // A function whose environment variables are encrypted with a customer managed key
         // is only invoked while that key can decrypt them: the invocation begins with that
@@ -960,6 +1056,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     input.durable_execution_name.as_deref(),
                     &version,
                     &invocation.payload,
+                    input.tenant_id.as_deref(),
                     now,
                 )?,
             }
@@ -975,6 +1072,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &state,
                 &function_name,
                 input.durable_execution_name.as_deref(),
+                input.tenant_id.as_deref(),
             );
             return Ok(InvokeOutput {
                 status_code: REQUEST_RESPONSE_STATUS,
@@ -1002,7 +1100,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if started_durable.execution_name.is_some() {
             crate::state::durable_events::publish(&*self.engine, ctx.callback());
         }
-        let invoked = crate::state::run_invocation(invocation).await;
+        // The run the durable execution this invocation started IS: the steps it takes are
+        // checkpointed onto that execution's history as it takes them
+        // (`crate::state::durable_steps`), which is how the durable-execution SDK this
+        // runtime ships records what the handler did.
+        let journal = started_durable.execution_name.as_ref().map(|name| {
+            crate::state::DurableStepJournal::new(&state, &function_name, name)
+        });
+        let invoked = crate::state::run_invocation(invocation, journal).await;
         // The run was the durable execution's own, so the execution ends in the status this
         // invocation came to: a caller polling the handle it was answered sees a terminal
         // status rather than `RUNNING` for ever (`crate::state::durable_run`).
@@ -1043,18 +1148,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// error document carries, under the `FunctionError` signal a failed invocation reports. An
 /// execution that has reached neither — one still running, started by an asynchronous
 /// invocation — has produced no answer yet, so there is none to report.
+///
+/// `tenant_id` is the `TenantId` the repeat carried: an execution is one tenant's own work, so
+/// only the tenant that started it is answered from it. A start can reach this at all only
+/// when it de-duplicated onto an execution of the same tenant
+/// ([`crate::state::FunctionRecord::start_durable_execution_for_tenant`]), and the same
+/// reading is made again here, so no answer of one tenant's execution is ever rendered for
+/// another.
 fn deduplicated_answer(
     state: &::engine::ServiceState<crate::state::ComAmazonawsLambdaAwsgirapiserviceState>,
     function: &str,
     name: Option<&str>,
+    tenant_id: Option<&str>,
 ) -> (Vec<u8>, Option<String>) {
     let mut store = state.lock();
-    let Some(execution) = name.and_then(|name| {
-        store
-            .functions
-            .get_mut(function)
-            .and_then(|record| record.durable_executions.get(name))
-    }) else {
+    let Some(execution) = name
+        .and_then(|name| {
+            store
+                .functions
+                .get_mut(function)
+                .and_then(|record| record.durable_executions.get(name))
+        })
+        .filter(|execution| execution.tenant_id.as_deref() == tenant_id)
+    else {
         return (Vec::new(), None);
     };
     if let Some(error) = execution.error.as_ref() {
@@ -1164,19 +1280,7 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeError {
             .into()
         }
         // "Lambda could not unzip the deployment package": the bytes this emulator holds
-        // for the package are not a package it can read, or it holds none at all (an S3
-        // object or an image it does not resolve).
-        crate::state::Unrunnable::PackageNotHeld => {
-            InvokeErrorModeled::InvalidZipFileException(InvalidZipFileException {
-                r#type: None,
-                message: Some(
-                    "The deployment package of this function is not held by this emulator, so \
-                     there is nothing to run."
-                        .to_string(),
-                ),
-            })
-            .into()
-        }
+        // for the package are not a package it can read.
         crate::state::Unrunnable::PackageUnreadable(why) => {
             InvokeErrorModeled::InvalidZipFileException(InvalidZipFileException {
                 r#type: None,
@@ -1220,12 +1324,15 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeError {
 /// generates a unique identifier automatically." A name the function already holds never
 /// starts a second execution — the one already started answers the repeat that carries the
 /// same payload, and the repeat whose payload differs is the modelled
-/// `DurableExecutionAlreadyStartedException`.
+/// `DurableExecutionAlreadyStartedException`. `tenant_id` is the `TenantId` the invocation
+/// named, which is part of whose execution a held name is (see
+/// [`crate::state::FunctionRecord::start_durable_execution`]).
 fn start_durable_execution(
     record: &mut crate::state::FunctionRecord,
     requested_name: Option<&str>,
     version: &str,
     payload: &[u8],
+    tenant_id: Option<&str>,
     now: ::std::time::SystemTime,
 ) -> Result<StartedDurableExecution, InvokeError> {
     let durable = record
@@ -1243,7 +1350,7 @@ fn start_durable_execution(
     let resolved = record
         .resolved_version(version)
         .unwrap_or_else(|| version.to_string());
-    match record.start_durable_execution(&name, &resolved, payload, now) {
+    match record.start_durable_execution_for_tenant(&name, &resolved, payload, tenant_id, now) {
         crate::state::DurableExecutionStart::Started(arn) => Ok(StartedDurableExecution {
             durable_execution_arn: Some(arn),
             execution_name: Some(name),

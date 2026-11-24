@@ -19,7 +19,7 @@ use crate::ops::types::{
     ImageScanningConfiguration, ImageTagMutabilityExclusionFilter,
     LifecyclePolicyPreviewResult, LifecyclePolicyPreviewSummary, LifecyclePolicyRuleAction,
     PullThroughCacheRule, ReplicationConfiguration, ReplicationRule, Repository,
-    RepositoryCreationTemplate, RepositoryScanningConfiguration, SigningConfiguration, Tag,
+    RepositoryCreationTemplate, SigningConfiguration, Tag,
     TransitioningImageTotalCount, IMAGE_ACTION_TYPE_VALUES,
     LIFECYCLE_POLICY_TARGET_STORAGE_CLASS_VALUES, TAG_STATUS_VALUES,
 };
@@ -212,15 +212,32 @@ pub const PREVIEW_STATUS_COMPLETE: &str = "COMPLETE";
 /// that goes with [`ACTIVE_IMAGE_STATUS`], as a lifecycle policy preview spells it.
 pub const STANDARD_STORAGE_CLASS: &str = "STANDARD";
 
-/// How long after the `StartImageScan` call that starts it the clock owes a basic image
-/// scan its `IN_PROGRESS` -> `COMPLETE` transition.
+/// How long after the `StartImageScan` call that admitted it the clock owes a basic image
+/// scan its `PENDING` -> `IN_PROGRESS` transition: a scan is QUEUED when the start call
+/// admits it, and begins running afterwards.
+///
+/// AWS publishes no duration for the queueing of a basic scan, so this is a CHOSEN value
+/// inside the 250–750 ms band this project fixes for a clock-owed transition. It is never
+/// zero, so a caller that reads the scan straight after starting it still meets the
+/// `PENDING` state. Like [`IMAGE_SCAN_DELAY`] it is stored as a due instant and never
+/// slept for: the transition is owed whether or not anybody calls again.
+pub const IMAGE_SCAN_QUEUE_DELAY: Duration = Duration::from_millis(400);
+
+/// How long after it starts RUNNING (see [`IMAGE_SCAN_QUEUE_DELAY`]) the clock owes a
+/// basic image scan its `IN_PROGRESS` -> terminal transition.
 ///
 /// AWS publishes no duration for a basic scan run, so this is a CHOSEN value inside the
 /// 250–750 ms band this project fixes for a clock-owed transition. It is never zero, so a
-/// caller that reads the scan straight after starting it still meets the `IN_PROGRESS`
-/// state. Like [`LIFECYCLE_PREVIEW_DELAY`] it is stored as a due instant and never slept
-/// for: the completion is owed whether or not anybody calls again.
+/// caller that reads the scan once it has begun still meets the `IN_PROGRESS` state. Like
+/// [`LIFECYCLE_PREVIEW_DELAY`] it is stored as a due instant and never slept for: the
+/// completion is owed whether or not anybody calls again.
 pub const IMAGE_SCAN_DELAY: Duration = Duration::from_millis(400);
+
+/// The `ScanStatus` a basic scan carries while it is QUEUED: the state the start call
+/// admits it into, before the clock has made its run due. `ScanStatus` carries this value
+/// beside [`SCAN_STATUS_IN_PROGRESS`] precisely because a scan that has been accepted but
+/// has not begun is observable.
+pub const SCAN_STATUS_PENDING: &str = "PENDING";
 
 /// The `ScanStatus` a basic scan carries while it is still running.
 pub const SCAN_STATUS_IN_PROGRESS: &str = "IN_PROGRESS";
@@ -240,10 +257,26 @@ pub const SCAN_STATUS_FAILED: &str = "FAILED";
 /// stated in words beside [`SCAN_STATUS_COMPLETE`].
 pub const SCAN_COMPLETE_DESCRIPTION: &str = "The scan was completed successfully.";
 
-/// The `imageScanStatus.description` of a run whose image carries no operating system
-/// basic scanning can examine — the wording Amazon ECR reports for that outcome, which
-/// names the error and what about the image was not supported.
+/// The `imageScanStatus.description` of a run the clock has started but not yet finished
+/// — the wording Amazon ECR reports beside [`SCAN_STATUS_IN_PROGRESS`].
+pub const SCAN_IN_PROGRESS_DESCRIPTION: &str = "The scan is in progress.";
+
+/// The `imageScanStatus.description` of a run whose image is not one basic scanning scans
+/// at all — the wording Amazon ECR reports for that outcome. The whole sentence is FIXED
+/// text with no part taken from the request or from state, and the `UnsupportedImageError: `
+/// prefix is the machine-readable part of it.
+///
+/// A run that DID read the image's filesystem and found nothing to enumerate packages from
+/// reports the other unsupported outcome ([`UNSUPPORTED_FILESYSTEM_SCAN_DESCRIPTION`]): the
+/// description says WHY the image could not be examined, so the two are not one constant.
 pub const UNSUPPORTED_IMAGE_SCAN_DESCRIPTION: &str =
+    "UnsupportedImageError: The image is not supported.";
+
+/// The `imageScanStatus.description` of a run that read the image's filesystem and
+/// identified no operating system, or no package manager whose installed packages it could
+/// report on — the wording Amazon ECR reports for that outcome, fixed text like
+/// [`UNSUPPORTED_IMAGE_SCAN_DESCRIPTION`] and carrying the same prefix.
+pub const UNSUPPORTED_FILESYSTEM_SCAN_DESCRIPTION: &str =
     "UnsupportedImageError: The operating system and/or package manager are not supported.";
 
 /// How often one image may be scanned: "A basic image scan can only be started once per
@@ -426,7 +459,9 @@ pub enum Fault {
     /// The repository exists but carries no lifecycle policy —
     /// `LifecyclePolicyNotFoundException`.
     LifecyclePolicyNotFound(String),
-    /// A tag key or value is longer than a tag may be — `InvalidTagParameterException`.
+    /// A tag the request carries is one no resource may be given: a key or value longer
+    /// than a tag may be, or a key in AWS's reserved namespace —
+    /// `InvalidTagParameterException`.
     InvalidTagParameter(String),
     /// The resource would end up carrying more tags than one may hold —
     /// `TooManyTagsException`.
@@ -628,6 +663,14 @@ pub struct ImageReplication {
     /// When the clock owes this copy its `IN_PROGRESS` -> `COMPLETE` transition:
     /// `started_at` + [`IMAGE_REPLICATION_DELAY`].
     pub complete_due_at: SystemTime,
+    /// Whether the copy has been MADE: whether the destination registry holds the
+    /// same-named repository with this image's manifest bytes, the blobs it references and
+    /// the tags pointing at it ([`replication`]).
+    ///
+    /// `false` while the clock has not made the copy due yet, which is every copy a push
+    /// has just started, and `false` for a copy into a registry this emulator does not hold
+    /// — another account's — where there is no repository of anybody's to copy into.
+    pub copied: bool,
 }
 
 impl ImageReplication {
@@ -742,8 +785,11 @@ impl ImageRecord {
             // knows anything about: `PutImage` reads them and sets the jobs (see
             // [`signing::planned_signings`]).
             signings: Vec::new(),
-            // A scan is started by `StartImageScan`, never by a push: a freshly stored
-            // image carries none, which is what `DescribeImageScanFindings` reports
+            // A scan is started by `StartImageScan`, or by the push itself where the
+            // repository is configured to scan images on push (see
+            // [`ComAmazonawsEcrAmazonec2containerregistryV20150921State::start_scan_on_push`],
+            // which the push calls once this record is in the repository): the record
+            // itself carries none, which is what `DescribeImageScanFindings` reports
             // `ScanNotFoundException` for.
             scan: None,
         }
@@ -975,6 +1021,10 @@ pub const MAX_LAYERS_PER_REPOSITORY: usize = 10_000;
 /// client was told to send, when it was opened — plus the layer bytes received so far.
 #[derive(Debug, Clone)]
 pub struct LayerUpload {
+    /// The Region of the registry the upload was opened against: a repository's identity
+    /// is its account, its Region and its name ([`repository_key`]), so an upload id issued
+    /// for one Region's repository is not valid for another's of the same name.
+    pub region: String,
     /// The repository the upload was opened against. An upload id is only valid for
     /// the repository it was issued for, so every later call names both.
     pub repository_name: String,
@@ -1110,6 +1160,10 @@ pub const MAX_LAYER_DOWNLOAD_GRANTS: usize = 10_000;
 /// capabilities over one copy of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerDownloadGrant {
+    /// The Region of the registry whose repository this grant serves: a repository's
+    /// identity is its account, its Region and its name ([`repository_key`]), so a grant
+    /// names the Region too.
+    pub region: String,
     /// The repository whose blob this grant serves. A blob is per-repository, so the
     /// grant names the repository as well as the digest.
     pub repository_name: String,
@@ -1126,8 +1180,14 @@ pub struct LayerDownloadGrant {
 impl LayerDownloadGrant {
     /// The grant for one layer of one repository, minted at `now` and valid from then for
     /// [`LAYER_DOWNLOAD_URL_TTL`].
-    pub fn issued(repository_name: &str, layer_digest: &str, now: SystemTime) -> Self {
+    pub fn issued(
+        region: &str,
+        repository_name: &str,
+        layer_digest: &str,
+        now: SystemTime,
+    ) -> Self {
         Self {
+            region: region.to_string(),
             repository_name: repository_name.to_string(),
             layer_digest: layer_digest.to_string(),
             issued_at: now,
@@ -1305,7 +1365,9 @@ impl PreviewedImage {
 
 /// How an `imageIds` entry reads in a message: ECR renders the requested
 /// `ImageIdentifier` with both members spelled out and an absent one as `null`, so a
-/// caller sees the entry exactly as it sent it.
+/// caller sees the entry exactly as it sent it — whether or not the lookup resolved
+/// anything, because the identifier a refusal states is what the request addressed the
+/// image by and nothing of the registry's own.
 ///
 /// The public-registry service renders it identically
 /// (`service-com-amazonaws-ecrpublic-spencerfrontendservice`'s
@@ -1325,15 +1387,23 @@ pub fn identifier_description(id: &ImageIdentifier) -> String {
 /// render the identifier from this one function, so the two cannot drift apart in how a
 /// digest or a tag is spelled.
 pub fn identifier_members(id: &ImageIdentifier) -> String {
-    format!(
-        "{{imageDigest:'{}', imageTag:'{}'}}",
-        id.image_digest.as_deref().unwrap_or("null"),
-        id.image_tag.as_deref().unwrap_or("null")
+    identifier_members_of(
+        id.image_digest.as_deref().unwrap_or(UNSET_IDENTIFIER_MEMBER),
+        id.image_tag.as_deref().unwrap_or(UNSET_IDENTIFIER_MEMBER),
     )
 }
 
+/// How a member of a rendered `ImageIdentifier` reads when it holds no value.
+const UNSET_IDENTIFIER_MEMBER: &str = "null";
+
+/// The brace expression itself, the one place its spelling is written: both members of an
+/// `ImageIdentifier` named and quoted, in the order the shape declares them.
+fn identifier_members_of(digest: &str, tag: &str) -> String {
+    format!("{{imageDigest:'{digest}', imageTag:'{tag}'}}")
+}
+
 /// The lifecycle policy a repository carries: the document [`Repo`] was given, and the
-/// instant that policy was last evaluated.
+/// instant the registry last ran that policy, if it ever has.
 ///
 /// The document is held as TEXT and never as a parsed value: `lifecyclePolicyText` is an
 /// opaque document (`ecr#LifecyclePolicyText`, a string), so what is stored is what every
@@ -1349,17 +1419,32 @@ pub struct StoredLifecyclePolicy {
     /// ([`normalize_lifecycle_policy`]). Every operation that reports this policy reports
     /// these same bytes, so a read never differs from another read.
     pub text: String,
-    /// The instant this policy was last evaluated — the `lastEvaluatedAt`
+    /// The instant the registry last RAN this policy — the `lastEvaluatedAt`
     /// `GetLifecyclePolicy` and `DeleteLifecyclePolicy` report (`ecr#EvaluationTimestamp`,
     /// "The time stamp of the last time that the lifecycle policy was run").
     ///
-    /// Setting a policy is what evaluates it, so this is the instant of the
-    /// `PutLifecyclePolicy` that stored this document: ECR documents that the images an
-    /// evaluation claims are then acted on "within 24 hours" of it, which is longer than
-    /// any run of this emulator, so nothing here removes an image behind a caller's back
-    /// and `StartLifecyclePolicyPreview` stays the way to see what a policy would act on.
-    /// No read writes this instant, so two reads of one policy report the same one.
-    pub last_evaluated_at: SystemTime,
+    /// `None` until a run of the policy has actually happened, which is the state every
+    /// policy this registry holds is in: storing a document is not running it, and the only
+    /// evaluation this registry performs is the one a `StartLifecyclePolicyPreview` asks for,
+    /// which acts on nothing and is reported as a preview of its own
+    /// ([`LifecyclePreview`]). A policy whose rules have never been applied to the
+    /// repository's images therefore has no last-run instant to report, and
+    /// [`StoredLifecyclePolicy::reported_last_evaluated_at`] is the one reading of that
+    /// state. Nothing but a run writes it, and no read writes it at all, so two reads of one
+    /// policy report the same instant.
+    pub last_evaluated_at: Option<SystemTime>,
+}
+
+impl StoredLifecyclePolicy {
+    /// The `lastEvaluatedAt` a response reports for this policy: the instant of its last
+    /// run, and the UNIX epoch — the instant that is no run at all — while it has never
+    /// been run.
+    ///
+    /// The ONE place that reading is written, so `GetLifecyclePolicy` and
+    /// `DeleteLifecyclePolicy` cannot report a policy's evaluation differently.
+    pub fn reported_last_evaluated_at(&self) -> ::aws_smithy_types::DateTime {
+        reported_instant(self.last_evaluated_at.unwrap_or(SystemTime::UNIX_EPOCH))
+    }
 }
 
 /// The lifecycle policy preview one `StartLifecyclePolicyPreview` call started.
@@ -1487,6 +1572,16 @@ pub fn invalid_parameter_at(parameter: &str, constraint: &str) -> Fault {
 pub fn parameter_constraint(parameter: &str, constraint: &str) -> String {
     format!("Invalid parameter at '{parameter}' failed to satisfy constraint: '{constraint}'")
 }
+
+/// How a refusal naming SEVERAL refused parameters joins their clauses: every member at
+/// fault, in the order the request carries them, so a caller fixes the whole request from
+/// one message.
+///
+/// The one spelling of that separator, reached by the refusal the boundary walk's
+/// violations are worded into (`crate::service`) and by a handler judging a value class
+/// the walk cannot ([`refused_repository_filters`]), so a request refused for several
+/// parameters reads as one message however it was caught.
+pub const CLAUSE_SEPARATOR: &str = "; ";
 
 /// [`invalid_parameter_at`] for a DOCUMENT-valued parameter: `parameter` is the
 /// API-DOCUMENTED label of the request parameter carrying the document
@@ -2047,12 +2142,21 @@ pub fn evaluate_lifecycle_policy(
 
 /// One stored repository, with the identity fields computed once at creation so every
 /// later read reports exactly what the create returned. The one field NOT stored is the
-/// repository's URI: that names the endpoint this registry answers at rather than anything
-/// about the repository, so every read composes it for the client it is answering
-/// ([`Repo::to_repository`]).
+/// repository's URI: it is composed from the record's own registry — its account id and its
+/// Region — and this record's name ([`Repo::to_repository`]).
 #[derive(Debug, Clone)]
 pub struct Repo {
     pub name: String,
+    /// The Region of the registry that holds this repository, which is the Region the
+    /// create was addressed to.
+    ///
+    /// An Amazon ECR registry is one account's IN ONE REGION, and a repository's identity
+    /// is the `(account, Region, name)` triple its ARN and its pull URI name: a name taken
+    /// in one Region is free in another, and only a request addressed to this Region's
+    /// endpoint reaches this repository. Kept on the record as well as in the key
+    /// ([`repository_key`]) so anything holding a `&Repo` knows which registry it came
+    /// from.
+    pub region: String,
     pub registry_id: String,
     pub arn: String,
     pub created_at: SystemTime,
@@ -2088,29 +2192,91 @@ pub struct Repo {
     pub layer_blobs: BTreeMap<String, LayerBlob>,
     /// The repository's lifecycle policy, which `PutLifecyclePolicy` sets: the policy
     /// `StartLifecyclePolicyPreview` evaluates when the start call names none, and the
-    /// document and evaluation instant `GetLifecyclePolicy` reports. `None` until a
+    /// document and last-run instant `GetLifecyclePolicy` reports. `None` until a
     /// policy is put and again once `DeleteLifecyclePolicy` removes it, which is what the
     /// two of them report `LifecyclePolicyNotFoundException` for.
     pub lifecycle_policy: Option<StoredLifecyclePolicy>,
     /// The one lifecycle policy preview this repository carries; a later start replaces
     /// it.
     pub lifecycle_preview: Option<LifecyclePreview>,
+    /// The grants this repository holds on the customer managed key its contents are
+    /// encrypted under, as KMS minted them ([`key_grant`]).
+    ///
+    /// EMPTY for every repository that needs none: one encrypted with an Amazon S3-managed
+    /// key, one whose KMS configuration names no key of the account's, and one whose key KMS
+    /// established nothing about. They live on the repository record because they were taken
+    /// FOR this repository (their `SourceArn` constraint names this ARN), so deleting the
+    /// repository is what retires them.
+    pub key_grants: Vec<key_grant::KeyGrant>,
 }
 
 impl Repo {
-    /// The `Repository` every operation that reports this repository returns, announced at
-    /// `registry_endpoint` — the endpoint this emulator serves the registry at for the
-    /// calling client ([`announced_registry_endpoint`]).
+    /// A repository as it stands the moment it is created: every setting at the default a
+    /// repository nobody configured carries — tags mutable
+    /// ([`DEFAULT_IMAGE_TAG_MUTABILITY`]), images not scanned on push (the modelled
+    /// `@default(false)` on `ImageScanningConfiguration$scanOnPush`), encryption with an
+    /// Amazon S3-managed key ([`DEFAULT_ENCRYPTION_TYPE`]) — no policy, no metadata tags
+    /// and nothing stored in it.
     ///
-    /// `repositoryUri` is composed here rather than stored on the record, because it is
-    /// not a fact about the repository: it is the address this registry answers at, so
-    /// every read announces the address the reader itself can reach.
-    pub fn to_repository(&self, registry_endpoint: &str) -> Repository {
+    /// The ONE place a repository record is born, so the two paths that create one cannot
+    /// disagree about what a new repository carries: `CreateRepository`, which then applies
+    /// the settings the request named, and the replication of an image into a destination
+    /// registry that holds no repository of that name yet ([`replication`]).
+    pub fn created(region: &str, name: &str, created_at: SystemTime) -> Self {
+        Self {
+            arn: repository_arn(region, name),
+            // The registry this repository belongs to is this account's IN THIS REGION:
+            // the Region is part of the repository's identity, so it is stored with it and
+            // keys it ([`repository_key`]).
+            region: region.to_string(),
+            registry_id: registry_id().to_string(),
+            name: name.to_string(),
+            created_at,
+            image_tag_mutability: DEFAULT_IMAGE_TAG_MUTABILITY.to_string(),
+            // Exclusion filters belong only to a setting that has an exclusion to apply.
+            image_tag_mutability_exclusion_filters: Vec::new(),
+            image_scanning_config: ImageScanningConfiguration::default(),
+            encryption_config: EncryptionConfiguration {
+                encryption_type: DEFAULT_ENCRYPTION_TYPE.to_string(),
+                kms_key: None,
+            },
+            tags: Vec::new(),
+            // A new repository carries no repository policy until `SetRepositoryPolicy`
+            // applies one.
+            policy_text: None,
+            images: BTreeMap::new(),
+            tag_index: BTreeMap::new(),
+            // A new repository holds no blobs: a layer is in a repository once an upload
+            // against it is completed.
+            layer_blobs: BTreeMap::new(),
+            // A new repository carries no lifecycle policy, and no preview of one.
+            lifecycle_policy: None,
+            lifecycle_preview: None,
+            // A repository encrypted with an Amazon S3-managed key ([`DEFAULT_ENCRYPTION_TYPE`])
+            // needs no authorization on a key of the account's, so a new record holds none
+            // until the create that names a key takes it.
+            key_grants: Vec::new(),
+        }
+    }
+
+    /// The `Repository` every operation that reports this repository returns.
+    ///
+    /// `repositoryUri` is composed here rather than stored on the record, from the endpoint
+    /// this emulator answers the CALLING client's registry requests at
+    /// (`published_registry_endpoint`, read with [`announced_registry_endpoint`]) and this
+    /// record's own name: the member is an ADDRESS a container client dials to push and pull,
+    /// so the authority ahead of the first `/` is a host and port this process serves, and the
+    /// path after it is exactly the repository's name (see
+    /// [`registry_address`](crate::state::registry_address)). Which registry HOLDS the
+    /// repository is reported BESIDE the address by the members that carry that identity, read
+    /// off this same record and moved by no reader: `registryId`, and the ARN, which names the
+    /// Region.
+    pub fn to_repository(&self, published_registry_endpoint: &str) -> Repository {
         Repository {
             repository_arn: Some(self.arn.clone()),
             registry_id: Some(self.registry_id.clone()),
             repository_name: Some(self.name.clone()),
-            repository_uri: Some(repository_uri(registry_endpoint, &self.name)),
+            repository_uri: Some(repository_uri(published_registry_endpoint, &self.name)),
             created_at: Some(reported_instant(self.created_at)),
             image_tag_mutability: Some(self.image_tag_mutability.clone()),
             image_tag_mutability_exclusion_filters: if self
@@ -2123,35 +2289,6 @@ impl Repo {
             },
             image_scanning_configuration: Some(self.image_scanning_config.clone()),
             encryption_configuration: Some(self.encryption_config.clone()),
-        }
-    }
-
-    /// The scanning configuration reported for this repository.
-    ///
-    /// Derived from what is stored, never from the request: `scanOnPush` is the flag the
-    /// repository's own `imageScanningConfiguration` carries (modelled
-    /// `@default(false)`, so a repository created without one is not scanned on push),
-    /// and the frequency follows from it — a repository scanned on push has the
-    /// `SCAN_ON_PUSH` frequency, and one that is not has the `MANUAL` one.
-    /// `appliedScanFilters` lists the registry scanning rules' filters that match this
-    /// repository; deriving that match from the registry configuration
-    /// `PutRegistryScanningConfiguration` now stores belongs to this projection's own
-    /// operation, so the list stays empty here.
-    pub fn to_scanning_configuration(&self) -> RepositoryScanningConfiguration {
-        let scan_on_push = self.image_scanning_config.scan_on_push;
-        RepositoryScanningConfiguration {
-            repository_arn: Some(self.arn.clone()),
-            repository_name: Some(self.name.clone()),
-            scan_on_push,
-            scan_frequency: Some(
-                if scan_on_push {
-                    SCAN_ON_PUSH_FREQUENCY
-                } else {
-                    MANUAL_SCAN_FREQUENCY
-                }
-                .to_string(),
-            ),
-            applied_scan_filters: Some(Vec::new()),
         }
     }
 
@@ -2249,15 +2386,60 @@ impl Repo {
                  '{}' must be of the form <algorithm>:<hex digest>",
                 id.image_digest.as_deref().unwrap_or_default()
             ))),
-            Err(
-                ImageLookupFailure::ImageNotFound
-                | ImageLookupFailure::ImageTagDoesNotMatchDigest,
-            ) => Err(Fault::ImageNotFound(not_within_repository(
-                &format!("image with {}", identifier_description(id)),
-                &self.name,
-                &self.registry_id,
-            ))),
+            // Nothing resolved, so there is no stored image to read an identifier off:
+            // the refusal echoes the request's own entry, which is the only identifier
+            // the call named the image by.
+            Err(ImageLookupFailure::ImageNotFound) => Err(Fault::ImageNotFound(
+                not_within_repository(
+                    &format!("image with {}", identifier_description(id)),
+                    &self.name,
+                    &self.registry_id,
+                ),
+            )),
+            // The two halves disagree — the tag names another stored image — and the
+            // identifier reads as the request sent it, as every other refusal's does.
+            Err(ImageLookupFailure::ImageTagDoesNotMatchDigest) => Err(Fault::ImageNotFound(
+                not_within_repository(
+                    &format!("image with {}", identifier_description(id)),
+                    &self.name,
+                    &self.registry_id,
+                ),
+            )),
         }
+    }
+
+    /// Every image a LIST of `imageIds` entries names, as the digests they resolve to, or
+    /// the [`Fault`] the first entry that resolves to nothing reports.
+    ///
+    /// The entries are resolved in the order the REGISTRY resolves them, which is not
+    /// necessarily the order the request lists them in: an entry carrying an
+    /// `imageDigest` addresses a manifest by its content and is resolved against the
+    /// image store directly, while a tag-only entry has first to be read through the tag
+    /// index, so every digest-addressed entry is resolved before any tag-only one. A call
+    /// naming both an unstored digest and a tag nothing carries is therefore refused
+    /// about the DIGEST, and a tag-only entry is stated only once every digest-addressed
+    /// entry resolved — exactly as the recorded AWS refusals for such a call read. Two
+    /// entries of the same kind keep the request's order between them, so the entry
+    /// stated is the first of its kind that names nothing.
+    ///
+    /// Each entry is resolved by [`Self::resolve_image`], so one entry is refused here
+    /// exactly as it is where an operation takes a single identifier.
+    pub fn resolve_image_digests(
+        &self,
+        ids: &[ImageIdentifier],
+    ) -> Result<BTreeSet<String>, Fault> {
+        // The request's order is kept WITHIN each of the two kinds, which is what reading
+        // the list twice — the digest-addressed entries, then the tag-only ones — states
+        // directly.
+        let order = ids
+            .iter()
+            .filter(|id| id.image_digest.is_some())
+            .chain(ids.iter().filter(|id| id.image_digest.is_none()));
+        let mut digests = BTreeSet::new();
+        for id in order {
+            digests.insert(self.resolve_image(id)?.digest.clone());
+        }
+        Ok(digests)
     }
 
     /// The stored image an [`ImageIdentifier`] names, FOR MUTATION, or the [`Fault`] it
@@ -2362,8 +2544,12 @@ impl Repo {
         missing
     }
 
-    /// Record the basic image scan a `StartImageScan` at `now` starts on the image `id`
+    /// Record the basic image scan a `StartImageScan` at `now` admits on the image `id`
     /// names, answering the `ImageScanStatus` that start reports.
+    ///
+    /// A start call ADMITS a scan: the record is created queued, so the start reports it
+    /// as `PENDING`, and the clock owes it the move into the run
+    /// ([`IMAGE_SCAN_QUEUE_DELAY`]) and then the completion ([`IMAGE_SCAN_DELAY`]).
     ///
     /// Where the run ENDS is decided here, once, from the image it was started on and
     /// this repository's own records of the blobs that image is built from
@@ -2380,9 +2566,11 @@ impl Repo {
         let image = self.resolve_image(id)?;
         let terminal = basic_scan_outcome(image, &self.layer_blobs);
         let findings = basic_scan_findings(image, &self.layer_blobs);
+        let running_due_at = now + IMAGE_SCAN_QUEUE_DELAY;
         let scan = ImageScan {
             started_at: now,
-            complete_due_at: now + IMAGE_SCAN_DELAY,
+            running_due_at,
+            complete_due_at: running_due_at + IMAGE_SCAN_DELAY,
             terminal,
             findings,
         };
@@ -2658,44 +2846,41 @@ pub fn upstream_registry_for_url(url: &str) -> Option<&'static str> {
     None
 }
 
-/// The account id and the Region an `<accountId>.dkr.ecr.<region>.amazonaws.com` host
-/// names, as the `upstreamRegistryUrl` doc spells Amazon ECR's: an account id, the two
-/// fixed labels, one Region label, and nothing else. `host` is already lowercased, and
-/// `None` for every host of another shape.
+/// The account id and the Region an `<accountId>.dkr.ecr.<region>.<dnsSuffix>` host AWS
+/// ITSELF publishes names, as the `upstreamRegistryUrl` doc spells Amazon ECR's: an account
+/// id, the two fixed labels, one Region label, and the DNS suffix of the Region's partition
+/// ([`registry_dns_suffix`]). `host` is already lowercased, and `None` for every host of
+/// another shape.
 ///
-/// The ONE reading of that host layout: the `upstreamRegistryUrl` resolution above asks
-/// whether a URL names Amazon ECR at all ([`is_ecr_registry_host`]), and a PULL asks which
-/// Region and account the reference it carries addresses
-/// ([`registry_pull::parse_reference`]), so neither walks the labels itself.
+/// The reading of the host layout is the one this service states ([`registry_host_parts`]);
+/// what this adds is the SUFFIX — the host has to be served under the Region's own partition
+/// suffix, which is what makes a URL name a registry AWS publishes rather than one some
+/// other registry is served at, and what the `upstreamRegistryUrl` resolution above asks
+/// ([`is_ecr_registry_host`]). The address this registry ANNOUNCES for a client to dial is
+/// an endpoint of this emulator rather than a registry host at all
+/// (`state::registry_address`), so it names no upstream registry here.
 pub fn ecr_registry_host_parts(host: &str) -> Option<(&str, &str)> {
-    let rest = host.strip_suffix(".amazonaws.com")?;
-    let mut labels = rest.split('.');
-    let account = labels.next().filter(|account| {
-        account.len() == ACCOUNT_ID_LEN && account.bytes().all(|byte| byte.is_ascii_digit())
-    })?;
-    if labels.next() != Some("dkr") || labels.next() != Some("ecr") {
-        return None;
-    }
-    let region = labels.next().filter(|region| !region.is_empty())?;
-    labels.next().is_none().then_some((account, region))
+    let parts = registry_host_parts(host)?;
+    // The suffix is the one the Region's own partition publishes, which is what makes this
+    // a host AWS publishes: a Region of one partition under another partition's suffix is
+    // no registry host of AWS's.
+    (parts.zone == registry_dns_suffix(parts.region)).then_some((parts.registry_id, parts.region))
 }
 
-/// Whether `host` is an `<accountId>.dkr.ecr.<region>.amazonaws.com` registry host of ANY
+/// Whether `host` is an `<accountId>.dkr.ecr.<region>.<dnsSuffix>` registry host of ANY
 /// account, which is what makes an `upstreamRegistryUrl` name Amazon ECR.
 fn is_ecr_registry_host(host: &str) -> bool {
     ecr_registry_host_parts(host).is_some()
 }
 
-/// The length of an Amazon Web Services account id, which the `registryId` member's own
-/// pattern gives as `^[0-9]{12}$`.
-const ACCOUNT_ID_LEN: usize = 12;
-
 /// Per-service state for com-amazonaws-ecr-amazonec2containerregistry-v20150921. A handler reaches it through [`service_state`].
 #[derive(Debug, Default)]
 pub struct ComAmazonawsEcrAmazonec2containerregistryV20150921State {
-    /// Repositories by name. A `BTreeMap` so every listing — and therefore every
-    /// pagination token — has one deterministic order.
-    pub repositories: BTreeMap<String, Repo>,
+    /// Repositories by the `(Region, name)` pair that identifies one ([`repository_key`]).
+    /// A `BTreeMap` so every listing — and therefore every pagination token — has one
+    /// deterministic order, and the pair orders by Region then name, so one Region's
+    /// repositories are a contiguous run of it.
+    pub repositories: BTreeMap<(String, String), Repo>,
     /// This registry's pull through cache rules, by `ecrRepositoryPrefix` — the key AWS
     /// addresses a rule by, as [`normalize_prefix`] spells it. `CreatePullThroughCacheRule`
     /// is the only operation that adds one; `UpdatePullThroughCacheRule`,
@@ -2767,21 +2952,56 @@ pub struct ComAmazonawsEcrAmazonec2containerregistryV20150921State {
     /// above; bounded by [`MAX_REGISTRY_CREDENTIALS`]. See `state/registry_v2.rs` for why
     /// the password itself is not here.
     pub registry_credentials: BTreeMap<String, RegistryCredential>,
+    /// How many image-scan completions this registry is currently waiting to publish —
+    /// the figure [`scan_events::MAX_ARMED_PUBLICATIONS`] bounds. It lives on the store
+    /// rather than beside it, so the ceiling is this registry's own and one emulator's
+    /// in-flight publications never count against another's. See
+    /// `state/scan_events.rs`.
+    pub armed_scan_publications: usize,
+    /// Whether a delivery task of this registry's is currently making the copies the
+    /// replication configuration asks for.
+    ///
+    /// One task per registry makes every copy still owed, so this is the slot it holds:
+    /// taken and given back under this store's lock, which is what makes a push that
+    /// arrives while a task is stopping arm one of its own. See
+    /// [`replication::deliver_when_due`].
+    pub replication_delivery_running: bool,
 }
 
 impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
-    /// The repository `name`, or [`Fault::RepositoryNotFound`].
-    pub fn repository(&self, name: &str) -> Result<&Repo, Fault> {
+    /// The repository `name` of the registry in `region`, or [`Fault::RepositoryNotFound`].
+    ///
+    /// The name is judged before it is resolved, and only against the bounds a name this
+    /// registry resolves must be inside ([`check_repository_name`]): a name outside the
+    /// modelled length bounds is [`Fault::InvalidParameter`], and every other name is
+    /// LOOKED UP whether or not the modelled `@pattern` admits it — which operations police
+    /// that expression is settled at the request boundary (see `state/repository_name.rs`),
+    /// so a name that reaches here is reported as missing rather than refused.
+    pub fn repository(&self, region: &str, name: &str) -> Result<&Repo, Fault> {
+        check_repository_name(name)?;
         self.repositories
-            .get(name)
+            .get(&repository_key(region, name))
             .ok_or_else(|| Fault::RepositoryNotFound(repository_not_found_message(name)))
     }
 
-    /// The repository `name` for mutation, or [`Fault::RepositoryNotFound`].
-    pub fn repository_mut(&mut self, name: &str) -> Result<&mut Repo, Fault> {
+    /// The repository `name` of the registry in `region`, for mutation, judged the way
+    /// [`Self::repository`] judges it, or [`Fault::RepositoryNotFound`].
+    pub fn repository_mut(&mut self, region: &str, name: &str) -> Result<&mut Repo, Fault> {
+        check_repository_name(name)?;
         self.repositories
-            .get_mut(name)
+            .get_mut(&repository_key(region, name))
             .ok_or_else(|| Fault::RepositoryNotFound(repository_not_found_message(name)))
+    }
+
+    /// Every repository the registry in `region` holds, in name order.
+    ///
+    /// What a read addressed to one Region's endpoint can see: a repository of another
+    /// Region's registry is not in that registry at all, so no read of it reports one.
+    pub fn repositories_in<'a>(&'a self, region: &'a str) -> impl Iterator<Item = &'a Repo> + 'a {
+        self.repositories
+            .iter()
+            .filter(move |((held, _), _)| held == region)
+            .map(|(_, repo)| repo)
     }
 
     /// The in-flight upload `upload_id` addresses, for mutation, or `None` when this
@@ -2791,12 +3011,13 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
     /// be found, or the specified upload ID is not valid for this repository").
     pub fn upload_mut(
         &mut self,
+        region: &str,
         repository_name: &str,
         upload_id: &str,
     ) -> Option<&mut LayerUpload> {
         self.uploads
             .get_mut(upload_id)
-            .filter(|upload| upload.repository_name == repository_name)
+            .filter(|upload| upload.region == region && upload.repository_name == repository_name)
     }
 
     /// Drop every layer download grant whose window has closed as of `now`.
@@ -2820,6 +3041,7 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
     /// how many it has ever asked for.
     pub fn issue_layer_download_grant(
         &mut self,
+        region: &str,
         repository_name: &str,
         layer_digest: &str,
         now: SystemTime,
@@ -2828,7 +3050,7 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
         if self.layer_download_grants.len() >= MAX_LAYER_DOWNLOAD_GRANTS {
             return None;
         }
-        let grant = LayerDownloadGrant::issued(repository_name, layer_digest, now);
+        let grant = LayerDownloadGrant::issued(region, repository_name, layer_digest, now);
         let token = mint_hex(LAYER_DOWNLOAD_TOKEN_BYTES);
         self.layer_download_grants
             .insert(token.clone(), grant.clone());
@@ -2941,6 +3163,9 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
                         registry_id: destination.registry_id.clone(),
                         started_at: now,
                         complete_due_at: now + IMAGE_REPLICATION_DELAY,
+                        // The copy is MADE when the clock makes it due, by the registry's
+                        // own delivery task (see [`replication`]); the push records it.
+                        copied: false,
                     },
                 );
             }
@@ -3117,214 +3342,15 @@ pub fn pull_time_update_exclusion_limit_message() -> String {
     )
 }
 
-/// The upstream registries ECR documents as serving anonymously, each with the host it
-/// is reached at: Amazon ECR Public and Kubernetes, from the ECR user guide's
-/// supported-upstream table. One table, so the `UpstreamRegistry` value and the host it
-/// corresponds to cannot drift apart.
-pub const ANONYMOUS_UPSTREAM_REGISTRIES: [(&str, &str); 2] = [
-    ("ecr-public", "public.ecr.aws"),
-    ("k8s", "registry.k8s.io"),
-];
-
-/// Whether an upstream registry a pull through cache rule points at authenticates its
-/// callers, and therefore needs a credential stored on the rule.
-///
-/// Every upstream registry ECR supports except the two in
-/// [`ANONYMOUS_UPSTREAM_REGISTRIES`] — the rest of the model's `UpstreamRegistry` enum,
-/// listed in `UPSTREAM_REGISTRY_VALUES` — requires credentials. A rule that names no
-/// upstream registry is judged by the host it points at instead.
-pub fn upstream_needs_credential(upstream_registry: Option<&str>, upstream_url: &str) -> bool {
-    match upstream_registry {
-        Some(registry) => !ANONYMOUS_UPSTREAM_REGISTRIES
-            .iter()
-            .any(|(anonymous, _)| *anonymous == registry),
-        None => {
-            // A registry URL's authority: what is left after an optional scheme, before
-            // the path, without the userinfo or the port, compared case-insensitively —
-            // a host is not case-sensitive, and `public.ecr.aws:443` is the same host as
-            // `public.ecr.aws`.
-            let host = upstream_url
-                .split_once("://")
-                .map_or(upstream_url, |(_, rest)| rest)
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            let host = host.rsplit_once('@').map_or(host, |(_, after)| after);
-            let host = host.split_once(':').map_or(host, |(before, _)| before);
-            let host = host.to_ascii_lowercase();
-            !ANONYMOUS_UPSTREAM_REGISTRIES
-                .iter()
-                .any(|(_, anonymous_host)| *anonymous_host == host)
-        }
-    }
-}
-
-/// The Secrets Manager secret name prefix a pull through cache rule's credential is
-/// stored under. `CredentialArn`'s own modelled pattern states it —
-/// `^arn:aws(-\w+)*:secretsmanager:[a-zA-Z0-9-:]+:secret:ecr\-pullthroughcache\/[a-zA-Z0-9\/_+=.@-]+$`
-/// — so a value naming anything else names no secret ECR reads a rule's upstream
-/// credential from.
-pub const CREDENTIAL_SECRET_NAME_PREFIX: &str = "ecr-pullthroughcache/";
-
-/// The ARN vendor (service namespace) field of a `credentialArn`: the secret a rule's
-/// credential lives in is an Amazon Web Services Secrets Manager secret.
-const SECRETS_MANAGER_VENDOR: &str = "secretsmanager";
-
-/// The resource field prefix of a Secrets Manager secret ARN (`…:secret:<name>`).
-const SECRET_RESOURCE_PREFIX: &str = "secret:";
-
-/// Whether `value` is the ARN of the Secrets Manager secret a pull through cache rule's
-/// `credentialArn` names, as that member's own modelled pattern spells one:
-/// `^arn:aws(-\w+)*:secretsmanager:[a-zA-Z0-9-:]+:secret:ecr\-pullthroughcache\/[a-zA-Z0-9\/_+=.@-]+$`.
-///
-/// The six fields come from [`::service_common::arn::parse_of`], the tree's ONE ARN parse,
-/// which also settles that the value is an ARN of the `secretsmanager` vendor at all. What
-/// is checked here is the rest of that pattern, field by field: the partition is `aws`
-/// optionally followed by `-`-separated word labels, the region-and-account span is the
-/// `[a-zA-Z0-9-:]+` the pattern states, and the secret name after
-/// [`CREDENTIAL_SECRET_NAME_PREFIX`] is non-empty and drawn from the pattern's own
-/// character class — so a value this accepts is one the member accepts.
-pub fn is_pull_through_cache_credential_arn(value: &str) -> bool {
-    let Some(arn) = ::service_common::arn::parse_of(value, SECRETS_MANAGER_VENDOR) else {
-        return false;
-    };
-    let Some(name) = arn
-        .resource
-        .strip_prefix(SECRET_RESOURCE_PREFIX)
-        .and_then(|name| name.strip_prefix(CREDENTIAL_SECRET_NAME_PREFIX))
-    else {
-        return false;
-    };
-    is_aws_partition(arn.partition)
-        // `[a-zA-Z0-9-:]+` spans the region and account fields together, so each is read
-        // under that class and the pair must carry something.
-        && (!arn.region.is_empty() || !arn.account.is_empty())
-        && [arn.region, arn.account]
-            .iter()
-            .all(|field| field.bytes().all(is_region_or_account_byte))
-        && !name.is_empty()
-        && name.bytes().all(is_secret_name_byte)
-}
-
-/// Whether `partition` is the `aws(-\w+)*` partition label `CredentialArn`'s pattern
-/// states: `aws`, optionally followed by `-`-separated word labels (`aws-cn`,
-/// `aws-us-gov`).
-fn is_aws_partition(partition: &str) -> bool {
-    let Some(labels) = partition.strip_prefix("aws") else {
-        return false;
-    };
-    if labels.is_empty() {
-        return true;
-    }
-    // `(-\w+)*`: every label after the first is introduced by a hyphen and is a non-empty
-    // run of word characters.
-    labels.starts_with('-')
-        && labels.split('-').skip(1).all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        })
-}
-
-/// A byte of the `[a-zA-Z0-9-:]+` span `CredentialArn`'s pattern allows between the
-/// service namespace and the `secret:` resource.
-///
-/// The `:` of that class is what lets the span cover the Region and the account TOGETHER
-/// (so a secret ARN carrying no Region still matches); the two fields are read one at a
-/// time here, each already split on `:`, so only the rest of the class applies to a field.
-fn is_region_or_account_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-'
-}
-
-/// A byte of the `[a-zA-Z0-9\/_+=.@-]+` secret name `CredentialArn`'s pattern allows
-/// after the `ecr-pullthroughcache/` namespace.
-fn is_secret_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"/_+=.@-".contains(&byte)
-}
-
-/// Whether `value` names an IAM role of this account, which is what a rule's
-/// `customRoleArn` carries ("The ARN of the IAM role associated with the pull through
-/// cache rule").
-///
-/// The reading is [`::service_common::iam_role::role_name`], the tree's one IAM role-ARN
-/// reader — the `iam` vendor, the empty Region a partition-global service's ARN carries,
-/// this account, and a `role/…` resource with a name — so this service and every other
-/// service that resolves a role ARN agree on what one is.
-pub fn is_iam_role_arn(value: &str) -> bool {
-    ::service_common::iam_role::role_name(value).is_some()
-}
-
-/// The reason the stored pull through cache `rule` does not validate, or `None` when it
-/// does.
-///
-/// `ValidatePullThroughCacheRule` is a verdict on the rule the registry HOLDS:
-/// "validates an existing pull through cache rule for an upstream registry that requires
-/// authentication … retrieve the contents of the Secrets Manager secret, verify the
-/// syntax, and then validate that authentication to the upstream registry is
-/// successful". So the verdict is read off the stored record and nothing else:
-///
-/// * a rule has to name the upstream it caches from;
-/// * an upstream that authenticates its callers needs a credential on the rule — a
-///   `credentialArn` or a `customRoleArn` — because without one authentication cannot
-///   even be attempted, while an upstream ECR documents as serving anonymously
-///   ([`ANONYMOUS_UPSTREAM_REGISTRIES`]) needs none;
-/// * a credential the rule does carry has to be the kind of ARN its member documents,
-///   which is the "verify the syntax" step: a `credentialArn` outside the
-///   [`CREDENTIAL_SECRET_NAME_PREFIX`] secret namespace, or a `customRoleArn` that is no
-///   IAM role, names nothing the upstream could be authenticated with.
-///
-/// An empty `customRoleArn` is no credential: the member is modelled `@length(0..2048)`,
-/// so the empty string is a legal value that stores no role.
-///
-/// Nothing here depends on reaching the upstream registry. This emulator opens no
-/// outbound connection, and that is a property of the emulator rather than of the rule,
-/// so it is never reported as the rule's verdict: a complete rule validates.
-pub fn pull_through_cache_rule_failure(rule: &PullThroughCacheRule) -> Option<String> {
-    let prefix = rule.ecr_repository_prefix.as_deref().unwrap_or_default();
-    let url = rule.upstream_registry_url.as_deref().unwrap_or_default();
-    if url.trim().is_empty() {
-        return Some(format!(
-            "the pull through cache rule for '{prefix}' stores no upstreamRegistryUrl, \
-             so it names no upstream registry to cache from"
-        ));
-    }
-
-    let credential = rule.credential_arn.as_deref().filter(|arn| !arn.is_empty());
-    if let Some(credential) = credential {
-        if !is_pull_through_cache_credential_arn(credential) {
-            return Some(format!(
-                "the credentialArn '{credential}' stored on the pull through cache rule \
-                 for '{prefix}' is not the ARN of an Amazon Web Services Secrets Manager \
-                 secret named '{CREDENTIAL_SECRET_NAME_PREFIX}…', so no upstream \
-                 credential can be retrieved from it"
-            ));
-        }
-    }
-
-    let role = rule.custom_role_arn.as_deref().filter(|arn| !arn.is_empty());
-    if let Some(role) = role {
-        if !is_iam_role_arn(role) {
-            return Some(format!(
-                "the customRoleArn '{role}' stored on the pull through cache rule for \
-                 '{prefix}' is not the ARN of an IAM role, so no role can be assumed to \
-                 read the upstream credential"
-            ));
-        }
-    }
-
-    if credential.is_none()
-        && role.is_none()
-        && upstream_needs_credential(rule.upstream_registry.as_deref(), url)
-    {
-        return Some(format!(
-            "the upstream registry '{}' requires authentication and the pull through \
-             cache rule for '{prefix}' stores neither a credentialArn nor a customRoleArn",
-            rule.upstream_registry.as_deref().unwrap_or(url)
-        ));
-    }
-
-    None
+/// The wording ECR uses when an `upstreamRegistryUrl` addresses no registry it caches
+/// from — the state `UnsupportedUpstreamRegistryException` documents ("The specified
+/// upstream registry isn't supported"). The URL the request carried is the one variable
+/// part, echoed as it was written; the sentence carries no trailing period.
+pub fn unsupported_upstream_registry_url_message(upstream_registry_url: &str) -> String {
+    format!(
+        "The upstream registry URL {upstream_registry_url} is invalid. Specify a valid \
+         upstream registry URL and try again"
+    )
 }
 
 /// Whether `setting` is one of the two `ImageTagMutability` values that honour
@@ -3342,6 +3368,10 @@ pub fn honours_exclusion_filters(setting: &str) -> bool {
 /// cannot express the pairing, so both the operations that write this configuration
 /// check it here, through one rule.
 ///
+/// The refusal is stated in the clause every refused parameter of this service is stated
+/// in ([`exclusion_filters_not_allowed`]): the rule holds across two members, and the one
+/// the request may not have sent is the parameter at fault.
+///
 /// The converse is NOT refused: a `*_WITH_EXCLUSION` setting carrying no filter excludes
 /// nothing, which is exactly its plain counterpart's behaviour rather than a
 /// contradiction.
@@ -3350,10 +3380,7 @@ pub fn check_exclusion_filters(
     filters: &[ImageTagMutabilityExclusionFilter],
 ) -> Result<(), Fault> {
     if !filters.is_empty() && !honours_exclusion_filters(setting) {
-        return Err(Fault::InvalidParameter(format!(
-            "imageTagMutabilityExclusionFilters cannot be specified with the {setting} \
-             image tag mutability setting"
-        )));
+        return Err(exclusion_filters_not_allowed(setting));
     }
     Ok(())
 }
@@ -3372,10 +3399,18 @@ pub fn normalize_prefix(prefix: &str) -> String {
 
 /// The wording ECR uses when a repository does not exist.
 pub fn repository_not_found_message(name: &str) -> String {
-    format!(
-        "The repository with name '{name}' does not exist in the registry with id '{}'",
-        registry_id()
-    )
+    repository_not_found_in_message(name, registry_id())
+}
+
+/// That same wording for a repository of the registry `registry_id` holds — this account's
+/// case of it is [`repository_not_found_message`], and a reference addressing ANOTHER
+/// account's registry is the other ([`registry_pull::serve_reference_pull`]): this emulator
+/// serves one account's registry, so no repository of any other registry is here.
+///
+/// The ONE sentence for a repository that is not in a registry, whichever registry that is,
+/// for the reason [`repository_arn_in`] is the one layout of a repository ARN.
+pub fn repository_not_found_in_message(name: &str, registry_id: &str) -> String {
+    format!("The repository with name '{name}' does not exist in the registry with id '{registry_id}'")
 }
 
 /// The wording ECR uses for an upload id this registry cannot resolve against the
@@ -3495,9 +3530,34 @@ pub fn request_region(parts: &::http::request::Parts) -> String {
         .unwrap_or_else(|| DEFAULT_REGION.to_string())
 }
 
-/// `arn:aws:ecr:<region>:<registry id>:repository/<name>`.
+/// `arn:aws:ecr:<region>:<registry id>:repository/<name>` for a repository of THIS
+/// account's registry — the ARN every repository of this registry reports.
 pub fn repository_arn(region: &str, name: &str) -> String {
-    ::engine::emulator_arn("ecr", region, &format!("repository/{name}"))
+    repository_arn_in(region, registry_id(), name)
+}
+
+/// The ARN a repository of the registry `registry_id` owns carries:
+/// `arn:aws:ecr:<region>:<registry id>:repository/<name>`.
+///
+/// The ONE layout of an ECR repository ARN in this service, whichever account holds the
+/// registry: [`repository_arn`] is this account's case of it, and a foreign account's is
+/// what a call addressed to another account's registry is decided against
+/// ([`authorization::registry_refusal`]). Only [`repository_arn`] is reported, so no ARN
+/// this registry hands back can carry a foreign account.
+pub fn repository_arn_in(region: &str, registry_id: &str, name: &str) -> String {
+    format!("arn:aws:ecr:{region}:{registry_id}:repository/{name}")
+}
+
+/// How the store keys one repository: the Region of the registry holding it, then its
+/// name.
+///
+/// An Amazon ECR registry is one account's in ONE Region — the Region is in a repository's
+/// ARN and in its pull URI — so the pair is what identifies a repository and what a
+/// collision is judged on: `CreateRepository` for a name another Region already holds
+/// creates a repository, and a read addressed to one Region sees only that Region's.
+/// This emulator serves exactly one account ([`registry_id`]), so the account is implied.
+pub fn repository_key(region: &str, name: &str) -> (String, String) {
+    (region.to_string(), name.to_string())
 }
 
 
@@ -3510,18 +3570,6 @@ const LAYER_DOWNLOAD_TOKEN_BYTES: usize = 32;
 /// this emulator could read: a loopback literal, because this emulator is what serves the
 /// download.
 const LOOPBACK_HOST: &str = "127.0.0.1";
-
-/// Refuse a request that names a registry other than this emulator's: there is exactly
-/// one registry here, and a repository in another account's registry is not ours to serve.
-pub fn check_registry(registry_id_input: Option<&String>) -> Result<(), Fault> {
-    match registry_id_input {
-        Some(id) if id != registry_id() => Err(Fault::InvalidParameter(format!(
-            "registryId '{id}' is not this registry; the only registry served here is '{}'",
-            registry_id()
-        ))),
-        _ => Ok(()),
-    }
-}
 
 /// The policy-language versions an IAM JSON policy document may declare. The IAM JSON
 /// policy reference documents exactly two `Version` values: `2012-10-17`, the current
@@ -3618,7 +3666,11 @@ pub const REPOSITORY_POLICY_CONSTRAINT: &str = "Invalid repository policy provid
 /// required and holds either one statement object or a non-empty array of them; and
 /// every statement carries an `Effect` of [`POLICY_EFFECTS`], at least one action
 /// (`Action` or `NotAction`) and — because this is a RESOURCE-based policy, which
-/// states who the permission is granted to — a `Principal`.
+/// states who the permission is granted to — a `Principal` whose every value is in one of
+/// the forms the policy language defines for its principal type
+/// ([`::service_common::iam_policy_principals::unreadable_principal`]): a document naming
+/// something that is no principal grants to nobody, so it is not a policy this service can
+/// hold.
 ///
 /// `check_statement` is called with each statement object once it satisfies that
 /// grammar, so a service that adds its own rule about what a policy may say (see
@@ -3675,6 +3727,12 @@ pub fn validate_resource_policy(
             .get("Principal")
             .filter(|principal| names_values(principal))
             .ok_or_else(refuse)?;
+        // A principal element names IDENTITIES, so its values are read against the forms
+        // the policy language defines per principal type: a value in none of them denotes
+        // no identity, and a document granting to no identity is one ECR will not accept.
+        if ::service_common::iam_policy_principals::unreadable_principal(entry).is_some() {
+            return Err(refuse());
+        }
         check_statement(entry)?;
     }
     Ok(())
@@ -3753,16 +3811,37 @@ pub async fn unresolved_policy_principal(
 
 /// An attached IAM policy document as ECR REPORTS one: the canonical IAM-policy rendering
 /// ([`::service_common::iam_policy::canonical_document`]), which is the pretty-printed
-/// layout every policy ECR echoes back comes in, whatever layout the caller submitted.
+/// layout every policy ECR echoes back comes in, whatever layout the caller submitted, with
+/// an account principal written in the one spelling a policy store holds it in — that
+/// account's ROOT ARN ([`::service_common::iam_policy_principals::account_root_principal`]).
 ///
 /// The layout is the tree's ONE policy rendering, shared with every other service that
 /// re-serializes an attached document, so two services handed the same policy report it
 /// identically; `text` that is not well-formed JSON comes back as it came, because this is a
 /// rendering and the policy grammar ([`validate_resource_policy`]) is what refuses an
 /// unusable document.
+///
+/// The policy language lets a statement name a whole account by its bare account id, and
+/// that id and the account's root ARN name the same principal — so the document ECR holds
+/// carries the root ARN whichever of the two was submitted, and a client comparing the
+/// document it reads against the one it sent sees one spelling rather than rewriting the
+/// policy forever. Only an account id is rewritten: every other value of the element — the
+/// wildcard, an identity's ARN, a root ARN already — is the caller's own and comes back as
+/// it was written, which is what keeps this rendering a fixed point.
 pub fn canonical_policy_document(text: &str) -> String {
-    ::service_common::iam_policy::canonical_document(text)
+    let rendered = ::service_common::iam_policy::canonical_document(text);
+    ::service_common::iam_policy_rendering::rewritten_values(
+        &rendered,
+        &::service_common::iam_policy_rendering::ElementValues {
+            element: AWS_PRINCIPAL_TYPE,
+            written_as: &::service_common::iam_policy_principals::account_root_principal,
+        },
+    )
 }
+
+/// The principal type whose values name an AWS account or one of its identities: the one
+/// whose account values [`canonical_policy_document`] writes as root ARNs.
+const AWS_PRINCIPAL_TYPE: &str = "AWS";
 
 /// Whether a policy element names at least one value: a non-empty string, a non-empty
 /// array of strings, or — as `Principal` is written — an object mapping a principal
@@ -3790,23 +3869,66 @@ pub fn policy_values(element: &serde_json::Value) -> Vec<&str> {
     }
 }
 
+/// The elements a statement names the RESOURCES it applies to with: the ones it covers and
+/// their complement.
+///
+/// The two halves of ONE rule read them, and which half holds is decided by the document's
+/// SCOPE. A REPOSITORY policy is attached to one repository, which is the resource every
+/// statement of it applies to — which is why ECR's own repository-policy examples name none
+/// — so a statement that carries either element at all describes a scope that document
+/// cannot have ([`statement_carries_a_resource_element`], read by
+/// `ops::set_repository_policy`). The REGISTRY policy is attached to no repository, so each
+/// of its statements must name the repositories it covers
+/// ([`statement_names_resources`], read by [`validate_registry_policy`]); ECR's own
+/// registry-policy examples name them by ARN, and a statement naming none applies to
+/// nothing.
+pub const RESOURCE_ELEMENTS: [&str; 2] = ["Resource", "NotResource"];
+
+/// Whether `statement` carries a resource element at all, however it is written — the half
+/// of the scope rule a REPOSITORY policy is read under (see [`RESOURCE_ELEMENTS`]).
+pub fn statement_carries_a_resource_element(
+    statement: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    RESOURCE_ELEMENTS
+        .iter()
+        .any(|element| statement.contains_key(*element))
+}
+
+/// Whether `statement` names at least one resource — the half of the scope rule the REGISTRY
+/// policy is read under (see [`RESOURCE_ELEMENTS`]). An element naming no value (an empty
+/// string, an empty list) names no resource.
+pub fn statement_names_resources(
+    statement: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    RESOURCE_ELEMENTS
+        .iter()
+        .any(|element| statement.get(*element).is_some_and(names_values))
+}
+
 /// Validate a registry permissions policy document: the resource-policy grammar of
-/// [`validate_resource_policy`], plus the one rule a REGISTRY policy adds — it grants to
+/// [`validate_resource_policy`], plus the two rules a REGISTRY policy adds — it grants to
 /// other accounts, so every statement must name the identities it grants to and may not
-/// open the registry to every principal with the `*` wildcard. Either way the refusal
-/// states [`REGISTRY_POLICY_CONSTRAINT`]: both are documents ECR will not accept as this
-/// registry's policy.
+/// open the registry to every principal with the `*` wildcard, and every statement must name
+/// the RESOURCES it applies to ([`statement_names_resources`]). Either way the refusal
+/// states [`REGISTRY_POLICY_CONSTRAINT`]: all of them are documents ECR will not accept as
+/// this registry's policy.
 pub fn validate_registry_policy(text: &str) -> Result<(), Fault> {
     validate_resource_policy(REGISTRY_POLICY_CONSTRAINT, text, |statement| {
+        let refuse = || {
+            Err(invalid_document(
+                POLICY_TEXT_PARAMETER,
+                REGISTRY_POLICY_CONSTRAINT,
+            ))
+        };
         // The grammar above guarantees the statement carries a `Principal`.
         let grants_to_everyone = statement
             .get("Principal")
             .is_some_and(|principal| policy_values(principal).contains(&"*"));
         if grants_to_everyone {
-            return Err(invalid_document(
-                POLICY_TEXT_PARAMETER,
-                REGISTRY_POLICY_CONSTRAINT,
-            ));
+            return refuse();
+        }
+        if !statement_names_resources(statement) {
+            return refuse();
         }
         Ok(())
     })
@@ -3821,8 +3943,9 @@ pub const REPOSITORY_RESOURCE_PREFIX: &str = "repository/";
 /// supported resource is an Amazon ECR repository" (`resourceArn`'s own documentation),
 /// so a usable value is an `arn:<partition>:ecr:<region>:<account>:repository/<name>`
 /// of THIS registry: anything else — a malformed ARN, another service, another resource
-/// type — is [`Fault::InvalidParameter`], and another account's registry is refused the
-/// way [`check_registry`] refuses it. Whether the named repository exists is the
+/// type, an account that is not this registry's — is [`Fault::InvalidParameter`], because
+/// ECR's tagging operations address a resource of the registry the call is made against
+/// and take no `registryId` to address another one by. Whether the named repository exists is the
 /// caller's lookup, so a well-formed ARN for an absent repository is reported as
 /// [`Fault::RepositoryNotFound`] by the store rather than as an invalid parameter.
 pub fn repository_name_from_arn(arn: &str) -> Result<String, Fault> {
@@ -3843,7 +3966,11 @@ pub fn repository_name_from_arn(arn: &str) -> Result<String, Fault> {
     }
     let name = resource
         .strip_prefix(REPOSITORY_RESOURCE_PREFIX)
-        .filter(|name| !name.is_empty())
+        // A resource segment carrying no repository name, or one no repository of this
+        // registry could be named by ([`within_repository_name_length`]), is not an ECR
+        // repository ARN at all — so it is refused as the ARN it is, naming the parameter
+        // the request carried, rather than as the `repositoryName` it does not carry.
+        .filter(|name| within_repository_name_length(name))
         .ok_or_else(invalid)?;
     if account != registry_id() {
         return Err(Fault::InvalidParameter(format!(
@@ -3855,22 +3982,56 @@ pub fn repository_name_from_arn(arn: &str) -> Result<String, Fault> {
     Ok(name.to_string())
 }
 
+/// What a caller is told about a tag key in the namespace AWS keeps for its own tags
+/// ([`RESERVED_TAG_KEY_PREFIX`]): a tag under it belongs to the system rather than to the
+/// caller, so neither writing one nor removing one is something an API caller may do.
+///
+/// Fixed, request-independent text: it states WHO may not make the change rather than
+/// which key was asked for, so it has nothing to fill from the request and never echoes
+/// the rejected key. It is the sentence the sibling Amazon ECR Public registry answers the
+/// same rule with
+/// (`services/service-com-amazonaws-ecrpublic-spencerfrontendservice/src/state.rs`'s
+/// `SYSTEM_TAG_KEY_MESSAGE`), so the two registries of one service family do not word one
+/// rule two ways.
+pub const SYSTEM_TAG_KEY_MESSAGE: &str =
+    "Caller is an end user and not allowed to mutate system tags";
+
+/// What a refusal of a tag longer than a tag may be carries: the sentence
+/// `InvalidTagParameterException` is documented with, which is the one that states those
+/// lengths ("An invalid parameter has been specified. Tag keys can have a maximum
+/// character length of 128 characters, and tag values can have a maximum length of 256
+/// characters").
+///
+/// Fixed text as well — it names the limits rather than the tag that passed one, so a
+/// caller is never told back the key or the value it submitted. The lengths in it are
+/// [`MAX_TAG_KEY_LEN`] and [`MAX_TAG_VALUE_LEN`], the bounds the same documentation
+/// states, so the sentence and the rules it describes cannot drift apart. ECR's `TagKey`
+/// and `TagValue` carry no modelled length, so this class is the handler's to refuse.
+pub fn tag_length_message() -> String {
+    format!(
+        "An invalid parameter has been specified. Tag keys can have a maximum character \
+         length of {MAX_TAG_KEY_LEN} characters, and tag values can have a maximum length \
+         of {MAX_TAG_VALUE_LEN} characters."
+    )
+}
+
 /// Refuse a tag key no caller may create or remove: one in AWS's reserved namespace, or
 /// one longer than a tag key may be.
+///
+/// Both are failures of the TAG the request carries rather than of some other parameter,
+/// so both are [`Fault::InvalidTagParameter`] — the fault the operations that write tags
+/// answer with the error ECR models for an unusable tag
+/// (`InvalidTagParameterException`), which is the code a client branches on to decide
+/// whether to drop a tag or fail its request. Each states the sentence of its OWN class:
+/// a system tag's ([`SYSTEM_TAG_KEY_MESSAGE`]), a length's ([`tag_length_message`]).
 fn check_tag_key(key: &str) -> Result<(), Fault> {
     if key.starts_with(RESERVED_TAG_KEY_PREFIX) {
-        return Err(Fault::InvalidParameter(format!(
-            "tag key '{key}' is reserved: keys beginning with \
-             '{RESERVED_TAG_KEY_PREFIX}' are for Amazon Web Services use and cannot be \
-             created or removed by a caller"
-        )));
+        return Err(Fault::InvalidTagParameter(
+            SYSTEM_TAG_KEY_MESSAGE.to_string(),
+        ));
     }
-    let key_len = key.chars().count();
-    if key_len > MAX_TAG_KEY_LEN {
-        return Err(Fault::InvalidTagParameter(format!(
-            "tag key '{key}' is {key_len} characters; a tag key can have a maximum \
-             character length of {MAX_TAG_KEY_LEN}"
-        )));
+    if key.chars().count() > MAX_TAG_KEY_LEN {
+        return Err(Fault::InvalidTagParameter(tag_length_message()));
     }
     Ok(())
 }
@@ -3880,13 +4041,8 @@ fn check_tag_key(key: &str) -> Result<(), Fault> {
 pub fn check_tags(incoming: &[Tag]) -> Result<(), Fault> {
     for tag in incoming {
         check_tag_key(&tag.key)?;
-        let value_len = tag.value.chars().count();
-        if value_len > MAX_TAG_VALUE_LEN {
-            return Err(Fault::InvalidTagParameter(format!(
-                "the value of tag key '{}' is {value_len} characters; a tag value can \
-                 have a maximum length of {MAX_TAG_VALUE_LEN}",
-                tag.key
-            )));
+        if tag.value.chars().count() > MAX_TAG_VALUE_LEN {
+            return Err(Fault::InvalidTagParameter(tag_length_message()));
         }
     }
     Ok(())
@@ -4315,6 +4471,12 @@ pub mod scanning;
 /// repository, in `state/image_events.rs`. Declared and re-exported here, so a handler
 /// reaches it as `crate::state::…` like every other part of this store.
 pub mod image_events;
+/// The basic scan a push starts on a repository configured to scan images on push, and the
+/// EventBridge event published when a scan finishes, in `state/scan_events.rs`. Declared
+/// (and not glob re-exported, so a handler names the part of the store it reaches) here, so
+/// a handler reaches it as `crate::state::scan_events::…` like every other part of this
+/// store.
+pub mod scan_events;
 /// Whether a policy in force lets the calling principal reach the images and layers of the
 /// repository a request names, in `state/authorization.rs`. Declared (and not glob
 /// re-exported, so a handler names the gate it consults) here, so a handler reaches it as
@@ -4336,9 +4498,41 @@ pub mod pull_metrics;
 /// handler names the part of the store it reads) here, so a handler reaches it as
 /// `crate::state::signing::…` like every other part of this store.
 pub mod signing;
+/// The copies the registry's replication configuration asks for — how an image pushed into
+/// a repository a rule covers reaches the destination registry it names — in
+/// `state/replication.rs`. Declared (and not glob re-exported, so a handler names the part
+/// of the store it reaches) here, so it is reached as `crate::state::replication::…` like
+/// every other part of this store.
+pub mod replication;
+/// The KMS grant a repository encrypted with a customer managed key holds on that key, in
+/// `state/key_grant.rs`. Declared (and not glob re-exported, so a handler names the KMS hop
+/// it makes) here, so it is reached as `crate::state::key_grant::…` like every other part of
+/// this store.
+pub mod key_grant;
+/// WHICH KMS key a repository's contents are encrypted under — the key its stored
+/// `encryptionConfiguration` reports, resolved against KMS — in `state/encryption_key.rs`.
+/// Declared (and not glob re-exported, so a handler names the KMS hop it makes) here, so it is
+/// reached as `crate::state::encryption_key::…` like every other part of this store.
+pub mod encryption_key;
 mod image_scan;
 mod layer_download;
-/// The endpoint a registry address this service announces names, and the repository URI
+/// The two refusals of a rule ACROSS members this registry raises, worded in the clause
+/// [`invalid_parameter_at`] states every refused parameter in, in
+/// `state/parameter_clause.rs`. Declared and re-exported here, so a handler reaches it as
+/// `crate::state::…` like every other part of this store.
+mod parameter_clause;
+pub use parameter_clause::*;
+/// Which values ECR accepts for the filter a replication rule carries, and the refusal of
+/// one outside that class, in `state/replication_filter.rs`. Declared and re-exported
+/// here, so a handler reaches it as `crate::state::…` like every other part of this store.
+mod replication_filter;
+pub use replication_filter::*;
+/// What ECR judges about a `repositoryName` a request addresses an existing repository by,
+/// in `state/repository_name.rs`. Declared and re-exported here, so a handler reaches it as
+/// `crate::state::…` like every other part of this store.
+mod repository_name;
+pub use repository_name::*;
+/// The endpoint this service ANNOUNCES its registry at, and the repository URI
 /// and `docker login` URL built on it, in `state/registry_address.rs`. Declared and
 /// re-exported here, so a handler reaches it as `crate::state::…` like every other part
 /// of this store.
@@ -4347,6 +4541,8 @@ pub use registry_address::*;
 /// The `docker login` credentials this registry has issued, and the pull bookkeeping a
 /// registry pull leaves behind, in `state/registry_v2.rs`.
 mod registry_v2;
+mod pull_through_cache_credentials;
+pub use pull_through_cache_credentials::*;
 pub use registry_v2::*;
 pub use layer_download::*;
 pub use image_scan::*;

@@ -319,16 +319,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             (true, None) => crate::state::ON_DEMAND_INITIAL_SHARDS,
             (false, None) => {
                 audit(&akid, &region, "refused");
-                return Err(invalid_argument(format!(
-                    "ShardCount is required for a {} stream",
-                    crate::state::STREAM_MODE_PROVISIONED
-                )));
+                return Err(invalid_argument(
+                    crate::state::PROVISIONED_SHARD_COUNT_MESSAGE.to_string(),
+                ));
             }
             // Modelled `range 1..`, so the boundary validator has already refused a
             // non-positive count; a count past the account's shard quota is refused
             // below, BEFORE the shard map is allocated from it.
             (false, Some(requested)) => u32::try_from(requested).unwrap_or(u32::MAX),
         };
+
+        // A key in the namespace AWS keeps for itself is no caller's to write
+        // ([`crate::state::reserved_tag_keys`]), so a create carrying one stores no stream.
+        if input.tags.as_ref().is_some_and(|tags| {
+            crate::state::names_reserved_tag_key(tags.keys().map(String::as_str))
+        }) {
+            audit(&akid, &region, "refused");
+            return Err(invalid_argument(
+                crate::state::RESERVED_TAG_KEYS_MESSAGE.to_string(),
+            ));
+        }
 
         // "A set of up to 50 key-value pairs to use to create the tags"
         // (`CreateStreamInput$Tags`) — narrower than the `TagMap` `@length` of 1..200 the
@@ -374,10 +384,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             audit(&akid, &region, "conflict");
             return Err(CreateStreamErrorModeled::ResourceInUseException(
                 ResourceInUseException {
-                    message: Some(format!(
-                        "stream {} already exists in this account and region; delete it \
-                         before creating another under that name",
-                        input.stream_name
+                    message: Some(crate::state::stream_already_exists_message(
+                        &input.stream_name,
                     )),
                 },
             )

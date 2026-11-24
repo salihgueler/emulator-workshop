@@ -22,7 +22,9 @@
 //! handed no body. That decrypt happens WHEN a message is handed over, so the key is
 //! consulted only by a receive that has one to hand over: a receive that finds the queue
 //! empty decrypts nothing, asks nothing of KMS, and is the empty success an empty queue is
-//! whatever the key permits.
+//! whatever the key permits. The data keys themselves are opened by
+//! [`crate::state::data_keys`], which reuses one still inside the queue's
+//! `KmsDataKeyReusePeriodSeconds` window and asks KMS to open one past it.
 //!
 //! ## Shape of an operation
 //!
@@ -194,15 +196,24 @@ use std::time::{Duration, SystemTime};
 /// a message sent during the wait is handed over promptly, long enough not to spin.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The range `MaxNumberOfMessages` publishes: "Valid values: 1 to 10. Default: 1"
+/// (`ReceiveMessageRequest$MaxNumberOfMessages`). The member carries no modelled `@range`,
+/// so the bound its refusal states is read from here.
+const MAX_NUMBER_OF_MESSAGES_RANGE: (i32, i32) = (1, 10);
+
 /// Does `requested` ask for the message attribute (or system attribute) `name`?
 ///
-/// The forms Amazon SQS accepts in `MessageAttributeNames`: `All` selects every
-/// attribute, and a name ending in `.*` is a PREFIX selector — it selects every
-/// attribute whose name begins with what stands before the `.*`, so a bare `.*` selects
-/// everything. Anything else is an exact name.
+/// The forms Amazon SQS accepts in `MessageAttributeNames`: `All`, `*` and `.*` each
+/// select EVERY attribute, and a name ending in `.*` is a PREFIX selector — it selects
+/// every attribute whose name begins with what stands before the `.*`, so the bare `.*`
+/// selects everything by selecting the empty prefix. Anything else is an exact name.
+///
+/// The three select-all forms are one selector with three spellings, so a consumer written
+/// against the one its SDK's samples use projects the same set as a consumer written
+/// against either other.
 fn selects(requested: &[String], name: &str) -> bool {
     requested.iter().any(|pattern| {
-        if pattern == sqs::ALL_ATTRIBUTES {
+        if pattern == sqs::ALL_ATTRIBUTES || pattern == EVERY_ATTRIBUTE {
             return true;
         }
         match pattern.strip_suffix(".*") {
@@ -211,6 +222,11 @@ fn selects(requested: &[String], name: &str) -> bool {
         }
     })
 }
+
+/// The bare wildcard that selects every attribute, beside `All` ([`sqs::ALL_ATTRIBUTES`])
+/// and `.*`. It is the whole selector, not a prefix one: `order*` names no `.*` suffix and
+/// no attribute called `order*`, so it selects nothing.
+const EVERY_ATTRIBUTE: &str = "*";
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -305,25 +321,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "The maximum number of messages to return. ... Valid values: 1 to 10.
         // Default: 1." (ReceiveMessageRequest$MaxNumberOfMessages)
         let max_messages = input.max_number_of_messages.unwrap_or(1);
-        if !(1..=10).contains(&max_messages) {
+        if !(MAX_NUMBER_OF_MESSAGES_RANGE.0..=MAX_NUMBER_OF_MESSAGES_RANGE.1)
+            .contains(&max_messages)
+        {
             return Err(Scaffolded::invalid_parameter_value(sqs::invalid_parameter_message(
                 &max_messages.to_string(),
                 "MaxNumberOfMessages",
-                "Must be between 1 and 10, if provided.",
+                &sqs::bounded_parameter_reason(
+                    i64::from(MAX_NUMBER_OF_MESSAGES_RANGE.0),
+                    i64::from(MAX_NUMBER_OF_MESSAGES_RANGE.1),
+                ),
             )));
         }
         // Each caller-chosen span is clamped against the range the model documents for
-        // the queue attribute that carries the same meaning, BEFORE anything waits on it.
-        for (member, value, attribute) in [
+        // the queue attribute that carries the same meaning, BEFORE anything waits on it,
+        // and each is refused with the sentence Amazon SQS words a range refusal of THAT
+        // member in: the span of a delivery states its bounds as a range, and the span a
+        // receive waits states them as the pair of inequalities.
+        for (member, value, attribute, reason) in [
             (
                 "VisibilityTimeout",
                 input.visibility_timeout,
                 sqs::VISIBILITY_TIMEOUT,
+                sqs::bounded_parameter_reason as fn(i64, i64) -> String,
             ),
             (
                 "WaitTimeSeconds",
                 input.wait_time_seconds,
                 sqs::RECEIVE_MESSAGE_WAIT_TIME_SECONDS,
+                sqs::bounded_parameter_inequality_reason as fn(i64, i64) -> String,
             ),
         ] {
             let (min, max) = sqs::integer_bounds(attribute);
@@ -331,7 +357,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 return Err(Scaffolded::invalid_parameter_value(sqs::invalid_parameter_message(
                     &given.to_string(),
                     member,
-                    &format!("Must be >= {min} and <= {max}, if provided."),
+                    &reason(min, max),
                 )));
             }
         }
@@ -440,29 +466,70 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // permit drives those messages to the queue's dead-letter target rather
                 // than being refused the same messages for ever. Nothing is handed over
                 // and nothing is hidden.
-                if let Err(refusal) = sqs::encryption::authorize_queue_key(
+                let authorized = match sqs::encryption::authorize_queue_key(
                     &*self.engine,
                     ctx,
                     &input.queue_url,
                     sqs::encryption::DECRYPT_ACTION,
                 ) {
-                    let mut state = store.lock();
-                    if let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) {
-                        queue.count_refused_delivery(
-                            now,
-                            usize::try_from(max_messages).unwrap_or(1),
-                        );
+                    Ok(authorized) => authorized,
+                    Err(refusal) => {
+                        let mut state = store.lock();
+                        if let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) {
+                            queue.count_refused_delivery(
+                                now,
+                                usize::try_from(max_messages).unwrap_or(1),
+                            );
+                        }
+                        return Err(kms_refusal(refusal));
                     }
-                    return Err(kms_refusal(refusal));
+                };
+                // The data keys the messages this receive is about to hand over were sealed
+                // under have to be opened before their bodies go over: a data key still
+                // inside the queue's `KmsDataKeyReusePeriodSeconds` window is reused as it
+                // is, and one past that window is opened by a `kms:Decrypt` call made on
+                // the caller's behalf (`sqs::data_keys`). Which messages those are is read
+                // under the lock and the lock is then released, so KMS is never asked
+                // anything while this service's own guard is held. A queue on the Amazon
+                // SQS owned key is sealed under no data key of the account's, so it is not
+                // even asked which messages are next.
+                if authorized.is_some() {
+                    let sealed: Vec<sqs::MessageDataKey> = {
+                        let state = store.lock();
+                        state
+                            .queue_by_url(&region, &input.queue_url)
+                            .map(|queue| {
+                                queue
+                                    .delivery_order(
+                                        now,
+                                        usize::try_from(max_messages).unwrap_or(1),
+                                    )
+                                    .into_iter()
+                                    .filter_map(|index| {
+                                        queue.messages.get(index)?.data_key.clone()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    sqs::data_keys::open_message_data_keys(
+                        &*self.engine,
+                        ctx,
+                        &region,
+                        &sealed,
+                        now,
+                    );
                 }
             }
             let (messages, wait) = {
                 let mut state = store.lock();
                 let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-                    return Err(ReceiveMessageErrorModeled::QueueDoesNotExist(
-                        sqs::queue_does_not_exist(),
-                    )
-                    .into());
+                    return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                        .into_error(
+                            ReceiveMessageErrorModeled::InvalidAddress,
+                            ReceiveMessageErrorModeled::QueueDoesNotExist,
+                        )
+                        .into());
                 };
                 // Retention lapses and visibility timeouts are owed by the clock: this
                 // materialises what was already due, it does not consume anything. It

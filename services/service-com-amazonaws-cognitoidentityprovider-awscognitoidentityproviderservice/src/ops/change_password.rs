@@ -205,6 +205,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // This operation models no context data, so the request reports no
                     // address for the user's device.
                     ip_address: None,
+                    // A password change is no authentication request, so the
+                    // pool's always-block address ranges decide nothing about it
+                    // and its threat protection found nothing against it.
+                    risk_decision: crate::state::auth_events::RiskDecision::NoRisk,
                     // This one call is the whole attempt: it answers no challenge
                     // and leaves none outstanding.
                     answered_session: None,
@@ -273,7 +277,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> ChangePassword<En
             // judged BEFORE anything is written.
             if let Some(message) = pool.check_password(
                 &input.proposed_password,
-                crate::state::PasswordPolicyWording::UserSuppliesPassword,
+                crate::state::PasswordPolicyWording::SignsUpOrChangesPassword,
             ) {
                 return Err(invalid_password(message));
             }
@@ -318,6 +322,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> ChangePassword<En
 fn token_rejected(rejection: crate::state::TokenRejection) -> ChangePasswordError {
     match rejection {
         crate::state::TokenRejection::NotAnAccessToken => not_authorized("Invalid Access Token"),
+        // A token REWRITTEN after the pool signed it, or signed by a key the pool does
+        // not publish: the signature does not check out against the pool's published key
+        // set, which is told apart from a value that is no signed token of this service.
+        crate::state::TokenRejection::SignatureNotVerified => {
+            not_authorized(crate::state::ACCESS_TOKEN_SIGNATURE_UNVERIFIED_MESSAGE)
+        }
         // A token this emulator issued and a sign-out or a revocation has since
         // invalidated, which is told apart from a value that resolves to no access
         // token at all.
@@ -361,7 +371,7 @@ fn token_rejected(rejection: crate::state::TokenRejection) -> ChangePasswordErro
 /// reports nothing about the stored password beyond that this is not it, which is
 /// also what a wrong password is answered with where it is presented to sign in.
 fn incorrect_credentials() -> ChangePasswordError {
-    not_authorized("Incorrect username or password.")
+    not_authorized(crate::state::INCORRECT_CREDENTIALS_MESSAGE)
 }
 
 /// The name this operation's refusal gives the previous password a request has to

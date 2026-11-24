@@ -181,7 +181,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // evaluated with the target rule's own tags, which is what scopes a grant
         // written against `aws:ResourceTag/<key>` to the rules carrying that tag
         // (`crate::state::rule_authorization`).
-        if let Some(message) = crate::state::rule_authorization::rule_mutation_denial(
+        if let Some(message) = crate::state::rule_authorization::rule_call_denial(
             &store,
             &caller,
             Self::NAME,
@@ -223,7 +223,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // rule is started here too (`crate::state::schedule`). The store's lock is dropped
         // first: starting the clock takes it.
         drop(store);
-        crate::state::schedule::drive_schedule_clock(&self.engine, ctx.callback());
+        crate::state::schedule::drive_schedule_clock(
+            &self.engine,
+            ctx.callback(),
+            ctx.endpoint().as_str(),
+        );
         Ok(EnableRuleOutput)
     }
 }

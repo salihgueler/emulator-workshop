@@ -214,6 +214,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             })
             .into());
         };
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read
         // (`crate::state::authorization`).
@@ -225,8 +236,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         ) {
             return Err(denied);
         }
-
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
 
         // A read scoped to named images reports exactly those, so it may not also be
         // paged: the combination is refused before anything is read.
@@ -253,9 +262,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .unwrap_or_else(|| ANY_IMAGE_STATUS_FILTER.to_string());
 
         let now = ::std::time::SystemTime::now();
+        let region = crate::state::request_region(ctx.parts());
         let mut store = state.lock();
         let repo = store
-            .repository_mut(&input.repository_name)
+            .repository_mut(&region, &input.repository_name)
             .map_err(fault_error)?;
         // A restore the clock has already made due is written down before the images are
         // reported, so this read reports the status the image was already in.
@@ -263,12 +273,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let repo = &*repo;
 
         // Each requested identifier must name a stored image; the whole call is refused
-        // when one does not. The resolution lives on `Repo`, so every operation that
-        // takes an `imageId` refuses the same identifier the same way.
-        let mut wanted = ::std::collections::BTreeSet::new();
-        for id in &requested {
-            wanted.insert(repo.resolve_image(id).map_err(fault_error)?.digest.clone());
-        }
+        // when one does not, about the entry the registry resolves first
+        // ([`crate::state::Repo::resolve_image_digests`]). The resolution lives on `Repo`,
+        // so every operation that takes an `imageId` refuses the same identifier the same
+        // way.
+        let wanted = repo.resolve_image_digests(&requested).map_err(fault_error)?;
 
         // Keyed — and so ordered and paged — by ascending push instant
         // ([`crate::state::ImageRecord::push_order_key`]): the image pushed first is

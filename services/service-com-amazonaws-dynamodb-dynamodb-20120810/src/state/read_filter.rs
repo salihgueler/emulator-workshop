@@ -18,12 +18,16 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::ops::types::Condition;
 use crate::state::{
-    check_legacy_conditions, expression_conflict, legacy_conditions_match, Item, ParsedCondition,
-    RequestError, Substitutions,
+    check_legacy_conditions, expression_conflict, legacy_conditions_match, DocumentPath, Item,
+    LegacyMembership, ParsedCondition, RequestError, Substitutions,
 };
 
 /// The member a `FilterExpression` arrives in, which is what its refusals name.
 const FILTER_EXPRESSION: &str = "FilterExpression";
+
+/// How that member is SPELLED in the refusal of a filter that mentions a key attribute,
+/// which is the one sentence this service states its name with a space in it.
+const FILTER_EXPRESSION_PHRASE: &str = "Filter Expression";
 
 /// The filter one read applies to the attributes each row it evaluated SAW.
 #[derive(Debug)]
@@ -37,8 +41,16 @@ pub enum ReadFilter<'a> {
     Expression(ParsedCondition),
     /// The legacy filter map, its entries combined by `ConditionalOperator`.
     Legacy {
+        /// The member that map arrived in (`ScanFilter`, `QueryFilter`), which is what a
+        /// refusal about this filter names ([`ReadFilter::stated_member`]).
+        member: &'a str,
         conditions: &'a HashMap<String, Condition>,
         conditional_operator: Option<&'a str>,
+        /// The `IN` entries of that map, indexed once here rather than scanned per item
+        /// ([`LegacyMembership`]): the length of one entry's operand list is the
+        /// request's to choose, and the entry is evaluated for every item the read
+        /// evaluates.
+        membership: LegacyMembership,
     },
 }
 
@@ -52,12 +64,16 @@ impl<'a> ReadFilter<'a> {
     /// (`QueryFilter` for a query, `ScanFilter` for a scan), which is what the refusals
     /// of a request that used it name.
     pub fn resolve(
-        legacy_member: &'static str,
+        legacy_member: &'a str,
         expression: Option<&str>,
         legacy: Option<&'a HashMap<String, Condition>>,
         conditional_operator: Option<&'a str>,
         substitutions: Substitutions<'_>,
     ) -> Result<Self, RequestError> {
+        // A key of either substitution table that is no substitution TOKEN defines nothing
+        // this filter could dereference, so that defect is settled before the filter that
+        // would dereference one is read ([`Substitutions::check_keys_are_tokens`]).
+        substitutions.check_keys_are_tokens(&[FILTER_EXPRESSION])?;
         let legacy = legacy.filter(|map| !map.is_empty());
         match (expression, legacy) {
             // One filter stated in both generations has already been refused
@@ -91,9 +107,25 @@ impl<'a> ReadFilter<'a> {
                     }),
                 )?;
                 check_legacy_conditions(conditions, conditional_operator)?;
+                // Each entry's operand LIST is held to the rules that bind it as a whole
+                // — one `AttributeValue` type across its members, and a `BETWEEN` range
+                // the way round the comparator reads it — which are facts of the request
+                // like the rules above.
+                for condition in conditions.values() {
+                    crate::state::check_legacy_operand_list(
+                        legacy_member,
+                        condition.comparison_operator.as_str(),
+                        crate::state::legacy_operands(condition),
+                    )?;
+                }
                 Ok(Self::Legacy {
+                    member: legacy_member,
                     conditions,
                     conditional_operator,
+                    // Indexed here, where every other fact of this filter is settled, so
+                    // what one `IN` entry costs per item is a constant of this service
+                    // rather than the number of values the request listed.
+                    membership: LegacyMembership::of(conditions),
                 })
             }
             (None, None) => {
@@ -118,7 +150,26 @@ impl<'a> ReadFilter<'a> {
             Self::Legacy {
                 conditions,
                 conditional_operator,
-            } => legacy_conditions_match(conditions, *conditional_operator, seen),
+                membership,
+                ..
+            } => legacy_conditions_match(conditions, *conditional_operator, membership, seen),
+        }
+    }
+
+    /// The member this read states its filter THROUGH, as a refusal about the filter names
+    /// it: the legacy map by its own member name, and the expression member as the one
+    /// sentence about it spells that name.
+    ///
+    /// A refusal names the member the REQUEST carried — the rule every other refusal about
+    /// this filter follows, `resolve` above being handed that member for exactly that
+    /// reason — so a request that filtered the legacy way is never told about an expression
+    /// member it did not send. A read that states no filter has no member to name and no
+    /// attributes to be refused over either, so it answers the expression member's name
+    /// like any read that stated no legacy map.
+    pub fn stated_member(&self) -> &str {
+        match self {
+            Self::Unfiltered | Self::Expression(_) => FILTER_EXPRESSION_PHRASE,
+            Self::Legacy { member, .. } => member,
         }
     }
 
@@ -130,6 +181,20 @@ impl<'a> ReadFilter<'a> {
             Self::Unfiltered => BTreeSet::new(),
             Self::Expression(condition) => condition.attribute_reads().into_keys().collect(),
             Self::Legacy { conditions, .. } => conditions.keys().cloned().collect(),
+        }
+    }
+
+    /// Every document path this filter addresses, which is what the addressed table's key
+    /// schema holds the filter to once it is resolved
+    /// ([`crate::state::check_scalar_key_paths`]).
+    ///
+    /// A LEGACY filter map addresses no paths: its keys are attribute NAMES — "the name of
+    /// an attribute" is what one entry is keyed by — so no entry of it can reach inside an
+    /// attribute at all.
+    pub fn document_paths(&self) -> Vec<&DocumentPath> {
+        match self {
+            Self::Unfiltered | Self::Legacy { .. } => Vec::new(),
+            Self::Expression(condition) => condition.document_paths(),
         }
     }
 }

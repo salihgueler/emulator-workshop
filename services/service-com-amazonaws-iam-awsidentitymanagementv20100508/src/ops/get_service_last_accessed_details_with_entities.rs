@@ -222,12 +222,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // "Provide the service namespace to learn when the IAM entity last attempted to
-        // access the specified service": the request names ONE service, so a namespace no
-        // service this report family reports on is published under
-        // (`crate::state::reported_service`) names nothing to report and is refused as an
+        // access the specified service": the request names ONE service, so a namespace IAM
+        // publishes no service prefix for (`crate::state::published_service`, every prefix
+        // a policy can name an action of) names nothing to report and is refused as an
         // "invalid … value … supplied for an input parameter" rather than answered with an
         // empty list, which would say the service is in nobody's reach.
-        if crate::state::reported_service(&input.service_namespace).is_none() {
+        if crate::state::published_service(&input.service_namespace).is_none() {
             return Err(
                 GetServiceLastAccessedDetailsWithEntitiesErrorModeled::InvalidInputException(
                     InvalidInputException {
@@ -425,7 +425,9 @@ fn associated_entities(
         if store
             .role_attached_policies
             .get(role_key)
-            .is_some_and(|attached| attached.contains(arn))
+            // Which policy an attachment names is the one question every reader of a
+            // `PolicyArn` asks (`crate::state::holds_policy_arn`).
+            .is_some_and(|attached| crate::state::holds_policy_arn(attached, arn))
         {
             found.insert(
                 crate::state::entity_page_key(crate::state::ENTITY_KEY_TAG_ROLE, role_key),
@@ -437,12 +439,12 @@ fn associated_entities(
         let attached = store
             .user_attached_policies
             .get(user_key)
-            .is_some_and(|attached| attached.contains(arn));
+            .is_some_and(|attached| crate::state::holds_policy_arn(attached, arn));
         let through_group = store.group_keys_held_by(user_key).any(|group_key| {
             store
                 .group_attached_policies
                 .get(group_key)
-                .is_some_and(|attached| attached.contains(arn))
+                .is_some_and(|attached| crate::state::holds_policy_arn(attached, arn))
         });
         if attached || through_group {
             collect_user(&mut found, store, user_key);

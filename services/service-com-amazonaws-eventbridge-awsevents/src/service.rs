@@ -24,12 +24,12 @@
 //!   correctly, or serve one THROUGH something of the service's own. This service
 //!   serves `PutEvents` through the wrapper that lets a refusal of its `Entries`
 //!   list state the entries the request carried (see the inline note on
-//!   `QuotingSubmittedEntries`); every other request resolves through the
+//!   `QuotingSubmittedValues`); every other request resolves through the
 //!   generated routing table.
 //! - `override_refusal` — how this service words a request the framework refused
 //!   before any handler ran. This service words one here: the constraint clauses
-//!   the framework states, with a `@pattern` requirement reported without the
-//!   anchors the model spells it with. See the inline note on that method.
+//!   the framework states, with a `@pattern` requirement reported as the service
+//!   publishes the expression. See the inline note on that method.
 //! - `override_routing_error` — how this service words a request that reached it
 //!   but named no modeled operation. The default returns `None`, so the entry
 //!   renders the protocol-correct default (query -> 400 InvalidAction, awsJson ->
@@ -48,8 +48,13 @@ use smithy_server_runtime::{
     http, ErasedOperation, Operation, OperationRoutingTable, Refusal, Refused, Service, Violation,
     ViolationKind,
 };
+
 use service_common::validation::SubmittedEcho;
 use std::sync::Arc;
+
+/// The order this service lists an enumerated type's admissible values in, applied to
+/// every refusal this file words.
+pub mod enum_value_sets;
 
 /// The error code this service answers an input-constraint violation with: the
 /// `ValidationException` the framework itself would have chosen for this
@@ -61,13 +66,20 @@ const VALIDATION_EXCEPTION: &str = "ValidationException";
 /// Render one constraint violation the way this service states it: the value
 /// that was rejected, the member path it sat at, and the requirement it failed.
 ///
-/// Every requirement but one is worded exactly as the framework words it. The
-/// exception is `@pattern`, reported as the expression a value must satisfy
-/// WITHOUT the anchors the model spells it with
-/// (`crate::state::pattern_requirement`): the anchoring is how the model makes
-/// the match total, not part of the expression the service asks a value to
-/// satisfy, and a client that lifts the expression out of the message to
-/// re-validate its input cannot use one wrapped in anchors it never sent.
+/// Every requirement but two is worded exactly as the framework words it:
+///
+/// * `@pattern` is reported as the expression this service PUBLISHES for the
+///   member's shape, which for most of this model's shapes is the modelled
+///   expression without the whole-value anchor pair the model wraps it in and for
+///   the shapes this service publishes as declared is the model's own text, that
+///   pair included (`crate::state::pattern_requirement`): a caller lifts that
+///   expression out of the message and compiles it, so it is the one the service
+///   advertises rather than a normalisation of it. The CHECK still uses the
+///   model's pattern as written.
+/// * an enum value set is listed in the order this service lists that type's values
+///   in, which is not the order the model declares them in: the violations are
+///   restated through [`enum_value_sets`] before they are worded, so the requirement
+///   SENTENCE here stays the framework's.
 ///
 /// `None` for a violation class this service has no wording for, which lets
 /// [`constraint_envelope`] decline the whole refusal and keep the framework's
@@ -89,6 +101,9 @@ fn constraint_clause(violation: &Violation) -> Option<String> {
             format!("Member must have value less than or equal to {max}")
         }
         ViolationKind::Pattern(pattern) => crate::state::pattern_requirement(pattern),
+        // The admissible set as it reached this clause: the ORDER was already
+        // restated by [`constraint_envelope`] ([`enum_value_sets`]), so what is
+        // left here is the framework's own sentence over it.
         ViolationKind::EnumValue(allowed) => {
             format!("Member must satisfy enum value set: [{}]", allowed.join(", "))
         }
@@ -110,11 +125,16 @@ fn constraint_clause(violation: &Violation) -> Option<String> {
 /// The `ValidationException` message for a refusal: the count of violated
 /// constraints over one clause per violation.
 ///
+/// Every violation is restated as this service states it before it is worded
+/// ([`enum_value_sets`]), which is where an enum's admissible set takes the order
+/// this service lists that type's values in — one place, so every refusal this
+/// file words carries it, whichever operation and member the request broke.
+///
 /// `None` declines the whole refusal — see [`constraint_clause`].
 fn constraint_envelope(violations: &[Violation]) -> Option<String> {
     let clauses: Vec<String> = violations
         .iter()
-        .map(constraint_clause)
+        .map(|violation| constraint_clause(&enum_value_sets::as_this_service_states_it(violation)))
         .collect::<Option<Vec<_>>>()?;
     if clauses.is_empty() {
         return None;
@@ -122,33 +142,46 @@ fn constraint_envelope(violations: &[Violation]) -> Option<String> {
     Some(crate::state::validation_envelope(&clauses))
 }
 
-/// `violation` with the clause's value half replaced by the COLLECTION the caller
-/// submitted, where the framework stored its own summary of one there.
+/// `violation` with the clause's value half replaced by the value the caller
+/// submitted, where the framework stored a rendering of its own there instead.
 ///
-/// A constraint clause of this service states the value that was rejected, and the
-/// value a clause on a collection member rejects is the collection itself. The
-/// framework's constraint walk has no rendering for one — it stores
-/// `<n> items`, read back with the one reader of that rendering
-/// (`service_common::validation_message::list_item_count`) — which is not a value
-/// any caller sent, so that one clause states the list as `echo` renders it. Every
-/// other clause keeps the framework's own rendering, which already states the
-/// bytes the caller submitted, and a collection the echo walk could not render
-/// (one past the bounds it states) keeps the summary rather than losing the
+/// A constraint clause of this service states the value that was rejected,
+/// VERBATIM and in full: the echo is the only place the service reports the
+/// offending input back, so a caller comparing it against what it sent — one of
+/// several names it submitted, say — must read its own bytes. The framework's
+/// constraint walk stores two renderings that are not those bytes, and the tree's
+/// two shared restorers answer them from the echo the collecting walk re-read out
+/// of the same request — the same composition this tree's other services word
+/// their clauses through, so no reading of a stored rendering is spelled twice:
+///
+/// * `validation_message::quoting_the_whole_submitted_value` — a value longer
+///   than the walk's own echo ceiling is stored ELIDED, a prefix plus
+///   `... [<n> bytes]`, which is wire text AWS never emits;
+/// * `validation_message::quoting_the_submitted_collection` — a clause on a
+///   COLLECTION member has no leaf of its own, and the only rendering the walk has
+///   for one is its size.
+///
+/// Every other clause keeps the framework's own rendering, which already states
+/// the bytes the caller submitted, and a value the echo walk could not render
+/// (one past the bounds it states) keeps what was stored rather than losing the
 /// clause.
-fn quoting_the_submitted_collection(violation: Violation, echo: SubmittedEcho) -> Violation {
-    let summarised = violation.value.as_deref().is_some_and(|stored| {
-        matches!(
-            violation.kind,
-            ViolationKind::MinLength(_) | ViolationKind::MaxLength(_)
-        ) && ::service_common::validation_message::list_item_count(stored).is_some()
-    });
-    match echo {
-        SubmittedEcho::Rendered(value) if summarised => Violation {
-            value: Some(value),
-            ..violation
-        },
-        _ => violation,
+fn quoting_the_submitted_value(violation: Violation, echo: SubmittedEcho) -> Violation {
+    use ::service_common::validation_message::{
+        quoting_the_submitted_collection, quoting_the_whole_submitted_value,
+    };
+
+    // A value the boundary walk WITHHELD — a `@sensitive` member's, which this
+    // model declares for the credential members of a connection
+    // (`smithy_query(query="shape",shape="CreateConnectionApiKeyAuthRequestParameters")`
+    // reports `ApiKeyValue` sensitive) — stays withheld: the clause states the
+    // constraint and no value, so neither restorer is asked to put such a value
+    // into a message. The value half of every other clause is the caller's own
+    // bytes, restored whole.
+    if violation.sensitive {
+        return violation;
     }
+    let violation = quoting_the_whole_submitted_value(violation, &echo);
+    quoting_the_submitted_collection(violation, echo)
 }
 
 /// The member POSITIONS the echo-collecting walk may visit for one request of this
@@ -168,12 +201,13 @@ fn quoting_the_submitted_collection(violation: Violation, echo: SubmittedEcho) -
 /// framework's summary.
 const MAX_ECHO_POSITIONS: usize = 512;
 
-/// One modelled operation, served so that a refusal of a `@length` on one of its
-/// COLLECTION members states the collection the caller submitted.
+/// One modelled operation, served so that a refusal of one of its members states
+/// the value the caller submitted — in full, and for a COLLECTION member the
+/// collection itself.
 ///
 /// Why it exists: [`Service::override_refusal`] is handed the violations alone,
-/// never the request they were found in, so the one clause whose value the
-/// framework could not render ([`quoting_the_submitted_collection`]) cannot be
+/// never the request they were found in, so a clause whose value the framework
+/// elided or could not render ([`quoting_the_submitted_value`]) cannot be
 /// completed there. Here the input can be re-read.
 ///
 /// Nothing is re-implemented and no check is repeated in other words: the
@@ -188,18 +222,18 @@ const MAX_ECHO_POSITIONS: usize = 512;
 /// cost is DELIBERATE: an accepted request's body is read twice, here and in the
 /// operation's own sequence, because the framework hands no already-built input to
 /// an operation.
-struct QuotingSubmittedCollections<Op> {
+struct QuotingSubmittedValues<Op> {
     operation: Op,
 }
 
-impl<Op> QuotingSubmittedCollections<Op> {
+impl<Op> QuotingSubmittedValues<Op> {
     /// Wrap one operation, already constructed from the shared engine.
     fn new(operation: Op) -> Self {
         Self { operation }
     }
 }
 
-impl<Op> ErasedOperation for QuotingSubmittedCollections<Op>
+impl<Op> ErasedOperation for QuotingSubmittedValues<Op>
 where
     Op: Operation + ErasedOperation,
 {
@@ -221,7 +255,7 @@ where
                     crate::ops::put_events::PRINTED_ENTRY_MEMBERS,
                 )
                 .into_iter()
-                .map(|(violation, echo)| quoting_the_submitted_collection(violation, echo))
+                .map(|(violation, echo)| quoting_the_submitted_value(violation, echo))
                 .collect();
             if let Some(message) = constraint_envelope(&refused) {
                 return svc.definition().refusal_response(
@@ -233,7 +267,16 @@ where
                     req,
                 );
             }
-            self.operation.run(svc, req, ctx).await
+            // The answer is the operation's own, with the one member this
+            // service's wire renames moved ([`WIRE_RENAMED_ERROR_SHAPES`]): every
+            // other response, success or failure, is returned byte for byte.
+            let answered = self.operation.run(svc, req, ctx).await;
+            ::service_common::error_detail_member::with_renamed_detail_member(
+                answered,
+                &WIRE_RENAMED_ERROR_SHAPES,
+                MODELLED_DETAIL_MEMBER,
+                WIRE_DETAIL_MEMBER,
+            )
         })
     }
 
@@ -243,6 +286,23 @@ where
         self.operation.auth_schemes()
     }
 }
+
+/// The error shapes whose detail text this service's WIRE reports under a
+/// different member from the one its model declares, and the two member names.
+///
+/// `AccessDeniedException` declares `message`
+/// (`smithy_query(query="shape",shape="AccessDeniedException")`), and this
+/// service's recorded answers carry that error's sentence under `Message` — the
+/// member AWS's own authorization refusals use — while every other error of this
+/// service reports it under `message`. A client reading an access refusal's
+/// sentence must find it where the service puts it, so the ONE renaming of a
+/// detail member (`service_common::error_detail_member`) moves it.
+const WIRE_RENAMED_ERROR_SHAPES: [&str; 1] = ["AccessDeniedException"];
+
+/// The member the framework's renderers and this service's handlers write a
+/// refusal's sentence into, and the member the shapes above report it in.
+const MODELLED_DETAIL_MEMBER: &str = "message";
+const WIRE_DETAIL_MEMBER: &str = "Message";
 
 /// The first URI path segment EVERY request to this service carries: the ROOT path.
 ///
@@ -292,14 +352,14 @@ fn claims_route_key_and_root_path(parts: &http::request::Parts) -> bool {
 }
 
 /// Wire one `crate::ops::<module>::<Operation>` per line into `table`, each wrapped in
-/// [`QuotingSubmittedCollections`] and keyed by its operation shape name — the routing key
+/// [`QuotingSubmittedValues`] and keyed by its operation shape name — the routing key
 /// `ServerHttpProtocol::routing_key` resolves and the generated table is keyed by.
 macro_rules! wrap_operations {
     ($table:expr, $engine:expr, $($module:ident :: $operation:ident),+ $(,)?) => {
         $(
             $table.add_operation(
                 stringify!($operation),
-                ::std::boxed::Box::new(QuotingSubmittedCollections::new(
+                ::std::boxed::Box::new(QuotingSubmittedValues::new(
                     crate::ops::$module::$operation::new(::std::sync::Arc::clone(&$engine)),
                 )) as ::std::boxed::Box<dyn ErasedOperation>,
             );
@@ -315,11 +375,11 @@ macro_rules! wrap_operations {
 pub struct EmulatedService<Eng: Send + Sync + 'static> {
     entry: crate::ServiceDefinition<Eng>,
     /// The same modelled operations the generated table holds, each wrapped in
-    /// [`QuotingSubmittedCollections`]. Keyed by the routing key the protocol resolves —
+    /// [`QuotingSubmittedValues`]. Keyed by the routing key the protocol resolves —
     /// the key the generated table uses — and built from the SAME shared engine, so a
     /// wrapped operation reads and writes the one store. Held on the service because
     /// [`Service::override_operation`] hands back a borrow of `self`.
-    quoting_submitted_collections: OperationRoutingTable,
+    quoting_submitted_values: OperationRoutingTable,
 }
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
@@ -327,9 +387,9 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// generated [`ServiceDefinition`], which constructs each operation from it; the
     /// operation's behaviour lives in that operation's own `impl Operation`.
     pub fn new(engine: Arc<Eng>) -> Self {
-        let mut quoting_submitted_collections = OperationRoutingTable::new();
+        let mut quoting_submitted_values = OperationRoutingTable::new();
         wrap_operations!(
-            quoting_submitted_collections,
+            quoting_submitted_values,
             engine,
             activate_event_source::ActivateEventSource,
             cancel_replay::CancelReplay,
@@ -391,7 +451,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         );
         Self {
             entry: crate::ServiceDefinition::new(Arc::clone(&engine)),
-            quoting_submitted_collections,
+            quoting_submitted_values,
         }
     }
 }
@@ -427,13 +487,13 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
     ) -> Option<&dyn ErasedOperation> {
         // Serve the operation the generated routing table names, through the
         // wrapper that lets a refusal of a collection member state the collection
-        // the request carried (see [`QuotingSubmittedCollections`]). The routing
+        // the request carried (see [`QuotingSubmittedValues`]). The routing
         // DECISION is not overridden: the key is resolved by the model's own
         // protocol, and a request the table cannot serve is declined here so the
         // framework's routing-error path stays exactly as it was.
         let operation = self.definition().protocol().routing_key(req).ok()?;
         self.definition().routing_table().get(operation)?;
-        self.quoting_submitted_collections.get(operation)
+        self.quoting_submitted_values.get(operation)
     }
 
     fn override_refusal(&self, refusal: &Refusal) -> Option<Refused> {
@@ -444,9 +504,8 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // This service states a constraint violation through the one builder in
         // `crate::state`, which is also what a handler enforcing an unmodelled
         // constraint reaches, so a refusal found at the boundary and one found in a
-        // handler read identically. The only difference from the framework's own
-        // wording is that a `@pattern` requirement is reported unanchored — see
-        // [`constraint_clause`].
+        // handler read identically. The requirement sentences are the framework's
+        // own, save for the two [`constraint_clause`] states otherwise.
         //
         // The code stays `ValidationException` (HTTP 400), which is what the
         // framework would have answered; `override_refusal` replaces the code and

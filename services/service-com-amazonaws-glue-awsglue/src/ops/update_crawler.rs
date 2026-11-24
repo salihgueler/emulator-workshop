@@ -235,7 +235,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .is_some_and(|targets| !crate::state::has_crawl_target(targets))
         {
             return Err(invalid_input(
-                "Targets must specify at least one crawl target".to_string(),
+                crate::state::messages::CRAWLER_TARGETS_NOT_DEFINED.to_string(),
             ));
         }
 
@@ -249,6 +249,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ));
             }
         }
+
+        // The `Targets` this update leaves behind are stored as written, for the reason the
+        // create records: an `S3Target$Path` names the data a LATER crawl walks rather than a
+        // resource this service owns, so the object store is not asked whether it holds that
+        // bucket yet.
 
         // `Role` is "the IAM role or Amazon Resource Name (ARN) of an IAM role that is
         // used by the crawler to access customer resources" and is required on the

@@ -295,15 +295,65 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         .map_err(lift)?;
 
         // "up to 25 item put or delete operations", and "a map of ONE OR MORE table
-        // names": the bound the model declares for this member is on the OPERATIONS,
-        // counted across every table the request grouped them under, so a batch that
-        // spreads 26 writes over two tables is refused as well, and so is one that asks
-        // for no operation at all ([`crate::state::batch_write_requests_outside_bound`]).
+        // names": the `@length` the model declares is on the write-request list one table
+        // was given, while the ceiling of 25 is on the OPERATIONS counted across every
+        // table the request grouped them under — so a batch that spreads 26 writes over
+        // two tables is refused for the CALL's quota, one that gives a single table 26 is
+        // refused for that list's own bound, and one that asks for no operation at all is
+        // refused for the other end of it
+        // ([`crate::state::batch_write_requests_outside_bound`]).
         let requested: usize = input.request_items.values().map(Vec::len).sum();
         if let Some(refusal) =
             crate::state::batch_write_requests_outside_bound(&input.request_items, requested)
         {
             return Err(lift(refusal));
+        }
+
+        // The tables are walked in name order, so which refusal a bad batch earns does
+        // not depend on the request map's iteration order.
+        let mut addressed: Vec<(&String, &Vec<WriteRequest>)> =
+            input.request_items.iter().collect();
+        addressed.sort_by(|left, right| left.0.cmp(right.0));
+
+        // Every value the items of this batch carry is held to the documented value
+        // rules (the nesting depth, this emulator's collection ceilings, the numeric
+        // domain) and every item a put stores to the documented 400 KB ceiling, over the
+        // WHOLE request and before any table is looked up: none of those rules depends on
+        // a table, so a batch that cannot be served however the store looks is refused as
+        // the malformed request it is rather than reported as whichever table one of its
+        // entries named and this account has none of.
+        //
+        // The documented NESTING ceiling is asked ahead of the other rules for each put,
+        // and its clause is stated on its own: the item of one `RequestItems` entry is a
+        // member of that entry rather than of the request the validator was handed, which
+        // is how every refusal about an element of a multi-item call is stated
+        // ([`crate::state::unenveloped`]).
+        for (_, requests) in &addressed {
+            for request in requests.iter() {
+                let Some(put) = request.put_request.as_ref() else {
+                    continue;
+                };
+                for value in put.item.values() {
+                    if crate::state::attribute_depth_exceeds(
+                        value,
+                        crate::state::MAX_ATTRIBUTE_DEPTH,
+                    ) {
+                        return Err(lift(crate::state::unenveloped(
+                            crate::state::nesting_levels_exceeded(),
+                        )));
+                    }
+                }
+                let mut item = put.item.clone();
+                for (attribute, value) in &item {
+                    crate::state::check_attribute_value(attribute, value).map_err(lift)?;
+                }
+                crate::state::canonicalize_item(&mut item).map_err(lift)?;
+                if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
+                    return Err(crate::scaffolded::Scaffolded::validation(
+                        crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                    ));
+                }
+            }
         }
 
         // WHO this request speaks for, resolved before this service's store is locked
@@ -313,11 +363,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         store.apply_due_transitions(now);
 
         // Pass one resolves and validates the whole request without writing anything,
-        // so a batch refused for any reason leaves the store exactly as it was. The
-        // tables are walked in name order, so which refusal a bad batch earns does not
-        // depend on the request map's iteration order.
-        let mut addressed: Vec<(&String, &Vec<WriteRequest>)> = input.request_items.iter().collect();
-        addressed.sort_by(|left, right| left.0.cmp(right.0));
+        // so a batch refused for any reason leaves the store exactly as it was.
         let mut pending: Vec<(String, PendingWrite, WriteRequest)> = Vec::new();
         let mut keyed: std::collections::BTreeSet<(String, crate::state::ItemKey)> =
             std::collections::BTreeSet::new();
@@ -337,22 +383,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // whatever is wrong with the items it was sent. The decision is made against
             // the partitions this table's own writes address.
             let table = store.active_table(&region, &name, now).map_err(lift)?;
-            let addressed = crate::state::authorization::AddressedKeys::of_maps(
-                table,
-                requests.iter().filter_map(|request| {
+            // The item a put stores, or the key a delete removes, for each of this table's
+            // own requests: the partitions they address, and the attributes they name.
+            let maps: Vec<&crate::state::Item> = requests
+                .iter()
+                .filter_map(|request| {
                     request
                         .put_request
                         .as_ref()
                         .map(|put| &put.item)
                         .or_else(|| request.delete_request.as_ref().map(|delete| &delete.key))
-                }),
-            );
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+                })
+                .collect();
+            let addressed =
+                crate::state::authorization::AddressedKeys::of_maps(table, maps.iter().copied());
+            if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
                 "dynamodb:BatchWriteItem",
                 now,
-                &addressed,
+                &crate::state::authorization::RequestKeys::storing_maps(
+                    addressed,
+                    maps.iter().copied(),
+                ),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
             }
@@ -364,17 +417,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             for request in requests {
                 let write = match (&request.put_request, &request.delete_request) {
                     (Some(put), None) => {
+                        // The item's own values and its size were settled with the rest
+                        // of the request above; canonicalizing is idempotent, so what is
+                        // stored below is the item in the one form the store keeps.
                         let mut item = put.item.clone();
-                        for (attribute, value) in &item {
-                            crate::state::check_attribute_value(attribute, value).map_err(lift)?;
-                        }
                         crate::state::canonicalize_item(&mut item).map_err(lift)?;
-                        if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
+                        let table = store.active_table(&region, &name, now).map_err(lift)?;
+                        // The HALF of the item-size quota that needs the table: what the
+                        // item is charged includes the entry a local secondary index of
+                        // this table would hold for it, which the quota counts beside the
+                        // item ([`crate::state::Table::item_size_exceeded`]). The bytes
+                        // the request carried were bounded above, before any table was
+                        // looked up.
+                        if table.item_size_exceeded(&item) {
                             return Err(crate::scaffolded::Scaffolded::validation(
                                 crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
                             ));
                         }
-                        let table = store.active_table(&region, &name, now).map_err(lift)?;
                         table.check_index_keys(&item).map_err(lift)?;
                         PendingWrite::Put {
                             key: table.key_of_multi_item(&item).map_err(lift)?,
@@ -538,6 +597,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             consumed_capacity: ledger.consumed_capacity(
                 input.return_consumed_capacity.as_deref(),
                 crate::state::CapacityKind::Write,
+                crate::state::KindReport::Itemised,
             ),
         })
     }

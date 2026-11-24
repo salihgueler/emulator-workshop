@@ -11,15 +11,17 @@
 //!
 //! The rule, as `PutMetricAlarm` and the CloudWatch alarm documentation state it:
 //!
-//! * the metric is aggregated into periods of `Period` seconds each, ANCHORED at multiples of
-//!   the period — "CloudWatch aggregates all data points with time stamps that fall within
-//!   each one-hour period" — so which period a datapoint belongs to is decided by its own time
-//!   stamp and not by the instant the evaluation runs, while WHICH of those periods an
-//!   evaluation grades is decided by its evaluated range — the range of the window the alarm's
-//!   `EvaluationWindow` names ([`EvaluationGrid`]): a rolling one that "advances each time the
-//!   alarm is evaluated" (`SlidingWindow`), which is also the window an alarm naming none uses,
-//!   or one aligned to the clock boundaries the alarm's period repeats at, which grades only
-//!   the periods that have CLOSED (`WallClockWindow`);
+//! * the metric is aggregated into periods of `Period` seconds each, ANCHORED on the grid the
+//!   alarm's own evaluation window lays — "CloudWatch aggregates all data points with time
+//!   stamps that fall within each one-hour period" — so which period a datapoint belongs to is
+//!   decided by its own time stamp against that grid and not by where in a period the evaluation
+//!   happens to run, while WHICH of those periods an evaluation grades is decided by its
+//!   evaluated range — the range of the window the alarm's `EvaluationWindow` names
+//!   ([`EvaluationGrid`]): a rolling one that "advances each time the alarm is evaluated"
+//!   (`SlidingWindow`), which is also the window an alarm naming none uses and whose periods are
+//!   counted back from the end that range has advanced to, or one aligned to the clock
+//!   boundaries the alarm's period repeats at (`WallClockWindow`) — and either way only the
+//!   periods that have CLOSED are graded, the period the clock is in still being published into;
 //! * each window yields one datapoint — the alarm's `Statistic` or `ExtendedStatistic` over
 //!   the datapoints in it — or no datapoint at all when the window holds none;
 //! * the evaluation looks over a RANGE of windows wider than `EvaluationPeriods`, and
@@ -106,7 +108,7 @@ use super::{
     HISTORY_DATA_VERSION, MAX_STATE_REASON_DATA_LEN,
 };
 use crate::ops::types::{
-    AlarmHistoryItem, AnomalyDetector, MetricAlarm, MetricDataQuery, STATISTIC_VALUES,
+    AlarmHistoryItem, MetricAlarm, MetricDataQuery, STATISTIC_VALUES,
 };
 
 /// The grid of period windows an alarm's evaluation grades its series over: where the
@@ -115,6 +117,10 @@ use crate::ops::types::{
 pub mod evaluation_window;
 
 pub use evaluation_window::{AlignmentZone, EvaluationGrid};
+
+/// The WARM-UP window an alarm is created or updated with: when it ends, and what it withholds
+/// while it is in force.
+pub mod warm_up;
 
 /// How long after the write that configured an alarm its FIRST evaluation is owed, and how
 /// long after an evaluation the NEXT one is owed.
@@ -160,10 +166,10 @@ const MAX_EVALUATED_PERIODS: usize = 1_440;
 /// and the range covers one storage span instead ([`evaluation_range_periods`]), which is
 /// bounded too.
 ///
-/// The periods are anchored at multiples of the period and the newest of them is the one the end
-/// of the rolling range falls in ([`EvaluationGrid::newest_graded_period`]), so the range reaches further back
-/// than a span measured from the evaluation instant would, which is why this factor leaves room
-/// for more periods than the look-back plus the sparse-series margin.
+/// The periods are anchored on the grid the alarm's window lays and the newest of them is the one
+/// the end of the rolling range falls in ([`EvaluationGrid::newest_graded_period`]), so the range
+/// reaches further back than a span measured from the evaluation instant would, which is why this
+/// factor leaves room for more periods than the look-back plus the sparse-series margin.
 const EVALUATION_RANGE_FACTOR: usize = 3;
 
 /// The most action notifications the store holds waiting for delivery.
@@ -311,28 +317,6 @@ impl EvaluationBudget {
     }
 }
 
-/// How long after a force the SCHEDULED evaluation that takes the state back is owed, for an
-/// alarm with NO datapoint arriving to trigger one.
-///
-/// This span is the emulator's OWN choice, and it is deliberately outside the 250-750 ms window
-/// a transition this store's clock usually owes. "Metric alarms returns to their actual state
-/// quickly, often within seconds. Because the metric alarm state change happens quickly, it is
-/// typically only visible in the alarm's History tab […] or through DescribeAlarmHistory"
-/// (`SetAlarmState`) is the only thing CloudWatch states about the latency, and the recorded
-/// behaviour of a force on an alarm over a metric nothing writes pins it from both sides: a
-/// caller's own reads right after the call still report the state it forced, which a sub-second
-/// span could not show at all, and the state is nevertheless taken back with no further call.
-/// So the span has to be SECONDS.
-///
-/// Ten of them: the shortest period CloudWatch evaluates an alarm on at all ("Valid values are
-/// 10, 20, 30, and any multiple of 60", `PutMetricAlarmInput$Period`) — so it is the alarm's own
-/// period for a high-resolution alarm, and for a longer-period alarm it is that alarm's
-/// scheduled pass brought FORWARD, which keeps the reclaim observable inside one client's
-/// session rather than minutes after it. The COMPRESSION is the choice; nothing else about the
-/// evaluation is compressed, since what the pass computes stays a pure function of the stored
-/// datapoints and the clock.
-const SCHEDULED_EVALUATION_SECS: f64 = 10.0;
-
 /// How long a state `SetAlarmState` forces on a metric alarm STANDS before the alarm's own
 /// evaluation takes it back.
 ///
@@ -344,16 +328,20 @@ const SCHEDULED_EVALUATION_SECS: f64 = 10.0;
 /// still report the state it forced, and the state is nevertheless taken back with no further
 /// call.
 ///
-/// What takes it back is the alarm's next SCHEDULED evaluation, the same span an alarm over a
-/// metric nothing writes has always waited ([`SCHEDULED_EVALUATION_SECS`]) — whatever the
-/// series the alarm watches holds. A forced state has to outlive more than the next datapoint:
-/// it is an input to every alarm whose rule READS this one ("The alarms specified in a
-/// composite alarm's rule expression can include metric alarms", `PutCompositeAlarm`), and each
-/// of those parents is owed its own evaluation a span after the force
-/// ([`super::COMPOSITE_EVALUATION_DELAY_SECS`]) — so a force an arriving datapoint could
-/// reclaim at once would be a state nothing could ever read: neither the caller that forced it
-/// nor the rule that is evaluated over it.
-const FORCED_STATE_SECS: f64 = SCHEDULED_EVALUATION_SECS;
+/// What takes it back is the alarm's own next evaluation, which is one of that alarm's PERIODS
+/// away ("the length, in seconds, used each time the metric specified in MetricName is
+/// evaluated", `PutMetricAlarmInput$Period`) — so the span is the alarm's period, capped here.
+/// The CAP is this emulator's own choice: one minute, the cadence a standard-resolution series
+/// is evaluated at and the shortest period `Period` admits above its sub-minute values, so an
+/// alarm of any longer period holds a forced state for that minute rather than for its own
+/// hours. It is what a CLIENT DRIVING A SCENARIO through forced states needs: a forced state is
+/// an input to every alarm whose rule READS this one ("The alarms specified in a composite
+/// alarm's rule expression can include metric alarms", `PutCompositeAlarm`), so it has to
+/// outlive the client's own round trips — the watch it keeps on the parent to see that the rule
+/// does NOT hold yet, and the force it then puts on the next child — or no client could ever
+/// observe the rule coming to hold. It is bounded all the same, so a client WAITING for the
+/// alarm to come back to its actual state gets there inside one session.
+const FORCED_STATE_SECS: f64 = 60.0;
 
 /// How one evaluated window's datapoint stands against the alarm's threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +519,35 @@ fn band_model_metrics(alarm: &MetricAlarm) -> Vec<super::metric_math::SeriesMetr
     metrics
 }
 
+/// Whether `alarm`'s evaluation grades a VECTOR of time series rather than one.
+///
+/// The model names the two configurations whose result is a vector. A PromQL criteria's "query
+/// must return a result of vector type. Each entry in the vector result represents an alarm
+/// contributor." (`AlarmPromQLCriteria$Query`), and a Metrics Insights query that groups its
+/// result returns one series per group ("This field can contain either a Metrics Insights query,
+/// or a metric math expression", `MetricDataQuery$Expression`,
+/// [`super::metric_math::groups_a_metrics_insights_query`]) — so an alarm configured with either
+/// is graded on several series at once.
+///
+/// Every other configuration grades ONE series, whatever identifies it: the single metric the
+/// alarm's own members name, the one query of a `Metrics` array the evaluation watches
+/// ([`watched_query`]), an expression folded from several series, a composite alarm's rule over
+/// other alarms, or a log alarm's scheduled query.
+#[must_use]
+pub fn grades_a_vector_of_series(alarm: &MetricAlarm) -> bool {
+    if alarm.evaluation_criteria.is_some() {
+        return true;
+    }
+    // Only the query the evaluation WATCHES decides it: a grouped query feeding an expression
+    // that folds its groups to one series is graded as that one series.
+    watched_query(
+        alarm.metrics.as_deref().unwrap_or_default(),
+        alarm.threshold_metric_id.as_deref(),
+    )
+    .and_then(|watched| watched.expression.as_deref())
+    .is_some_and(super::metric_math::groups_a_metrics_insights_query)
+}
+
 /// Which query of a `Metrics` array the alarm WATCHES: the one returning data that is not the
 /// query its threshold comes from.
 ///
@@ -695,31 +712,6 @@ fn evaluation_range_periods(
         .max(covering_one_storage_span)
 }
 
-/// How long the end of the ROLLING range an evaluation grades LAGS the instant that evaluation
-/// runs, for an alarm whose periods are `period` seconds wide: one evaluation cadence, which is
-/// the alarm's own period for a high-resolution alarm and the store's scheduled pass
-/// ([`SCHEDULED_EVALUATION_SECS`]) for a longer one. An alarm graded on an ALIGNED grid lags by
-/// however long the period the clock is in has been open instead
-/// ([`EvaluationGrid::lag_secs`]).
-///
-/// An alarm's evaluated range "advances each time the alarm is evaluated, forming a rolling time
-/// window" (`SlidingWindow`, the window "the alarm uses" when its configuration names none —
-/// `EvaluationWindow`), and one evaluation runs per period — "the length, in seconds, used each
-/// time the metric specified in MetricName is evaluated" (`PutMetricAlarmInput$Period`) — so the
-/// range the next evaluation advances to ends one cadence after the last one did, and the data
-/// an evaluation has is the data the series held a cadence ago.
-///
-/// The cadence is the alarm's own period, COMPRESSED to the store's scheduled pass where the
-/// period is longer than it: an alarm whose period is minutes or hours is the one a client
-/// publishes into and then waits on, and "the fastest detection" is what a sliding window is for
-/// (`SlidingWindow`), so the detection a longer-period alarm owes is brought forward to that
-/// pass rather than to the next calendar boundary. The COMPRESSION is the choice; which periods
-/// a range of that width covers, and what the statistic over each of them is, stay a pure
-/// function of the stored datapoints and the clock.
-fn evaluation_lag_secs(period: f64) -> f64 {
-    period.min(SCHEDULED_EVALUATION_SECS)
-}
-
 /// The names of `alarms` in the order their evaluations came DUE: oldest first, and by name
 /// between two owed one at the same instant.
 ///
@@ -868,6 +860,7 @@ struct Verdict {
 }
 
 /// The state one evaluation computed for one alarm, with the explanation it reports.
+#[derive(Debug, Clone)]
 struct Evaluation {
     /// The computed `StateValue`.
     state: &'static str,
@@ -876,6 +869,109 @@ struct Evaluation {
     reason: String,
     /// `StateReasonData`: "An explanation for the alarm state, in JSON format."
     reason_data: String,
+}
+
+/// The Metrics Insights query one alarm's evaluation reads the store by: the query the alarm
+/// WATCHES, when that query is one, and `None` for every other configuration.
+///
+/// Read through the ONE parser of that language ([`super::metrics_insights::parse`]), so which
+/// series an alarm reads, when its evaluation is due and what its contributors are all follow
+/// from the same reading of the statement.
+pub(super) fn watched_insights_query(
+    alarm: &MetricAlarm,
+) -> Option<super::metrics_insights::Query> {
+    let expression = watched_query(
+        alarm.metrics.as_deref()?,
+        alarm.threshold_metric_id.as_deref(),
+    )?
+    .expression
+    .as_deref()?;
+    if !super::metric_math::is_metrics_insights_query(expression) {
+        return None;
+    }
+    super::metrics_insights::parse(expression).ok()
+}
+
+/// How many characters a contributor's identifier carries: the whole of `ContributorId`'s
+/// modelled 1..16 length.
+const CONTRIBUTOR_ID_LEN: usize = 16;
+
+/// The identifier of the contributor that is ONE series of the alarm `alarm_name`.
+///
+/// "Represents an individual contributor to a multi-timeseries alarm, containing information
+/// about a specific time series" (`AlarmContributor`) — so the identifier names a series OF an
+/// alarm: it is a digest of the alarm and the series identity (the metric, its namespace and its
+/// normalised label set), cut to the modelled length. Derived, so it is stable across reads and
+/// the same contributor keeps the same id for the life of the alarm, and distinct, so two series
+/// are two contributors.
+///
+/// Each part is digested under its own LENGTH rather than under a separator, because a label name
+/// or value may carry any character a separator could be: two series whose parts differ can never
+/// be digested from the same bytes.
+#[must_use]
+pub fn contributor_id(alarm_name: &str, series: Option<&MetricKey>) -> String {
+    let mut identity = String::new();
+    let mut part = |text: &str| {
+        identity.push_str(&text.len().to_string());
+        identity.push(':');
+        identity.push_str(text);
+    };
+    part(alarm_name);
+    if let Some(series) = series {
+        part(&series.namespace);
+        part(&series.metric_name);
+        for (name, value) in &series.dimensions {
+            part(name);
+            part(value);
+        }
+    }
+    let digest = ::hex::encode(<::sha2::Sha256 as ::sha2::Digest>::digest(
+        identity.as_bytes(),
+    ));
+    digest
+        .get(..CONTRIBUTOR_ID_LEN)
+        .unwrap_or(digest.as_str())
+        .to_string()
+}
+
+/// One contributor of a multi-time-series alarm, as one evaluation graded it.
+///
+/// "Each entry in the vector result represents an alarm contributor" — so a contributor is one
+/// entry of the vector the alarm's query returns, graded by the alarm's own predicate exactly as
+/// a single series would be.
+#[derive(Debug, Clone)]
+struct GradedContributor {
+    /// The labels that identify the entry: the keys the query grouped by and this entry's values
+    /// for them.
+    labels: ::std::collections::BTreeMap<String, String>,
+    /// The identity of the series this entry is, which its identifier is digested from.
+    series: MetricKey,
+    /// The state this entry's own grading put it in, with the explanation it reports.
+    evaluation: Evaluation,
+}
+
+/// The state the CONTRIBUTORS of a multi-time-series alarm put the alarm itself in, with the
+/// explanation that entry reports.
+///
+/// "Returns the information of the current alarm contributors that are in ALARM state."
+/// (`DescribeAlarmContributors`) — an alarm whose query returns a vector of series is in `ALARM`
+/// while any entry of that vector is, so the alarm's state is the state of the entry that
+/// decides it: the first entry in `ALARM` in the order the query ranked them, else the first
+/// entry with a decided state, and the explanation is that entry's own.
+///
+/// `None` for a query whose result has no entry at all — nothing graded anything, so the alarm
+/// keeps the state it has.
+fn contributor_verdict(graded: &[GradedContributor]) -> Option<Evaluation> {
+    let deciding = graded
+        .iter()
+        .find(|contributor| contributor.evaluation.state == ALARM_STATE_ALARM)
+        .or_else(|| {
+            graded
+                .iter()
+                .find(|contributor| contributor.evaluation.state == ALARM_STATE_OK)
+        })
+        .or_else(|| graded.first())?;
+    Some(deciding.evaluation.clone())
 }
 
 impl State {
@@ -971,9 +1067,6 @@ impl State {
         // Everything the evaluation reads is read before anything is written.
         let alarm = stored.alarm.clone();
         budget.charge_alarm();
-        // An alarm whose threshold is a MODEL keeps that model: the evaluation that is now due
-        // re-creates the detector its band is drawn from if the store no longer holds it.
-        self.restore_referenced_models(&alarm, now_secs);
         // This alarm is being evaluated now, so its NEXT evaluation is owed a span from here
         // rather than being due again at once: it is re-armed before the fold runs, so the
         // fold is charged to this request only and a following request pays for the alarms
@@ -981,7 +1074,32 @@ impl State {
         if let Some(stored) = self.alarms.get_mut(name) {
             stored.evaluation_due_secs = now_secs + EVALUATION_DELAY_SECS;
         }
-        let Some(evaluation) = self.metric_alarm_evaluation(&alarm, now_secs, budget) else {
+        // An alarm inside its WARM-UP window is not graded at all: "During the warm-up period,
+        // the alarm stays in INSUFFICIENT_DATA and does not perform alarm actions."
+        // (`WarmUpConfiguration`) — so this evaluation is withheld, whichever form the alarm's
+        // configuration is graded in, and the one that finds the window over hands the alarm
+        // back to its own grading ([`warm_up`]).
+        if self.warm_up_withholds_evaluation(name, now_secs, budget) {
+            budget.settled_one();
+            return;
+        }
+        // An alarm whose query returns a VECTOR of series is decided by its CONTRIBUTORS: each
+        // entry of that vector is graded on its own ([`Self::graded_contributors`]) and the
+        // alarm's own state is the state those entries put it in
+        // ([`contributor_verdict`]). `None` for every other configuration, which is graded as
+        // the one series it watches.
+        let contributors = self.graded_contributors(&alarm, now_secs, budget);
+        let evaluation = match contributors.as_deref() {
+            Some(graded) => contributor_verdict(graded),
+            None => self.metric_alarm_evaluation(&alarm, now_secs, budget),
+        };
+        // What the contributors stand at NOW is what a read of them reports, whether or not the
+        // alarm itself moved: the entries of the vector are the alarm's own current reading of
+        // its query.
+        if let Some(graded) = contributors.as_deref() {
+            self.record_contributors(name, graded, now_secs);
+        }
+        let Some(evaluation) = evaluation else {
             // This pass has paid for one alarm's evaluation, so what remains of the budget
             // bounds it again — whether the evaluation computed a state or this is an alarm
             // this engine computes nothing for.
@@ -990,23 +1108,15 @@ impl State {
         };
         budget.settled_one();
         // An evaluation that computes the state the alarm already reports moves it nowhere, so
-        // nothing about the TRANSITION changes: no history item, no action, and no new instant
-        // on `StateUpdatedTimestamp` or `StateTransitionedTimestamp`. Its EXPLANATION is this
-        // evaluation's, though, where the explanation the alarm carries is one an EVALUATION
-        // wrote: "an explanation for the alarm state" (`MetricAlarm$StateReason` /
-        // `$StateReasonData`, the decision record naming the datapoints that were graded) is
-        // about the state the alarm is in now, so an alarm that keeps its state reports the
-        // datapoints the evaluation that is current graded rather than the ones the evaluation
-        // that last moved it had. An explanation a WRITE left — the reason `PutMetricAlarm`
-        // creates an alarm with, or the one a caller forced with `SetAlarmState`, neither of
-        // which carries a decision record — stands until an evaluation really moves the alarm.
+        // NOTHING about the alarm changes: no history item, no action, no new instant on
+        // `StateUpdatedTimestamp` or `StateTransitionedTimestamp` — and not the EXPLANATION
+        // either. "An explanation for the alarm state" (`MetricAlarm$StateReason` /
+        // `$StateReasonData`, the decision record naming the datapoints that were graded) is the
+        // record of the evaluation that PUT the alarm in the state it is in, which is the one
+        // the state change announced for it: an evaluation that moved it nowhere decided nothing
+        // about that state, so the alarm goes on reporting the record of the evaluation that
+        // did, however many times it is graded again meanwhile.
         if alarm.state_value.as_deref() == Some(evaluation.state) {
-            if alarm.state_reason_data.is_some() {
-                if let Some(stored) = self.alarms.get_mut(name) {
-                    stored.alarm.state_reason = Some(evaluation.reason);
-                    stored.alarm.state_reason_data = Some(evaluation.reason_data);
-                }
-            }
             return;
         }
 
@@ -1059,77 +1169,188 @@ impl State {
         self.make_parents_due(name, now_secs);
     }
 
-    /// Re-create every anomaly detection model a LIVE alarm's threshold is drawn from that this
-    /// store no longer holds, for the alarms whose evaluation the clock has already made due.
+    /// Every CONTRIBUTOR of an alarm whose query returns a vector of series, graded by the
+    /// alarm's own predicate — and `None` for an alarm that is graded on ONE series, whatever
+    /// identifies it.
     ///
-    /// The detector store's side of the same rule [`Self::restore_referenced_models`] states for
-    /// one alarm, for the reader that reports the models: an alarm's due evaluation needs the
-    /// model its band is drawn from, and that evaluation was owed at this instant whether or not
-    /// anybody called — so a model deleted under such an alarm is back a span later, while one
-    /// no alarm's threshold is drawn from stays deleted. Bounded by
-    /// [`MAX_ALARMS_EVALUATED_PER_REQUEST`], like every other pass one request pays for.
-    pub fn restore_alarm_referenced_models(&mut self, now_secs: f64) {
-        let needed: Vec<MetricAlarm> = self
-            .alarms
-            .values()
-            .filter(|stored| {
-                stored.alarm.threshold_metric_id.is_some()
-                    && stored.evaluation_due_secs <= now_secs
-            })
-            .take(MAX_ALARMS_EVALUATED_PER_REQUEST)
-            .map(|stored| stored.alarm.clone())
-            .collect();
-        for alarm in &needed {
-            self.restore_referenced_models(alarm, now_secs);
+    /// "The query must return a result of vector type. Each entry in the vector result represents
+    /// an alarm contributor." (`AlarmPromQLCriteria$Query`) — so the entries of the vector are
+    /// what such an alarm is decided from: each one is a time series, graded window by window
+    /// against the alarm's threshold by exactly the predicate a single-series alarm is graded by
+    /// ([`Self::verdict_over`]), and the order they come back in is the order the query ranked
+    /// them ([`super::metrics_insights`]).
+    ///
+    /// The vector comes from the Metrics Insights query the alarm watches, which is the one query
+    /// language of this model whose result this engine resolves; an alarm whose
+    /// `EvaluationCriteria` states a query in another language has contributors this engine
+    /// resolves no entries for, so it is left to the state the write that configured it left.
+    fn graded_contributors(
+        &self,
+        alarm: &MetricAlarm,
+        now_secs: f64,
+        budget: &mut EvaluationBudget,
+    ) -> Option<Vec<GradedContributor>> {
+        let queries = alarm.metrics.as_deref()?;
+        let watched = watched_query(queries, alarm.threshold_metric_id.as_deref())?;
+        let query = watched_insights_query(alarm).filter(super::metrics_insights::Query::groups_its_result)?;
+        // Every entry of the vector is graded against the alarm's own threshold and comparison,
+        // over the alarm's own periods: a contributor is a series of this alarm, not an alarm of
+        // its own.
+        let operator = alarm.comparison_operator.as_deref()?;
+        let comparison = comparison_of(operator)?;
+        let threshold = alarm.threshold?;
+        let predicate = Predicate::Static {
+            threshold,
+            comparison,
+        };
+        let evaluation_periods = evaluated_periods(alarm)?;
+        let grid = EvaluationGrid::of(alarm, now_secs);
+        let period = graded_period(queries, watched);
+        let read = self.watched_data(alarm, now_secs, budget);
+        let range_periods = evaluation_range_periods(
+            evaluation_periods,
+            graded_window_secs(alarm),
+            read.storage_span,
+            grid,
+            now_secs,
+        );
+        if budget.spent() {
+            return None;
         }
+        // The range the query is evaluated over is exactly the windows the evaluation grades,
+        // laid on the alarm's own grid — the same range a `Metrics` array of this alarm would be
+        // resolved over ([`Self::resolved_query_array`]).
+        let start = grid.window_start(now_secs, range_periods.saturating_sub(1), period);
+        let end = grid.range_end(now_secs, period);
+        #[allow(clippy::cast_possible_truncation)]
+        let period_secs = period.trunc() as i32;
+        let answered = query.evaluate(self, start, end, period_secs, now_secs);
+        budget.charge_datapoints(answered.datapoints);
+        let mut graded: Vec<GradedContributor> = Vec::with_capacity(answered.groups.len());
+        for group in answered.groups {
+            let series = GradedSeries {
+                // No single statistic describes a series a query folded, so its decision record
+                // names none.
+                statistic: None,
+                grid,
+                period,
+                windows: graded_windows(
+                    &group.series.points,
+                    grid,
+                    period,
+                    range_periods,
+                    now_secs,
+                ),
+            };
+            let Some(evaluation) = self.verdict_over(
+                alarm,
+                &series,
+                &predicate,
+                evaluation_periods,
+                &read,
+                now_secs,
+            ) else {
+                continue;
+            };
+            graded.push(GradedContributor {
+                series: MetricKey {
+                    namespace: group
+                        .series
+                        .metric
+                        .as_ref()
+                        .map(|metric| metric.namespace.clone())
+                        .unwrap_or_default(),
+                    metric_name: group
+                        .series
+                        .metric
+                        .as_ref()
+                        .map(|metric| metric.metric_name.clone())
+                        .unwrap_or_default(),
+                    dimensions: group.labels.clone(),
+                },
+                labels: group.labels,
+                evaluation,
+            });
+        }
+        Some(graded)
     }
 
-    /// Re-create the anomaly detection model `alarm`'s threshold is drawn from, when the store
-    /// no longer holds it.
+    /// Keep what this evaluation graded each of the alarm's contributors at, so a read of them
+    /// reports the entries of the vector as they stand now.
     ///
-    /// An alarm whose threshold is a model KEEPS that model alive: the alarm names the band as
-    /// its threshold ("the ID of the ANOMALY_DETECTION_BAND function used as the threshold for
-    /// the alarm", `MetricAlarm$ThresholdMetricId`), so the evaluation that is due for it needs
-    /// a model for the metric its band is drawn from and creates one where there is none —
-    /// pending training, exactly as a newly created model is. A model no live alarm's threshold
-    /// is drawn from is not re-created: deleting it removes it for good.
+    /// An entry that is in the state it was already in keeps the instant it reached that state:
+    /// "The timestamp when the contributor last transitioned to its current state."
+    /// (`AlarmContributor$StateTransitionedTimestamp`) — so the instant moves only where the
+    /// entry's own state did.
+    fn record_contributors(
+        &mut self,
+        name: &str,
+        graded: &[GradedContributor],
+        now_secs: f64,
+    ) {
+        let Some(stored) = self.alarms.get_mut(name) else {
+            return;
+        };
+        let held = ::std::mem::take(&mut stored.contributors);
+        stored.contributors = graded
+            .iter()
+            .map(|contributor| {
+                let id = contributor_id(name, Some(&contributor.series));
+                let since = held
+                    .iter()
+                    .find(|previous| {
+                        previous.contributor_id == id
+                            && previous.state_value == contributor.evaluation.state
+                    })
+                    .map_or(now_secs, |previous| previous.state_transitioned_secs);
+                super::StoredAlarmContributor {
+                    contributor_id: id,
+                    attributes: contributor.labels.clone(),
+                    state_value: contributor.evaluation.state.to_string(),
+                    state_reason: contributor.evaluation.reason.clone(),
+                    state_transitioned_secs: since,
+                }
+            })
+            .collect();
+    }
+
+    /// Create the anomaly detection model `alarm`'s threshold is drawn from, when the store
+    /// holds none for the metric that band is drawn from.
     ///
-    /// The re-created model carries no training configuration and no metric characteristics:
-    /// those were the deleted model's own, and the alarm names only the metric and statistic
-    /// its band is drawn from.
-    fn restore_referenced_models(&mut self, alarm: &MetricAlarm, now_secs: f64) {
+    /// An alarm whose threshold is a model names a band as that threshold ("the ID of the
+    /// ANOMALY_DETECTION_BAND function used as the threshold for the alarm",
+    /// `MetricAlarm$ThresholdMetricId`) and a band is a model's ("You can use the model to
+    /// display a band of expected normal values when the metric is graphed.",
+    /// `PutAnomalyDetector`), so the write that configures such an alarm creates the model for
+    /// each metric its band is drawn from where the account holds none — pending training,
+    /// exactly as a model a caller created directly is.
+    ///
+    /// Nothing creates one again afterwards: `DeleteAnomalyDetector` "Deletes the specified
+    /// anomaly detection model from your account" (`DeleteAnomalyDetector`), so a model a caller
+    /// deleted is gone whatever still references it, and the alarm whose threshold was drawn from
+    /// it is evaluated with no model to draw a band from.
+    ///
+    /// The model this creates carries no training configuration and no metric characteristics:
+    /// the alarm names only the metric and statistic its band is drawn from. Its identifier is
+    /// minted for it like any other model's.
+    pub fn create_band_models(&mut self, alarm: &MetricAlarm, now_secs: f64) {
         for metric in band_model_metrics(alarm) {
             let form = super::AnomalyDetectorForm::of_series_metric(&metric);
-            let detector_id = form.detector_id();
-            if self.anomaly_detectors.contains_key(&detector_id)
+            let detector_key = form.detector_key();
+            if self.anomaly_detectors.contains_key(&detector_key)
                 || self.anomaly_detectors.len() >= super::MAX_ANOMALY_DETECTORS
             {
                 continue;
             }
-            let single = form.single_metric().cloned();
             self.anomaly_detectors.insert(
-                detector_id.clone(),
-                super::StoredAnomalyDetector {
-                    detector: AnomalyDetector {
-                        anomaly_detector_id: Some(detector_id),
-                        // The deprecated flat members report the same metric the single-metric
-                        // structure carries, as a model this service wrote itself does.
-                        namespace: single.as_ref().and_then(|single| single.namespace.clone()),
-                        metric_name: single
-                            .as_ref()
-                            .and_then(|single| single.metric_name.clone()),
-                        dimensions: single.as_ref().and_then(|single| single.dimensions.clone()),
-                        stat: single.as_ref().and_then(|single| single.stat.clone()),
-                        configuration: None,
-                        state_value: Some(
-                            super::ANOMALY_DETECTOR_PENDING_TRAINING.to_string(),
-                        ),
-                        metric_characteristics: None,
-                        single_metric_anomaly_detector: single,
-                        metric_math_anomaly_detector: None,
-                    },
-                    trained_due_secs: now_secs + super::TRAINING_DELAY_SECS,
-                },
+                detector_key,
+                super::StoredAnomalyDetector::created(
+                    &form,
+                    None,
+                    None,
+                    super::minted_anomaly_detector_id(),
+                    now_secs,
+                ),
             );
         }
     }
@@ -1204,6 +1425,33 @@ impl State {
             }
         };
 
+        self.verdict_over(
+            alarm,
+            &graded,
+            &predicate,
+            evaluation_periods,
+            &watched,
+            now_secs,
+        )
+    }
+
+    /// The state ONE graded series puts an alarm in, with the explanation it reports — the
+    /// verdict every metric alarm is decided by, whatever identified the series it grades.
+    ///
+    /// `None` where this evaluation decided nothing: an evaluation whose every real datapoint was
+    /// withheld, and one that graded no datapoint at all while the series it reads hold one its
+    /// range has not reached yet. Such an alarm keeps the state it has rather than being given
+    /// one nothing computed.
+    fn verdict_over(
+        &self,
+        alarm: &MetricAlarm,
+        graded: &GradedSeries<'_>,
+        predicate: &Predicate,
+        evaluation_periods: usize,
+        watched: &WatchedData,
+        now_secs: f64,
+    ) -> Option<Evaluation> {
+        let grid = graded.grid;
         let treat_missing = alarm.treat_missing_data.as_deref().unwrap_or(MISSING_MISSING);
         // How many observations a window has to hold before this alarm grades the percentile
         // over it at all, for an alarm configured to withhold its state while a period is too
@@ -1279,21 +1527,20 @@ impl State {
         // decided state from the treatment alone, over an EMPTY window, while a client was
         // publishing into the very series it watches.
         //
-        // On the rolling grid the wait is at most ONE evaluation cadence, so a period the series
-        // really holds no datapoint for is still decided by the treatment: the datapoint is
-        // already in the past, and the period it belongs to enters the range a cadence after
-        // that period opened ([`evaluation_lag_secs`]). On an ALIGNED grid the wait is until the
-        // boundary the period the datapoint was published into ends at, which is exactly what an
-        // aligned window asks for: no verdict over a period that has not closed.
+        // The wait is until the end of the period the datapoint was published into has passed,
+        // on either grid: no verdict is reported over a period that has not closed
+        // ([`EvaluationGrid::newest_graded_period`]), so a period the series really holds no
+        // datapoint for is decided by the treatment as soon as the period a newer datapoint
+        // landed in has itself closed.
         let range_end = grid.range_end(now_secs, graded.period);
         if evaluated.is_empty() && watched.newest_instant.is_some_and(|at| at >= range_end) {
             return None;
         }
         self.graded_evaluation(
             alarm,
-            &graded,
+            graded,
             GradedAgainst {
-                predicate: &predicate,
+                predicate,
                 // How many of the alarm's periods held a datapoint it withheld: those slots are
                 // not ones the missing-data treatment may stand in for either, because
                 // substituting a datapoint for a period the metric really was published into
@@ -1312,7 +1559,8 @@ impl State {
     /// datapoints it visits are charged to `budget`, as every fold over a series is.
     ///
     /// The series are every one the alarm reads — the one its own members name, or each metric a
-    /// `Metrics` array's queries read ([`watched_series_set`]) — because the value an expression
+    /// `Metrics` array's queries read ([`watched_series_set`]), plus every series the Metrics
+    /// Insights query it watches SELECTS ([`watched_insights_query`]) — because the value a query
     /// yields is only as dense, and only as fresh, as the series it is computed from.
     ///
     /// What a datapoint's granularity is, is the datapoint's own: "Setting this to 1 specifies
@@ -1335,14 +1583,10 @@ impl State {
         budget: &mut EvaluationBudget,
     ) -> WatchedData {
         let mut found = WatchedData::default();
-        for (key, unit) in watched_series_set(alarm) {
-            let Some(series) = self.metrics.get(&key) else {
-                continue;
-            };
-            budget.charge_datapoints(series.len());
+        let read = |found: &mut WatchedData, series: &[StoredDatum], unit: Option<&str>| {
             for datum in series {
                 found.storage_span = found.storage_span.max(datum.aggregated_span());
-                if !grades_unit(unit.as_deref(), datum.unit()) {
+                if !grades_unit(unit, datum.unit()) {
                     continue;
                 }
                 let at = datum.aggregated_instant();
@@ -1352,6 +1596,25 @@ impl State {
                 if found.newest_instant.is_none_or(|newest| at > newest) {
                     found.newest_instant = Some(at);
                 }
+            }
+        };
+        for (key, unit) in watched_series_set(alarm) {
+            let Some(series) = self.metrics.get(&key) else {
+                continue;
+            };
+            budget.charge_datapoints(series.len());
+            read(&mut found, series, unit.as_deref());
+        }
+        // A Metrics Insights query names no series of its own: it SELECTS them out of the store
+        // by namespace, metric name and labels, so what the alarm reads is every series its
+        // query selects — and it names no unit, so every datapoint of each of them.
+        if let Some(query) = watched_insights_query(alarm) {
+            for (key, series) in &self.metrics {
+                if !query.selects(key) {
+                    continue;
+                }
+                budget.charge_datapoints(series.len());
+                read(&mut found, series, None);
             }
         }
         found
@@ -1408,11 +1671,13 @@ impl State {
         // Which window of the evaluation range a datapoint falls in, or `None` for one this
         // alarm does not grade at all.
         //
-        // A datapoint belongs to the period its OWN time stamp falls in, so which window it is
-        // aggregated into is decided by the datapoint and not by the instant the evaluation
-        // runs — the same fold this store's readers make over a series
-        // ([`super::windows_by_unit`]), down to the granularity the datapoint's own
-        // `StorageResolution` stores it at ([`StoredDatum::aggregated_instant`]). A period
+        // A datapoint belongs to the period of the alarm's own grid its OWN time stamp falls in,
+        // so which window it is aggregated into is decided by the datapoint and by the grid
+        // ([`EvaluationGrid`]) rather than by where in a period the evaluation happens to run —
+        // the same fold this store's readers make over a series
+        // ([`super::windows_by_unit`]), laid from this grid's boundaries instead of from a
+        // requested start, and down to the granularity the datapoint's own `StorageResolution`
+        // stores it at ([`StoredDatum::aggregated_instant`]). A period
         // FINER than that granularity still grades the datapoint, in the window its stored
         // instant falls in: an alarm "accepts" a sub-minute period over a regular-resolution
         // series and buckets it by the minute, which is what the recorded evaluation of such an
@@ -1597,6 +1862,20 @@ impl State {
             if budget.spent() {
                 return None;
             }
+            // A Metrics Insights query SELECTS series out of the store rather than computing
+            // over the values of other queries, so it is resolved in this pass, exactly as a
+            // `GetMetricData` request over the same array resolves it.
+            if query
+                .expression
+                .as_deref()
+                .is_some_and(super::metric_math::is_metrics_insights_query)
+            {
+                let (value, datapoints) =
+                    super::metric_query::insights_series(self, query, start, end, now_secs).ok()?;
+                budget.charge_datapoints(datapoints);
+                resolution.resolve_query(query, value, datapoints).ok()?;
+                continue;
+            }
             let Some(stat) = query.metric_stat.as_ref() else {
                 continue;
             };
@@ -1765,12 +2044,15 @@ impl State {
                 missing_data_arm(treat_missing),
                 phrase,
                 &thresholds,
-                &cited_datapoints(&evaluated, grid, now_secs, period),
+                &cited_datapoints(&evaluated, verdict, grid, now_secs, period),
             ),
             reason_data: state_reason_data(
                 graded.statistic.as_ref(),
-                grid,
-                period,
+                GradedWindows {
+                    grid,
+                    period,
+                    evaluation_periods,
+                },
                 predicate.fixed_threshold(),
                 now_secs,
                 &evaluated,
@@ -1802,6 +2084,22 @@ impl State {
         now_secs: f64,
     ) {
         let mut notification = notification;
+        // What the event this transition publishes reports as the state the alarm moved OUT OF:
+        // the state the LAST event of this alarm announced, which is the state this transition
+        // moved it out of. The alarm's own state members are the state as it reads now — an
+        // evaluation that moved the alarm nowhere still rewrites the explanation of the state it
+        // is in, and a write re-stating the same state refreshes its instant — so a consumer
+        // following one alarm would otherwise be handed a previous state no event of that alarm
+        // ever announced, and the chain of its transitions would not join up.
+        if let Some(announced) = self.published_alarm_states.get(&notification.alarm_name) {
+            notification
+                .state_change
+                .reports_previous_state(announced.clone());
+        }
+        self.published_alarm_states.insert(
+            notification.alarm_name.clone(),
+            notification.state_change.state_document(),
+        );
         if let Some(rule_name) = self.muting_alarm_mute_rule(
             &notification.alarm_name,
             notification.alarm_arn.as_deref(),
@@ -1822,6 +2120,17 @@ impl State {
                 notification.actions.clear();
             }
         }
+        self.queue_notification(notification);
+    }
+
+    /// Put one record on the queue the settle delivers from, within
+    /// [`MAX_PENDING_NOTIFICATIONS`].
+    ///
+    /// The one place a record is queued, so the capacity bound is applied to every record
+    /// whatever made it due: a transition's ([`Self::enqueue_notification`]) and the actions a
+    /// deleted mute rule released
+    /// ([`super::ComAmazonawsCloudwatchGraniteserviceversion20100801State::delete_alarm_mute_rule`]).
+    pub(crate) fn queue_notification(&mut self, notification: AlarmNotification) {
         while self.pending_notifications.len() >= MAX_PENDING_NOTIFICATIONS {
             let Some(dropped) = self.pending_notifications.pop_front() else {
                 break;
@@ -1853,19 +2162,22 @@ impl State {
 /// and the threshold, and the words an explanation states that test in.
 ///
 /// The two live together so a reason can never word a comparison the evaluation did not make.
+/// Reached by the LOG alarm fold as well ([`super::log_alarm_evaluation`]): an operator means the
+/// same thing to every alarm that compares a value against a threshold, so both folds read it
+/// here.
 #[derive(Debug, Clone, Copy)]
-struct Comparison {
+pub(crate) struct Comparison {
     /// Whether a datapoint BREACHES the threshold under this operator.
-    breaches: fn(f64, f64) -> bool,
+    pub(crate) breaches: fn(f64, f64) -> bool,
     /// How a `StateReason` reads the comparison: "… was <phrase> the threshold (<threshold>)",
     /// and negated ("was not <phrase> …") for the state in which it did not hold.
-    phrase: &'static str,
+    pub(crate) phrase: &'static str,
 }
 
 /// The comparison one `ComparisonOperator` makes between a datapoint and a STATIC threshold, or
 /// `None` for the anomaly-detection band operators, which compare against the pair of bounds a
 /// model draws ([`band_bound_of`]) rather than against a number.
-fn comparison_of(comparison: &str) -> Option<Comparison> {
+pub(crate) fn comparison_of(comparison: &str) -> Option<Comparison> {
     // The static-threshold members of the modelled `ComparisonOperator` enum
     // (`smithy_query(query="shape",shape="ComparisonOperator")`), each with the reading
     // CloudWatch's own alarm explanations give it.
@@ -2319,21 +2631,38 @@ fn transition_minimum(minimum: usize, state: &str) -> String {
 /// every evaluated datapoint anyway.
 const MAX_CITED_DATAPOINT_CHARS: usize = 700;
 
-/// The datapoints an evaluation GRADED, newest first, each as the value the statistic took over
-/// its window and the instant that window ends: ` [137.0 (25/10/26 02:02:00), …]`.
+/// The datapoints an evaluation's verdict RESTS ON, newest first, each as the value the
+/// statistic took over its window and the instant that window ends: ` [137.0 (25/10/26
+/// 02:02:00), …]`.
 ///
-/// Empty when the evaluation graded no real datapoint at all — a slot the missing-data
-/// treatment substituted stands for a window that held nothing, so there is no measured value
-/// to name for it — which is also why the list is prefixed with its own space and can be
-/// dropped from the sentence without leaving a gap.
+/// Only the datapoints on the side of the comparison the state stands for are named, because the
+/// sentence around the list states the comparison the way THAT direction reads it — "`<n>` out of
+/// the last `<m>` datapoints `[…]` were not greater than the threshold" for `OK`, and "were
+/// greater than the threshold" for `ALARM` — so a datapoint on the other side would be cited as
+/// having read the way it did not. The count the sentence opens with is of those same datapoints
+/// ([`state_reason`]), and `StateReasonData` carries every datapoint the window held
+/// ([`state_reason_data`]), so nothing the evaluation graded is lost by naming only these.
+///
+/// Empty when the verdict rests on no measured datapoint at all — a slot the missing-data
+/// treatment substituted stands for a window that held nothing, so there is no measured value to
+/// name for it, and a state no direction decided (insufficient data) rests on none — which is
+/// also why the list is prefixed with its own space and can be dropped from the sentence without
+/// leaving a gap.
 fn cited_datapoints(
     evaluated: &[Evaluated],
+    verdict: Option<Verdict>,
     grid: EvaluationGrid,
     now_secs: f64,
     period: f64,
 ) -> String {
     let mut cited = String::new();
+    let Some(verdict) = verdict else {
+        return cited;
+    };
     for slot in evaluated {
+        if slot.datapoint != verdict.satisfying {
+            continue;
+        }
         let (Some(index), Some(value)) = (slot.window, slot.value) else {
             continue;
         };
@@ -2382,11 +2711,55 @@ fn reason_instant(secs: f64) -> Option<String> {
 
 /// One measured quantity as an explanation names it: a decimal that always carries a fraction,
 /// so a value and a threshold read as the measurements they are rather than as counts.
-fn decimal_text(value: f64) -> String {
+pub(crate) fn decimal_text(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 {
         return format!("{value:.1}");
     }
     format!("{value}")
+}
+
+/// The windows ONE evaluation graded, as its decision record reports them: the grid their
+/// boundaries fell on ([`EvaluationGrid`]), how wide one of them is, and how many of them the
+/// alarm's look-back covered.
+///
+/// The three together are what every instant a record names is resolved from, so a record cannot
+/// report an instant of one grid beside a span of another.
+#[derive(Debug, Clone, Copy)]
+struct GradedWindows {
+    /// Where the boundaries between the periods fall, and whether the period the clock is in was
+    /// graded at all.
+    grid: EvaluationGrid,
+    /// How wide one of those periods is, in seconds.
+    period: f64,
+    /// How many of them the verdict was made over — the alarm's `EvaluationPeriods`.
+    evaluation_periods: usize,
+}
+
+impl GradedWindows {
+    /// The instant the span ONE evaluation read BEGINS at, as its decision record reports it.
+    ///
+    /// The start of the range the alarm's evaluation window selected
+    /// ([`EvaluationGrid::look_back_start`]) — a clock boundary for an aligned window, and the
+    /// look-back's own width behind the query instant for a rolling one — reaching back FURTHER
+    /// where a datapoint the verdict rests on is older than that: the range an evaluation
+    /// searches is deliberately wider than the look-back ([`evaluation_range_periods`]), so a
+    /// verdict may rest on a datapoint of a period before it, and the span a record opens at
+    /// covers every datapoint it names.
+    ///
+    /// `None` for an evaluation that graded no real datapoint at all: it read no window of the
+    /// series, so there is no span over the series to report.
+    fn span_start(self, now_secs: f64, evaluated: &[Evaluated]) -> Option<f64> {
+        let oldest_graded = evaluated
+            .iter()
+            .filter_map(|slot| slot.window)
+            .map(|index| self.grid.window_start(now_secs, index, self.period))
+            .reduce(f64::min)?;
+        Some(oldest_graded.min(self.grid.look_back_start(
+            now_secs,
+            self.evaluation_periods,
+            self.period,
+        )))
+    }
 }
 
 /// The `StateReasonData` an evaluated state reports: the query the evaluation made, the values
@@ -2396,6 +2769,8 @@ fn decimal_text(value: f64) -> String {
 ///
 /// A period the missing-data treatment substituted a datapoint for carries no instant and no
 /// value: nothing was measured over it, and the arm that decided it is what the entry names.
+/// A state NO datapoint decided — insufficient data — names the periods it had no value for
+/// instead, each entry carrying that period's instant and nothing else.
 ///
 /// "An explanation for the alarm state, in JSON format." (`MetricAlarm$StateReasonData`),
 /// bounded by [`MAX_STATE_REASON_DATA_LEN`] — a document is JSON, so it can never be
@@ -2410,21 +2785,22 @@ fn decimal_text(value: f64) -> String {
 ///
 /// Every instant it names is the start of the period it belongs to on the grid the evaluation
 /// graded ([`EvaluationGrid::window_start`]), so an alarm with an aligned window reports the
-/// clock boundaries its range was aligned to.
+/// clock boundaries its range was aligned to, while an alarm with a rolling one opens its span
+/// wherever that range has rolled to ([`GradedWindows::span_start`]).
 fn state_reason_data(
     statistic: Option<&AlarmStatistic<'_>>,
-    grid: EvaluationGrid,
-    period: f64,
+    windows: GradedWindows,
     threshold: Option<f64>,
     now_secs: f64,
     evaluated: &[Evaluated],
     verdict: Option<Verdict>,
 ) -> String {
+    let GradedWindows { grid, period, .. } = windows;
     let mut document = Map::new();
     document.insert("version".to_string(), Value::from(HISTORY_DATA_VERSION));
-    // The instant the evaluation queried the series at, and the start of the OLDEST period it
-    // graded: together they say which span of the series the state was decided over. Both are
-    // written in the form this service's JSON documents stamp an instant with
+    // The instant the evaluation queried the series at, and the start of the span it read the
+    // series over: together they say which span of the series the state was decided over. Both
+    // are written in the form this service's JSON documents stamp an instant with
     // ([`super::document_instant`]). The query instant is at or after the END of the newest
     // period the document reports for a high-resolution alarm, whose rolling range lags the
     // clock by its own period, and for every alarm with an ALIGNED window, which grades only
@@ -2432,11 +2808,9 @@ fn state_reason_data(
     if let Some(at) = super::document_instant(now_secs) {
         document.insert("queryDate".to_string(), Value::from(at));
     }
-    if let Some(at) = evaluated
-        .iter()
-        .filter_map(|slot| slot.window)
-        .max()
-        .and_then(|index| super::document_instant(grid.window_start(now_secs, index, period)))
+    if let Some(at) = windows
+        .span_start(now_secs, evaluated)
+        .and_then(super::document_instant)
     {
         document.insert("startDate".to_string(), Value::from(at));
     }
@@ -2507,6 +2881,30 @@ fn state_reason_data(
                         Datapoint::Missing => "missing",
                     }),
                 );
+            }
+            datapoints.push(Value::Object(entry));
+        }
+    } else {
+        // A state decided with too few datapoints to grade rests on NO datapoint: what its
+        // record names is the periods the evaluation had no value for — the ones its sentence
+        // counts as unknown — one entry per unknown period, carrying that period's own instant
+        // on the grid the evaluation graded and NOTHING else, because nothing was measured over
+        // it. A period that really held a datapoint is named by `recentDatapoints` above and is
+        // not one of these.
+        let graded: Vec<usize> = evaluated.iter().filter_map(|slot| slot.window).collect();
+        let unknown = evaluated
+            .len()
+            .saturating_sub(evaluated.iter().filter(|slot| slot.value.is_some()).count());
+        for index in 0..evaluated.len() {
+            if datapoints.len() >= unknown {
+                break;
+            }
+            if graded.contains(&index) {
+                continue;
+            }
+            let mut entry = Map::new();
+            if let Some(at) = super::document_instant(grid.window_start(now_secs, index, period)) {
+                entry.insert("timestamp".to_string(), Value::from(at));
             }
             datapoints.push(Value::Object(entry));
         }

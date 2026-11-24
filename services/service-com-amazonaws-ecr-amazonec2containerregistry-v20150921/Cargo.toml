@@ -29,6 +29,10 @@ hex = { workspace = true }
 # release file and the package database it carries.
 tar = "0.4"
 flate2 = "1"
+# The expression ECR publishes for the value a repository filter carries, which is wider
+# than the model's own `@pattern` for it and is therefore evaluated by this crate rather
+# than by the request boundary (`state::replication_filter`).
+regex = "1.13"
 # `arn::parse_of` / `iam_role::role_name`: the tree's ONE resource-ARN parse and its one
 # IAM role-ARN reading, which this service's `resourceArn`, `credentialArn` and
 # `customRoleArn` readings go through rather than splitting an ARN of their own.
@@ -50,12 +54,24 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
 # Signer's OWN store (`profile_region_and_name_in_arn`, `profile`, `can_sign`) rather than
 # keeping a second copy of what profiles exist.
 service-com-amazonaws-signer-wallabyservice = { workspace = true }
+# Whether the Secrets Manager secret a pull through cache rule's `credentialArn` names holds
+# a retrievable upstream credential is Secrets Manager's judgement about its own resource:
+# `state::pull_through_cache_credentials` asks that service's OWN store (`service_state`,
+# `get`, `scheduled_for_deletion`, `stated_field_names`) rather than keeping a second copy of
+# what secrets exist.
+service-com-amazonaws-secretsmanager-secretsmanager = { workspace = true }
 # The AWS SDK for EventBridge, driven over the in-process callback
 # (`OperationContext::callback`): an image action on a repository — a push, a
 # delete — is published onto the account's default event bus
 # (`state::image_events`). Only the generated client is needed — the emulator
 # supplies the transport, so the SDK's own HTTPS stack and runtime are left out.
 aws-sdk-eventbridge = { version = "1", default-features = false }
+# The AWS SDK for KMS, driven over the in-process callback: a repository encrypted
+# with a customer managed key takes a grant on that key, and the delete retires it
+# (`state::key_grant`), through the tree's one construction of that client
+# (`service_common::kms_key::kms_client`). Only the generated client is needed — the
+# emulator supplies the transport.
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # Computes the query-string SigV4 signature a published layer download URL carries, and
 # the one the download plane verifies before serving a byte
 # (`state::presigned_layer_download_url`).

@@ -173,6 +173,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .and_then(|requested| usize::try_from(requested).ok())
             .map(|requested| requested.max(1));
 
+        // A configuration belongs to one function, version or alias, and this operation
+        // lists every configuration OF A FUNCTION — it takes no `Qualifier` to select one
+        // with — so a `FunctionName` qualifying a version or an alias names no function
+        // whose configurations to list. The value is judged as a REQUEST, before anything is
+        // looked up, so the refusal is the same whether or not the function exists (see
+        // [`crate::state::request_form`]).
+        if crate::state::names_a_qualifier(&input.function_name) {
+            return Err(invalid_parameter(
+                crate::state::EVENT_INVOKE_CONFIGS_QUALIFIER_MESSAGE.to_string(),
+            ));
+        }
+
         let now = ::std::time::SystemTime::now();
         let region = crate::state::request_region(ctx);
         let mut store = state.lock();
@@ -187,26 +199,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &region,
             now,
         ) {
-            Ok((record, qualifier)) => {
-                // A configuration belongs to one function, version or alias, and this
-                // operation lists every configuration OF A FUNCTION — it takes no
-                // `Qualifier` to select one with — so a `FunctionName` qualifying a version
-                // or an alias names no function whose configurations to list.
-                if qualifier != crate::state::VERSION_LATEST {
-                    return Err(invalid_parameter(format!(
-                        "An asynchronous invocation configuration belongs to one function, \
-                         version or alias, and the qualifier '{qualifier}' in 'functionName' \
-                         names one of them rather than the function whose configurations are \
-                         listed"
-                    )));
-                }
-                record
-            }
+            Ok((record, _qualifier)) => record,
             Err(crate::state::ResolveFailure::Malformed(message)) => {
                 return Err(invalid_parameter(message))
             }
-            Err(crate::state::ResolveFailure::NotFound(message)) => {
-                return Err(not_found(message))
+            // The resolver's own sentence NAMES the function it resolved the request's
+            // reference to; this resource's does not (see
+            // `crate::state::FUNCTION_DOES_NOT_EXIST_MESSAGE`), so
+            // the 404 is re-worded here rather than carried through. A Region this endpoint
+            // does not serve is not a function it could not find: it is settled before the
+            // lookup, so it is stated as itself.
+            Err(crate::state::ResolveFailure::NotFound(_)) => {
+                return Err(unreachable_region_or_absent(&input.function_name, &region))
             }
         };
 
@@ -281,6 +285,21 @@ fn not_found(message: String) -> ListFunctionEventInvokeConfigsError {
         },
     )
     .into()
+}
+
+/// The modelled 404 for an identifier that resolved to nothing, worded by the ONE reading
+/// every operation on an asynchronous-invocation configuration shares
+/// (`crate::state::absent_event_invoke_config_target_message`): the Region refusal when the
+/// identifier named a Region this endpoint does not serve, else the sentence for a function
+/// this emulator does not hold.
+fn unreachable_region_or_absent(
+    function_name: &str,
+    region: &str,
+) -> ListFunctionEventInvokeConfigsError {
+    not_found(crate::state::absent_event_invoke_config_target_message(
+        function_name,
+        region,
+    ))
 }
 
 /// The modelled 500 for a failure of the store itself.

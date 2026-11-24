@@ -216,31 +216,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "The URL must begin with https:// and should correspond to the iss claim in the
         // provider's OpenID Connect ID tokens. Per the OIDC standard, path components are
         // allowed but query parameters are not" (`$Url`). A value failing either is "an
-        // invalid … value … supplied for an input parameter", so the refusal names the
-        // member and the constraint it broke.
+        // invalid … value … supplied for an input parameter".
+        //
+        // The refusal of a Url outside that published form carries NO `Message` member:
+        // recorded behaviour for this class, where IAM answers the code alone. A sentence
+        // written here instead would be text AWS never emits, which a client comparing the
+        // refusal against AWS's reads as a different refusal — so the three readings of the
+        // form below all answer the bare code
+        // (`crate::state::OPEN_ID_CONNECT_URL_FORM_REFUSAL`).
         let Some(host_and_path) = input
             .url
             .strip_prefix(crate::state::OPEN_ID_CONNECT_URL_SCHEME)
         else {
             return Err(CreateOpenIDConnectProviderErrorModeled::InvalidInputException(
-                InvalidInputException {
-                    message: Some(format!(
-                        "Invalid Url {}: the URL must begin with {}",
-                        input.url,
-                        crate::state::OPEN_ID_CONNECT_URL_SCHEME
-                    )),
-                },
+                crate::state::OPEN_ID_CONNECT_URL_FORM_REFUSAL,
             )
             .into());
         };
         if host_and_path.contains('?') {
             return Err(CreateOpenIDConnectProviderErrorModeled::InvalidInputException(
-                InvalidInputException {
-                    message: Some(format!(
-                        "Invalid Url {}: the URL must carry no query parameters",
-                        input.url
-                    )),
-                },
+                crate::state::OPEN_ID_CONNECT_URL_FORM_REFUSAL,
             )
             .into());
         }
@@ -249,11 +244,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is no provider for it to identify.
         if host_and_path.split('/').next().unwrap_or_default().is_empty() {
             return Err(CreateOpenIDConnectProviderErrorModeled::InvalidInputException(
+                crate::state::OPEN_ID_CONNECT_URL_FORM_REFUSAL,
+            )
+            .into());
+        }
+
+        // Web identity federation hosted inside the partition is OUTBOUND only: the issuer
+        // an account of this partition is given mints tokens for its principals to present
+        // to parties OUTSIDE it, so its issuer URL cannot be registered as an INBOUND trust
+        // anchor of the same partition — a role naming it as a `Federated` principal would
+        // be a same-partition token exchange, which `AssumeRole` is the operation for. Such
+        // a Url is therefore "an invalid … value … supplied for an input parameter", refused
+        // with the fixed sentence of this class
+        // (`crate::state::PARTITION_ISSUER_PROVIDER_MESSAGE`) and before anything is
+        // written. The reading is the store's
+        // (`crate::state::ComAmazonawsIamAwsidentitymanagementv20100508State::names_partition_web_identity_issuer`),
+        // which answers for the issuer this account holds and for every address of this
+        // emulator carrying an issuer segment, so an account that has not enabled the
+        // feature — and another account's issuer in the same partition — are refused too.
+        let names_partition_issuer = {
+            // A READ under a short-lived guard: the lock is given up before anything else
+            // this handler does, and nothing is written whichever way it answers.
+            let store = state.lock();
+            store.names_partition_web_identity_issuer(&input.url, ctx.endpoint().as_str())
+        };
+        if names_partition_issuer {
+            return Err(CreateOpenIDConnectProviderErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(format!(
-                        "Invalid Url {}: the URL must name a host",
-                        input.url
-                    )),
+                    message: Some(crate::state::PARTITION_ISSUER_PROVIDER_MESSAGE.to_string()),
                 },
             )
             .into());
@@ -283,11 +301,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // "This parameter is optional. If it is not included, IAM will retrieve and use the
         // top intermediate certificate authority (CA) thumbprint of the OpenID Connect
-        // identity provider server certificate" (`$ThumbprintList`). This emulator makes no
-        // outbound connection to an IdP, so a create naming no thumbprint registers a
-        // provider carrying none rather than one carrying a thumbprint nothing fetched.
-        let thumbprint_list = input.thumbprint_list.unwrap_or_default();
-        if thumbprint_list.len() > crate::state::MAX_THUMBPRINTS_PER_OPEN_ID_CONNECT_PROVIDER {
+        // identity provider server certificate" (`$ThumbprintList`), so a provider is never
+        // registered unpinned: a create naming no thumbprint is stored with the one derived
+        // for its issuer, through the shared rule every write registering a provider follows
+        // (`crate::state::stored_open_id_connect_thumbprints`). The quota is taken on the
+        // list the REQUEST carried, since the derived thumbprint is a single entry and is
+        // what IAM supplies rather than what the caller asked for.
+        let supplied_thumbprints = input.thumbprint_list.unwrap_or_default();
+        if supplied_thumbprints.len() > crate::state::MAX_THUMBPRINTS_PER_OPEN_ID_CONNECT_PROVIDER {
             return Err(CreateOpenIDConnectProviderErrorModeled::LimitExceededException(
                 LimitExceededException {
                     message: Some(format!(
@@ -298,24 +319,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         }
+        let thumbprint_list =
+            crate::state::stored_open_id_connect_thumbprints(&url, supplied_thumbprints);
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid or if you exceed the allowed maximum number of tags, then the entire
-        // request fails and the resource is not created" (`$Tags`), which is why this is
-        // checked before anything is written.
+        // "If any one of the tags is invalid or if you exceed the allowed maximum number of
+        // tags, then the entire request fails and the resource is not created" (`$Tags`), so
+        // the whole supplied list is judged before anything is written, through the one
+        // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
+        // every `Tag*` and `Create*` call shares.
         let supplied_tags = input.tags.unwrap_or_default();
-        if crate::state::has_reserved_tag_key(supplied_tags.iter().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(supplied_tags.iter().map(|tag| tag.key.as_str()))
+        {
             return Err(CreateOpenIDConnectProviderErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
         }
-        // A key repeated inside one request settles on its LAST value, the rule every tag
-        // call in this service follows, and the provider's tags are held sorted by key
-        // because "the returned list of tags is sorted by tag key" (`$Tags`).
+        // The provider's tags are held sorted by key, because "the returned list of tags is
+        // sorted by tag key" (`$Tags`).
         let Some(mut tags) = crate::state::merge_tags(None, supplied_tags) else {
             return Err(CreateOpenIDConnectProviderErrorModeled::LimitExceededException(
                 LimitExceededException {
@@ -392,10 +416,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             },
         );
         // The response reports the stored record's ARN and tags, so a caller sees exactly
-        // what a later `GetOpenIDConnectProvider` reports.
+        // what a later `GetOpenIDConnectProvider` reports — the tag set reported whether or
+        // not the provider carries any (`crate::state::reported_tags`).
         Ok(CreateOpenIDConnectProviderOutput {
             open_id_connect_provider_arn: Some(arn),
-            tags,
+            tags: crate::state::reported_tags(tags),
         })
     }
 }

@@ -218,16 +218,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // against the IAM policy language: the version it declares has to exist, a
         // statement's effect has to be one the language defines (compared literally), and
         // a managed policy's document is an identity-based policy, so every resource its
-        // statements name is named by ARN or by the wildcard. The clauses, and AWS's
-        // sentence for each, are the shared reading every service taking an IAM policy
-        // document asks (`::service_common::iam_policy::identity_policy_value_defect`), so
-        // a document AWS refuses is refused here too and no policy is created.
+        // statements name is named by ARN or by the wildcard. The clauses are the shared
+        // reading every service taking an IAM policy document asks
+        // (`::service_common::iam_policy::identity_policy_value_defect`), worded as the
+        // MANAGED-policy validator words them
+        // (`crate::state::managed_policy_value_message`), so a document AWS refuses is
+        // refused here too and no policy is created.
         if let Some(defect) =
             ::service_common::iam_policy::identity_policy_value_defect(&input.policy_document)
         {
             return Err(CreatePolicyErrorModeled::MalformedPolicyDocumentException(
                 MalformedPolicyDocumentException {
-                    message: Some(defect.message()),
+                    message: Some(crate::state::managed_policy_value_message(&defect)),
                 },
             )
             .into());
@@ -248,13 +250,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter".
+        // "If any one of the tags is invalid … then the entire request fails": the whole
+        // supplied list is judged before anything is created, through the one validation of
+        // a tag list this crate holds (`crate::state::supplied_tags`), which every `Tag*`
+        // and `Create*` call in this crate shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if crate::state::has_reserved_tag_key(tags.iter().flatten().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
+        {
             return Err(CreatePolicyErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -334,11 +340,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // A customer managed policy can be attached to a user, group or role —
             // that is what makes the ARN usable as a role's permissions boundary.
             is_attachable: true,
-            description: input.description,
+            // A `Description` carrying no text is no description, so it is held as none —
+            // the one spelling a record keeps for its absence
+            // (`crate::state::held_description`) — and no reader of the policy, this
+            // response included, then reports the member at all.
+            description: crate::state::held_description(input.description),
             create_date: Some(created),
             update_date: Some(created),
-            // An empty `Tags` list is the same as none: report the member only when
-            // the policy actually carries tags.
+            // An empty `Tags` list is HELD as none, the one spelling a record keeps for
+            // an empty tag set; every reader of the policy reports the member either way
+            // (`crate::state::reported_tags`).
             tags,
         };
 
@@ -361,10 +372,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .collect(),
             },
         );
-        // The response is the record that was stored, so a caller sees exactly what a
+        // The response is the record that was stored, reported as every reader of a policy
+        // reports one (`crate::state::reported_policy`), so a caller sees exactly what a
         // later `GetPolicy` reports.
         Ok(CreatePolicyOutput {
-            policy: Some(policy),
+            policy: Some(crate::state::reported_policy(policy)),
         })
     }
 }

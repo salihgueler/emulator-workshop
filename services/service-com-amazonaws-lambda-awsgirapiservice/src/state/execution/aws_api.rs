@@ -18,15 +18,27 @@
 //!   callback transport, which hands it to this process's router; no host name the guest
 //!   supplies is resolved and no socket is opened, so no call can leave the process. The
 //!   framework's own callback recursion limit bounds a chain of self-invocations.
-//! * The guest never sees a credential. The signature is put on the request by host code
-//!   with the credential the invocation was given — the session of the function's own
-//!   EXECUTION ROLE ([`super::execution_role_session`]), or the credential the framework
+//! * The guest never sees the INVOCATION's credential. The signature is put on the request by
+//!   host code with the credential the invocation was given — the session of the function's
+//!   own EXECUTION ROLE ([`super::execution_role_session`]), or the credential the framework
 //!   hands this emulator's handlers where no session could be minted — exactly as every
 //!   other in-process call between two emulated services is signed
-//!   ([`::service_common::in_process_sigv4`]); nothing of it is returned to the guest, and
-//!   the guest cannot ask for a call to be signed as anything else. So the service that
+//!   ([`::service_common::in_process_sigv4`]); nothing of it is returned to the guest, and the
+//!   guest can neither read it nor ask for a call to be signed as it. So the service that
 //!   SERVES the call judges it against the policies in force on that role, which is what
 //!   "the function runs as its execution role" means on the wire.
+//! * A call made through an SDK client the handler built WITH CREDENTIALS OF ITS OWN is signed
+//!   with those instead ([`CallerIdentity::supplied`]), because that is what every AWS SDK
+//!   does with the credentials its client holds — a handler that assumed another role calls
+//!   the next service as that session, and the serving service judges it on the policies in
+//!   force on THAT identity. Nothing is minted here and nothing is taken on trust: a
+//!   credential this emulator did not vend verifies nowhere.
+//! * A call made through an SDK client the handler built WITH AN ENDPOINT OF ITS OWN is
+//!   addressed at that endpoint ([`ClientEndpoint`]), because that is where every AWS SDK
+//!   sends the calls of such a client — and for an API whose resource is named ONLY by its
+//!   endpoint, the address is part of the request. The destination is still this emulator's
+//!   own router; what the endpoint decides is the `Host` and the path the serving service
+//!   reads the addressing off.
 //! * Only the services in [`APIS`] are reachable, and only the operations their own models
 //!   bind. A token that is not in that table is REFUSED rather than guessed at: the guest
 //!   is told the service is unknown, and nothing is sent.
@@ -45,6 +57,14 @@
 use ::std::time::Duration;
 
 use ::smithy_server_runtime::EmbeddedEmulator;
+
+/// The register of opened data planes a handler's stream socket is dialed against.
+#[cfg(not(target_family = "wasm"))]
+pub type DialablePlanes = ::service_common::dialable_data_planes::DialablePlanes;
+/// WASM SPIKE: the browser build opens no data plane, so there is never a register.
+#[cfg(target_family = "wasm")]
+#[derive(Debug, Clone)]
+pub enum DialablePlanes {}
 
 /// The header an AWS JSON client names the operation it calls in
 /// (`<target prefix>.<OperationName>`).
@@ -112,6 +132,14 @@ pub struct Api {
     /// of a called service's model is read from (`super::node_sdk_exports`). `None` for a
     /// service this crate holds no model for — those questions simply have no answer for it.
     ///
+    /// Every service a call may be made to holds one, whichever way its REQUEST is bound: the
+    /// EXCEPTION CLASS a refusal of a call to it is raised as is the class named after the
+    /// error shape its model declares for the operation called, and the class the SDK this
+    /// runtime supplies exports under that name is built from this very list
+    /// (`super::aws_sdk_guest`, `super::node_sdk_guest`) — so a service holding no model here
+    /// would have every refusal of it raised as the SDK's base error class, which is not the
+    /// class a handler catches it by.
+    ///
     /// It is held on the ENTRY rather than in a table keyed by one spelling of the service's
     /// token, so that every token that names ONE service answers with the same model: a call
     /// made as `logs` reads the model a call made as `cloudwatchlogs` reads.
@@ -159,12 +187,39 @@ pub enum Protocol {
     /// to a path and an XML document, built by the CloudFront client this crate holds
     /// ([`super::aws_cloudfront`]).
     CloudFrontRest,
+    /// Amazon SES's `awsQuery`: the same binding, for the EMAIL service a handler that exists
+    /// to mail hands its message to, built by the client this crate holds for it
+    /// ([`super::aws_ses`]).
+    SesQuery,
     /// Amazon SNS's `awsQuery`: the operation travels as an `Action` parameter of a
     /// form-encoded body with the input flattened into the parameters beside it, and the
     /// answer is an XML document — so the request is built, signed and parsed by the Amazon
     /// SNS client this crate holds ([`super::aws_sns`]) rather than by either JSON path
     /// above.
     SnsQuery,
+    /// The security token service's `awsQuery`: the same binding, for the service a handler
+    /// assumes another role through, built by the client this crate holds for it
+    /// ([`super::aws_sts`]).
+    StsQuery,
+    /// The IDENTITY service's `awsQuery`: the same binding, for the service a handler reads
+    /// the role it runs as and the documents in force on that role through — and administers
+    /// an identity through — built by the client this crate holds for it
+    /// ([`super::aws_iam`]).
+    IamQuery,
+    /// Amazon RDS's `awsQuery`: the same binding, for the service a handler reads a database
+    /// through, puts a new master credential in force on, and drives that database's Amazon S3
+    /// export and its role associations through, built by the client this crate holds for it
+    /// ([`super::aws_rds`]).
+    RdsQuery,
+    /// AWS CloudFormation's `awsQuery`: the same binding, for the service a handler reads the
+    /// STACK it was deployed by through — its template, its resources, its outputs and its
+    /// events — and drives a stack of its own through, built by the client this crate holds for
+    /// it ([`super::aws_cloudformation`]).
+    CloudFormationQuery,
+    /// Amazon EC2's `ec2Query`: a form-encoded `Action` answered with an XML document, for the
+    /// service a handler reads a SECURITY GROUP's rules through and revokes or authorizes them
+    /// on, built by the client this crate holds for it ([`super::aws_ec2`]).
+    Ec2Query,
 }
 
 impl Api {
@@ -182,7 +237,13 @@ impl Api {
             Protocol::RestJson(_)
             | Protocol::S3Rest
             | Protocol::CloudFrontRest
-            | Protocol::SnsQuery => "application/json".to_string(),
+            | Protocol::SesQuery
+            | Protocol::SnsQuery
+            | Protocol::StsQuery
+            | Protocol::IamQuery
+            | Protocol::RdsQuery
+            | Protocol::CloudFormationQuery
+            | Protocol::Ec2Query => "application/json".to_string(),
         }
     }
 }
@@ -237,6 +298,52 @@ pub const APIS: &[Api] = &[
         // reported ([`super::aws_sns`]); none of them carries bytes.
         answer_model: None,
     },
+    // `services/service-com-amazonaws-sts-awssecuritytokenservicev20110615/smithy-model/
+    // com-amazonaws-sts-awssecuritytokenservicev20110615.json`: awsQuery, sigv4Name `sts`,
+    // endpointPrefix `sts`, sdkId `STS`. Its operations carry their input as the parameters of
+    // a form-encoded `Action` and answer an XML document, so the request is built by
+    // [`super::aws_sts`].
+    //
+    // ASSUMING ANOTHER ROLE is the shape AWS documents for a function that reaches a resource
+    // of another account, or that narrows what one of its own calls may do: the handler calls
+    // `AssumeRole` as its own execution role and then calls the next service with the session
+    // it was vended. Reading back WHICH identity the function runs as is the other call every
+    // handler that logs or audits its own calls makes. A handler that cannot reach this
+    // service can do neither.
+    Api {
+        sdk_token: "sts",
+        signing_name: "sts",
+        endpoint_prefix: "sts",
+        model: Some(STS_MODEL),
+        protocol: Protocol::StsQuery,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_sts`]); none of them carries bytes.
+        answer_model: None,
+    },
+    // `services/service-com-amazonaws-iam-awsidentitymanagementv20100508/smithy-model/
+    // com-amazonaws-iam-awsidentitymanagementv20100508.json`: awsQuery, sigv4Name `iam`,
+    // endpointPrefix `iam`, sdkId `IAM`. Its operations carry their input as the parameters of
+    // a form-encoded `Action` and answer an XML document, so the request is built by
+    // [`super::aws_iam`].
+    //
+    // WHAT A FUNCTION MAY DO is this service's to answer: the execution role a function runs
+    // as is an IAM role, and the documents embedded in and attached to it are what every
+    // service judges the function's own calls against. So a handler that reports the identity
+    // it runs as, that checks what that identity is allowed to do, or that PROVISIONS an
+    // identity for a workload reaches this service — and until it can, a call it is allowed to
+    // make and a call its role explicitly denies come back indistinguishable.
+    Api {
+        sdk_token: "iam",
+        signing_name: "iam",
+        endpoint_prefix: "iam",
+        model: Some(IAM_MODEL),
+        protocol: Protocol::IamQuery,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_iam`]); none of them carries bytes.
+        answer_model: None,
+    },
     // `services/service-com-amazonaws-eventbridge-awsevents/smithy-model/
     // com-amazonaws-eventbridge-awsevents.json`: awsJson1_1, sigv4Name `events`,
     // endpointPrefix `events`, sdkId `EventBridge`, service shape `AWSEvents`.
@@ -265,6 +372,45 @@ pub const APIS: &[Api] = &[
             query_compatible: false,
         },
         answer_model: Some(&EVENTBRIDGE),
+    },
+    // `services/service-com-amazonaws-pipes-pipes/smithy-model/com-amazonaws-pipes-pipes.json`:
+    // restJson1, sigv4Name `pipes`, endpointPrefix `pipes`, sdkId `Pipes`. Its requests are
+    // bound per operation out of that same model ([`PIPES`]).
+    //
+    // A pipe's own TARGET is a Lambda function, and the handler at the end of a pipe is where
+    // a client drives and inspects the pipe that invoked it: reading the pipe's configuration,
+    // and starting or stopping the flow it is itself part of, are the calls such a function
+    // makes — so a handler that cannot reach this service cannot see or steer the pipe it
+    // serves.
+    Api {
+        sdk_token: "pipes",
+        signing_name: "pipes",
+        endpoint_prefix: "pipes",
+        model: Some(PIPES_MODEL),
+        protocol: Protocol::RestJson(&PIPES),
+        answer_model: Some(&PIPES_ANSWERS),
+    },
+    // `services/service-com-amazonaws-scheduler-awschronosservice/smithy-model/
+    // com-amazonaws-scheduler-awschronosservice.json`: restJson1, sigv4Name `scheduler`,
+    // endpointPrefix `scheduler`, sdkId `Scheduler`. Its requests are bound per operation out
+    // of that same model ([`SCHEDULER`]).
+    //
+    // A SCHEDULE is on both sides of a function: EventBridge Scheduler is one of the things
+    // that invokes a function at all, and a handler that writes, reads and deletes the
+    // schedules a workload runs on is the other half — `CreateSchedule` for the work a handler
+    // defers to a future instant, `GetSchedule`/`ListSchedules` to report what is pending,
+    // `DeleteSchedule` to stand it down, and `CreateScheduleGroup` for the group they live in.
+    // A handler that cannot reach this service can neither defer work nor report on it, and
+    // the two faults an operator has to tell apart — a missing GROUP
+    // (`ResourceNotFoundException`) and a missing GRANT (`AccessDeniedException`) — are this
+    // service's own answers, observable from inside a function only once the call is made.
+    Api {
+        sdk_token: "scheduler",
+        signing_name: "scheduler",
+        endpoint_prefix: "scheduler",
+        model: Some(SCHEDULER_MODEL),
+        protocol: Protocol::RestJson(&SCHEDULER),
+        answer_model: Some(&SCHEDULER_ANSWERS),
     },
     // `services/service-com-amazonaws-dynamodb-dynamodb-20120810/smithy-model/
     // com-amazonaws-dynamodb-dynamodb-20120810.json`: awsJson1_0, sigv4Name `dynamodb`,
@@ -441,9 +587,7 @@ pub const APIS: &[Api] = &[
         sdk_token: "opensearch",
         signing_name: "es",
         endpoint_prefix: "es",
-        // The only question this seam answers out of OpenSearch's model is how a request to it
-        // is bound, which the protocol entry below carries ([`OPENSEARCH`]).
-        model: None,
+        model: Some(OPENSEARCH_MODEL),
         protocol: Protocol::RestJson(&OPENSEARCH),
         answer_model: Some(&OPENSEARCH_ANSWERS),
     },
@@ -453,7 +597,7 @@ pub const APIS: &[Api] = &[
         sdk_token: "es",
         signing_name: "es",
         endpoint_prefix: "es",
-        model: None,
+        model: Some(OPENSEARCH_MODEL),
         protocol: Protocol::RestJson(&OPENSEARCH),
         answer_model: Some(&OPENSEARCH_ANSWERS),
     },
@@ -496,6 +640,28 @@ pub const APIS: &[Api] = &[
         },
         answer_model: Some(&SFN),
     },
+    // `services/service-com-amazonaws-ses-simpleemailservice/smithy-model/
+    // com-amazonaws-ses-simpleemailservice.json`: awsQuery, sigv4Name `ses`, endpointPrefix
+    // `email`, sdkId `SES`. Its operations carry their input as the parameters of a
+    // form-encoded `Action` and answer an XML document rather than a JSON one, so the request
+    // is built by [`super::aws_ses`].
+    //
+    // MAILING is why a very large share of functions exist at all: a scheduled report, a
+    // sign-up confirmation or an alert is composed by a handler and handed to this service,
+    // which is the surface the AWS SDKs have published for it since 2010 and the one almost
+    // every existing handler mails through. A handler that cannot reach it cannot send at all,
+    // so no message id is ever issued and nothing downstream of a send happens.
+    Api {
+        sdk_token: "ses",
+        signing_name: "ses",
+        endpoint_prefix: "email",
+        model: Some(SES_MODEL),
+        protocol: Protocol::SesQuery,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_ses`]); none of them carries bytes.
+        answer_model: None,
+    },
     // `services/service-com-amazonaws-sesv2-simpleemailservice-v2/smithy-model/
     // com-amazonaws-sesv2-simpleemailservice-v2.json`: restJson1, sigv4Name `ses`,
     // endpointPrefix `email`, sdkId `SESv2`. Its requests are bound per operation out of
@@ -536,13 +702,82 @@ pub const APIS: &[Api] = &[
         sdk_token: "xray",
         signing_name: "xray",
         endpoint_prefix: "xray",
-        // As OpenSearch above: the one question asked out of X-Ray's model is how a request to
-        // it is bound, which [`XRAY`] carries.
-        model: None,
+        model: Some(XRAY_MODEL),
         protocol: Protocol::RestJson(&XRAY),
         answer_model: Some(&XRAY_ANSWERS),
     },
-    // `services/service-com-amazonaws-rdsdata-rdsdataservice/smithy-model/
+    // `services/service-com-amazonaws-rds-amazonrdsv19/smithy-model/
+    // com-amazonaws-rds-amazonrdsv19.json`: awsQuery, sigv4Name `rds`, endpointPrefix `rds`,
+    // sdkId `RDS`. Its operations carry their input as the parameters of a form-encoded
+    // `Action` and answer an XML document rather than a JSON one, so the request is built by
+    // [`super::aws_rds`].
+    //
+    // The DATABASE ITSELF is what a handler holding a database credential acts on: the
+    // rotation function Secrets Manager invokes puts the new master password in force with
+    // `ModifyDBInstance` (or `ModifyDBCluster`) on the instance the secret belongs to, and
+    // reads that instance back to find the address and the status it reports — so a handler
+    // that cannot reach this service cannot carry out the one step a credential rotation
+    // exists for. EXPORTING that database's data to Amazon S3, and associating the IAM role the
+    // engine reaches Amazon S3 under, are the other calls a function drives — very often as a
+    // CloudFormation custom resource's provider, which starts the export and reports the result
+    // back to the stack.
+    Api {
+        sdk_token: "rds",
+        signing_name: "rds",
+        endpoint_prefix: "rds",
+        model: Some(RDS_MODEL),
+        protocol: Protocol::RdsQuery,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_rds`]); none of them carries bytes.
+        answer_model: None,
+    },
+    // `services/service-com-amazonaws-cloudformation-cloudformation/smithy-model/
+    // com-amazonaws-cloudformation-cloudformation.json`: awsQuery, sigv4Name `cloudformation`,
+    // endpointPrefix `cloudformation`, sdkId `CloudFormation`. Its operations carry their input
+    // as the parameters of a form-encoded `Action` and answer an XML document rather than a
+    // JSON one, so the request is built by [`super::aws_cloudformation`].
+    //
+    // THE STACK A FUNCTION WAS DEPLOYED BY is what a handler declared in a template reads: the
+    // template it came from (`GetTemplate`), the resources the stack deployed and the physical
+    // ids they were given (`ListStackResources`, `DescribeStackResources`), and the stack's own
+    // status, parameters and outputs (`DescribeStacks`) — the way a function finds the queue,
+    // table or api its own stack created without being told its name. DRIVING a stack —
+    // creating, updating or deleting one, and signalling a resource that waits on work the
+    // handler did — is the other shape, and the one a deployment handler or a custom resource's
+    // provider takes. A handler that cannot reach this service can do neither.
+    Api {
+        sdk_token: "cloudformation",
+        signing_name: "cloudformation",
+        endpoint_prefix: "cloudformation",
+        model: Some(CLOUDFORMATION_MODEL),
+        protocol: Protocol::CloudFormationQuery,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_cloudformation`]); none of them carries bytes.
+        answer_model: None,
+    },
+    // `services/service-com-amazonaws-ec2-amazonec2/smithy-model/
+    // com-amazonaws-ec2-amazonec2.json`: ec2Query, sigv4Name `ec2`, endpointPrefix `ec2`,
+    // sdkId `EC2`. Its operations carry their input as the parameters of a form-encoded
+    // `Action` and answer an XML document, so the request is built by [`super::aws_ec2`].
+    //
+    // A SECURITY GROUP's own rules are what a handler that polices a network changes, and what
+    // the provider of a CloudFormation custom resource over a VPC exists to change: the
+    // provider's create revokes the rules the VPC's default group came with and its delete
+    // authorizes them again. A handler that cannot reach this service answers such a request
+    // with a failure, and the stack that declared the resource rolls back.
+    Api {
+        sdk_token: "ec2",
+        signing_name: "ec2",
+        endpoint_prefix: "ec2",
+        model: Some(EC2_MODEL),
+        protocol: Protocol::Ec2Query,
+        // The answer of such a call is read by that client out of the XML the service sent,
+        // and the document this seam hands the guest is built from the output members it
+        // reported ([`super::aws_ec2`]); none of them carries bytes.
+        answer_model: None,
+    },
     // com-amazonaws-rdsdata-rdsdataservice.json`: restJson1, sigv4Name `rds-data`,
     // endpointPrefix `rds-data`, sdkId `RDS Data`. Its requests are bound per operation out
     // of that same model ([`RDS_DATA`]).
@@ -656,6 +891,29 @@ pub const APIS: &[Api] = &[
         },
         answer_model: Some(&CODEDEPLOY_ANSWERS),
     },
+    // `services/service-com-amazonaws-codepipeline-codepipeline-20150709/smithy-model/
+    // com-amazonaws-codepipeline-codepipeline-20150709.json`: awsJson1_1, sigv4Name
+    // `codepipeline`, endpointPrefix `codepipeline`, sdkId `CodePipeline`, service shape
+    // `CodePipeline_20150709`.
+    //
+    // A function that is a PIPELINE'S OWN INVOKE ACTION has to reach this service:
+    // CodePipeline hands the function the job of that action and the function "must call
+    // either PutJobSuccessResult or PutJobFailureResult" — the call every such function AWS
+    // documents ends with, and the one that publishes the action's output variables for the
+    // actions after it — so a handler that cannot reach CodePipeline cannot report the
+    // outcome it was invoked to produce, and the action it performs never settles.
+    Api {
+        sdk_token: "codepipeline",
+        signing_name: "codepipeline",
+        endpoint_prefix: "codepipeline",
+        model: Some(CODEPIPELINE_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "CodePipeline_20150709",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&CODEPIPELINE_ANSWERS),
+    },
     // `services/service-com-amazonaws-cloudfront-cloudfront2020-05-31/smithy-model/
     // com-amazonaws-cloudfront-cloudfront2020-05-31.json`: restXml, sigv4Name `cloudfront`,
     // endpointPrefix `cloudfront`, sdkId `CloudFront`. Its operations bind their input to a
@@ -670,7 +928,7 @@ pub const APIS: &[Api] = &[
         sdk_token: "cloudfront",
         signing_name: "cloudfront",
         endpoint_prefix: "cloudfront",
-        model: None,
+        model: Some(CLOUDFRONT_MODEL),
         protocol: Protocol::CloudFrontRest,
         answer_model: None,
     },
@@ -715,6 +973,323 @@ pub const APIS: &[Api] = &[
         model: Some(LAMBDA_MODEL),
         protocol: Protocol::RestJson(&LAMBDA),
         answer_model: Some(&LAMBDA_ANSWERS),
+    },
+    // `services/service-com-amazonaws-glue-awsglue/smithy-model/
+    // com-amazonaws-glue-awsglue.json`: awsJson1_1, sigv4Name `glue`, endpointPrefix `glue`,
+    // sdkId `Glue`, service shape `AWSGlue`.
+    //
+    // THE DATA CATALOG is what a program that reads or writes a data lake resolves its tables
+    // against: a script handed a database and a table name reads that table's metadata — where
+    // its data lives and which columns it declares — before it can read a row of it, and
+    // registers what it wrote afterwards. A program that cannot reach this service cannot
+    // perform a catalog-backed read at all, and the Lake Formation governance of such a read is
+    // what this service applies to it.
+    Api {
+        sdk_token: "glue",
+        signing_name: "glue",
+        endpoint_prefix: "glue",
+        model: Some(GLUE_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AWSGlue",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: None,
+    },
+    // `services/service-com-amazonaws-bedrockagentruntime-amazonbedrockagentruntimeservice/
+    // smithy-model/com-amazonaws-bedrockagentruntime-amazonbedrockagentruntimeservice.json`:
+    // restJson1, sigv4Name `bedrock`, endpointPrefix `bedrock-agent-runtime`, sdkId
+    // `Bedrock Agent Runtime`. Its requests are bound per operation out of that same model
+    // ([`BEDROCK_AGENT_RUNTIME`]).
+    //
+    // THE GLUE OF AN AGENT is the shape that reaches this service: a function invoked by a
+    // user-facing surface asks an agent alias to answer the turn (`InvokeAgent`) or queries a
+    // knowledge base for the passages behind an answer (`Retrieve`), and reports what came
+    // back. A handler that cannot reach it can neither invoke an agent nor cite a source — and
+    // the two faults an operator has to tell apart there, a missing GRANT
+    // (`AccessDeniedException`) and a wrong IDENTIFIER (`ResourceNotFoundException` for a
+    // well-formed one, `ValidationException` for a malformed one), are this service's own
+    // answers, observable from inside a function only once the call is made.
+    Api {
+        sdk_token: "bedrock-agent-runtime",
+        signing_name: "bedrock",
+        endpoint_prefix: "bedrock-agent-runtime",
+        model: Some(BEDROCK_AGENT_RUNTIME_MODEL),
+        protocol: Protocol::RestJson(&BEDROCK_AGENT_RUNTIME),
+        answer_model: Some(&BEDROCK_AGENT_RUNTIME_ANSWERS),
+    },
+    // `services/service-com-amazonaws-bedrockagent-amazonbedrockagentbuildtimelambda/
+    // smithy-model/com-amazonaws-bedrockagent-amazonbedrockagentbuildtimelambda.json`:
+    // restJson1, sigv4Name `bedrock`, endpointPrefix `bedrock-agent`, sdkId `Bedrock Agent`.
+    // Its requests are bound per operation out of that same model ([`BEDROCK_AGENT`]).
+    //
+    // THE BUILD-TIME PLANE of an agent, beside the runtime plane above: the agent, its
+    // aliases and action groups, and the knowledge base its passages come from are created,
+    // read and listed here, so a function that stands an agent up — or that reports the one
+    // it was told to use — reaches this service and not the runtime one. The token is the one
+    // the AWS SDK for Python builds a client for it with (`boto3.client("bedrock-agent")`),
+    // which is its endpoint prefix, and it names a different service from
+    // `bedrock-agent-runtime` under the comparison a client's token is matched by
+    // ([`same_service_token`]).
+    Api {
+        sdk_token: "bedrock-agent",
+        signing_name: "bedrock",
+        endpoint_prefix: "bedrock-agent",
+        model: Some(BEDROCK_AGENT_MODEL),
+        protocol: Protocol::RestJson(&BEDROCK_AGENT),
+        answer_model: Some(&BEDROCK_AGENT_ANSWERS),
+    },
+    // `services/service-com-amazonaws-opensearchserverless-opensearchserverless/smithy-model/
+    // com-amazonaws-opensearchserverless-opensearchserverless.json`: awsJson1_0, sigv4Name
+    // `aoss`, endpointPrefix `aoss`, sdkId `OpenSearchServerless`, service shape
+    // `OpenSearchServerless`.
+    //
+    // A handler that stands up or inspects the VECTOR STORE behind a knowledge base reaches
+    // this control plane: the collection the vectors live in, the policies that admit a reader
+    // and the collection's own endpoint are read and written here, and the collection's data
+    // plane is then reached over HTTP ([`super::guest_http`]).
+    Api {
+        sdk_token: "opensearchserverless",
+        signing_name: "aoss",
+        endpoint_prefix: "aoss",
+        model: Some(OPENSEARCHSERVERLESS_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "OpenSearchServerless",
+            json_version: "1.0",
+            query_compatible: false,
+        },
+        answer_model: Some(&OPENSEARCHSERVERLESS_ANSWERS),
+    },
+    // `services/service-com-amazonaws-s3vectors-s3vectors/smithy-model/
+    // com-amazonaws-s3vectors-s3vectors.json`: restJson1, sigv4Name `s3vectors`,
+    // endpointPrefix `s3vectors`, sdkId `S3Vectors`. Its requests are bound per operation out
+    // of that same model ([`S3VECTORS`]).
+    //
+    // THE VECTOR STORE a function writes and searches: the embeddings a handler computed for
+    // the event it just processed are written into an index (`PutVectors`), the nearest ones to
+    // a query vector are read back (`QueryVectors`, `GetVectors`, `ListVectors`), and the bucket
+    // and index they live in are created and listed here — so a handler that cannot reach this
+    // service can neither store nor retrieve a vector, and the two faults an operator has to
+    // tell apart, a missing GRANT (`AccessDeniedException`) and a wrong NAME
+    // (`NotFoundException`), are this service's own answers, observable from inside a function
+    // only once the call is made.
+    Api {
+        sdk_token: "s3vectors",
+        signing_name: "s3vectors",
+        endpoint_prefix: "s3vectors",
+        model: Some(S3VECTORS_MODEL),
+        protocol: Protocol::RestJson(&S3VECTORS),
+        answer_model: Some(&S3VECTORS_ANSWERS),
+    },
+    // `services/service-com-amazonaws-kinesis-kinesis-20131202/smithy-model/
+    // com-amazonaws-kinesis-kinesis-20131202.json`: awsJson1_1, sigv4Name `kinesis`,
+    // endpointPrefix `kinesis`, sdkId `Kinesis`, service shape `Kinesis_20131202`.
+    //
+    // A DATA STREAM is on both sides of a function: it is one of the event sources that
+    // invokes a function at all ([`super::super::event_source_poller`]), and the stream a
+    // handler WRITES is how one stage of a streaming pipeline hands its work to the next —
+    // the records a handler produces from the batch it was handed, forwarded with
+    // `PutRecord`/`PutRecords`, and the shards a handler reads itself with
+    // `GetShardIterator`/`GetRecords`. A handler that cannot reach this service can consume a
+    // stream but produce nothing onto one, so the effect of an invocation a stream drove is
+    // observable nowhere.
+    Api {
+        sdk_token: "kinesis",
+        signing_name: "kinesis",
+        endpoint_prefix: "kinesis",
+        model: Some(KINESIS_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "Kinesis_20131202",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&KINESIS),
+    },
+    // `services/service-com-amazonaws-cognitoidentityprovider-
+    // awscognitoidentityproviderservice/smithy-model/
+    // com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice.json`:
+    // awsJson1_1, sigv4Name `cognito-idp`, endpointPrefix `cognito-idp`, sdkId `Cognito
+    // Identity Provider`, service shape `AWSCognitoIdentityProviderService`.
+    //
+    // A USER POOL is on both sides of a function. It is one of the event sources that invokes
+    // a function at all — every user-pool Lambda trigger hands its event to one — and a
+    // handler that administers the pool it serves is the other half: the user an invitation
+    // flow creates, the user a handler reads back or lists, and the password or the
+    // enabled/disabled state it sets are all written and read through these Admin operations.
+    // A handler that cannot reach this service can neither carry a sign-up flow on nor report
+    // anything about the identity it was invoked for, so the effect of such an invocation is
+    // observable nowhere.
+    //
+    // The token is the one the AWS SDK for Python builds a client for this service with
+    // (`boto3.client("cognito-idp")`), which is its endpoint prefix.
+    Api {
+        sdk_token: "cognito-idp",
+        signing_name: "cognito-idp",
+        endpoint_prefix: "cognito-idp",
+        model: Some(COGNITO_IDP_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AWSCognitoIdentityProviderService",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&COGNITO_IDP),
+    },
+    // The same service under the token its own SDK id gives it, as EventBridge and CloudWatch
+    // Logs are above: `Cognito Identity Provider` hyphenated is the name the JavaScript SDK
+    // publishes its client package under, and run together it is `cognitoidentityprovider` —
+    // one token under the comparison a client's own is matched by ([`same_service_token`]).
+    Api {
+        sdk_token: "cognito-identity-provider",
+        signing_name: "cognito-idp",
+        endpoint_prefix: "cognito-idp",
+        model: Some(COGNITO_IDP_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AWSCognitoIdentityProviderService",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&COGNITO_IDP),
+    },
+    // `services/service-com-amazonaws-iot-awsiotservice/smithy-model/
+    // com-amazonaws-iot-awsiotservice.json`: restJson1, sigv4Name `iot`, endpointPrefix `iot`,
+    // sdkId `IoT`. Its requests are bound per operation out of that same model ([`IOT`]).
+    //
+    // A DEVICE REGISTRY is on both sides of a function. A rule of the message broker invokes a
+    // function with the message a device published, and the handler that serves it registers,
+    // reads, lists or re-attributes the thing the message came from (`CreateThing`,
+    // `DescribeThing`, `ListThings`, `UpdateThing`) and asks where the device's own data plane
+    // answers (`DescribeEndpoint`) — so a handler that cannot reach this service can consume a
+    // device's message but record nothing about the device, and the effect of such an
+    // invocation is observable nowhere.
+    Api {
+        sdk_token: "iot",
+        signing_name: "iot",
+        endpoint_prefix: "iot",
+        model: Some(IOT_MODEL),
+        protocol: Protocol::RestJson(&IOT),
+        answer_model: Some(&IOT_ANSWERS),
+    },
+    // `services/service-com-amazonaws-iotdataplane-iotmoonrakerservice/smithy-model/
+    // com-amazonaws-iotdataplane-iotmoonrakerservice.json`: restJson1, sigv4Name `iotdata`,
+    // endpointPrefix `data-ats.iot`, sdkId `IoT Data Plane`. Its requests are bound per
+    // operation out of that same model ([`IOT_DATA`]).
+    //
+    // The device DATA plane is the other half of the registry above, and it is the half a
+    // function acts through: the endpoint the control plane answers `DescribeEndpoint` with is
+    // the one a handler then builds this client for, to publish a message to a topic
+    // (`Publish`) or to read and write a thing's reported and desired state
+    // (`GetThingShadow`, `UpdateThingShadow`). So a handler that cannot reach this service can
+    // learn where the data plane answers and then do nothing with it: the message is never
+    // published and the shadow never moves.
+    //
+    // This is the token a Python client is built with (`boto3.client("iot-data")`); the
+    // JavaScript SDK's own spelling of the same id is the entry below.
+    Api {
+        sdk_token: "iot-data",
+        signing_name: "iotdata",
+        endpoint_prefix: "data-ats.iot",
+        model: Some(IOT_DATA_MODEL),
+        protocol: Protocol::RestJson(&IOT_DATA),
+        answer_model: Some(&IOT_DATA_ANSWERS),
+    },
+    // The same service under the token its own SDK id gives it, which is the name the
+    // JavaScript SDK publishes that service's client package under
+    // (`@aws-sdk/client-iot-data-plane`).
+    Api {
+        sdk_token: "iot-data-plane",
+        signing_name: "iotdata",
+        endpoint_prefix: "data-ats.iot",
+        model: Some(IOT_DATA_MODEL),
+        protocol: Protocol::RestJson(&IOT_DATA),
+        answer_model: Some(&IOT_DATA_ANSWERS),
+    },
+    // `services/service-com-amazonaws-transfer-transferservice/smithy-model/
+    // com-amazonaws-transfer-transferservice.json`: awsJson1_1, sigv4Name `transfer`,
+    // endpointPrefix `transfer`, sdkId `Transfer`, service shape `TransferService`.
+    //
+    // A MANAGED WORKFLOW's custom step is one of the places AWS documents a function calling
+    // the service that invoked it: the step hands its Lambda target an execution id, a workflow
+    // id and a callback token, and "you must include those with their callback as well as
+    // providing a status" (`SendWorkflowStepState`) — so a target that cannot reach this service
+    // can never report its outcome, and the execution that is waiting on it never finishes.
+    // Reading the file the step acts on and the server, user or workflow the event names
+    // (`DescribeServer`, `DescribeUser`, `DescribeExecution`, `ListExecutions`) is the rest of
+    // what such a handler does.
+    Api {
+        sdk_token: "transfer",
+        signing_name: "transfer",
+        endpoint_prefix: "transfer",
+        model: Some(TRANSFER_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "TransferService",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&TRANSFER),
+    },
+    // `services/service-com-amazonaws-batch-awsbatchv20160810/smithy-model/
+    // com-amazonaws-batch-awsbatchv20160810.json`: restJson1, sigv4Name `batch`,
+    // endpointPrefix `batch`, sdkId `Batch`. Its requests are bound per operation out of that
+    // same model ([`BATCH`]).
+    //
+    // A FUNCTION THAT SUBMITS A JOB is the standard front door of a batch workload: the
+    // long-running work a handler cannot do inside one invocation is handed to this service
+    // with `SubmitJob`, and the handler answers its caller the job id it was given, which is
+    // the id every later read of that work — `DescribeJobs`, `ListJobs`, `CancelJob`,
+    // `TerminateJob` — is made against. Registering a definition and reading the queues and
+    // compute environments a submission is placed on is the rest of what such a handler does.
+    // A handler that cannot reach this service can neither start that work nor report on it.
+    Api {
+        sdk_token: "batch",
+        signing_name: "batch",
+        endpoint_prefix: "batch",
+        model: Some(BATCH_MODEL),
+        protocol: Protocol::RestJson(&BATCH),
+        answer_model: Some(&BATCH_ANSWERS),
+    },
+    // `services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/smithy-model/
+    // com-amazonaws-ecr-amazonec2containerregistry-v20150921.json`: awsJson1_1, sigv4Name `ecr`,
+    // endpointPrefix `api.ecr`, sdkId `ECR`, service shape
+    // `AmazonEC2ContainerRegistry_V20150921`.
+    //
+    // THE IMAGE a container workload runs is this service's: a handler that starts containerised
+    // work reads the repository it is to run from and the images in it (`DescribeRepositories`,
+    // `DescribeImages`, `BatchGetImage`), creates the repository that work will publish to, and
+    // vends the registry credential a pull is made with (`GetAuthorizationToken`) — so a handler
+    // that cannot reach this service cannot tell an image that exists from one that does not,
+    // which is exactly the fact a container job's outcome turns on.
+    Api {
+        sdk_token: "ecr",
+        signing_name: "ecr",
+        endpoint_prefix: "api.ecr",
+        model: Some(ECR_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AmazonEC2ContainerRegistry_V20150921",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&ECR_ANSWERS),
+    },
+    // `services/service-com-amazonaws-ecs-amazonec2containerservicev20141113/smithy-model/
+    // com-amazonaws-ecs-amazonec2containerservicev20141113.json`: awsJson1_1, sigv4Name `ecs`,
+    // endpointPrefix `ecs`, sdkId `ECS`, service shape `AmazonEC2ContainerServiceV20141113`.
+    //
+    // THE TASK a container workload runs AS is this service's: a handler that runs work too long
+    // for one invocation hands it to a task (`RunTask`), reads what that task came to
+    // (`DescribeTasks`, `ListTasks`), and manages the services and definitions behind it — and a
+    // task is also what another service's placed job runs as, so the handle such a job reports
+    // is only resolvable from inside a function once this service is reachable.
+    Api {
+        sdk_token: "ecs",
+        signing_name: "ecs",
+        endpoint_prefix: "ecs",
+        model: Some(ECS_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AmazonEC2ContainerServiceV20141113",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&ECS_ANSWERS),
     },
 ];
 
@@ -788,9 +1363,21 @@ pub(super) const SNS_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-sns-amazonsimplenotificationservice/smithy-model/\
      com-amazonaws-sns-amazonsimplenotificationservice.json"
 );
+pub(super) const STS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-sts-awssecuritytokenservicev20110615/smithy-model/\
+     com-amazonaws-sts-awssecuritytokenservicev20110615.json"
+);
+pub(super) const IAM_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-iam-awsidentitymanagementv20100508/smithy-model/\
+     com-amazonaws-iam-awsidentitymanagementv20100508.json"
+);
 pub(super) const EVENTBRIDGE_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-eventbridge-awsevents/smithy-model/\
      com-amazonaws-eventbridge-awsevents.json"
+);
+pub(super) const PIPES_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-pipes-pipes/smithy-model/\
+     com-amazonaws-pipes-pipes.json"
 );
 pub(super) const DYNAMODB_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-dynamodb-dynamodb-20120810/smithy-model/\
@@ -824,6 +1411,10 @@ pub(super) const APIGATEWAYMANAGEMENTAPI_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-apigatewaymanagementapi-apigatewaymanagementapi/\
      smithy-model/com-amazonaws-apigatewaymanagementapi-apigatewaymanagementapi.json"
 );
+pub(super) const SES_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-ses-simpleemailservice/smithy-model/\
+     com-amazonaws-ses-simpleemailservice.json"
+);
 pub(super) const SESV2_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-sesv2-simpleemailservice-v2/smithy-model/\
      com-amazonaws-sesv2-simpleemailservice-v2.json"
@@ -847,6 +1438,18 @@ pub(super) const XRAY_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-xray-awsxray/smithy-model/\
      com-amazonaws-xray-awsxray.json"
 );
+pub(super) const CLOUDFRONT_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-cloudfront-cloudfront2020-05-31/smithy-model/\
+     com-amazonaws-cloudfront-cloudfront2020-05-31.json"
+);
+pub(super) const RDS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-rds-amazonrdsv19/smithy-model/\
+     com-amazonaws-rds-amazonrdsv19.json"
+);
+pub(super) const GLUE_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-glue-awsglue/smithy-model/\
+     com-amazonaws-glue-awsglue.json"
+);
 pub(super) const APPCONFIGDATA_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-appconfigdata-appconfigdata/smithy-model/\
      com-amazonaws-appconfigdata-appconfigdata.json"
@@ -863,9 +1466,76 @@ pub(super) const CODEDEPLOY_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-codedeploy-codedeploy-20141006/smithy-model/\
      com-amazonaws-codedeploy-codedeploy-20141006.json"
 );
+pub(super) const CODEPIPELINE_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-codepipeline-codepipeline-20150709/smithy-model/\
+     com-amazonaws-codepipeline-codepipeline-20150709.json"
+);
 pub(super) const REKOGNITION_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-rekognition-rekognitionservice/smithy-model/\
      com-amazonaws-rekognition-rekognitionservice.json"
+);
+pub(super) const BEDROCK_AGENT_RUNTIME_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-bedrockagentruntime-amazonbedrockagentruntimeservice/\
+     smithy-model/\
+     com-amazonaws-bedrockagentruntime-amazonbedrockagentruntimeservice.json"
+);
+pub(super) const BEDROCK_AGENT_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-bedrockagent-amazonbedrockagentbuildtimelambda/\
+     smithy-model/\
+     com-amazonaws-bedrockagent-amazonbedrockagentbuildtimelambda.json"
+);
+pub(super) const OPENSEARCHSERVERLESS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-opensearchserverless-opensearchserverless/smithy-model/\
+     com-amazonaws-opensearchserverless-opensearchserverless.json"
+);
+pub(super) const KINESIS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-kinesis-kinesis-20131202/smithy-model/\
+     com-amazonaws-kinesis-kinesis-20131202.json"
+);
+pub(super) const COGNITO_IDP_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-cognitoidentityprovider-\
+     awscognitoidentityproviderservice/smithy-model/\
+     com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice.json"
+);
+pub(super) const IOT_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-iot-awsiotservice/smithy-model/\
+     com-amazonaws-iot-awsiotservice.json"
+);
+pub(super) const IOT_DATA_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-iotdataplane-iotmoonrakerservice/smithy-model/\
+     com-amazonaws-iotdataplane-iotmoonrakerservice.json"
+);
+pub(super) const S3VECTORS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-s3vectors-s3vectors/smithy-model/\
+     com-amazonaws-s3vectors-s3vectors.json"
+);
+pub(super) const TRANSFER_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-transfer-transferservice/smithy-model/\
+     com-amazonaws-transfer-transferservice.json"
+);
+pub(super) const EC2_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-ec2-amazonec2/smithy-model/\
+     com-amazonaws-ec2-amazonec2.json"
+);
+pub(super) const CLOUDFORMATION_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-cloudformation-cloudformation/smithy-model/\
+     com-amazonaws-cloudformation-cloudformation.json"
+);
+pub(super) const SCHEDULER_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-scheduler-awschronosservice/smithy-model/\
+     com-amazonaws-scheduler-awschronosservice.json"
+);
+pub(super) const BATCH_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-batch-awsbatchv20160810/smithy-model/\
+     com-amazonaws-batch-awsbatchv20160810.json"
+);
+pub(super) const ECR_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/smithy-model/\
+     com-amazonaws-ecr-amazonec2containerregistry-v20150921.json"
+);
+pub(super) const ECS_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-ecs-amazonec2containerservicev20141113/smithy-model/\
+     com-amazonaws-ecs-amazonec2containerservicev20141113.json"
 );
 /// THIS service's own model, read the same way as every other entry's: a call a handler makes
 /// to Lambda is bound by the model this crate is generated from, so the surface a running
@@ -915,6 +1585,10 @@ static EVENTBRIDGE: super::blob_members::ServiceModel = super::blob_members::Ser
 };
 static DYNAMODB: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
     source: DYNAMODB_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static PIPES_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: PIPES_MODEL,
     plan: ::std::sync::OnceLock::new(),
 };
 static CLOUDWATCH_LOGS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
@@ -983,6 +1657,11 @@ static CODEDEPLOY_ANSWERS: super::blob_members::ServiceModel = super::blob_membe
     source: CODEDEPLOY_MODEL,
     plan: ::std::sync::OnceLock::new(),
 };
+static CODEPIPELINE_ANSWERS: super::blob_members::ServiceModel =
+    super::blob_members::ServiceModel {
+        source: CODEPIPELINE_MODEL,
+        plan: ::std::sync::OnceLock::new(),
+    };
 static REKOGNITION_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
     source: REKOGNITION_MODEL,
     plan: ::std::sync::OnceLock::new(),
@@ -990,6 +1669,79 @@ static REKOGNITION_ANSWERS: super::blob_members::ServiceModel = super::blob_memb
 static LAMBDA_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
     source: LAMBDA_MODEL,
     plan: ::std::sync::OnceLock::new(),
+};
+static BEDROCK_AGENT_RUNTIME_ANSWERS: super::blob_members::ServiceModel =
+    super::blob_members::ServiceModel {
+        source: BEDROCK_AGENT_RUNTIME_MODEL,
+        plan: ::std::sync::OnceLock::new(),
+    };
+static OPENSEARCHSERVERLESS_ANSWERS: super::blob_members::ServiceModel =
+    super::blob_members::ServiceModel {
+        source: OPENSEARCHSERVERLESS_MODEL,
+        plan: ::std::sync::OnceLock::new(),
+    };
+static BEDROCK_AGENT_ANSWERS: super::blob_members::ServiceModel =
+    super::blob_members::ServiceModel {
+        source: BEDROCK_AGENT_MODEL,
+        plan: ::std::sync::OnceLock::new(),
+    };
+static KINESIS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: KINESIS_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static COGNITO_IDP: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: COGNITO_IDP_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static IOT_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: IOT_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static IOT_DATA_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: IOT_DATA_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static TRANSFER: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: TRANSFER_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static S3VECTORS_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: S3VECTORS_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static SCHEDULER_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: SCHEDULER_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static BATCH_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: BATCH_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static ECR_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: ECR_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static ECS_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: ECS_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+
+/// The Bedrock Agent runtime plane's own model, which a call to it is bound by — embedded
+/// exactly as [`APIGATEWAY`] is, and for the same reason: the wire facts of each operation are
+/// that model's, so this seam states none of them.
+static BEDROCK_AGENT_RUNTIME: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: BEDROCK_AGENT_RUNTIME_MODEL,
+    namespace: "com.amazonaws.bedrockagentruntime",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// The Bedrock Agent BUILD-TIME plane's own model, which a call to it is bound by — embedded
+/// exactly as [`BEDROCK_AGENT_RUNTIME`] is, and for the same reason: the wire facts of each
+/// operation are that model's, so this seam states none of them.
+static BEDROCK_AGENT: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: BEDROCK_AGENT_MODEL,
+    namespace: "com.amazonaws.bedrockagent",
+    parsed: ::std::sync::OnceLock::new(),
 };
 
 /// THIS service's own model, which a call a handler makes to Lambda is bound by — embedded
@@ -1021,6 +1773,15 @@ static APIGATEWAY: super::rest_json::RestApi = super::rest_json::RestApi {
 static APIGATEWAYMANAGEMENTAPI: super::rest_json::RestApi = super::rest_json::RestApi {
     model: APIGATEWAYMANAGEMENTAPI_MODEL,
     namespace: "com.amazonaws.apigatewaymanagementapi",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// EventBridge Pipes' own model, which a call to it is bound by — embedded exactly as
+/// [`APIGATEWAY`] is, and for the same reason: the wire facts of each operation are that
+/// model's, so this seam states none of them.
+static PIPES: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: PIPES_MODEL,
+    namespace: "com.amazonaws.pipes",
     parsed: ::std::sync::OnceLock::new(),
 };
 
@@ -1067,6 +1828,49 @@ static APPCONFIG: super::rest_json::RestApi = super::rest_json::RestApi {
     parsed: ::std::sync::OnceLock::new(),
 };
 
+/// AWS IoT's own model, which a call to it is bound by — embedded exactly as the models above
+/// are and for the same reason: the wire facts of each of its operations are that model's, so
+/// this seam states none of them.
+static IOT: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: IOT_MODEL,
+    namespace: "com.amazonaws.iot",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// AWS IoT's DATA plane's own model, embedded the same way and for the same reason.
+static IOT_DATA: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: IOT_DATA_MODEL,
+    namespace: "com.amazonaws.iotdataplane",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// The vector store's own model, which a call to it is bound by — embedded exactly as the
+/// models above are and for the same reason: the wire facts of each of its operations are that
+/// model's, so this seam states none of them.
+static S3VECTORS: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: S3VECTORS_MODEL,
+    namespace: "com.amazonaws.s3vectors",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// EventBridge Scheduler's own model, which a call to it is bound by — embedded exactly as the
+/// models above are and for the same reason: the wire facts of each of its operations are that
+/// model's, so this seam states none of them.
+static SCHEDULER: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: SCHEDULER_MODEL,
+    namespace: "com.amazonaws.scheduler",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
+/// AWS Batch's own model, which a call to it is bound by — embedded exactly as the models above
+/// are and for the same reason: the wire facts of each of its operations are that model's, so
+/// this seam states none of them.
+static BATCH: super::rest_json::RestApi = super::rest_json::RestApi {
+    model: BATCH_MODEL,
+    namespace: "com.amazonaws.batch",
+    parsed: ::std::sync::OnceLock::new(),
+};
+
 /// Every service token a call may name, in the order [`APIS`] lists them — what the guest
 /// is told when it names one that is not there.
 #[must_use]
@@ -1076,10 +1880,13 @@ pub fn reachable_services() -> Vec<&'static str> {
 
 /// The CREDENTIAL one invocation's calls are signed with.
 ///
-/// Held by the host and never reachable from guest code: it reaches the request's
-/// `Authorization` and `x-amz-security-token` headers and nothing else — no response, no
-/// log and no environment variable of the run ([`super::runtime_environment`] puts no
-/// credential in a run's environment).
+/// It is the session of the function's own execution role, so it is the credential a managed
+/// runtime hands the handler it runs: it reaches the request's `Authorization` and
+/// `x-amz-security-token` headers, and the three reserved credential variables of the run's
+/// own environment, which is where the SDK's default chain inside the handler reads it
+/// ([`super::runtime_environment`]). It reaches no response and no log of this emulator's,
+/// and the credential the FRAMEWORK hands this emulator's handlers is never one of these:
+/// where no session could be minted, a run is given no credential at all.
 #[derive(Clone)]
 pub struct CallerIdentity {
     /// The access key id, which is where the service serving a call reads WHO made it.
@@ -1096,6 +1903,142 @@ impl ::std::fmt::Debug for CallerIdentity {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         f.debug_struct("CallerIdentity").finish_non_exhaustive()
     }
+}
+
+impl CallerIdentity {
+    /// The credentials an SDK CLIENT THE GUEST BUILT was given, read from the document that
+    /// client hands over with each of its calls — `Ok(None)` for a client built with none,
+    /// which signs as the identity the invocation itself was given.
+    ///
+    /// Every AWS SDK signs a call with the credentials the client was built with: a handler
+    /// that was vended a session by the token service and builds a client with it is calling
+    /// AS that session, and the service serving the call judges it against the policies in
+    /// force on THAT identity. So the values are read here and put on the request's signature
+    /// and session-token headers exactly as the invocation's own are; nothing is minted and
+    /// nothing is trusted — a credential this emulator did not vend verifies nowhere, which is
+    /// the answer the serving service gives it.
+    ///
+    /// `Err` for a document that is not a credential at all, so a call the guest asked to be
+    /// signed as something this seam could not read is not quietly signed as the invocation's
+    /// own identity.
+    pub fn supplied(document: &str) -> Result<Option<Self>, String> {
+        if document.trim().is_empty() {
+            return Ok(None);
+        }
+        let read: ::serde_json::Value = ::serde_json::from_str(document)
+            .map_err(|error| format!("the client's credentials are not a document: {error}"))?;
+        let text = |name: &str| {
+            read.get(name)
+                .and_then(::serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let access_key_id = text("accessKeyId");
+        let secret_access_key = text("secretAccessKey");
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            return Err(
+                "the client was built with an access key id and a secret access key together, \
+                 or with neither"
+                    .to_string(),
+            );
+        }
+        Ok(Some(Self {
+            access_key_id,
+            secret_access_key,
+            session_token: text("sessionToken"),
+        }))
+    }
+
+    /// The SESSION TOKEN this credential travels with, or `None` for a long-term credential,
+    /// which has none: the header a temporary credential is served with is put on a request
+    /// only where there is a token to put in it.
+    #[must_use]
+    pub fn token(&self) -> Option<&str> {
+        (!self.session_token.is_empty()).then_some(self.session_token.as_str())
+    }
+}
+
+/// The longest endpoint URL this seam reads. A value past it is no address of this emulator's,
+/// so it is not read at all and the call is addressed at the called service's own endpoint.
+const MAX_ENDPOINT_CHARS: usize = 2048;
+
+/// The ENDPOINT an SDK CLIENT the guest built was configured with, as a request is addressed
+/// at it: the authority it names, and the base path in front of the operation's own binding.
+///
+/// WHY a client's endpoint has to travel at all: every AWS SDK sends the calls of a client
+/// built with an explicit endpoint to THAT endpoint, and for an API whose resource is named
+/// only by its endpoint the address IS part of the request. API Gateway's `@connections`
+/// surface is one — its operations take no api and no stage member
+/// (`smithy_query(query="operation", operation="PostToConnection", model_path="services/service-com-amazonaws-apigatewaymanagementapi-apigatewaymanagementapi/smithy-model/com-amazonaws-apigatewaymanagementapi-apigatewaymanagementapi.json")`),
+/// and AWS publishes them on the owning api's own invoke endpoint, the URL a backend's client
+/// is configured with — so WHICH api's stage a call addresses, and therefore the `execute-api`
+/// resource it is authorized on, is readable nowhere else in the request. A call dispatched at
+/// the service's own regional host instead addresses no stage at all.
+///
+/// Only an absolute `http`/`https` URL naming an authority and a plain path is read: anything
+/// else leaves the call addressed at the called service's own regional endpoint, exactly as a
+/// client built with no endpoint is. Nothing here opens a socket — the destination is still
+/// the in-process callback, as the module docs state — so what an endpoint decides is the
+/// `Host` field and the path, and never where the request goes. For the same reason only the
+/// AUTHORITY and the PATH travel: the SCHEME selects a transport, and this dispatch has one
+/// transport, so an endpoint written either way reaches the same router. What a value may NOT
+/// carry is read strictly, so only a plain base path is ever put in front of the operation's
+/// own: no userinfo on the authority, no query, and no empty or dot segment — written out or
+/// percent-encoded — in the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientEndpoint {
+    /// The authority the request is addressed at: the host, with the port where the URL names
+    /// one.
+    authority: String,
+    /// The path in front of the operation's own binding — empty, or `/` followed by segments.
+    base_path: String,
+}
+
+impl ClientEndpoint {
+    /// What `url` addresses, or `None` for a value this seam does not read as an endpoint (see
+    /// the type's own documentation).
+    #[must_use]
+    pub fn configured(url: &str) -> Option<Self> {
+        let url = url.trim();
+        if url.is_empty() || url.len() > MAX_ENDPOINT_CHARS {
+            return None;
+        }
+        let parsed: ::http::Uri = url.parse().ok()?;
+        if !matches!(parsed.scheme_str(), Some("http" | "https")) {
+            return None;
+        }
+        let authority = parsed.authority()?.to_string();
+        // An authority carrying USERINFO is not an endpoint's: it would travel as part of the
+        // `Host` field, which names a host and a port and nothing else.
+        if authority.contains('@') {
+            return None;
+        }
+        // A query is no part of an endpoint, and a base path may not walk: a value carrying
+        // either is not read as one, so nothing a guest supplies can address a path of its own
+        // devising in front of the operation's.
+        if parsed.query().is_some() {
+            return None;
+        }
+        let base_path = parsed.path().trim_end_matches('/').to_string();
+        if base_path.split('/').skip(1).any(|segment| !plain(segment)) {
+            return None;
+        }
+        Some(Self {
+            authority,
+            base_path,
+        })
+    }
+}
+
+/// Whether one path segment is a plain one: a segment a base path may carry, rather than an
+/// empty one or a dot segment that walks.
+///
+/// A dot segment counts however it is written, because a path is read after its escapes are
+/// decoded (RFC 3986 §2.3: a percent-encoded unreserved character "should be decoded to its
+/// corresponding unreserved character"), so `%2e%2e` is the same segment as `..`.
+fn plain(segment: &str) -> bool {
+    let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+    !decoded.is_empty() && decoded != "." && decoded != ".."
 }
 
 /// What a running handler reaches the rest of this emulator through.
@@ -1131,6 +2074,33 @@ pub struct AwsAccess {
     /// It is the HOST's, like the credential beside it: guest code cannot read it off this
     /// seam or set one of its own, so a handler cannot hand its call a chain it chose.
     trace_header: Option<String>,
+    /// Which service answers at an address this emulator published for a resource's own
+    /// data plane, for a request the handler SENDS ITSELF to one
+    /// ([`super::guest_http`]). `None` where this emulator vends no such records.
+    published: Option<::service_common::published_data_planes::PublishedPlanes>,
+    /// The data planes this emulator has OPENED and the addresses they answer at, for a
+    /// STREAM SOCKET the handler opens itself ([`super::guest_socket`]). `None` where this
+    /// emulator vends no such records, and then no address answers at all.
+    dialable: Option<DialablePlanes>,
+    /// The VPC the function this invocation runs is ATTACHED to
+    /// ([`super::vpc_network`]): the private address its traffic leaves from and the addresses
+    /// it reaches there. `None` for a function attached to no VPC, which then has no route to
+    /// a VPC address at all.
+    attachment: Option<super::vpc_network::VpcAttachment>,
+    /// The base URL this emulator is reached on, which a URL the handler's SDK PRESIGNS has
+    /// to lead back to ([`super::presigned_url`]). `None` where the run was given no
+    /// endpoint, in which case no URL is signed at all rather than one signed for an address
+    /// nothing answers.
+    endpoint: Option<::smithy_server_runtime::EndpointUrl>,
+    /// The ENDPOINT the SDK CLIENT a call was made through was configured with, where it was
+    /// built with one ([`ClientEndpoint`]) — `None` for a client built with none, whose calls
+    /// are addressed at the called service's own regional endpoint.
+    client_endpoint: Option<ClientEndpoint>,
+    /// The state of the EXECUTION ENVIRONMENT this run happens in, which the runtime API is
+    /// served from ([`super::runtime_api`]): the function the environment is running, and the
+    /// extensions registered in it. `None` for a seam built for no invocation of a function,
+    /// where that interface has no environment to answer from.
+    sandbox: Option<super::runtime_api::Sandbox>,
 }
 
 impl AwsAccess {
@@ -1145,7 +2115,25 @@ impl AwsAccess {
             region: region.to_string(),
             identity: None,
             trace_header: None,
+            published: None,
+            dialable: None,
+            attachment: None,
+            endpoint: None,
+            client_endpoint: None,
+            sandbox: None,
         })
+    }
+
+    /// The same access, inside the execution environment `sandbox` holds the state of — the
+    /// invocation's own, which is what the runtime API this run addresses answers from
+    /// ([`super::runtime_api`]).
+    ///
+    /// A seam with no sandbox is one built for no invocation of a function: the Extensions API
+    /// then has no environment to register an extension in, and says so.
+    #[must_use]
+    pub fn in_sandbox(mut self, sandbox: super::runtime_api::Sandbox) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 
     /// The same access, signing every call it makes as `identity` — the session of the
@@ -1160,12 +2148,151 @@ impl AwsAccess {
         self
     }
 
+    /// The credential every call of this access is signed with, where one was minted for the
+    /// run: the session of the function's execution role.
+    ///
+    /// It is read for the run's own ENVIRONMENT ([`super::runtime_environment`]), because the
+    /// credential a managed runtime signs a handler's calls with is the one it exports to the
+    /// handler. `None` where no session was minted, in which case the run is given no
+    /// credential variable at all rather than one this emulator did not mint for the role.
+    #[must_use]
+    pub fn identity(&self) -> Option<&CallerIdentity> {
+        self.identity.as_ref()
+    }
+
     /// The same access, stamping `trace_header` on every call it makes — the tracing header
     /// of the invocation whose handler is calling, as an SDK inside a function stamps it (see
     /// [`Self::trace_header`]).
     #[must_use]
     pub fn tracing(mut self, trace_header: String) -> Self {
         self.trace_header = Some(trace_header);
+        self
+    }
+
+    /// The same access, resolving an address this emulator PUBLISHED for a resource's own
+    /// data plane against `published` — the records the service that opened that listener
+    /// wrote ([`::service_common::published_data_planes`]).
+    ///
+    /// `None` leaves such an address resolving to nothing, so a request the handler sends to
+    /// one is reported as a request that was not made: the position every address was in
+    /// before a service published one.
+    #[must_use]
+    pub fn resolving_published_planes(
+        mut self,
+        published: Option<::service_common::published_data_planes::PublishedPlanes>,
+    ) -> Self {
+        self.published = published;
+        self
+    }
+
+    /// The same access, opening a connection to a data plane this emulator OPENED against
+    /// `dialable` — the records the service that opened that plane wrote
+    /// ([`::service_common::dialable_data_planes`]).
+    ///
+    /// `None` leaves every address answering nowhere, so a connection a handler opens to one
+    /// is answered the way a host with nothing listening answers it: the position every
+    /// address was in before a service opened a plane.
+    #[must_use]
+    pub fn dialing_opened_planes(
+        mut self,
+        dialable: Option<DialablePlanes>,
+    ) -> Self {
+        self.dialable = dialable;
+        self
+    }
+
+    /// The records a STREAM SOCKET's destination is resolved against, for the seam that holds
+    /// a running handler's connections ([`super::guest_socket`]).
+    #[must_use]
+    pub fn dialing(&self) -> Option<DialablePlanes> {
+        self.dialable.clone()
+    }
+
+    /// The same access, with the function ATTACHED to the VPC `attachment` describes — the
+    /// interfaces Lambda stood up for its `VpcConfig` and the address space they reach
+    /// ([`super::vpc_network`]).
+    ///
+    /// `None` leaves the run attached to no VPC, which is a function whose configuration named
+    /// no subnet: its datagrams then reach only the in-process X-Ray daemon, and an address of
+    /// a VPC is one it has no route to.
+    #[must_use]
+    pub fn attached_in_vpc(
+        mut self,
+        attachment: Option<super::vpc_network::VpcAttachment>,
+    ) -> Self {
+        self.attachment = attachment;
+        self
+    }
+
+    /// The VPC attachment a datagram's route and a connection's source address are read off,
+    /// for that same seam.
+    #[must_use]
+    pub fn inside_vpc(&self) -> Option<super::vpc_network::VpcAttachment> {
+        self.attachment.clone()
+    }
+
+    /// The async runtime a call of this seam is driven on, for a caller that has to block its
+    /// own thread on one: the handle the invocation's seam was built with, which is the
+    /// runtime the emulator's own planes and services run on.
+    #[must_use]
+    pub fn runtime(&self) -> ::tokio::runtime::Handle {
+        self.runtime.clone()
+    }
+
+    /// Drive `future` to completion from the run's own thread.
+    ///
+    /// Native: the run is on a thread of its own, so it blocks on the runtime's handle.
+    /// WASM SPIKE: the run is on the runtime's own thread (a WASI module starts no other), and
+    /// tokio refuses to block a thread it is already driving. The call is driven by polling
+    /// it here instead, outside tokio's cooperative budget so a long call is never told to
+    /// yield to a scheduler that cannot run while this thread is held. A call that waits on
+    /// a timer or another task never finishes this way; the in-process calls a handler makes
+    /// do not.
+    fn block<F: ::std::future::Future>(&self, future: F) -> F::Output {
+        #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+        {
+            self.runtime.block_on(future)
+        }
+        #[cfg(all(target_family = "wasm", not(emulator_full)))]
+        {
+            let _ = &self.runtime;
+            let mut context = ::std::task::Context::from_waker(::std::task::Waker::noop());
+            let mut future = ::std::pin::pin!(::tokio::task::unconstrained(future));
+            // Nothing else runs while this thread is held, so a call still pending after a
+            // few polls never finishes; stop instead of freezing the tab.
+            for _ in 0..1_000 {
+                if let ::std::task::Poll::Ready(output) =
+                    ::std::future::Future::poll(future.as_mut(), &mut context)
+                {
+                    return output;
+                }
+                ::std::hint::spin_loop();
+            }
+            panic!("a handler's AWS call waited on something the browser build cannot drive");
+        }
+    }
+
+    /// The same access, signing a URL the handler asks the SDK to PRESIGN for `endpoint` —
+    /// the base URL this emulator is reached on, which is the one address a URL handed to a
+    /// later caller can be fetched from ([`super::presigned_url`]).
+    ///
+    /// `None` leaves such a URL unsigned, which is reported as a URL that was not signed:
+    /// this emulator answers on its own endpoint alone, so a URL addressed anywhere else is
+    /// one nothing can be fetched from.
+    #[must_use]
+    pub fn addressed_at(mut self, endpoint: ::smithy_server_runtime::EndpointUrl) -> Self {
+        self.endpoint = Some(endpoint);
+        self
+    }
+
+    /// The same access, addressing every call it makes at `endpoint` — the endpoint the SDK
+    /// CLIENT the call was made through was configured with ([`ClientEndpoint`]).
+    ///
+    /// `None` addresses the call at the called service's own regional endpoint, which is where
+    /// an SDK sends the calls of a client built with no endpoint of its own.
+    #[must_use]
+    pub fn addressed_by_client(mut self, endpoint: Option<ClientEndpoint>) -> Self {
+        self.client_endpoint = endpoint;
         self
     }
 
@@ -1190,8 +2317,7 @@ impl AwsAccess {
         body: &str,
         within: Duration,
     ) -> Result<Answer, Refusal> {
-        self.runtime
-            .block_on(self.call_within(service, operation, region, body, within))
+        self.block(self.call_within(service, operation, region, body, within))
     }
 
     /// The SAME call, for a caller that is already on the async runtime — the runtime itself
@@ -1212,6 +2338,18 @@ impl AwsAccess {
         if !well_formed_operation(operation) {
             return Err(Refusal::UnknownOperation);
         }
+        // WHICH operation of that service the name names, under the spelling its own model
+        // gives it ([`super::sdk_model::operation_named`]): the name arrives from an SDK
+        // CLIENT, which derived it from the method the handler called, so a name whose
+        // operation carries an acronym arrives cased as that SDK's naming rule cased it and
+        // not as the service spells it. The model's spelling is what the request carries, and
+        // a name that service's model declares no operation of is one it does not have.
+        let named = super::sdk_model::operation_named(api.sdk_token, operation);
+        let operation = match &named {
+            super::sdk_model::Named::Operation(modelled) => modelled.as_str(),
+            super::sdk_model::Named::Unbound => return Err(Refusal::UnknownOperation),
+            super::sdk_model::Named::Unheld => operation,
+        };
         if body.len() > MAX_REQUEST_BYTES {
             return Err(Refusal::RequestTooLarge);
         }
@@ -1256,8 +2394,7 @@ impl AwsAccess {
         } else {
             &self.region
         };
-        self.runtime
-            .block_on(super::db_auth_token::db_auth_token(
+        self.block(super::db_auth_token::db_auth_token(
                 &self.callback,
                 host,
                 port,
@@ -1283,8 +2420,11 @@ impl AwsAccess {
                     region,
                     operation,
                     body,
-                    self.identity.as_ref(),
-                    self.trace_header.as_deref(),
+                    Caller {
+                        identity: self.identity.as_ref(),
+                        trace_header: self.trace_header.as_deref(),
+                        addressed_at: self.client_endpoint.as_ref(),
+                    },
                 )
                 .await
             }
@@ -1295,6 +2435,7 @@ impl AwsAccess {
                     region,
                     operation,
                     body,
+                    self.trace_header.as_deref(),
                 )
                 .await
             }
@@ -1307,6 +2448,18 @@ impl AwsAccess {
                     self.identity.as_ref(),
                     operation,
                     body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            Protocol::SesQuery => {
+                super::aws_ses::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    region,
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
                 )
                 .await
             }
@@ -1317,6 +2470,64 @@ impl AwsAccess {
                     region,
                     operation,
                     body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            Protocol::StsQuery => {
+                super::aws_sts::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    region,
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            // IAM is reached at ONE endpoint whatever Region the client the guest built
+            // names, so the Region is not threaded into this call
+            // ([`super::aws_iam::SIGNING_REGION`]).
+            Protocol::IamQuery => {
+                super::aws_iam::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            Protocol::RdsQuery => {
+                super::aws_rds::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    region,
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            Protocol::CloudFormationQuery => {
+                super::aws_cloudformation::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    region,
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
+                )
+                .await
+            }
+            Protocol::Ec2Query => {
+                super::aws_ec2::call(
+                    &self.callback,
+                    self.identity.as_ref(),
+                    region,
+                    operation,
+                    body,
+                    self.trace_header.as_deref(),
                 )
                 .await
             }
@@ -1347,7 +2558,7 @@ impl AwsAccess {
         let body = ::base64::engine::general_purpose::STANDARD
             .decode(body)
             .map_err(|error| Refusal::NotMade(format!("the request's body is not base64: {error}")))?;
-        self.runtime.block_on(super::guest_http::sent(
+        self.block(super::guest_http::sent(
             &super::guest_http::Sending {
                 callback: &self.callback,
                 default_region: &self.region,
@@ -1357,19 +2568,24 @@ impl AwsAccess {
                 body: &body,
                 within,
                 identity: self.identity.as_ref(),
+                published: self.published.as_ref(),
+                sandbox: self.sandbox.as_ref(),
             },
         ))
     }
 
     /// The URL one call carries ITS OWN signature in, as an SDK presigns one.
     ///
-    /// Nothing is sent. The URL names the service's own endpoint and carries a signature
-    /// over exactly that request, made with the SAME identity the handler's ordinary calls
-    /// are made as — the session of the function's own execution role
+    /// Nothing is sent. The URL addresses the base URL this emulator is reached on — the one
+    /// address a later caller can fetch it from — and carries a signature over exactly that
+    /// request, made with the SAME identity the handler's ordinary calls are made as: the
+    /// session of the function's own execution role
     /// ([`super::execution_role_session`]). The guest holds that credential no more than it
-    /// holds any other: what it gets back is an access key id and a signature over the one
-    /// request the URL names, good for `expires_in` and for nothing else, which is what a
-    /// presigned URL is.
+    /// holds any other: what it gets back is the key id, the session token and a signature
+    /// over the one request the URL names — never the secret they were signed with — good
+    /// for `expires_in` and for nothing else, which is what a presigned URL is, and the
+    /// service that serves that later request judges it as that identity, exactly as it
+    /// judges a call the handler makes itself.
     ///
     /// Only an OBJECT URL is presigned ([`super::aws_s3::presigned`]), because that is the
     /// one a handler hands out; a URL asked for of any other service is reported as one that
@@ -1388,6 +2604,13 @@ impl AwsAccess {
         if !well_formed_operation(operation) {
             return Err(Refusal::UnknownOperation);
         }
+        // The operation under the spelling the called service's own model gives it, for the
+        // reason a dispatched call carries that spelling ([`Self::call_within`]): the name
+        // arrives from an SDK client's own naming rule. A service whose model this emulator
+        // holds none of, or a name its model declares no operation of, is left as it arrived
+        // for the client below to report on.
+        let named = super::sdk_model::operation_named(api.sdk_token, operation);
+        let operation = named.modelled().unwrap_or(operation);
         if body.len() > MAX_REQUEST_BYTES {
             return Err(Refusal::RequestTooLarge);
         }
@@ -1398,29 +2621,37 @@ impl AwsAccess {
                 api.sdk_token
             )));
         }
+        let Some(endpoint) = self.endpoint.as_ref() else {
+            return Err(Refusal::NotMade(
+                "this invocation was given no endpoint for a signed URL to lead back to, so \
+                 none was signed"
+                    .to_string(),
+            ));
+        };
         let region = if well_formed_region(region) {
             region.to_string()
         } else {
             self.region.clone()
         };
-        let expires_in = expires_in.min(MAX_PRESIGNED_LIFETIME);
-        self.runtime.block_on(super::aws_s3::presigned(
-            &self.callback,
-            self.identity.as_ref(),
-            &region,
+        let signing = super::presigned_url::Signing {
+            endpoint,
+            identity: self.identity.as_ref(),
+            callback: &self.callback,
+            region: &region,
+        };
+        super::aws_s3::presigned(
+            &signing,
+            api.signing_name,
             operation,
             body,
-            expires_in,
-        ))
+            expires_in.min(MAX_PRESIGNED_LIFETIME),
+        )
     }
 }
 
-/// The longest a presigned URL this seam hands back is good for.
-///
-/// SigV4's own ceiling for a query-signed request is seven days
-/// ("X-Amz-Expires … the maximum value is 604800"), so a guest asking for longer is given a
-/// URL good for that, not one that is refused.
-const MAX_PRESIGNED_LIFETIME: Duration = Duration::from_secs(604_800);
+/// The longest a presigned URL this seam hands back is good for, which is the window a query
+/// signature may carry at all ([`super::presigned_url::MAX_LIFETIME`]).
+const MAX_PRESIGNED_LIFETIME: Duration = super::presigned_url::MAX_LIFETIME;
 
 /// Why a call was not made at all.
 ///
@@ -1460,10 +2691,21 @@ pub struct Answer {
     pub query_error_code: Option<String>,
     /// The id it gave the request it answered.
     pub request_id: Option<String>,
+    /// The members the ERROR SHAPE of a refusal declares, which the SDK the guest calls hands
+    /// the caller beside the refusal's code and message: the name each value is reported under
+    /// against the key [`Self::body`] carries it in ([`super::sdk_model::ClientExports`]).
+    ///
+    /// An error shape is a structure like any other — `TransactionCanceledException` carries the
+    /// per-action cancellation reasons, `ConditionalCheckFailedException` the item that failed
+    /// the condition — and a client of the service reads those members off the refusal it was
+    /// handed, so WHICH members one carries is the called service's own model's to say. Empty
+    /// for every answer that is not a refusal, and for a refusal whose shape that model declares
+    /// nothing of.
+    pub error_members: ::std::collections::BTreeMap<String, String>,
     /// The output members of [`Self::body`] that carry BYTES rather than text, as the
     /// base64 the answer's document carries them as — an object's own payload, say, or the
-    /// member a REST-bound answer binds to the whole body whose shape is a blob. The
-    /// SDK the guest calls hands each of them over as the stream its own client answers
+    /// member a REST-bound answer binds to the whole body whose shape is a `@streaming` blob.
+    /// The SDK the guest calls hands each of them over as the stream its own client answers
     /// with ([`super::aws_sdk_guest`]), so a handler reads bytes where it reads bytes on a
     /// managed runtime. Empty for every answer whose members are all text, which is every
     /// AWS JSON one.
@@ -1475,6 +2717,32 @@ pub struct Answer {
     /// of its bytes, and the SDK the guest calls hands over the BYTES, so a handler reads
     /// bytes where it reads bytes on a managed runtime. Empty for an answer carrying none.
     pub blobs: Vec<::serde_json::Value>,
+    /// The member a REST-bound answer binds to the WHOLE body whose shape is a blob the model
+    /// does NOT mark `@streaming`, as the base64 of the body's own bytes.
+    ///
+    /// Such a body is one an SDK COLLECTS rather than hands over unread, so the form the guest
+    /// reads it in is its own SDK's: the JavaScript SDK gives the caller the collected bytes
+    /// themselves ([`super::node_sdk_guest`]), while the Python SDK wraps the payload of every
+    /// output whose payload shape is a blob in a streaming body ([`super::aws_sdk_guest`]).
+    /// Empty for an answer binding none — which is every answer of an AWS JSON service.
+    pub payload_blobs: Vec<String>,
+}
+
+/// What the CALLER of one dispatch brings to it, beside the operation and the input document:
+/// the credential the request is signed with, the tracing context it carries, and the endpoint
+/// the SDK client it was made through was configured with.
+///
+/// One value rather than three parameters, because all three are facts about the CLIENT and
+/// the invocation rather than about the request, and every one of them is read in one place.
+struct Caller<'a> {
+    /// The credential the request is signed with, or `None` to sign with the credential the
+    /// framework hands this emulator's handlers ([`signed`]).
+    identity: Option<&'a CallerIdentity>,
+    /// The tracing header the request carries, or `None` for a run with no trace context.
+    trace_header: Option<&'a str>,
+    /// The endpoint the request is addressed at, or `None` to address it at the called
+    /// service's own regional endpoint ([`ClientEndpoint`]).
+    addressed_at: Option<&'a ClientEndpoint>,
 }
 
 /// Build, sign and dispatch one request, and read the answer back.
@@ -1484,10 +2752,9 @@ async fn dispatch(
     region: &str,
     operation: &str,
     body: &str,
-    identity: Option<&CallerIdentity>,
-    trace_header: Option<&str>,
+    caller: Caller<'_>,
 ) -> Result<Answer, Refusal> {
-    sent(callback, api, region, operation, body, identity, trace_header)
+    sent(callback, api, region, operation, body, caller)
         .await
         .map_err(|detail| match detail {
             Sent::TooLarge => Refusal::ResponseTooLarge,
@@ -1510,10 +2777,19 @@ async fn sent(
     region: &str,
     operation: &str,
     body: &str,
-    identity: Option<&CallerIdentity>,
-    trace_header: Option<&str>,
+    caller: Caller<'_>,
 ) -> Result<Answer, Sent> {
-    let host = api.host(region);
+    let Caller {
+        identity,
+        trace_header,
+        addressed_at,
+    } = caller;
+    // WHERE the request is addressed: the endpoint the SDK client was configured with, where
+    // it was built with one, and otherwise the called service's own regional endpoint
+    // ([`ClientEndpoint`]). The base path goes in front of the path the operation's own
+    // binding names, which is how every SDK addresses a client's endpoint.
+    let host = addressed_at.map_or_else(|| api.host(region), |at| at.authority.clone());
+    let base_path = addressed_at.map_or("", |at| at.base_path.as_str());
     let mut builder = ::http::Request::builder().header("host", host.clone());
     // The invocation's own tracing context, stamped on the request the way an SDK inside a
     // function stamps it (see [`AwsAccess::trace_header`]). It is put on BEFORE the signature
@@ -1529,7 +2805,7 @@ async fn sent(
         } => {
             builder = builder
                 .method("POST")
-                .uri(format!("https://{host}/"))
+                .uri(format!("https://{host}{base_path}/"))
                 .header("content-type", api.content_type())
                 .header(TARGET_HEADER, format!("{target_prefix}.{operation}"));
             // A client of a query-compatible service asks for the legacy error vocabulary
@@ -1548,7 +2824,7 @@ async fn sent(
             let bound = super::rest_json::bind(rest, operation, &input).map_err(Sent::NotMade)?;
             builder = builder
                 .method(bound.method.as_str())
-                .uri(format!("https://{host}{}", bound.target));
+                .uri(format!("https://{host}{base_path}{}", bound.target));
             if bound.json_body {
                 builder = builder.header("content-type", api.content_type());
             }
@@ -1561,7 +2837,15 @@ async fn sent(
         // CloudFront's by the one [`super::aws_cloudfront`] holds and Amazon SNS's by the one
         // [`super::aws_sns`] holds, which is where a call to each is dispatched
         // ([`AwsAccess::dispatched`]): no request to them is built here.
-        Protocol::S3Rest | Protocol::CloudFrontRest | Protocol::SnsQuery => {
+        Protocol::S3Rest
+        | Protocol::CloudFrontRest
+        | Protocol::SesQuery
+        | Protocol::SnsQuery
+        | Protocol::StsQuery
+        | Protocol::IamQuery
+        | Protocol::RdsQuery
+        | Protocol::CloudFormationQuery
+        | Protocol::Ec2Query => {
             return Err(Sent::NotMade(format!(
                 "{} binds its requests with its own protocol rather than with a JSON one",
                 api.sdk_token
@@ -1620,17 +2904,20 @@ async fn sent(
     };
     // A member the answer binds to the WHOLE body whose shape is a blob is the body's own
     // BYTES, with nothing of the protocol encoded around them, so it is not read back as the
-    // text those bytes happened to decode to: the bytes travel as base64 and the SDK the guest
-    // calls hands them over as the stream its own client answers one with
-    // ([`super::rest_json::streamed_payload`]).
-    let (body, streams) = match (&api.protocol, (200..300).contains(&status)) {
+    // text those bytes happened to decode to: the bytes travel as base64, and WHETHER the SDK
+    // the guest calls hands them over as a stream or as the bytes it collected is what that
+    // blob's own shape says ([`super::rest_json::PayloadBlob`]).
+    let (body, streams, payload_blobs) = match (&api.protocol, (200..300).contains(&status)) {
         (Protocol::RestJson(rest), true) => {
-            match super::rest_json::streamed_payload(rest, operation, &body, payload) {
-                Some((document, member)) => (document, vec![member]),
-                None => (body, Vec::new()),
+            match super::rest_json::carried_payload(rest, operation, &body, payload) {
+                Some((document, carried)) if carried.streaming => {
+                    (document, vec![carried.member], Vec::new())
+                }
+                Some((document, carried)) => (document, Vec::new(), vec![carried.member]),
+                None => (body, Vec::new(), Vec::new()),
             }
         }
-        _ => (body, Vec::new()),
+        _ => (body, Vec::new(), Vec::new()),
     };
     // WHICH of the answer's values carry bytes is the called service's own model's to say, so
     // the SDK the guest calls hands each of them over as bytes rather than as the base64 a
@@ -1645,6 +2932,14 @@ async fn sent(
         (Some(model), true) => {
             let operation = operation.to_string();
             let body = body.clone();
+            // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
+            #[cfg(all(target_family = "wasm", not(emulator_full)))]
+            {
+                let document = ::serde_json::from_str::<::serde_json::Value>(&body)
+                    .unwrap_or(::serde_json::Value::Null);
+                model.answer_paths(&operation, &document)
+            }
+            #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
             ::tokio::task::spawn_blocking(move || {
                 let document = ::serde_json::from_str::<::serde_json::Value>(&body)
                     .unwrap_or(::serde_json::Value::Null);
@@ -1655,15 +2950,65 @@ async fn sent(
         }
         _ => Vec::new(),
     };
+    // WHICH members a REFUSAL carries is the called service's own model's to say too: an error
+    // shape is a structure, and a client hands its members to the caller beside the code and the
+    // message. Read on a blocking thread for the same reason the answer's blob paths are.
+    let error_members = match (200..300).contains(&status) {
+        true => ::std::collections::BTreeMap::new(),
+        false => {
+            let token = api.sdk_token;
+            let named = error_type.clone();
+            let body = body.clone();
+            ::tokio::task::spawn_blocking(move || refused_members(token, named.as_deref(), &body))
+                .await
+                .unwrap_or_default()
+        }
+    };
     Ok(Answer {
         status,
         body,
         error_type,
         query_error_code,
         request_id,
+        error_members,
         streams,
         blobs,
+        payload_blobs,
     })
+}
+
+/// The members the error shape a refusal named declares, as the SDK the guest calls reports
+/// them ([`Answer::error_members`]).
+///
+/// WHICH shape the refusal is, is read the way a client reads it: the shape the answer named in
+/// its own header, else the one its document names in `__type`. A refusal naming no shape the
+/// service `token`'s model declares members of carries none, which is the position every
+/// AWS-common refusal is in — no service's model declares one.
+fn refused_members(
+    token: &'static str,
+    error_type: Option<&str>,
+    body: &str,
+) -> ::std::collections::BTreeMap<String, String> {
+    let document = ::serde_json::from_str::<::serde_json::Value>(body).ok();
+    let named = document
+        .as_ref()
+        .and_then(|document| document.get("__type"))
+        .and_then(::serde_json::Value::as_str);
+    let Some(shape) = [error_type, named]
+        .into_iter()
+        .flatten()
+        .filter_map(|named| named.split('#').next_back())
+        .filter_map(|named| named.split(':').next())
+        .map(str::trim)
+        .find(|named| !named.is_empty())
+    else {
+        return ::std::collections::BTreeMap::new();
+    };
+    super::sdk_model::client_exports(token)
+        .error_members
+        .get(shape)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// SigV4-sign one in-process request, as the identity the invocation was given.
@@ -1688,11 +3033,14 @@ pub(super) async fn signed(
         )
         .await;
     };
-    request.headers_mut().insert(
-        SESSION_TOKEN_HEADER,
-        ::http::HeaderValue::from_str(&identity.session_token)
-            .map_err(|error| error.to_string())?,
-    );
+    // The header a TEMPORARY credential is served with, put on only where there is a token to
+    // put in it: a long-term credential a handler built its client with carries none.
+    if let Some(token) = identity.token() {
+        request.headers_mut().insert(
+            SESSION_TOKEN_HEADER,
+            ::http::HeaderValue::from_str(token).map_err(|error| error.to_string())?,
+        );
+    }
     ::service_common::in_process_sigv4::sign_in_process_request_as(
         request,
         signing_name,
@@ -1764,7 +3112,8 @@ fn well_formed_region(region: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        api_for, held_model, reachable_services, well_formed_operation, well_formed_region, APIS,
+        api_for, held_model, reachable_services, well_formed_operation, well_formed_region,
+        ClientEndpoint, APIS,
     };
 
     /// RULE: a service is reached by either spelling of its SDK id — the words run together, as
@@ -1804,8 +3153,23 @@ mod tests {
                 "step-functions",
                 Some("states"),
             ),
+            (
+                "the user pool service, by the token the Python SDK names it",
+                "cognito-idp",
+                Some("cognito-idp"),
+            ),
+            (
+                "the same service by the JavaScript package's token for it",
+                "cognito-identity-provider",
+                Some("cognito-idp"),
+            ),
+            (
+                "the same service with the words of that id run together",
+                "cognitoidentityprovider",
+                Some("cognito-idp"),
+            ),
             ("a single-word id", "s3", Some("s3")),
-            ("a service no entry answers to", "kinesis", None),
+            ("a service no entry answers to", "polly", None),
             ("the empty token", "", None),
         ];
         for (case, named, expected) in rows {
@@ -1822,8 +3186,8 @@ mod tests {
     /// is read out of a model does not depend on which of its spellings a guest built its
     /// client with.
     ///
-    /// The rows are the services this table reaches under more than one token, plus a service
-    /// whose model this crate does not hold and one no entry answers to at all.
+    /// The rows are the services this table reaches under more than one token, plus a token no
+    /// entry answers to at all.
     #[test]
     fn both_tokens_of_a_service_answer_with_its_own_model() {
         // (case, two tokens of one service, whether a model is held for it)
@@ -1832,10 +3196,15 @@ mod tests {
             ("Step Functions", "stepfunctions", "sfn", true),
             ("EventBridge", "events", "eventbridge", true),
             ("Secrets Manager", "secretsmanager", "secrets-manager", true),
-            // The one question asked out of OpenSearch's model is how a request to it is
-            // bound, which its protocol entry carries, so no model is held on the entry.
-            ("OpenSearch", "opensearch", "es", false),
-            ("no service at all", "kinesis", "not-a-service", false),
+            (
+                "Cognito Identity Provider",
+                "cognito-identity-provider",
+                "cognitoidentityprovider",
+                true,
+            ),
+            ("IoT Data Plane", "iot-data", "iotdata", true),
+            ("OpenSearch", "opensearch", "es", true),
+            ("no service at all", "polly", "not-a-service", false),
         ];
         for (case, one, other, held) in rows {
             let first = held_model(one).map(|(_at, model)| model);
@@ -1912,10 +3281,52 @@ mod tests {
                     "case {:?}: expected CloudFront's own signing name on its protocol entry",
                     api.sdk_token
                 ),
+                // Amazon SES's `awsQuery`, the same way, in `super::super::aws_ses`.
+                super::Protocol::SesQuery => assert_eq!(
+                    api.signing_name, "ses",
+                    "case {:?}: expected the email service's own signing name on its protocol \
+                     entry",
+                    api.sdk_token
+                ),
                 // Amazon SNS's `awsQuery`, the same way, in `super::super::aws_sns`.
                 super::Protocol::SnsQuery => assert_eq!(
                     api.signing_name, "sns",
                     "case {:?}: expected Amazon SNS's own signing name on its protocol entry",
+                    api.sdk_token
+                ),
+                // The token service's `awsQuery`, the same way, in `super::super::aws_sts`.
+                super::Protocol::StsQuery => assert_eq!(
+                    api.signing_name, "sts",
+                    "case {:?}: expected the token service's own signing name on its protocol \
+                     entry",
+                    api.sdk_token
+                ),
+                // The identity service's `awsQuery`, the same way, in
+                // `super::super::aws_iam`.
+                super::Protocol::IamQuery => assert_eq!(
+                    api.signing_name, "iam",
+                    "case {:?}: expected the identity service's own signing name on its \
+                     protocol entry",
+                    api.sdk_token
+                ),
+                // Amazon RDS's `awsQuery`, the same way, in `super::super::aws_rds`.
+                super::Protocol::RdsQuery => assert_eq!(
+                    api.signing_name, "rds",
+                    "case {:?}: expected Amazon RDS's own signing name on its protocol entry",
+                    api.sdk_token
+                ),
+                // AWS CloudFormation's `awsQuery`, the same way, in
+                // `super::super::aws_cloudformation`.
+                super::Protocol::CloudFormationQuery => assert_eq!(
+                    api.signing_name, "cloudformation",
+                    "case {:?}: expected AWS CloudFormation's own signing name on its protocol \
+                     entry",
+                    api.sdk_token
+                ),
+                // Amazon EC2's `ec2Query`, the same way, in `super::super::aws_ec2`.
+                super::Protocol::Ec2Query => assert_eq!(
+                    api.signing_name, "ec2",
+                    "case {:?}: expected Amazon EC2's own signing name on its protocol entry",
                     api.sdk_token
                 ),
             }
@@ -1958,6 +3369,11 @@ mod tests {
             ("the same id run together", "cloudwatchlogs", "cloudwatchlogs"),
             ("a one-word id", "sqs", "sqs"),
             ("an id carrying a digit", "s3", "s3"),
+            // The device registry and its data plane are two services whose tokens share a
+            // leading word, so neither spelling of one reaches the other.
+            ("a two-word id hyphenated", "iot-data", "iot-data"),
+            ("the same id run together", "iotdata", "iot-data"),
+            ("the id it shares a word with", "iot", "iot"),
         ];
         for (case, asked, expected) in reached {
             let found = super::api_for(asked).map(|api| api.sdk_token);
@@ -1969,7 +3385,7 @@ mod tests {
             );
         }
         for (case, asked) in [
-            ("a service this emulator does not serve", "kinesis"),
+            ("a service this emulator does not serve", "polly"),
             ("the empty token", ""),
             ("a token of hyphens alone", "--"),
             ("one with a doubled hyphen", "rds--data"),
@@ -2029,6 +3445,96 @@ mod tests {
                 actual, expected,
                 "case {case:?}: expected well_formed_region({region:?}) to be {expected}, \
                  got {actual}"
+            );
+        }
+    }
+
+    /// RULE: a client's endpoint decides the authority a call is addressed at and the base
+    /// path in front of the operation's own binding, and a value that is no absolute
+    /// `http`/`https` URL naming an authority and a plain path is not read as an endpoint at
+    /// all — such a call is addressed at the called service's own regional endpoint.
+    ///
+    /// The rows span what the rule generalises over: whether the URL names a port, how its
+    /// path is written (none, a stage, a stage with a trailing slash, several segments), the
+    /// scheme, and the forms a base path may not take.
+    #[test]
+    fn a_clients_endpoint_decides_the_authority_and_the_base_path() {
+        // Longer than this seam reads, for the row that pins the bound.
+        let past_the_bound = format!(
+            "https://127.0.0.1:45273/{}",
+            "p".repeat(super::MAX_ENDPOINT_CHARS)
+        );
+        // (case, the configured value, the authority and base path it addresses)
+        type Row<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>);
+        let rows: &[Row<'_>] = &[
+            (
+                "the published endpoint of an api's stage",
+                "https://abc123.execute-api.us-east-1.amazonaws.com/prod",
+                Some(("abc123.execute-api.us-east-1.amazonaws.com", "/prod")),
+            ),
+            (
+                "the same with a trailing slash",
+                "https://abc123.execute-api.us-east-1.amazonaws.com/prod/",
+                Some(("abc123.execute-api.us-east-1.amazonaws.com", "/prod")),
+            ),
+            (
+                "an address carrying a port, as this emulator's own planes do",
+                "https://127.0.0.1:45273/prod",
+                Some(("127.0.0.1:45273", "/prod")),
+            ),
+            (
+                "an endpoint with no path at all",
+                "https://127.0.0.1:45273",
+                Some(("127.0.0.1:45273", "")),
+            ),
+            (
+                "an endpoint whose path is a bare slash",
+                "http://localhost:8080/",
+                Some(("localhost:8080", "")),
+            ),
+            (
+                "a base path of several segments, as a custom domain's mapping adds",
+                "https://api.example.test/v1/socket",
+                Some(("api.example.test", "/v1/socket")),
+            ),
+            ("the empty value, which is a client built with none", "", None),
+            ("a value naming no authority", "/prod/@connections", None),
+            (
+                "a scheme no AWS endpoint is addressed by",
+                "ws://127.0.0.1:45273/prod",
+                None,
+            ),
+            ("a path that walks", "https://127.0.0.1:45273/prod/../other", None),
+            (
+                "a path that walks percent-encoded",
+                "https://127.0.0.1:45273/prod/%2E%2E/other",
+                None,
+            ),
+            (
+                "an authority carrying userinfo",
+                "https://user@127.0.0.1:45273/prod",
+                None,
+            ),
+            (
+                "a path carrying an empty segment",
+                "https://127.0.0.1:45273/prod//x",
+                None,
+            ),
+            (
+                "a value carrying a query",
+                "https://127.0.0.1:45273/prod?x=1",
+                None,
+            ),
+            ("a value longer than this seam reads", &past_the_bound, None),
+        ];
+        for (case, configured, expected) in rows {
+            let addressed = ClientEndpoint::configured(configured);
+            let read = addressed
+                .as_ref()
+                .map(|at| (at.authority.as_str(), at.base_path.as_str()));
+            assert_eq!(
+                read, *expected,
+                "case {case:?}: expected {expected:?}, got {read:?}"
             );
         }
     }

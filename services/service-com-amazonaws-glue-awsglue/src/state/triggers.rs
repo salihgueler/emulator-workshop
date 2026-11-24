@@ -66,6 +66,16 @@ pub struct TriggerEntry {
     pub start_on_creation: bool,
     /// The request's `Tags`, which are not part of the `Trigger` shape.
     pub tags: HashMap<String, String>,
+    /// When the CLOCK next owes this trigger a firing of its own schedule, and `None` when
+    /// it is on no schedule ([`Self::runs_on_a_schedule`]).
+    ///
+    /// Server-set and reported by no member of the `Trigger` shape — what a client observes
+    /// of it is the job runs and the workflow run the firing begins. The instant is STORED
+    /// rather than waited for, so nothing sleeps for a schedule: it is written in ONE place
+    /// ([`Self::arm_schedule`]) and materialised by the store's clock pump and by whichever
+    /// call reads what a firing began
+    /// ([`ComAmazonawsGlueAwsglueState::settle_due_scheduled_trigger_firings`]).
+    pub scheduled_firing_due_at: Option<SystemTime>,
 }
 
 impl TriggerEntry {
@@ -91,6 +101,10 @@ impl TriggerEntry {
             batch_window_opened_at: None,
             start_on_creation: input.start_on_creation,
             tags: input.tags.clone().unwrap_or_default(),
+            // The schedule a created trigger is armed on is written by the handler, which
+            // knows the instant the create was served at ([`Self::arm_schedule`]): a trigger
+            // this create did not start is on no schedule either way.
+            scheduled_firing_due_at: None,
         }
     }
 
@@ -162,6 +176,29 @@ impl TriggerEntry {
         };
     }
 
+    /// Whether this trigger is STARTED, i.e. whether it is in the one `TriggerState` a
+    /// started trigger is in ([`TRIGGER_STATE_ACTIVATED`]).
+    ///
+    /// A stop is the transition OUT of that state ("Stops a specified trigger",
+    /// `StopTrigger`), so it is the state a stop is defined from: a trigger nothing has
+    /// armed is in [`TRIGGER_STATE_CREATED`] and one a stop already deactivated is in
+    /// [`TRIGGER_STATE_DEACTIVATED`], and neither has a start to be undone. A trigger that
+    /// waits on nothing but a caller is never in this state at all — a start of one is a
+    /// firing that leaves it in the state it waits in ([`Self::start`]) — so there is
+    /// nothing of it to stop either.
+    pub fn is_started(&self) -> bool {
+        self.state == TRIGGER_STATE_ACTIVATED
+    }
+
+    /// Move this trigger into the state a stop leaves it in
+    /// ([`TRIGGER_STATE_DEACTIVATED`]), answering the state it was in before.
+    ///
+    /// Only the state moves: the definition the record holds — its type, schedule,
+    /// predicate and actions — is untouched, so a later start arms the same trigger again.
+    pub fn stop(&mut self) -> String {
+        ::std::mem::replace(&mut self.state, TRIGGER_STATE_DEACTIVATED.to_string())
+    }
+
     /// Replace the stored DEFINITION with the one a `TriggerUpdate` carries: "this object
     /// updates the previous trigger definition by overwriting it completely"
     /// (`TriggerUpdate`), so a member the update omits is left with no value rather than
@@ -193,6 +230,19 @@ impl TriggerEntry {
     /// counted against neither.
     pub fn batches_events(&self) -> bool {
         self.trigger_type == TRIGGER_TYPE_EVENT && self.state != TRIGGER_STATE_DEACTIVATED
+    }
+
+    /// Whether this trigger is WATCHING a predicate, so the states its conditions name can
+    /// fire it.
+    ///
+    /// Only a `CONDITIONAL` trigger has a predicate to be satisfied — every other
+    /// `TriggerType` fires on a caller, the clock or an event — and it watches it only once
+    /// something has armed it: "set to true to start SCHEDULED and CONDITIONAL triggers when
+    /// created" (`CreateTriggerRequest$StartOnCreation`) and "starts an existing trigger"
+    /// (`StartTrigger`) are what leave it in [`TRIGGER_STATE_ACTIVATED`], while a trigger left
+    /// in [`TRIGGER_STATE_CREATED`] and one a stop deactivated are watching nothing.
+    pub fn watches_a_predicate(&self) -> bool {
+        self.trigger_type == TRIGGER_TYPE_CONDITIONAL && self.state == TRIGGER_STATE_ACTIVATED
     }
 
     /// How many events have to arrive before this trigger fires: "Number of events that
@@ -426,15 +476,17 @@ pub(super) fn same_event_batching_condition(
     }
 }
 
-/// One Glue entity a trigger's definition names: the workflow it belongs to, the job an
-/// action runs or a condition waits on, or the crawler of either.
+/// One Glue entity a trigger's definition names and that has to exist for the definition to
+/// be written: the workflow it belongs to, or the crawler an action runs or a condition waits
+/// on.
+///
+/// A JOB an action runs or a condition waits on is NOT one of them: that reference is
+/// late-bound ([`missing_trigger_reference`]).
 ///
 /// Returned by [`missing_trigger_reference`], so a refusal can say which kind of entity it
 /// could not find and under which name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerReference<'a> {
-    /// `Action$JobName` or `Condition$JobName`.
-    Job(&'a str),
     /// `Action$CrawlerName` or `Condition$CrawlerName`.
     Crawler(&'a str),
     /// `CreateTriggerRequest$WorkflowName`.
@@ -444,13 +496,9 @@ pub enum TriggerReference<'a> {
 impl TriggerReference<'_> {
     /// How a trigger write refuses the definition that names this missing entity: the
     /// wording the lookup of THAT kind of entity answers with wherever it is made, so a
-    /// create and an update report one missing job, crawler or workflow alike.
+    /// create and an update report one missing crawler or workflow alike.
     pub fn refusal_message(&self) -> String {
         match self {
-            // The job-definition miss is the same fixed sentence wherever a job is looked
-            // up, so a trigger that would run a job nothing holds is refused with it too,
-            // and discloses no name.
-            Self::Job(_) => messages::JOB_NOT_FOUND.to_string(),
             Self::Crawler(name) => messages::crawler_not_found(name),
             // The workflow miss is the same fixed sentence wherever a workflow is looked
             // up, so a trigger that would belong to a workflow nothing holds is refused
@@ -507,10 +555,11 @@ pub fn trigger_definition_refusal(
     }
 
     // Anything but a `cron(<six fields>)` expression is not a schedule this service can
-    // run, so it is refused rather than stored and reported back.
+    // run, so it is refused rather than stored and reported back. The trigger surface words
+    // this refusal its own way (`messages::trigger_schedule_invalid`).
     if let Some(schedule) = schedule {
         if !is_cron_expression(schedule) {
-            return Some(messages::schedule_not_a_cron_expression(schedule));
+            return Some(messages::trigger_schedule_invalid(schedule));
         }
     }
 
@@ -551,22 +600,29 @@ pub(super) fn job_is_predicate_and_action(actions: &[Action], predicate: Option<
         .any(|action_job| condition_jobs.contains(action_job))
 }
 
-/// The first workflow, job or crawler a trigger's definition names that this store holds
-/// no record of, or `None` when every one of them is a stored entity.
+/// The first workflow or crawler a trigger's definition names that this store holds no
+/// record of, or `None` when every one of them is a stored entity.
 ///
 /// A trigger belongs to the workflow it names and runs the actions and waits on the
-/// conditions it carries, so the definition is resolvable only if those entities exist;
-/// `region` is the Region the request is served in, which is where its job definitions
-/// live, while a workflow and a crawler live in one per-account namespace. An
-/// `Action$SecurityConfiguration` is NOT resolved here: it configures how an action runs
-/// rather than naming the entity the action initiates.
+/// conditions it carries, so those entities have to exist for the definition to be written. A
+/// workflow and a crawler live in one per-account namespace, so nothing here is resolved per
+/// Region. An `Action$SecurityConfiguration` is NOT resolved here: it configures how an action
+/// runs rather than naming the entity the action initiates.
+///
+/// A JOB an action runs or a condition waits on is resolved NOWHERE here, because that
+/// reference is LATE-BOUND: `Action$JobName` is "the name of a job to be run" and what
+/// resolves it is the FIRING — the run a fired trigger begins is begun against the job
+/// definition the Region holds at that instant
+/// ([`ComAmazonawsGlueAwsglueState::initiate_trigger_actions`], where an action naming a job
+/// that Region does not hold begins no run). So a write stores the job name as given and a
+/// trigger may be written ahead of the job it will run, which is what lets a deployment
+/// create its triggers before the jobs they point at.
 ///
 /// The walk visits each action once and each condition once — the conditions bounded by
 /// the modelled `ConditionList` length of at most 500, the actions by the request body the
 /// transport accepted — and every lookup is a map probe.
 pub fn missing_trigger_reference<'a>(
     store: &ComAmazonawsGlueAwsglueState,
-    region: &str,
     workflow_name: Option<&'a str>,
     actions: &'a [Action],
     predicate: Option<&'a Predicate>,
@@ -576,29 +632,15 @@ pub fn missing_trigger_reference<'a>(
             return Some(TriggerReference::Workflow(workflow_name));
         }
     }
-    let action_targets = actions
-        .iter()
-        .map(|action| (action.job_name.as_deref(), action.crawler_name.as_deref()));
+    let action_targets = actions.iter().map(|action| action.crawler_name.as_deref());
     let condition_targets = predicate
         .and_then(|predicate| predicate.conditions.as_ref())
         .into_iter()
         .flatten()
-        .map(|condition| {
-            (
-                condition.job_name.as_deref(),
-                condition.crawler_name.as_deref(),
-            )
-        });
-    for (job_name, crawler_name) in action_targets.chain(condition_targets) {
-        if let Some(job_name) = job_name {
-            if store.job(region, job_name).is_none() {
-                return Some(TriggerReference::Job(job_name));
-            }
-        }
-        if let Some(crawler_name) = crawler_name {
-            if store.crawler(crawler_name).is_none() {
-                return Some(TriggerReference::Crawler(crawler_name));
-            }
+        .map(|condition| condition.crawler_name.as_deref());
+    for crawler_name in action_targets.chain(condition_targets).flatten() {
+        if store.crawler(crawler_name).is_none() {
+            return Some(TriggerReference::Crawler(crawler_name));
         }
     }
     None

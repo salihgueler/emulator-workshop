@@ -164,6 +164,33 @@ fn declares_unsupported_version(document: &::serde_json::Value) -> bool {
 /// carry to be read as an ARN at all.
 pub const ARN_PREFIX: &str = "arn:";
 
+/// The first value the statements of `document` declare as their `Effect` that is not one of
+/// [`POLICY_EFFECTS`], or `None` when the first statement declaring one outside them declares
+/// no string at all — which includes a statement declaring no `Effect` — and for a value that
+/// is no policy.
+///
+/// The grammar reads whether a statement declares an effect the language defines
+/// ([`PolicyDefect::MissingEffect`]); this hands the OFFENDING VALUE over, as submitted, for a
+/// service whose refusal for that clause names it. Reading stops at the FIRST statement
+/// breaking the clause — the one the grammar rejected, since it reports the first defective
+/// statement — so the value a refusal names always belongs to the statement that failed; a
+/// value that is not a string declares no effect to name, and what that statement failed to be
+/// is the grammar's answer rather than this one's.
+///
+/// Takes the PARSED document, as [`resource_policy_defect_of`] does, so a caller applying both
+/// readings parses the text once.
+pub fn undefined_effect_of(document: &::serde_json::Value) -> Option<String> {
+    let declared = statements(document).into_iter().find_map(|statement| {
+        let effect = statement.get("Effect");
+        let named = effect.and_then(::serde_json::Value::as_str);
+        match named {
+            Some(effect) if POLICY_EFFECTS.contains(&effect) => None,
+            _ => Some(named),
+        }
+    })?;
+    declared.map(str::to_string)
+}
+
 /// The first value the statements' resource elements name that is not an ARN, or `None`
 /// when every value they name is one — which includes a document naming no resource at
 /// all, and a text that is not a policy.
@@ -175,11 +202,69 @@ pub const ARN_PREFIX: &str = "arn:";
 /// applied beside [`resource_policy_defect`] rather than instead of it. The value is
 /// reported as submitted, so a caller can name it in the refusal it words.
 pub fn non_arn_resource(text: &str) -> Option<String> {
-    let document = ::serde_json::from_str::<::serde_json::Value>(text).ok()?;
+    resource_element_values(text)
+        .into_iter()
+        .find(|value| !value.starts_with(ARN_PREFIX))
+}
+
+/// Every value the statements of `text` name in their RESOURCE elements — `Resource` and its
+/// complement `NotResource` — in the order they are written. Empty for a text that is no
+/// policy, and for a document whose statements name no resource at all.
+///
+/// A service whose API documents that element as the ARN of one of its OWN resources reads
+/// the values against its own rule — whether each names an ARN at all
+/// ([`non_arn_resource`]), or whether each names the very resource the document is being
+/// attached to — so the values are handed over here rather than walked again per service,
+/// and every reader sees the same statements the grammar does.
+pub fn resource_element_values(text: &str) -> Vec<String> {
+    let Ok(document) = ::serde_json::from_str::<::serde_json::Value>(text) else {
+        return Vec::new();
+    };
     statements(&document)
         .into_iter()
         .flat_map(resource_values)
-        .find(|value| !value.starts_with(ARN_PREFIX))
+        .collect()
+}
+
+/// Every value the statements of `text` name in their ACTION elements — `Action` and its
+/// complement `NotAction` — in the order they are written. Empty for a text that is no
+/// policy, and for a document whose statements name no action at all.
+///
+/// The language reads an action's FORM ([`readable_action`]); WHICH actions a document
+/// attached to one of a service's resources may grant is that service's own catalogue, so
+/// the values are handed over here for it to judge — the same seam the `grantable` argument
+/// of [`attached_policy_defect`] is, for a service that words its refusal itself rather than
+/// with that validator's sentence.
+pub fn action_values(text: &str) -> Vec<String> {
+    let Ok(document) = ::serde_json::from_str::<::serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    statements(&document)
+        .into_iter()
+        .flat_map(|statement| {
+            ACTION_ELEMENTS
+                .into_iter()
+                .filter_map(|key| statement.get(key))
+                .flat_map(element_values)
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
+/// Whether any statement of `text` carries the member `element` — one of
+/// [`STATEMENT_ELEMENTS`] — whatever that member says.
+///
+/// A service whose API supports only PART of the statement grammar asks this: a document
+/// carrying an element that service cannot enforce describes a grant it would have to ignore,
+/// so the element's PRESENCE is what it refuses, read off the same statements the grammar
+/// walks.
+pub fn statements_carry_element(text: &str, element: &str) -> bool {
+    let Ok(document) = ::serde_json::from_str::<::serde_json::Value>(text) else {
+        return false;
+    };
+    statements(&document)
+        .into_iter()
+        .any(|statement| statement.get(element).is_some())
 }
 
 /// The statements `document` declares: the entries of its `Statement` list, or the one
@@ -498,12 +583,23 @@ pub const POLICY_PARSE_FAILED: &str = "The policy failed legacy parsing";
 pub enum PolicyValueDefect {
     /// `Version` is declared as something other than one of [`POLICY_VERSIONS`].
     UnsupportedVersion,
-    /// A statement declares an `Effect` that is not one of [`POLICY_EFFECTS`].
+    /// A statement declares an `Effect` that IS one of [`POLICY_EFFECTS`] but spelled in
+    /// another case (`allow`, `DENY`).
     ///
-    /// The two values are compared LITERALLY: the language defines `Allow` and `Deny`, so a
-    /// statement whose effect is spelled in any other case declares an effect the language
-    /// does not define. A statement that declares NO effect is not this clause — what a
-    /// statement is REQUIRED to carry is [`PolicyDefect::MissingEffect`].
+    /// The language's two values are compared LITERALLY, so such a document declares no
+    /// effect the language defines and is refused — but the word is still one the policy
+    /// parser reads, which is why AWS reports it as the PARSE of the policy having failed
+    /// ([`POLICY_PARSE_FAILED`]) rather than as the document not being a policy. A statement
+    /// that declares NO effect is not this clause — what a statement is REQUIRED to carry is
+    /// [`PolicyDefect::MissingEffect`].
+    MiscasedEffect,
+    /// A statement's `Effect` is no spelling of either word at all: another word, or a value
+    /// that is not a string (a list, a number, an object, `null`).
+    ///
+    /// The language defines the element's value as one of two words, so a value outside them
+    /// is not an effect the parser can read at all and the document is reported as
+    /// unreadable as a policy ([`SYNTAX_ERRORS_IN_POLICY`]) — the same reading a `Version`
+    /// outside the published ones gets ([`Self::UnsupportedVersion`]).
     UnreadableEffect,
     /// A statement's resource element names a value that is neither an ARN
     /// ([`ARN_PREFIX`]) nor [`ANY_RESOURCE`], so it names no resource. The value is carried
@@ -518,8 +614,10 @@ impl PolicyValueDefect {
     /// document: the other two are fixed text.
     pub fn message(&self) -> String {
         match self {
-            Self::UnsupportedVersion => SYNTAX_ERRORS_IN_POLICY.to_string(),
-            Self::UnreadableEffect => POLICY_PARSE_FAILED.to_string(),
+            Self::UnsupportedVersion | Self::UnreadableEffect => {
+                SYNTAX_ERRORS_IN_POLICY.to_string()
+            }
+            Self::MiscasedEffect => POLICY_PARSE_FAILED.to_string(),
             Self::NonResourceValue(value) => {
                 format!("Resource {value} must be in ARN format or \"{ANY_RESOURCE}\".")
             }
@@ -567,8 +665,23 @@ pub fn identity_policy_value_defect(text: &str) -> Option<PolicyValueDefect> {
 /// of its ARNs asks — admits only an ARN.
 fn identity_statement_value_defect(statement: &::serde_json::Value) -> Option<PolicyValueDefect> {
     if let Some(effect) = statement.as_object()?.get("Effect") {
-        if !POLICY_EFFECTS.contains(&effect.as_str().unwrap_or_default()) {
-            return Some(PolicyValueDefect::UnreadableEffect);
+        // What the element declares is read against the language's two words, and HOW it
+        // misses them decides the clause: one of the words in another case is a document the
+        // policy parser reads and refuses, while anything else — another word, or a value
+        // that is not a word at all — is a document it cannot read as a policy. The two are
+        // different facts about the document, and AWS words them differently.
+        let declared = effect.as_str().unwrap_or_default();
+        if !POLICY_EFFECTS.contains(&declared) {
+            return Some(
+                if POLICY_EFFECTS
+                    .iter()
+                    .any(|defined| defined.eq_ignore_ascii_case(declared))
+                {
+                    PolicyValueDefect::MiscasedEffect
+                } else {
+                    PolicyValueDefect::UnreadableEffect
+                },
+            );
         }
     }
     // The resource elements are read through the one walk of them this module already
@@ -634,7 +747,40 @@ const MAX_CANONICAL_NESTING: usize = 128;
 /// [`MAX_CANONICAL_NESTING`]: this is a rendering, not a validation, and the policy grammar
 /// ([`resource_policy_defect`]) is what refuses an unusable document.
 pub fn canonical_document(text: &str) -> String {
-    render_canonically(text, false)
+    render_canonically(text, false, true)
+}
+
+/// ONE member of a policy document as the canonical rendering writes it: the key, the
+/// [`CANONICAL_KEY_SEPARATOR`] and the value, with `value` rendered by the walk above.
+///
+/// What a refusal quotes when the fault it reports is a whole MEMBER of the submitted
+/// document rather than a value standing on its own — a principal, which is valid only
+/// relative to the type key it is named under, so the key and the value together are what
+/// identifies it. The rendering is the same one a read of a stored document reports
+/// ([`canonical_document`]), so a member quoted back at a caller is written the way that
+/// service's policy engine writes one, whatever layout the caller submitted it in.
+pub fn canonical_member(key: &str, value: &::serde_json::Value) -> String {
+    let key = ::serde_json::Value::String(key.to_string());
+    format!(
+        "{key}{CANONICAL_KEY_SEPARATOR}{value}",
+        value = canonical_document(&value.to_string())
+    )
+}
+
+/// [`canonical_document`] for a service that reports a VALUE LIST as it was written: a list
+/// holding exactly one value keeps its brackets (`"Action" : [ "svc:DoThing" ]`).
+///
+/// The collapse [`canonical_document`] performs is what the services whose recorded reads
+/// show it do — their policy engine re-serializes a one-value list of `Action`, `Resource`,
+/// `Principal` or a condition key through the string form the policy language gives it. A
+/// service whose recorded reads show the list instead takes this flavour, and gets the SAME
+/// walk otherwise: the same separator, the same indentation per enclosing object, inline
+/// arrays, `{ }` and `[ ]`, each token copied out of the submitted text byte for byte, and
+/// the same fixed point.
+///
+/// Taken by the Glue resource-policy surface (`GetResourcePolicy`, `GetResourcePolicies`).
+pub fn canonical_document_keeping_value_lists(text: &str) -> String {
+    render_canonically(text, false, false)
 }
 
 /// [`canonical_document`], plus the one thing a policy ENGINE settles that re-indenting does
@@ -656,17 +802,22 @@ pub fn canonical_document(text: &str) -> String {
 /// Taken by a service whose recorded reads show that coercion; a service whose reads report
 /// the caller's own JSON types takes [`canonical_document`].
 pub fn canonical_document_with_condition_values_as_strings(text: &str) -> String {
-    render_canonically(text, true)
+    render_canonically(text, true, true)
 }
 
-/// The rendering both entry points above share: the one walk, with or without the condition
-/// coercion.
-fn render_canonically(text: &str, condition_values_as_strings: bool) -> String {
+/// The rendering every entry point above shares: the one walk, with or without the condition
+/// coercion, and with or without the one-value list collapse.
+fn render_canonically(
+    text: &str,
+    condition_values_as_strings: bool,
+    collapse_value_lists: bool,
+) -> String {
     let mut renderer = PolicyRenderer {
         source: text,
         at: 0,
         nesting: 0,
         condition_values_as_strings,
+        collapse_value_lists,
         rendered: String::with_capacity(text.len() + text.len() / 2),
     };
     if renderer.render() {
@@ -697,6 +848,10 @@ struct PolicyRenderer<'a> {
     /// Whether a condition's values are rendered as strings
     /// ([`canonical_document_with_condition_values_as_strings`]).
     condition_values_as_strings: bool,
+    /// Whether a value list holding exactly one value is written as that value alone, without
+    /// its brackets ([`canonical_document`]), or as the list it was written as
+    /// ([`canonical_document_keeping_value_lists`]).
+    collapse_value_lists: bool,
     /// What has been rendered so far.
     rendered: String,
 }
@@ -824,11 +979,13 @@ impl<'a> PolicyRenderer<'a> {
         self.skip_space();
         // A VALUE list is one whose element is a string \u2014 as written, or as a condition's
         // own value was coerced to ([`canonical_document_with_condition_values_as_strings`]),
-        // which is what makes a one-value list of them collapse like any other.
-        let holds_values = opened_with == b'"'
-            || (self.condition_values_as_strings
-                && in_condition
-                && self.rendered.as_bytes().get(opens_at) == Some(&b'"'));
+        // which is what makes a one-value list of them collapse like any other. A caller that
+        // reports its lists as written collapses none of them.
+        let holds_values = self.collapse_value_lists
+            && (opened_with == b'"'
+                || (self.condition_values_as_strings
+                    && in_condition
+                    && self.rendered.as_bytes().get(opens_at) == Some(&b'"')));
         if holds_values && self.peek()? == b']' {
             self.at += 1;
             return Some(());
@@ -1426,6 +1583,85 @@ mod tests {
     }
 
     #[test]
+    fn the_values_a_statement_names_are_handed_over_in_the_order_they_are_written() {
+        // The rows differ along what the accessors generalise over: the form the element
+        // takes (one value, a list, a nested list), which of the two elements of a pair
+        // carries it, how many statements name values, the form `Statement` takes, and a
+        // text that is no policy at all.
+        let rows: [(&str, String, Vec<&str>, Vec<&str>); 7] = [
+            (
+                "one value in each element",
+                policy(
+                    "{\"Effect\":\"Allow\",\"Action\":\"svc:A\",\
+                     \"Resource\":\"arn:aws:svc:::r\"}",
+                ),
+                vec!["svc:A"],
+                vec!["arn:aws:svc:::r"],
+            ),
+            (
+                "a list in each element",
+                policy(
+                    "{\"Effect\":\"Allow\",\"Action\":[\"svc:A\",\"svc:B\"],\
+                     \"Resource\":[\"arn:aws:svc:::r\",\"arn:aws:svc:::s\"]}",
+                ),
+                vec!["svc:A", "svc:B"],
+                vec!["arn:aws:svc:::r", "arn:aws:svc:::s"],
+            ),
+            (
+                "the complements of both elements",
+                policy(
+                    "{\"Effect\":\"Deny\",\"NotAction\":\"svc:A\",\
+                     \"NotResource\":\"arn:aws:svc:::r\"}",
+                ),
+                vec!["svc:A"],
+                vec!["arn:aws:svc:::r"],
+            ),
+            (
+                "two statements",
+                policy(
+                    "{\"Effect\":\"Allow\",\"Action\":\"svc:A\",\"Resource\":\"*\"},\
+                     {\"Effect\":\"Deny\",\"Action\":\"svc:B\",\"Resource\":\"arn:aws:svc:::r\"}",
+                ),
+                vec!["svc:A", "svc:B"],
+                vec!["*", "arn:aws:svc:::r"],
+            ),
+            (
+                "one statement written as the object itself",
+                "{\"Statement\":{\"Effect\":\"Allow\",\"Action\":\"svc:A\",\
+                 \"Resource\":\"arn:aws:svc:::r\"}}"
+                    .to_string(),
+                vec!["svc:A"],
+                vec!["arn:aws:svc:::r"],
+            ),
+            (
+                "a statement naming neither",
+                policy("{\"Effect\":\"Allow\",\"Principal\":\"*\"}"),
+                Vec::new(),
+                Vec::new(),
+            ),
+            (
+                "a text that is no policy",
+                "not a policy".to_string(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+
+        for (case, document, actions, resources) in rows {
+            let found = action_values(&document);
+            assert_eq!(
+                found, actions,
+                "case {case:?}: expected the actions {actions:?}, got {found:?}"
+            );
+            let found = resource_element_values(&document);
+            assert_eq!(
+                found, resources,
+                "case {case:?}: expected the resources {resources:?}, got {found:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_action_is_read_as_a_service_namespace_and_an_action_name() {
         // The rows differ along the form of the value: the wildcard, a pair, a
         // pair carrying wildcards in its action name, a missing half, and
@@ -1525,6 +1761,74 @@ mod tests {
                 "case {case:?}: expected re-rendering to change nothing, got {again:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_value_list_keeps_its_brackets_for_a_caller_that_reports_its_lists_as_written() {
+        // The rows differ along what the flavour generalises over: the arity of a value list
+        // (one, several), which element carries it, a value written as a bare string rather
+        // than as a list, a list of objects, and a condition key's own one-value list.
+        let rows: [(&str, &str, &str); 5] = [
+            (
+                "a one-value Action list",
+                "{\"Statement\":{\"Effect\":\"Allow\",\"Action\":[\"svc:A\"]}}",
+                "\"Action\" : [ \"svc:A\" ]",
+            ),
+            (
+                "a list of several values, as the collapse-free rendering too",
+                "{\"Statement\":{\"Effect\":\"Allow\",\"Action\":[\"svc:A\",\"svc:B\"]}}",
+                "\"Action\" : [ \"svc:A\", \"svc:B\" ]",
+            ),
+            (
+                "a value written as a string, which is no list at all",
+                "{\"Statement\":{\"Effect\":\"Allow\",\"Action\":\"svc:A\"}}",
+                "\"Action\" : \"svc:A\"",
+            ),
+            (
+                "a one-value Resource list inside a one-statement list",
+                "{\"Statement\":[{\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:svc:::thing\"]}]}",
+                "\"Resource\" : [ \"arn:aws:svc:::thing\" ]",
+            ),
+            (
+                "a condition key's one-value list",
+                "{\"Statement\":{\"Effect\":\"Allow\",\
+                 \"Condition\":{\"StringEquals\":{\"k\":[\"v\"]}}}}",
+                "\"k\" : [ \"v\" ]",
+            ),
+        ];
+
+        for (case, submitted, expected) in rows {
+            let actual = canonical_document_keeping_value_lists(submitted);
+            assert!(
+                actual.contains(expected),
+                "case {case:?}: expected a rendering carrying {expected:?}, got {actual:?}"
+            );
+            // The same walk, so the rendering is a fixed point here too.
+            let again = canonical_document_keeping_value_lists(&actual);
+            assert_eq!(
+                again, actual,
+                "case {case:?}: expected re-rendering to change nothing, got {again:?}"
+            );
+        }
+
+        // Everything but the brackets of a one-value list is the canonical layout: a
+        // document carrying no one-value list renders the same under both entry points.
+        let without_value_lists = "{\"Version\":\"2012-10-17\",\"Statement\":[{\
+                                   \"Effect\":\"Allow\",\"Principal\":\"*\",\
+                                   \"Action\":[\"svc:A\",\"svc:B\"],\"Resource\":[]}]}";
+        assert_eq!(
+            canonical_document_keeping_value_lists(without_value_lists),
+            canonical_document(without_value_lists),
+            "a document with no one-value list renders alike under both flavours"
+        );
+        // And the one-value list is the only difference where there is one.
+        let with_value_list = "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"svc:A\"]}]}";
+        assert_eq!(
+            canonical_document(with_value_list)
+                .replace("\"Action\" : \"svc:A\"", "\"Action\" : [ \"svc:A\" ]"),
+            canonical_document_keeping_value_lists(with_value_list),
+            "the brackets of a one-value list are the only difference between the flavours"
+        );
     }
 
     #[test]
@@ -1725,7 +2029,7 @@ mod tests {
         // breaks, which published value it declares instead, the form the resource element
         // takes (a string or a list), which spelling of that element names the value, and
         // where in a two-statement document the offending value sits.
-        let rows: [(&str, String, Option<PolicyValueDefect>); 14] = [
+        let rows: [(&str, String, Option<PolicyValueDefect>); 19] = [
             (
                 "every value the language defines",
                 identity("{\"Effect\":\"Allow\",\"Action\":\"svc:DoThing\",\"Resource\":\"arn:aws:svc:::thing\"}"),
@@ -1764,11 +2068,38 @@ mod tests {
             (
                 "an effect written in another case",
                 identity("{\"Effect\":\"allow\",\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
-                Some(PolicyValueDefect::UnreadableEffect),
+                Some(PolicyValueDefect::MiscasedEffect),
+            ),
+            (
+                "the other word in another case",
+                identity("{\"Effect\":\"DENY\",\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
+                Some(PolicyValueDefect::MiscasedEffect),
             ),
             (
                 "an effect the language does not define",
                 identity("{\"Effect\":\"Permit\",\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
+                Some(PolicyValueDefect::UnreadableEffect),
+            ),
+            // An effect that is no word at all: the element cannot be read as an effect,
+            // whichever type carries it.
+            (
+                "an effect written as a list",
+                identity("{\"Effect\":[\"Allow\"],\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
+                Some(PolicyValueDefect::UnreadableEffect),
+            ),
+            (
+                "an effect written as a number",
+                identity("{\"Effect\":1,\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
+                Some(PolicyValueDefect::UnreadableEffect),
+            ),
+            (
+                "an effect written as null",
+                identity("{\"Effect\":null,\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
+                Some(PolicyValueDefect::UnreadableEffect),
+            ),
+            (
+                "an effect written as the empty string",
+                identity("{\"Effect\":\"\",\"Action\":\"svc:A\",\"Resource\":\"*\"}"),
                 Some(PolicyValueDefect::UnreadableEffect),
             ),
             (
@@ -1822,6 +2153,11 @@ mod tests {
             (
                 "an effect the language does not define",
                 PolicyValueDefect::UnreadableEffect,
+                "Syntax errors in policy.".to_string(),
+            ),
+            (
+                "an effect spelled in another case",
+                PolicyValueDefect::MiscasedEffect,
                 "The policy failed legacy parsing".to_string(),
             ),
             (

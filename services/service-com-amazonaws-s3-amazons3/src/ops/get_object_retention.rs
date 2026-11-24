@@ -222,15 +222,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // A delete marker has no object behind it to carry a retention: 405, the status S3
         // answers an object-level call on a marker with, as `HeadObject` answers it for the
-        // same cause.
-        if version_id.is_some_and(|named| {
-            bucket
-                .stored_version(&input.key, named)
-                .is_some_and(|held| held.as_delete_marker().is_some())
-        }) {
-            return Err(crate::scaffolded::Scaffolded::method_not_allowed(
+        // same cause — naming the marker in the refusal's two headers (see
+        // `crate::service::wire`'s delete-marker note).
+        if let Some(marker) =
+            version_id.and_then(|named| bucket.delete_marker_version(&input.key, named))
+        {
+            return Err(crate::scaffolded::Scaffolded::delete_marker_method_not_allowed(
                 RETENTION_READ_METHOD,
-                crate::state::DELETE_MARKER_RESOURCE_TYPE,
+                marker,
             ));
         }
         let Some(object) = bucket.addressed_object(&input.key, version_id) else {
@@ -261,11 +260,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 retain_until_date: Some(::aws_smithy_types::DateTime::from(
                     retention.retain_until,
                 )),
-                // The event-hold members are a hold that runs from an event rather than to
-                // a date; `PutObjectRetention` refuses a request carrying one, so no stored
-                // retention here has either, and none is reported.
-                event_hold: None,
-                event_hold_duration: None,
+                // The EVENT HOLD this same retention carries — "the event hold status for the
+                // object" with "the event hold duration for the object"
+                // (`ObjectLockRetention$EventHold` / `$EventHoldDuration`) — reported from
+                // the one record the object's own readers report it from
+                // ([`crate::state::ObjectEventHold`]), so this subresource and
+                // `GetObject`/`HeadObject` cannot disagree about the hold. A retention nobody
+                // has named a hold for reports neither member.
+                event_hold: retention.event_hold.map(|hold| hold.status().to_string()),
+                event_hold_duration: retention.event_hold.and_then(|hold| {
+                    let (days, years) = (hold.reported_days(), hold.reported_years());
+                    (days.is_some() || years.is_some())
+                        .then_some(EventHoldDuration { days, years })
+                }),
             }),
         })
     }

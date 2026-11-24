@@ -245,18 +245,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // rule `UpdateUserAttributes` reports a pending value's delivery by). The
             // refusal states the permitted set and quotes nothing the request asked for.
             let attribute_name = input.attribute_name.clone();
-            let Some(medium) = crate::state::delivery_medium(&attribute_name) else {
+            if crate::state::delivery_medium(&attribute_name).is_none() {
                 return Err(invalid_parameter(
                     crate::state::UNVERIFIABLE_ATTRIBUTE_MESSAGE.to_string(),
                 ));
-            };
+            }
             // The destination is the attribute's STORED value, so a user holding no value
-            // for it has nowhere for a code to be sent — the same refusal, in the one
-            // wording of `crate::state::undeliverable_medium_message`, that every request
-            // asking for a delivery it holds no address for earns.
+            // for it has no registered destination a code could be sent to, which is what
+            // the refusal reports ([`crate::state::no_registered_destination_message`]).
             let Some(destination) = user.destination_of(&attribute_name) else {
                 return Err(invalid_parameter(
-                    crate::state::undeliverable_medium_message(medium, &attribute_name),
+                    crate::state::no_registered_destination_message(&attribute_name),
                 ));
             };
 
@@ -280,29 +279,36 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
             let details = stored.delivery_details();
 
-            // A pool that routes its email to a custom sender delivers this code by
-            // handing it to that function instead of mailing it. The event is built from
-            // the pool and the user as this call left them, under the lock they are read
-            // from; the app client is the one the access token was issued to, since this
-            // operation names none.
+            // A pool that routes a medium's messages to a custom sender delivers this code
+            // by handing it to that function instead of sending it — the sender of the
+            // medium the attribute this code verifies is reached over. The event is built
+            // from the pool and the user as this call left them, under the lock they are
+            // read from; the app client is the one the access token was issued to, since
+            // this operation names none.
             let client_id = guard
                 .token(&input.access_token)
                 .map(|record| record.client_id.clone());
             let pool = guard.pool(&user_pool_id).ok_or_else(internal_error)?;
             let user = pool.user(&username).ok_or_else(internal_error)?;
-            let pending = crate::state::lambda_triggers::custom_email::custom_email_sender(
-                pool,
-                user,
-                crate::state::lambda_triggers::custom_email::CustomEmailSource::VerifyUserAttribute,
-                crate::state::lambda_triggers::Caller::of(ctx.parts(), client_id.as_deref()),
-                input.client_metadata.as_ref(),
-                &stored.code,
-            );
+            let pending = crate::state::lambda_triggers::custom_sender::Sender::of_attribute(
+                &stored.attribute,
+            )
+            .and_then(|sender| {
+                crate::state::lambda_triggers::custom_sender::pending(
+                    pool,
+                    user,
+                    sender,
+                    crate::state::lambda_triggers::custom_sender::Stage::VerifyUserAttribute,
+                    crate::state::lambda_triggers::Caller::of(ctx.parts(), client_id.as_deref()),
+                    input.client_metadata.as_ref(),
+                    &stored.code,
+                )
+            });
             (details, pending)
         };
 
         if let Some(pending) = pending {
-            crate::state::lambda_triggers::custom_email::invoke_custom_email_sender(ctx, pending)
+            crate::state::lambda_triggers::custom_sender::invoke(ctx, pending)
                 .await
                 .map_err(trigger_failed)?;
         }
@@ -345,6 +351,17 @@ fn trigger_failed(
             )
             .into()
         }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            GetUserAttributeVerificationCodeErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
     }
 }
 
@@ -359,6 +376,12 @@ fn token_rejected(
 ) -> GetUserAttributeVerificationCodeError {
     match rejection {
         crate::state::TokenRejection::NotAnAccessToken => not_authorized("Invalid Access Token"),
+        // A token REWRITTEN after the pool signed it, or signed by a key the pool does
+        // not publish: the signature does not check out against the pool's published key
+        // set, which is told apart from a value that is no signed token of this service.
+        crate::state::TokenRejection::SignatureNotVerified => {
+            not_authorized(crate::state::ACCESS_TOKEN_SIGNATURE_UNVERIFIED_MESSAGE)
+        }
         // A token this emulator issued and a sign-out or a revocation has since
         // invalidated, which is told apart from a value that resolves to no access
         // token at all.

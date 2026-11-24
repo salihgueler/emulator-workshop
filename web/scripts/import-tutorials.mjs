@@ -60,6 +60,16 @@ If metrics don't display for selected functions:
       ],
     },
   },
+  {
+    id: "lambda-cli",
+    path: "tuts/019-lambda-gettingstarted/lambda-gettingstarted.md",
+    // Prerequisites (with its cost note) is about the account; Going to production and
+    // Next steps point at AWS documentation rather than steps to run.
+    cutSections: ["Prerequisites", "Going to production", "Next steps"],
+    cutText: {
+      "clean-up-resources": ["When you're finished with this tutorial, you should clean up the resources you created to avoid incurring additional charges.\n\n"],
+    },
+  },
 ];
 
 const slug = (title) =>

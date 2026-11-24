@@ -33,58 +33,46 @@ enum IndexKeyWrite {
     Update,
 }
 
-/// The least a write to a vector index meters: a vector write is denominated in BYTES
-/// ("VectorWriteRequestBytes" — `ConsumedCapacity$VectorIndexes`) with a 1 KB floor, so a
-/// small vector costs the floor rather than its own few bytes, the way a write of a small
-/// item still costs one capacity unit.
-pub const MIN_VECTOR_WRITE_BYTES: i64 = 1024;
-
-/// What one dimension of a STORED vector costs: a vector attribute is a list of 32-bit
-/// IEEE-754 floats ([`vector_values`]), so each dimension is four bytes once it is held
-/// as the index holds it rather than as the decimal text the request sent.
-pub const BYTES_PER_VECTOR_DIMENSION: i64 = 4;
-
-impl VectorIndex {
-    /// The bytes one write of an item this index covers meters on it, where `key_bytes` is
-    /// the stored size of that item's primary KEY.
-    ///
-    /// What a vector write meters is the index ENTRY, not the item it was written from,
-    /// and the entry is sized the way this store sizes an item: the key it is held under,
-    /// plus the vector attribute — its name, and four bytes per dimension of the index
-    /// ([`BYTES_PER_VECTOR_DIMENSION`]) for the vector itself rather than the decimal text
-    /// the request spelled it with. The figure is then held to the per-write floor
-    /// ([`MIN_VECTOR_WRITE_BYTES`]).
-    ///
-    /// So it grows with the index's `Dimensions`, a small vector meters the floor however
-    /// large the item around it is, and the attributes that item carries beside the vector
-    /// are metered on the table's own capacity rather than here.
-    pub fn write_request_bytes(&self, key_bytes: i64) -> i64 {
-        let attribute =
-            i64::try_from(self.vector_attribute.attribute_name.len()).unwrap_or(i64::MAX);
-        self.dimensions
-            .saturating_mul(BYTES_PER_VECTOR_DIMENSION)
-            .saturating_add(attribute)
-            .saturating_add(key_bytes)
-            .max(MIN_VECTOR_WRITE_BYTES)
-    }
-}
-
 impl Table {
-    /// The size a WRITE of `item` against this table is charged for: the item as the
-    /// store holds it, with every attribute a vector index of this table indexes counted
-    /// at four bytes per dimension ([`BYTES_PER_VECTOR_DIMENSION`]) instead of at the
-    /// decimal text the request spelled that vector with.
+    /// The bytes one write of `item` meters on the vector index `index`, or `None` when
+    /// this write leaves that index's entry exactly as it stood.
+    ///
+    /// What a vector write meters is the index ENTRY, not the item it was written from, and
+    /// the entry is sized the way this store sizes an item it meters
+    /// ([`Self::metered_item_size`]): every attribute the index holds for that item —
+    /// the table's key, the vector attribute and its search schema, and whatever the
+    /// index's `Projection` adds ([`VectorIndex::index_entry`]) — each counted by its name
+    /// and its value, with a vector counted at four bytes per dimension
+    /// ([`BYTES_PER_VECTOR_DIMENSION`]) rather than at the decimal text the request spelled
+    /// it with. The figure is then held to the per-request floor
+    /// ([`MIN_VECTOR_REQUEST_BYTES`]).
+    ///
+    /// So it grows with the index's `Dimensions` and with the attributes that index
+    /// projects, a small entry meters the floor however large the item around it is, and
+    /// how many digits a coordinate was written with changes nothing.
+    fn vector_write_request_bytes(&self, index: &VectorIndex, item: &Item) -> i64 {
+        self.metered_item_size(&index.index_entry(item, &self.key_schema))
+            .max(MIN_VECTOR_REQUEST_BYTES)
+    }
+
+    /// The size a read or a write of `item` against this table is METERED at: the item as
+    /// the store holds it, with every attribute a vector index of this table indexes
+    /// counted at four bytes per dimension ([`BYTES_PER_VECTOR_DIMENSION`]) instead of at
+    /// the decimal text the request spelled that vector with.
     ///
     /// A vector is held as 32-bit floats, which is the form the index meters as well
-    /// ([`VectorIndex::write_request_bytes`]), so one rule sizes a vector wherever it is
-    /// metered: the per-dimension cost of writing it is part of what the item's own
-    /// capacity is charged for, and it does not depend on how many digits the request
-    /// spelled each coordinate with.
+    /// ([`Self::vector_write_request_bytes`]), so one rule sizes a vector wherever capacity
+    /// is metered — the units a write of the item consumes, and the units a read of it
+    /// consumes alike — and what either costs does not depend on how many digits the
+    /// request spelled each coordinate with.
     ///
     /// An attribute several indexes index is counted once: what is being sized is the
     /// ITEM, not the entries the write fans out to. An item carrying no vector, and every
     /// item of a table with no vector index, is sized exactly as the store holds it.
-    fn metered_item_size(&self, item: &Item) -> i64 {
+    ///
+    /// `pub`: every capacity figure of this table is metered through it, and the read
+    /// paths that bill one live in `crate::ops`.
+    pub fn metered_item_size(&self, item: &Item) -> i64 {
         let mut size = item_size(item);
         let mut counted: Vec<&str> = Vec::new();
         for index in &self.vector_indexes {
@@ -111,6 +99,51 @@ impl Table {
 }
 
 impl Table {
+    /// What a LOCAL secondary index of this table adds to what one item is charged against
+    /// the documented item-size quota: the entry the widest of them holds for that item.
+    ///
+    /// The quota is published PER LOCAL INDEX — "for each local secondary index on a table,
+    /// there is a 400 KB limit on the total size of the following: the data in the table
+    /// item, plus the index key values and projected attributes in the index entry"
+    /// ("Service, Account, and Table Quotas" in the Amazon DynamoDB Developer Guide) — so
+    /// the index whose entry is largest is the one that decides, and a table with no local
+    /// index, or whose local indexes hold no entry for this item ([`index_covers`]: an item
+    /// missing the index's sort key is not projected into it), adds nothing.
+    ///
+    /// The entry is the one the index actually holds ([`index_entry`]), so an `ALL`
+    /// projection adds the item's own bytes again while a `KEYS_ONLY` or `INCLUDE`
+    /// projection adds only what it stores — one projection rule for what an index is sized
+    /// by, what a read of it reports and what a write of it is charged.
+    ///
+    /// A READ of the table and the item it is handed: nothing is stored and nothing is
+    /// modified.
+    pub fn local_index_entry_charge(&self, item: &Item) -> i64 {
+        self.local_secondary_indexes
+            .iter()
+            .filter(|index| index.covers(item))
+            .map(|index| index.projected_size(item, &self.key_schema))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// What `item` is charged against [`MAX_ITEM_SIZE_BYTES`] when stored in this table:
+    /// the bytes it stores ([`item_size`]) plus the local-index entry beside it
+    /// ([`Self::local_index_entry_charge`]).
+    pub fn charged_item_size(&self, item: &Item) -> i64 {
+        item_size(item).saturating_add(self.local_index_entry_charge(item))
+    }
+
+    /// Whether storing `item` in this table crosses the documented item-size quota, over
+    /// the item AND the local-index entry the same quota counts beside it.
+    ///
+    /// Asked wherever an item is stored — the single-item, batched, transactional and
+    /// PartiQL write paths — so one table answers one question about one item however the
+    /// write reached it. The quota over the bytes a REQUEST carried is asked before any
+    /// table is looked up, because it needs none; this one needs the table's indexes.
+    pub fn item_size_exceeded(&self, item: &Item) -> bool {
+        self.charged_item_size(item) > MAX_ITEM_SIZE_BYTES
+    }
+
     /// The status at `now`, derived from the stored instants.
     pub fn status(&self, now: SystemTime) -> TableStatus {
         if self.removed_at.is_some() {
@@ -237,6 +270,20 @@ impl Table {
         attribute: &str,
         value: &AttributeValue,
     ) -> Result<AttributeValueKey, RequestError> {
+        self.key_value_worded(attribute, value, EmptyStartKeyElement::NamesTheKey)
+    }
+
+    /// The same encoding, with the wording an EMPTY `S`/`B` value is refused in stated by
+    /// the caller ([`EmptyStartKeyElement`]).
+    ///
+    /// Only the resume token of a `Scan` states the other one, so every other member
+    /// reaches this through [`Self::key_value`] and keeps the plain sentence.
+    fn key_value_worded(
+        &self,
+        attribute: &str,
+        value: &AttributeValue,
+        empty_element: EmptyStartKeyElement<'_>,
+    ) -> Result<AttributeValueKey, RequestError> {
         // CreateTable refuses a key schema whose attributes are not all defined, so
         // a key attribute always has a declared type; an undefined one is a bad
         // request rather than something to guess a type for.
@@ -248,11 +295,18 @@ impl Table {
         // "The AttributeValue for a key attribute cannot contain an empty string
         // value" / an empty binary value: a key attribute's value must be non-empty,
         // however the table declared its type, and the refusal names the key it was
-        // supplied for. A value of ANOTHER type than the one declared is the type
+        // supplied for — or the INDEX the caller stated the value against, where the
+        // member that carried it is held to one ([`EmptyStartKeyElement`]). A value of
+        // ANOTHER type than the one declared is the type
         // mismatch below, whether or not it is also empty.
         if declared == attribute_value_type(value) {
             if let Some(kind) = empty_key_value_kind(value) {
-                return Err(empty_key_attribute(attribute, kind));
+                return Err(match empty_element {
+                    EmptyStartKeyElement::NamesTheKey => empty_key_attribute(attribute, kind),
+                    EmptyStartKeyElement::NamesTheIndexKey(index_name) => {
+                        empty_index_key_attribute(attribute, kind, index_name)
+                    }
+                });
             }
         }
         let encoded = match (declared, value) {
@@ -345,10 +399,10 @@ impl Table {
         if names_it {
             return Ok(());
         }
-        Err(RequestError::NotFound(format!(
-            "Requested resource not found: Stream: {} not found",
-            resource.arn
-        )))
+        // The resource the request addressed is the stream, so that is what the refusal
+        // names ([`PolicyResource::not_found`]) — by the label the ARN carries and the
+        // table it would belong to.
+        Err(resource.not_found())
     }
 
     /// The role `attribute` plays in a key schema of this table — its own, or one of
@@ -415,7 +469,8 @@ impl Table {
     /// which NAMES the attribute ([`missing_item_key_message`]) — and that is not how it
     /// words the same gap in a `Key`-shaped member (see [`Self::key_of_key_map`]).
     pub fn key_of_item(&self, item: &Item) -> Result<ItemKey, RequestError> {
-        self.key_from(item, KeySource::Item).map_err(Into::into)
+        self.key_from(item, KeySource::Item, EmptyStartKeyElement::NamesTheKey)
+            .map_err(Into::into)
     }
 
     /// The primary key of an item ONE ELEMENT of a BATCHED write carries (a
@@ -431,7 +486,8 @@ impl Table {
     /// ([`Self::key_of_transact_item`]), and a `Key`-shaped member of either surface is
     /// read through [`Self::key_of_key_map`], which states the same mismatch sentence.
     pub fn key_of_multi_item(&self, item: &Item) -> Result<ItemKey, RequestError> {
-        self.key_from(item, KeySource::BatchItem).map_err(Into::into)
+        self.key_from(item, KeySource::BatchItem, EmptyStartKeyElement::NamesTheKey)
+            .map_err(Into::into)
     }
 
     /// The primary key named by a `Key` member: exactly the key attributes, no more.
@@ -441,18 +497,33 @@ impl Table {
     /// attribute it omits, a key attribute of another type — is the one mismatch
     /// AWS states with [`KEY_SCHEMA_MISMATCH_MESSAGE`].
     pub fn key_of_key_map(&self, key: &Item) -> Result<ItemKey, RequestError> {
-        self.key_of_map(key, KeySource::Key).map_err(Into::into)
+        self.key_of_map(key, KeySource::Key, EmptyStartKeyElement::NamesTheKey)
+            .map_err(Into::into)
     }
 
     /// The primary key a paging member (`ExclusiveStartKey`) resumes from: read
     /// through the same key schema as a `Key`, and refused as the INVALID RESUME
-    /// TOKEN it is when it is no key of that schema at all
-    /// ([`START_KEY_INVALID_MESSAGE`]) — with the schema reason stated after it when the
-    /// token's attributes ARE that schema's key attributes but one of them is stated
-    /// wrongly, left out or carrying another TYPE than the schema declares
-    /// ([`START_KEY_SCHEMA_MISMATCH_MESSAGE`]).
-    pub fn key_of_start_key(&self, key: &Item) -> Result<ItemKey, RequestError> {
-        self.key_of_map(key, KeySource::StartKey).map_err(Into::into)
+    /// TOKEN it is when it is no key of that schema — an attribute the schema declares no
+    /// key for, a spare attribute beside the key, a declared key attribute the token
+    /// leaves out, or a declared key attribute stated in another TYPE than the schema
+    /// declares ([`START_KEY_INVALID_MESSAGE`]), with nothing appended to it in any of
+    /// those cases.
+    ///
+    /// A clause about a VALUE the token carried is stated BARE, out of the
+    /// `<N> validation error(s) detected: ` envelope: a resume token is a member only a
+    /// paged READ carries, and a read states a clause about a value it was handed as the
+    /// sentence it is ([`unenveloped`]), which is the split this service states everywhere
+    /// between the members a write states its intent through and the members a read is
+    /// pointed at. `empty_element` is the wording the READ states an empty element of the
+    /// token in ([`EmptyStartKeyElement`]).
+    pub fn key_of_start_key(
+        &self,
+        key: &Item,
+        empty_element: EmptyStartKeyElement<'_>,
+    ) -> Result<ItemKey, RequestError> {
+        self.key_of_map(key, KeySource::StartKey, empty_element)
+            .map_err(RequestError::from)
+            .map_err(unenveloped)
     }
 
     /// The primary key of the ITEM a transactional `Put` carries, with WHICH side
@@ -468,38 +539,75 @@ impl Table {
     /// schema or against the request's own shape, which is what decides whether the
     /// transaction cancels that element or refuses the call.
     pub fn key_of_transact_item(&self, item: &Item) -> Result<ItemKey, KeyRefusal> {
-        self.key_from(item, KeySource::TransactItem)
+        self.key_from(
+            item,
+            KeySource::TransactItem,
+            EmptyStartKeyElement::NamesTheKey,
+        )
     }
 
     /// The primary key named by the `Key` member of a transactional `Delete`,
     /// `ConditionCheck` or `Update`, with WHICH side decided a refusal of it
     /// ([`KeyRefusal`]) — the classified half of [`Self::key_of_key_map`].
     pub fn key_of_transact_key_map(&self, key: &Item) -> Result<ItemKey, KeyRefusal> {
-        self.key_of_map(key, KeySource::Key)
+        self.key_of_map(key, KeySource::Key, EmptyStartKeyElement::NamesTheKey)
     }
 
     /// The one walk a `Key`-shaped map is read through, whichever member carried it:
     /// exactly the key attributes the schema declares, with their declared types.
-    fn key_of_map(&self, key: &Item, source: KeySource) -> Result<ItemKey, KeyRefusal> {
+    ///
+    /// Each value the map carries is held to the documented rules for the SETS it holds
+    /// first ([`check_collection_rules`]): a set that is empty or lists one member twice
+    /// is no value this service accepts WHEREVER a request carries it, so it is refused
+    /// as the invalid collection it is rather than as a key element of another type than
+    /// the schema declares.
+    ///
+    /// WHICH side decided a refusal follows what had to be read to decide it
+    /// ([`KeyRefusal`]): a map carrying NO attribute at all states no key for any schema
+    /// to be read against, which is the request's own defect, while a NON-EMPTY map that
+    /// names an attribute this table's key schema declares no key for, or leaves one it
+    /// declares out, is held to THAT schema — so inside a transaction it cancels the
+    /// element that carried it rather than refusing the call.
+    fn key_of_map(
+        &self,
+        key: &Item,
+        source: KeySource,
+        empty_element: EmptyStartKeyElement<'_>,
+    ) -> Result<ItemKey, KeyRefusal> {
         // A map carrying NOTHING names no key element of this schema to be held to it, so
         // it is not shaped like a key at all rather than a key stated wrongly.
         if key.is_empty() {
             return Err(KeyRefusal::Request(source.mismatch()));
         }
+        for value in key.values() {
+            check_collection_rules(value).map_err(KeyRefusal::Request)?;
+        }
         for name in key.keys() {
             if name != self.partition_key_name() && Some(name.as_str()) != self.sort_key_name() {
-                // A map carrying an attribute that is no key of this schema is not
-                // shaped like a key, which is the request's own defect.
-                return Err(KeyRefusal::Request(source.mismatch()));
+                // Deciding that an attribute is no key of this table needs the table, so
+                // it is the key schema that turned the map down.
+                return Err(KeyRefusal::Schema(source.mismatch()));
             }
         }
-        self.key_from(key, source)
+        for element in &self.key_schema {
+            if !key.contains_key(&element.attribute_name) {
+                // The same for a key element the map leaves out: which elements a key of
+                // this table has to name is the schema's to say.
+                return Err(KeyRefusal::Schema(source.absent(&element.attribute_name)));
+            }
+        }
+        self.key_from(key, source, empty_element)
     }
 
     /// The one walk over the key schema both `Key` and `Item` are read through:
     /// each declared key attribute is taken from `supplied` and encoded, and
     /// `source` decides only how a missing or wrongly-typed element is WORDED.
-    fn key_from(&self, supplied: &Item, source: KeySource) -> Result<ItemKey, KeyRefusal> {
+    fn key_from(
+        &self,
+        supplied: &Item,
+        source: KeySource,
+        empty_element: EmptyStartKeyElement<'_>,
+    ) -> Result<ItemKey, KeyRefusal> {
         let mut partition = None;
         let mut sort = None;
         for element in &self.key_schema {
@@ -515,10 +623,10 @@ impl Table {
                     .declared_type(name)
                     .is_some_and(|declared| declared != attribute_value_type(value))
             {
-                return Err(KeyRefusal::Schema(source.typed_against_schema()));
+                return Err(KeyRefusal::Schema(source.mismatch()));
             }
             let encoded = self
-                .key_value(name, value)
+                .key_value_worded(name, value, empty_element)
                 .map_err(|error| self.classified_key_value_refusal(name, value, error))?;
             if element.key_type == "HASH" {
                 partition = Some(encoded);
@@ -649,9 +757,25 @@ impl Table {
             // doc's own list of what a vector index requires of a write).
             for element in &index.search_schema {
                 let attribute = element.attribute_name.as_str();
+                // The `HASH` element is what "partitions the vector index"
+                // (`SearchSchemaElementType`), so it is a key attribute of the index: an
+                // item that carries this index's vector and a value no key may hold under
+                // that name — "Attribute values of type String and Binary must have a
+                // length greater than zero if the attribute is used as a key attribute for
+                // a table or index" (the `PutItem$Item` doc) — could not be indexed, so
+                // the write is refused rather than stored outside the index it was written
+                // for. An item that carries NO value for the attribute states no partition
+                // of the index and is simply not covered by it
+                // ([`VectorIndex::covers`]), which is the same rule a secondary index's
+                // key follows, so it is written as it stands.
                 let Some(supplied) = item.get(attribute) else {
                     continue;
                 };
+                if element.search_schema_element_type == SEARCH_SCHEMA_PARTITION_KEY {
+                    if let Some(kind) = empty_key_value_kind(supplied) {
+                        return Err(empty_index_key_attribute(attribute, kind, &index.name));
+                    }
+                }
                 if let Some(declared) = self.declared_type(attribute) {
                     let actual = attribute_value_type(supplied);
                     if declared != actual {
@@ -813,6 +937,24 @@ impl Table {
         }
     }
 
+    /// The FIRST secondary index this table declares, global indexes before local ones —
+    /// the order every walk over a table's indexes in this crate takes
+    /// ([`Self::index_key_values`]) — or `None` for a table that declares none.
+    ///
+    /// A `Scan` validates the resume token it was handed against a secondary index of the
+    /// table even where the request names none, so the index its refusal reports is this
+    /// one ([`EmptyStartKeyElement::NamesTheIndexKey`]).
+    pub fn first_secondary_index_name(&self) -> Option<&str> {
+        self.global_secondary_indexes
+            .first()
+            .map(|index| index.name.as_str())
+            .or_else(|| {
+                self.local_secondary_indexes
+                    .first()
+                    .map(|index| index.name.as_str())
+            })
+    }
+
     /// The secondary index an `IndexName` names, whichever kind it is, or `None` when
     /// this table declares no index by that name.
     ///
@@ -899,17 +1041,41 @@ impl Table {
     /// The place in `index`'s order an `ExclusiveStartKey` resumes a read from.
     ///
     /// A resume token is read back through the two schemas the read reported it from, so
-    /// a map that names an attribute neither declares or leaves one of them out is the
-    /// INVALID RESUME TOKEN it is ([`START_KEY_INVALID_MESSAGE`]), and one carrying a key
-    /// attribute with a type other than the table declared states the schema reason after
-    /// it ([`START_KEY_SCHEMA_MISMATCH_MESSAGE`]) — as a base-table token does
-    /// ([`Self::key_of_start_key`]), which words a DROPPED table key attribute that way
-    /// too. An index cursor carries both schemas' key attributes, so one it does not carry
-    /// in full is not that cursor at all.
+    /// a map that names an attribute neither declares, leaves one of them out, or states
+    /// one of them in a type other than the table declared is the INVALID RESUME TOKEN it
+    /// is ([`START_KEY_INVALID_MESSAGE`]) — as a base-table token is
+    /// ([`Self::key_of_start_key`]). An index cursor carries both schemas' key
+    /// attributes, so one it does not carry in full is not that cursor at all.
+    ///
+    /// Those sentences are about the token's SHAPE. Each element it does carry is then
+    /// held to the rules every key attribute's value is held to — the documented numeric
+    /// domain, the non-emptiness an `S`/`B` key value must have, the size limit of the role
+    /// the schema gives it — and a value that breaks one of them earns that rule's own
+    /// sentence, naming the attribute ([`Self::key_value`]). The one such rule stated in
+    /// two wordings is the non-emptiness, and which of them this cursor states is the
+    /// READ's ([`EmptyStartKeyElement`]), for every element of the token alike: the
+    /// index's own key attributes and the table's that the cursor carries beside them.
+    ///
+    /// Every one of those clauses is stated BARE, for the reason
+    /// [`Self::key_of_start_key`] states it: a resume token is a member only a paged READ
+    /// carries.
     pub fn index_key_of_start_key(
         &self,
         index: &SecondaryIndex<'_>,
         key: &Item,
+        empty_element: EmptyStartKeyElement<'_>,
+    ) -> Result<IndexItemKey, RequestError> {
+        self.index_cursor(index, key, empty_element)
+            .map_err(unenveloped)
+    }
+
+    /// That cursor, with each refusal worded as the rule that raised it states it; the
+    /// caller above is what states the FORM.
+    fn index_cursor(
+        &self,
+        index: &SecondaryIndex<'_>,
+        key: &Item,
+        empty_element: EmptyStartKeyElement<'_>,
     ) -> Result<IndexItemKey, RequestError> {
         let named: BTreeSet<&str> = Self::index_key_elements(index.key_schema)
             .chain(self.key_schema.iter())
@@ -917,6 +1083,13 @@ impl Table {
             .collect();
         if key.len() != named.len() || key.keys().any(|name| !named.contains(name.as_str())) {
             return Err(KeySource::StartKey.mismatch());
+        }
+        // Each value is held to the documented rules for the SETS it holds before it is
+        // held to either schema, the way a base-table token's values are
+        // ([`Self::key_of_map`]): a collection that is empty or lists one member twice is
+        // no value this service accepts wherever a request carries it.
+        for value in key.values() {
+            check_collection_rules(value)?;
         }
         let mut values = Vec::with_capacity(index.key_schema.len());
         for element in Self::index_key_elements(index.key_schema) {
@@ -926,16 +1099,13 @@ impl Table {
                 .declared_type(name)
                 .is_some_and(|declared| declared != attribute_value_type(value))
             {
-                return Err(KeySource::StartKey.typed_against_schema());
+                return Err(KeySource::StartKey.mismatch());
             }
-            values.push(
-                self.key_value(name, value)
-                    .map_err(|_| KeySource::StartKey.mismatch())?,
-            );
+            values.push(self.key_value_worded(name, value, empty_element)?);
         }
         // The table's own half of the token is read through the one walk every
         // `ExclusiveStartKey` is read through, over just the attributes it declares.
-        let table = self.key_of_start_key(&self.key_attributes(key))?;
+        let table = self.key_of_start_key(&self.key_attributes(key), empty_element)?;
         Ok(IndexItemKey {
             index: values,
             table,
@@ -1355,11 +1525,14 @@ impl Table {
             key_schema: Some(index.key_schema.clone()),
             projection: Some(index.projection.clone()),
             index_status: Some(index.status(now).as_str().to_string()),
-            // "For indexes that were created during a CreateTable operation, the
+            // "Backfilling is the process of reading items from the table and determining
+            // whether they can be added to the index ... After all items have been
+            // processed, the backfilling operation is complete and Backfilling is false",
+            // and "For indexes that were created during a CreateTable operation, the
             // Backfilling attribute does not appear in the DescribeTable output" (the
-            // `Backfilling` doc), and this emulator projects an index's items from the
-            // table on every read, so no index is ever backfilling.
-            backfilling: None,
+            // `Backfilling` doc) — one rule for every index kind that reports the member
+            // ([`IndexBackfill`]).
+            backfilling: index.backfill.backfilling(now),
             provisioned_throughput: Some(ProvisionedThroughputDescription {
                 read_capacity_units: Some(capacity.read_capacity_units),
                 write_capacity_units: Some(capacity.write_capacity_units),
@@ -1412,7 +1585,11 @@ impl Table {
     /// The item is weighed as this table meters a write of it
     /// ([`Self::metered_item_size`]), which counts a vector at the four bytes per
     /// dimension it is stored as.
-    pub fn write_capacity(&self, before: Option<&Item>, after: Option<&Item>) -> WriteCapacity {
+    pub fn write_capacity<'a>(
+        &self,
+        before: Option<&'a Item>,
+        after: Option<&'a Item>,
+    ) -> WriteCapacity {
         let weighed = |item: Option<&Item>| item.map_or(0, |item| self.metered_item_size(item));
         let mut capacity = WriteCapacity {
             table: write_capacity_units(weighed(before).max(weighed(after))),
@@ -1447,20 +1624,35 @@ impl Table {
         // A VECTOR index is metered in bytes rather than in capacity units
         // ("ConsumedCapacity … also includes a VectorIndexes field with
         // VectorWriteRequestBytes consumed for each affected vector index" —
-        // `PutItem$ConsumedCapacity`), so each index the write reached carries its own
-        // figure beside the capacity breakdown above.
+        // `PutItem$ConsumedCapacity`), so each index this write AFFECTED carries its own
+        // figure beside the capacity breakdown above — by the same rule the capacity
+        // breakdown follows ([`index_write_units`]): an index whose stored entry this
+        // write leaves exactly as it stood is not affected and reports nothing.
         for index in &self.vector_indexes {
-            let reached = [before, after]
-                .into_iter()
-                .flatten()
-                .find(|item| index.covers(item));
-            if let Some(item) = reached {
-                let key_bytes = item_size(&self.key_attributes(item));
+            let entry = |version: Option<&'a Item>| version.filter(|item| index.covers(item));
+            let bytes = match (entry(before), entry(after)) {
+                (None, None) => None,
+                (None, Some(item)) | (Some(item), None) => {
+                    Some(self.vector_write_request_bytes(index, item))
+                }
+                (Some(old), Some(new)) => {
+                    let stored = index.index_entry(old, &self.key_schema);
+                    if same_item(&stored, &index.index_entry(new, &self.key_schema)) {
+                        None
+                    } else {
+                        Some(
+                            self.vector_write_request_bytes(index, old)
+                                .max(self.vector_write_request_bytes(index, new)),
+                        )
+                    }
+                }
+            };
+            if let Some(bytes) = bytes {
                 capacity.vector_indexes.insert(
                     index.name.clone(),
                     // Exact: the store admits far fewer bytes than an `f64` carries
                     // whole numbers for, so the figure reported is the figure counted.
-                    index.write_request_bytes(key_bytes) as f64,
+                    bytes as f64,
                 );
             }
         }
@@ -1647,6 +1839,56 @@ impl Table {
         // secondary index's in that index's, exactly as this write itemises them.
         self.pending_consumed.charge_write(capacity, now);
         Ok(())
+    }
+
+    /// The capacity ONE write consumes when the service REFUSES it because the condition
+    /// it stated was not met.
+    ///
+    /// Nothing is applied, so no secondary-index entry moves and no index is charged; what
+    /// the refusal costs is weighed on the item the key HOLDS — "if you perform a
+    /// conditional write that fails, you are charged for the write capacity units consumed:
+    /// if the item does not currently exist in the table, DynamoDB consumes one write
+    /// capacity unit; if the item does exist, then the number of write capacity units
+    /// consumed depends on the size of the item" ("Capacity unit consumption for writes" in
+    /// the Developer Guide) — and a key that holds nothing costs the one-unit minimum
+    /// [`write_capacity_units`] never goes below.
+    ///
+    /// The item is weighed as this table meters a write of it
+    /// ([`Self::metered_item_size`]), exactly as an applied write is
+    /// ([`Self::write_capacity`]), so the two cannot price the same item differently.
+    pub fn refused_write_capacity(&self, stored: Option<&Item>) -> WriteCapacity {
+        WriteCapacity {
+            table: write_capacity_units(stored.map_or(0, |item| self.metered_item_size(item))),
+            ..WriteCapacity::default()
+        }
+    }
+
+    /// Charge one write that was REFUSED because its condition was not met against this
+    /// table's throughput, and count it into the table's consumption series.
+    ///
+    /// Unlike [`Self::admit_item_write`] this answers nothing and refuses nothing: the
+    /// request has already been decided, and the units were spent reading the item and
+    /// turning the write down, so they are taken from the same two budgets an applied write
+    /// is admitted from whether or not those budgets have the room — a draw they are short
+    /// of leaves them in deficit by the shortfall, which repays at the rate in force
+    /// ([`CapacityBudget::take_borrowing`]), so the sustained rate either ceiling admits is
+    /// unchanged while the capacity this request consumed is still accounted.
+    pub fn charge_refused_item_write(
+        &mut self,
+        partition: &AttributeValueKey,
+        capacity: &WriteCapacity,
+        now: SystemTime,
+    ) {
+        if let Some(provisioned) = self.provisioned_write_rate() {
+            self.write_budget
+                .take_borrowing(provisioned, BURST_CAPACITY_WINDOW, capacity.total(), now);
+        }
+        self.key_write_budgets
+            .take_borrowing(partition, capacity.table, now);
+        // The units a refused conditional write consumed are the table's own throughput
+        // just as an applied write's are ([`crate::state::consumed_capacity_metrics`]), so
+        // a client's capacity graph carries the cost of a lost optimistic-concurrency race.
+        self.pending_consumed.charge_write(capacity, now);
     }
 
     /// Whether the ceilings a write is admitted from could EVER cover this write — that
@@ -1936,7 +2178,8 @@ impl Table {
                 // class has only ever been the one its create named — that class was
                 // never updated.
                 last_update_date_time: self
-                    .table_class_updated_at
+                    .table_class_changes
+                    .last_update()
                     .map(super::reported_date),
             }),
             // Every table has a warm throughput, so every description carries one: the
@@ -1983,14 +2226,30 @@ impl Table {
                 .map(|encryption| encryption.describe(now)),
             // "Sets the maximum number of read and write units for the specified
             // on-demand table" (the `OnDemandThroughput` doc): the pair belongs to the
-            // on-demand capacity model, so it is reported for a table in that mode — each
-            // dimension either capped or reported as the -1 that means "no maximum"
-            // ([`OnDemandCeilings::describe`]) — and not for a provisioned one, whose
-            // capacity is its `ProvisionedThroughput`.
-            on_demand_throughput: (self.billing_mode == "PAY_PER_REQUEST")
-                .then(|| self.on_demand_throughput.describe()),
+            // on-demand capacity model, so it is reported for a table in that mode that
+            // HAS a maximum — and for no other: a table nobody capped carries no such
+            // setting, and a provisioned table's capacity is its `ProvisionedThroughput`
+            // ([`OnDemandCeilings::describe`]).
+            on_demand_throughput: self.reported_on_demand_throughput(),
             ..TableDescription::default()
         }
+    }
+
+    /// The on-demand maximum-request-units setting every reader of this table reports for
+    /// it, or `None` for a table that has no such setting.
+    ///
+    /// "Sets the maximum number of read and write units for the specified on-demand table"
+    /// (the `OnDemandThroughput` doc): the pair is a SETTING of the on-demand capacity
+    /// model, so it is reported for a table in that mode that HAS a maximum and for no
+    /// other — a table nobody capped carries no such setting
+    /// ([`OnDemandCeilings::describe`]), and a provisioned table's capacity is its
+    /// `ProvisionedThroughput`. One rule, read HERE, so every surface that describes this
+    /// table's capacity settings — its own `TableDescription` and the `SourceTableDetails`
+    /// a backup of it reports ([`Table::backup_snapshot`]) — answers the same.
+    pub fn reported_on_demand_throughput(&self) -> Option<OnDemandThroughput> {
+        (self.billing_mode == "PAY_PER_REQUEST")
+            .then(|| self.on_demand_throughput.describe())
+            .flatten()
     }
 
     /// Snapshot this table as a backup taken from it records its source
@@ -2008,6 +2267,11 @@ impl Table {
             table_creation_date_time: self.creation_date_time,
             billing_mode: self.billing_mode.clone(),
             provisioned_throughput: reported_capacity(self.provisioned_throughput.as_ref()),
+            // The on-demand maximum in force when the backup was taken, recorded by the
+            // same rule the table's own description reports it with
+            // ([`Table::reported_on_demand_throughput`]): a table that had one carries it
+            // here, and a table nobody had capped records no such setting at all.
+            on_demand_throughput: self.reported_on_demand_throughput(),
             item_count: i64::try_from(self.items.len()).unwrap_or(i64::MAX),
             table_size_bytes: self.stored_bytes,
             global_secondary_indexes: self

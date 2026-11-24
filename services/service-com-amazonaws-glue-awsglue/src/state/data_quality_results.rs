@@ -38,6 +38,10 @@ pub struct EvaluatedDataQualityRule {
     /// Whether the rows satisfied the rule, which is what the result reports as `PASS` or
     /// `FAIL` ([`DATA_QUALITY_RULE_RESULT_PASS`]).
     pub passed: bool,
+    /// `DataQualityRuleResult$EvaluatedMetrics`: what checking the rule MEASURED over the
+    /// rows, each entry the value under the name its metric is reported by
+    /// ([`DqdlRuleMetric`]). EMPTY for a rule whose type measures no metric of the data.
+    pub metrics: Vec<(String, f64)>,
 }
 
 /// What ONE ruleset's evaluation produced: the answer of each of its rules, in the order the
@@ -175,6 +179,10 @@ pub async fn evaluate_data_quality_rulesets(
                 name: data_quality_rule_name(position),
                 rule,
                 passed: outcome.passed,
+                metrics: outcome
+                    .metric
+                    .map(|metric| vec![(metric.name, metric.value)])
+                    .unwrap_or_default(),
             });
             // Checking one rule against every row is this emulator's own work on the
             // request's task, so it hands the runtime back between rules.
@@ -210,6 +218,12 @@ pub struct DataQualityResultEntry {
     pub started_on: SystemTime,
     /// `CompletedOn`: when that run completed, which is when this result was produced.
     pub completed_on: SystemTime,
+    /// `ProfileId`: the data quality profile measured alongside this result
+    /// ([`DataQualityProfileEntry`]) — the measurements the run that produced it took of the
+    /// dataset. It is the SAME profile for every result of one run, because one run reads the
+    /// rows once; `None` only on a result of a run the store settled before this emulator
+    /// recorded profiles at all.
+    pub profile_id: Option<String>,
     /// What each rule of the ruleset answered.
     pub rules: Vec<EvaluatedDataQualityRule>,
 }
@@ -231,6 +245,10 @@ impl DataQualityResultEntry {
             data_source,
             started_on,
             completed_on,
+            // The profile is recorded once for the whole run, by the walk that settles it
+            // ([`ComAmazonawsGlueAwsglueState::settle_due_data_quality_ruleset_evaluation_runs`]),
+            // so it is written onto the result there rather than minted per ruleset here.
+            profile_id: None,
             rules: evaluated.rules.clone(),
         }
     }
@@ -253,11 +271,16 @@ impl DataQualityResultEntry {
                         DATA_QUALITY_RULE_RESULT_FAIL.to_string()
                     }
                     ),
-                // The members an evaluation of the rule's own metrics would carry are left
-                // unset: this evaluation decides whether the rows satisfy the rule, and
-                // reports no metric, distribution, label or observation it did not compute.
+                // "A map of metrics associated with the evaluation of the rule": the metric
+                // checking this rule measured over the rows, under the name that metric is
+                // reported by — and nothing where its type measured none, rather than a map
+                // holding a metric this evaluation did not compute.
+                evaluated_metrics: (!rule.metrics.is_empty())
+                    .then(|| rule.metrics.iter().cloned().collect()),
+                // The members a row-level or historical analysis would carry are left unset:
+                // this evaluation decides whether the rows satisfy the rule, and reports no
+                // distribution, label or observation it did not compute.
                 evaluation_message: None,
-                evaluated_metrics: None,
                 evaluated_rule: None,
                 rule_metrics: None,
                 labels: None,
@@ -273,6 +296,70 @@ impl DataQualityResultEntry {
             rules: self.rules.clone(),
         }
         .score()
+    }
+
+    /// This result's place in a listing of results, as that listing's continuation token
+    /// renders it: the shared history cursor ([`history_page_cursor`]) over the instant the
+    /// run that produced it started and the result's own id, exactly as this service's run
+    /// histories page.
+    pub fn page_cursor(&self) -> String {
+        history_page_cursor(self.started_on, &self.id)
+    }
+
+    /// Rebuild the modelled `DataQualityResultDescription` from what is stored, so a listing
+    /// reports the same result the single-result read reports.
+    ///
+    /// `JobName` and `JobRunId` are "the job name" and "the job run ID associated with the
+    /// data quality result": a result this service holds was published by a ruleset
+    /// EVALUATION RUN ([`DataQualityRulesetEvaluationRunEntry::settle`] is what mints one),
+    /// which no job run produced, so neither member is reported rather than being filled with
+    /// a job this result never came out of.
+    pub fn to_result_description(&self) -> DataQualityResultDescription {
+        DataQualityResultDescription {
+            result_id: Some(self.id.clone()),
+            data_source: Some(self.data_source.clone()),
+            job_name: None,
+            job_run_id: None,
+            started_on: Some(to_date_time(self.started_on)),
+        }
+    }
+
+    /// Whether this result satisfies every criterion `filter` names.
+    ///
+    /// A `DataQualityResultFilterCriteria` is "criteria used to return data quality results":
+    /// a conjunction in which each member it carries narrows the listing and a member it
+    /// leaves out narrows nothing. `DataSource` filters "by the specified data source (for
+    /// example, retrieving all results for an Glue table)", so it is matched on the table this
+    /// result's own data source addresses, with the names folded the way the catalog stores
+    /// them — `wanted` is that table, resolved by the caller once rather than per result. The
+    /// instant pair bounds the window the criteria describe ([`instant_window_admits`], the
+    /// one reading this service's filtered listings share).
+    ///
+    /// `JobName` and `JobRunId` filter "by the specified job name" and "job run ID", which a
+    /// result this service holds carries neither of ([`Self::to_result_description`] says
+    /// why), so criteria naming either admit no result rather than admitting every one.
+    pub fn matches(
+        &self,
+        filter: &DataQualityResultFilterCriteria,
+        wanted: Option<&EvaluatedTable>,
+    ) -> bool {
+        if let Some(wanted) = wanted {
+            let Some(table) = data_source_table(&self.data_source) else {
+                return false;
+            };
+            let catalog_id = resolve_catalog_id(table.catalog_id.as_ref());
+            if !EvaluatedTable::of(&table, &catalog_id).addresses_same_table(wanted) {
+                return false;
+            }
+        }
+        if filter.job_name.is_some() || filter.job_run_id.is_some() {
+            return false;
+        }
+        instant_window_admits(
+            self.started_on,
+            filter.started_before.as_ref(),
+            filter.started_after.as_ref(),
+        )
     }
 }
 

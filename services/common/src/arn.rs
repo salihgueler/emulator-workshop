@@ -111,6 +111,22 @@ pub fn parse(value: &str) -> Option<Arn<'_>> {
 /// partition, the vendor, the Region, the account and the resource.
 pub const ARN_FIELDS: usize = 6;
 
+/// How the Amazon EventBridge family states that a member documented as an ARN holds text
+/// that is not one: the value the request carried, and the form that was expected.
+///
+/// Those services bind ARN-valued members the model constrains by LENGTH alone — no
+/// `@pattern` the request boundary could apply — so the ARN form is checked by the service
+/// and refused in its own sentence. The sentence is the family's, shared by every service
+/// in it (Amazon EventBridge's rule targets and Amazon EventBridge Scheduler's schedule
+/// targets), so it is stated here once rather than per service; the ENVELOPE it travels in
+/// (the error shape and its status) stays with each service, as the module header says.
+///
+/// The value half is taken from the request, so a caller reads back what it submitted.
+#[must_use]
+pub fn not_an_arn_refusal(value: &str) -> String {
+    format!("Parameter {value} is not valid. Reason: Provided Arn is not in correct format.")
+}
+
 /// Whether `value` carries the [`ARN_FIELDS`] colon-separated fields an ARN is written
 /// with at all.
 ///
@@ -357,6 +373,17 @@ const IDENTITY_RESOURCES: &[(&str, &str, usize)] = &[
 /// is what an identity ARN's account field holds.
 const ACCOUNT_ID_DIGITS: usize = 12;
 
+/// Whether `value` is an AWS ACCOUNT ID: exactly [`ACCOUNT_ID_DIGITS`] decimal digits.
+///
+/// The one reading of that form, for the account field of an ARN ([`is_iam_principal_arn`])
+/// and for a member that carries an account id on its own — a policy's account principal
+/// ([`super::iam_policy_principals`]), a registry or owner id — so no two callers disagree
+/// about what an account id is.
+#[must_use]
+pub fn is_account_id(value: &str) -> bool {
+    value.len() == ACCOUNT_ID_DIGITS && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Whether `value` is the ARN of an AWS IAM PRINCIPAL — an identity a policy can grant to.
 ///
 /// For a member a model documents as the ARN of a user or a role, or as a resource-based
@@ -382,8 +409,7 @@ pub fn is_iam_principal_arn(value: &str) -> bool {
         return false;
     };
     let global = arn.region.is_empty();
-    let owned_by_an_account = arn.account.len() == ACCOUNT_ID_DIGITS
-        && arn.account.bytes().all(|byte| byte.is_ascii_digit());
+    let owned_by_an_account = is_account_id(arn.account);
     let names_one_identity = !arn.resource.contains(['*', '?', ':']);
     global
         && owned_by_an_account

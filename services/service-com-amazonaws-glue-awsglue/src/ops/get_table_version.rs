@@ -209,16 +209,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         // Whether the caller may read this catalog at all is decided BEFORE the entity
         // lookup: a `CatalogId` of another account is reachable only through that
-        // catalog's own resource policy (see `crate::state::foreign_catalog_refusal`).
-        if let Some(message) =
-            crate::state::foreign_catalog_refusal(&catalog_id, &region, Self::NAME)
-        {
-            return Err(GetTableVersionErrorModeled::AccessDeniedException(
-                AccessDeniedException {
-                    message: Some(message),
-                },
-            )
-            .into());
+        // catalog's own resource policy (see `crate::state::catalog_refusal`).
+        let catalog_refusal =
+            crate::state::catalog_refusal(&state.lock(), &catalog_id, &region, Self::NAME);
+        match catalog_refusal {
+            None => {}
+            Some(crate::state::CatalogRefusal::NotFound(message)) => {
+                return Err(GetTableVersionErrorModeled::EntityNotFoundException(
+                    EntityNotFoundException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
+            Some(crate::state::CatalogRefusal::NotAuthorized(message)) => {
+                return Err(GetTableVersionErrorModeled::AccessDeniedException(
+                    AccessDeniedException {
+                        message: Some(message),
+                    },
+                )
+                .into())
+            }
         }
         // The answer is built under the store's guard and the guard released before KMS
         // is asked anything: the key material travels out with the answer.
@@ -235,13 +247,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into());
             };
+            // A table this database does not hold is the catalog's table miss, worded the
+            // way every operation that resolves a table BY NAME words it: the sentence
+            // names the table the request addressed
+            // (`crate::state::messages::table_not_found`), as the version listing over the
+            // same history does. The table READ's own generic sentence belongs to
+            // `GetTable` alone, so a client can tell an absent table from an absent
+            // version of a stored one.
             let Some(entry) = database
                 .tables
                 .get(&crate::state::fold_name(&input.table_name))
             else {
                 return Err(GetTableVersionErrorModeled::EntityNotFoundException(
                     EntityNotFoundException {
-                        message: Some(crate::state::messages::TABLE_ENTITY_NOT_FOUND.to_string()),
+                        message: Some(crate::state::messages::table_not_found(&input.table_name)),
                         from_federation_source: None,
                     },
                 )

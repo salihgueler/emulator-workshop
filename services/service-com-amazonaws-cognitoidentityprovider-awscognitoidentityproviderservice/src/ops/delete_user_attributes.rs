@@ -188,6 +188,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let (pool, user) = guard
                 .signed_in_user(&input.access_token, now)
                 .map_err(token_rejected)?;
+            // Removing a value is modifying it, so the same `WriteAttributes`
+            // grant that bounds what an update may SET bounds what this
+            // deletion may remove: a name outside the list the app client the
+            // access token was issued for holds is not this caller's to write,
+            // and the deletion is refused before anything is removed
+            // ([`crate::state::UserPoolClient::writes_every_attribute`]).
+            if !guard
+                .token(&input.access_token)
+                .and_then(|record| pool.clients.get(&record.client_id))
+                .is_none_or(|client| {
+                    client.writes_every_attribute(
+                        input.user_attribute_names.iter().map(String::as_str),
+                    )
+                })
+            {
+                return Err(not_authorized(
+                    crate::state::UNAUTHORIZED_ATTRIBUTE_WRITE_MESSAGE,
+                ));
+            }
             crate::state::plan_attribute_deletion(pool, user, &input.user_attribute_names)
                 .map_err(invalid_parameter)?
         };
@@ -212,6 +231,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 fn token_rejected(rejection: crate::state::TokenRejection) -> DeleteUserAttributesError {
     match rejection {
         crate::state::TokenRejection::NotAnAccessToken => not_authorized("Invalid Access Token"),
+        // A token REWRITTEN after the pool signed it, or signed by a key the pool does
+        // not publish: the signature does not check out against the pool's published key
+        // set, which is told apart from a value that is no signed token of this service.
+        crate::state::TokenRejection::SignatureNotVerified => {
+            not_authorized(crate::state::ACCESS_TOKEN_SIGNATURE_UNVERIFIED_MESSAGE)
+        }
         // A token this emulator issued and a sign-out or a revocation has since
         // invalidated, which is told apart from a value that resolves to no access
         // token at all.

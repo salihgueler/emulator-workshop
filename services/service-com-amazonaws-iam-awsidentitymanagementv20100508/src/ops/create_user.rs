@@ -192,17 +192,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::state::invalid_entity_path());
         }
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter". Checked through the one definition of
-        // that rule in `crate::state`, the same one every `Tag*` and `Create*` call in this
-        // crate uses, and checked before anything is created: "if any one of the tags is
-        // invalid … then the entire request fails".
-        if crate::state::has_reserved_tag_key(
+        // "If any one of the tags is invalid … then the entire request fails": the whole
+        // supplied list is judged before anything is created, through the one validation of
+        // a tag list this crate holds (`crate::state::supplied_tags`), which every `Tag*`
+        // and `Create*` call in this crate shares — a key carrying the prefix AWS reserves
+        // and a list naming one key twice are both an "invalid … value … supplied for an
+        // input parameter".
+        if let Some(refusal) = crate::state::supplied_tag_refusal(
             input.tags.iter().flatten().map(|tag| tag.key.as_str()),
         ) {
             return Err(CreateUserErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -213,21 +214,55 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // before the user is created, and before the store is consulted for a name
         // collision — so a caller that may not create users learns that it may not, never
         // which names the account already holds. The decision is made on the ARN the user
-        // WOULD carry, which is the resource a statement about this call names, with the
-        // tags the request attaches handed to the gate: creating a tagged resource is the
-        // other call `aws:RequestTag/<key>` and `aws:TagKeys` are published for, so a
-        // grant conditioned on them admits exactly the tag sets it names. Nothing is
-        // created when it refuses.
+        // WOULD carry, which is the resource a statement about this call names, and the
+        // refusal names that same ARN: the user does not exist yet, so there is no held
+        // entity to name by type and name. The tags the request attaches are handed to the
+        // gate: creating a tagged resource is the other call `aws:RequestTag/<key>` and
+        // `aws:TagKeys` are published for, so a grant conditioned on them admits exactly
+        // the tag sets it names. Nothing is created when it refuses.
+        let created_arn = crate::state::user_arn(&path, &input.user_name);
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::CREATE_USER,
-            &crate::state::user_arn(&path, &input.user_name),
-            &format!("user {}", input.user_name),
+            &created_arn,
+            &created_arn,
             crate::state::authorization::WrittenTags::Pairs(
                 input.tags.as_deref().unwrap_or_default(),
             ),
         )?;
+
+        // A `PermissionsBoundary` is "the ARN of the managed policy that is used to set the
+        // permissions boundary for the user", so it is a REFERENCE the account RESOLVES
+        // rather than a string the user carries: the boundary "defines the maximum
+        // permissions that identity-based policies can grant to an entity", which is a
+        // question asked of that policy's document, so a value naming no policy of the
+        // account bounds nothing and the user is not created. The resolution and the
+        // refusal are the shared ones every operation setting a boundary applies
+        // (`crate::state::permissions_boundary_defect`), so a dangling boundary is refused
+        // in the same words whether a create carried it or a put set it.
+        if let Some(boundary) = input.permissions_boundary.as_deref() {
+            if let Some(defect) = crate::state::permissions_boundary_defect(&store, boundary) {
+                let message = defect.message(boundary);
+                return Err(match defect {
+                    crate::state::PermissionsBoundaryDefect::NotAnArn => {
+                        crate::scaffolded::Scaffolded::validation_error(message)
+                    }
+                    crate::state::PermissionsBoundaryDefect::NotAPolicyArn => {
+                        CreateUserErrorModeled::InvalidInputException(InvalidInputException {
+                            message: Some(message),
+                        })
+                        .into()
+                    }
+                    crate::state::PermissionsBoundaryDefect::NoSuchPolicy => {
+                        CreateUserErrorModeled::NoSuchEntityException(NoSuchEntityException {
+                            message: Some(message),
+                        })
+                        .into()
+                    }
+                });
+            }
+        }
 
         // IAM entity names are unique within the account and "are not
         // distinguished by case", so the case-folded name is the identity.
@@ -272,12 +307,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     permissions_boundary_arn: Some(arn),
                 }
             }),
-            // An empty `Tags` list is the same as none: report the member only
-            // when the user actually carries tags.
+            // An empty `Tags` list is HELD as none, the one spelling a record keeps for
+            // an empty tag set; every reader of the user reports the member either way
+            // (`crate::state::reported_tags`).
             tags: input.tags.filter(|tags| !tags.is_empty()),
         };
 
         store.users.insert(key, user.clone());
-        Ok(CreateUserOutput { user: Some(user) })
+        // The response is the record that was stored, reported as every reader of a user
+        // reports one (`crate::state::reported_user`), so a caller sees exactly what a
+        // later `GetUser` reports.
+        Ok(CreateUserOutput {
+            user: Some(crate::state::reported_user(user)),
+        })
     }
 }

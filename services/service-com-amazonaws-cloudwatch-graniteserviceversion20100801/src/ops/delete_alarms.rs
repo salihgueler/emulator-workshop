@@ -261,27 +261,25 @@ fn delete_named_alarms(
     }
     // "you can't delete any composite alarm that is part of [a cycle] because there is
     // always still a composite alarm that depends on that alarm that you want to delete"
-    // — generally: an alarm of ANY kind that a composite alarm this call leaves standing
-    // references, through its `AlarmRule` or as its `ActionsSuppressor`, cannot be deleted
-    // while that reference stands, because the composite alarm would be left evaluating a
-    // child that no longer exists. A composite alarm the same call removes takes its
-    // references with it, so it holds nothing back.
+    // — generally: an alarm of ANY kind that a composite alarm references, through its
+    // `AlarmRule` or as its `ActionsSuppressor`, cannot be deleted while that reference
+    // stands, because the composite alarm would be left evaluating a child that no longer
+    // exists. Each name is judged against the references the store holds AT THE TIME OF THE
+    // CALL, which is what the recorded refusal of a batch naming the composite alarm BESIDE
+    // its child shows: a batch does not release its own references, so the reference is
+    // released by the call that removes the composite alarm and the child goes in a call
+    // after it. "You can delete up to 100 alarms in one operation" still holds for alarms
+    // nothing references, which is every batch that deletes leaves rather than parents.
     //
     // Checked before anything is removed, so a refused request leaves the store exactly as
     // it was.
-    let deleting: std::collections::HashSet<&str> =
-        named.iter().map(|name| name.as_str()).collect();
     for name in &named {
         // A name this store holds no alarm for removes nothing, so no reference to it can
         // come to dangle through this call.
         if store.alarm_kind(name).is_none() {
             continue;
         }
-        let held_back = store
-            .composite_alarm_referrers(name)
-            .into_iter()
-            .any(|parent| !deleting.contains(parent.as_str()));
-        if held_back {
+        if !store.composite_alarm_referrers(name).is_empty() {
             return Err(crate::scaffolded::Scaffolded::validation_error(format!(
                 "Cannot delete {name} as there are composite alarm(s) depending on it."
             )));
@@ -300,9 +298,46 @@ fn delete_named_alarms(
     // A name the request repeats names ONE alarm, so the deduplicated list is what is
     // walked.
     for name in &named {
+        // The CONFIGURATION CHANGE this deletion publishes onto the account's default event
+        // bus, built BEFORE the alarm is removed: the event reports the configuration that was
+        // deleted and the state the alarm was in when it went
+        // ([`crate::state::alarm_configuration_events`]). A name this store holds no alarm for
+        // deletes nothing, so it announces nothing.
+        let deleted = store
+            .alarms
+            .get(name.as_str())
+            .and_then(|stored| {
+                crate::state::alarm_configuration_events::AlarmConfigurationChange::of_metric_deletion(
+                    &stored.alarm,
+                    now,
+                )
+            })
+            .or_else(|| {
+                store.composite_alarms.get(name.as_str()).and_then(|stored| {
+                    crate::state::alarm_configuration_events::AlarmConfigurationChange::of_composite_deletion(
+                        &stored.alarm,
+                        now,
+                    )
+                })
+            })
+            .or_else(|| {
+                store.log_alarms.get(name.as_str()).and_then(|stored| {
+                    crate::state::alarm_configuration_events::AlarmConfigurationChange::of_log_deletion(
+                        &stored.alarm,
+                        now,
+                    )
+                })
+            });
         store.alarms.remove(name.as_str());
         store.composite_alarms.remove(name.as_str());
         store.log_alarms.remove(name.as_str());
+        // The state the alarm's last state-change event announced goes with the alarm: an
+        // alarm written again under this name is a NEW alarm, and its first transition moves
+        // it out of the state that write left rather than out of the deleted alarm's.
+        store.published_alarm_states.remove(name.as_str());
+        if let Some(change) = deleted {
+            store.enqueue_configuration_change(change);
+        }
     }
     // A deleted alarm is an input every composite alarm whose rule references it loses,
     // so the alarms downstream of this call are evaluated before it returns.

@@ -39,7 +39,11 @@ const PYODIDE_PURE = ["python-dateutil", "six", "urllib3"];
 const PYODIDE_NATIVE = ["pyyaml", "ssl", "libopenssl"];
 
 /** botocore's model folders for the services in the emulator build (see src/workshop/cli/services.ts). */
-const MODELS = new Set(["dynamodb", "dynamodbstreams", "s3", "sqs", "events", "cloudwatch", "iam", "sts"]);
+const MODELS = new Set([
+  "dynamodb", "dynamodbstreams", "s3", "sqs", "events", "cloudwatch", "iam", "sts",
+  // The full build only.
+  "lambda", "kms", "kinesis", "logs", "cognito-idp", "glue",
+]);
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 

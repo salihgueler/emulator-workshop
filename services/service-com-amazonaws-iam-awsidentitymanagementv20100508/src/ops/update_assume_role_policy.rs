@@ -255,16 +255,75 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // A trust policy is "the policy that grants an entity permission to assume the
         // role", and it must be an IAM JSON policy document, not merely the non-empty
-        // string `policyDocumentType`'s pattern asks for. The rule and the note on how far
-        // it checks live on `crate::state::policy_document_defect` — the one definition
-        // every operation in this crate that takes a policy document shares. The SENTENCE
-        // is the trust-policy one, which IAM's own trust-policy validator answers, shared
-        // with `CreateRole`, the other writer of this very member.
-        if let Some(defect) = crate::state::policy_document_defect(&input.policy_document) {
+        // string `policyDocumentType`'s pattern asks for — and a resource-based one, so
+        // every statement of it names the principal the role trusts. The rule and the note
+        // on how far it checks live on `crate::state::trust_policy_document_defect`, the
+        // one definition both writers of this very member share. The SENTENCE is the
+        // trust-policy one, which IAM's own trust-policy validator answers.
+        if let Some(defect) = crate::state::trust_policy_document_defect(&input.policy_document) {
             return Err(
                 UpdateAssumeRolePolicyErrorModeled::MalformedPolicyDocumentException(
                     MalformedPolicyDocumentException {
                         message: Some(defect.trust_policy_message().to_string()),
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // The principals the document names are then read against the FORMS their principal
+        // types admit: a value outside them names nobody, so the replacement would state a
+        // trust nothing could exercise. The rule is the shared one every writer of this member
+        // applies (`crate::state::unreadable_trust_policy_principal`), and a refused update
+        // leaves the document the role already held.
+        if let Some((principal_type, principal)) =
+            crate::state::unreadable_trust_policy_principal(&input.policy_document)
+        {
+            return Err(
+                UpdateAssumeRolePolicyErrorModeled::MalformedPolicyDocumentException(
+                    MalformedPolicyDocumentException {
+                        message: Some(crate::state::invalid_policy_principal(
+                            principal_type,
+                            &principal,
+                        )),
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // The service principals the document names are then RESOLVED: a service that assumes
+        // its roles under another service's principal has none to resolve, so the replacement
+        // would state a trust nothing could exercise. The rule is the shared one every writer
+        // of this member applies (`crate::state::unassumable_service_principal`), and a
+        // refused update leaves the document the role already held.
+        if let Some(principal) =
+            crate::state::unassumable_service_principal(&input.policy_document)
+        {
+            return Err(
+                UpdateAssumeRolePolicyErrorModeled::MalformedPolicyDocumentException(
+                    MalformedPolicyDocumentException {
+                        message: Some(crate::state::invalid_trust_policy_principal(&principal)),
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // The IDENTITIES of this account the document names are resolved against the account
+        // the same way: an `AWS` principal naming an IAM user or role this account holds no
+        // record of names nobody, so the replacement would state a trust nothing could
+        // exercise. The rule is the shared one every writer of this member applies
+        // (`crate::state::unresolvable_identity_principal`), read against the store this
+        // request already holds, and a refused update leaves the document the role already
+        // held.
+        if let Some(principal) =
+            crate::state::unresolvable_identity_principal(&store, &input.policy_document)
+        {
+            return Err(
+                UpdateAssumeRolePolicyErrorModeled::MalformedPolicyDocumentException(
+                    MalformedPolicyDocumentException {
+                        message: Some(crate::state::invalid_identity_principal(&principal)),
                     },
                 )
                 .into(),

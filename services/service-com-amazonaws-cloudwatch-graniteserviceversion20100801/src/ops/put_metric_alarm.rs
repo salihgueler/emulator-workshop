@@ -9,6 +9,11 @@
 //! by `InstanceId`; any other request carrying one is refused with HTTP 400
 //! `ValidationError` and stores nothing.
 //!
+//! Each action ARN is judged before that: an action naming a Region other than the alarm's own,
+//! and an action of a vendor whose actions CloudWatch carries out ITSELF
+//! (`automate`, `swf`) whose relative id names none of that vendor's actions, are both refused
+//! the same way, off the ARN alone and whatever the alarm's metric watches.
+//!
 //! The same refusal answers a configuration CloudWatch would not create: a `Period` it does
 //! not evaluate on (10, 20, 30 or a multiple of 60), a total evaluation period
 //! (`Period` x `EvaluationPeriods`) past the published ceiling, a `Period` no clock boundary
@@ -16,7 +21,8 @@
 //! array that does not designate exactly one query as the single time series an alarm
 //! watches, a `TreatMissingData` or `EvaluateLowSampleCountPercentile` naming no policy the
 //! evaluation implements, a `DatapointsToAlarm` asking for more breaching datapoints than
-//! there are `EvaluationPeriods` to grade, and an action
+//! there are `EvaluationPeriods` to grade, a dimension set naming the same dimension twice,
+//! and an action
 //! naming a Region other than the alarm's own (CloudWatch executes an alarm's actions in the
 //! alarm's Region). An `ExtendedStatistic` naming no statistic this service can compute is a
 //! parameter VALUE it cannot serve, so that one is answered as the modelled
@@ -351,6 +357,33 @@ fn carries_unsatisfiable_ec2_action(input: &PutMetricAlarmInput) -> bool {
     .any(|arn| is_ec2_instance_action(arn))
 }
 
+/// The three action lists a request configures, in the order a refusal reads them.
+///
+/// Each one's documentation lists the same action values, so every rule that judges an action
+/// ARN judges all three — and reads them off ONE place, so two such rules cannot come to read
+/// different lists.
+fn configured_action_lists(input: &PutMetricAlarmInput) -> [Option<&[String]>; 3] {
+    [
+        input.ok_actions.as_deref(),
+        input.alarm_actions.as_deref(),
+        input.insufficient_data_actions.as_deref(),
+    ]
+}
+
+/// Why one of this request's actions names a vendor whose own actions CloudWatch carries out,
+/// with a relative id that vendor has no action for — `None` when every action names a
+/// resource of some other vendor, or an action of the set.
+///
+/// All three action lists count. Read through the one reading of those ARNs this crate has, so
+/// an action an alarm may carry is exactly one the execution can then perform.
+fn unknown_action_relative_id(input: &PutMetricAlarmInput) -> Option<String> {
+    configured_action_lists(input)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|action| ec2_instance_actions::unknown_relative_id_error(action))
+}
+
 /// The sub-minute `Period` values an ALARM is evaluated on: "Valid values are 10, 20, 30, and
 /// any multiple of 60." (`PutMetricAlarmInput$Period`).
 ///
@@ -515,6 +548,12 @@ fn configuration_refusal(input: &PutMetricAlarmInput) -> Option<String> {
             }
         }
     }
+    // A dimension NAME identifies one coordinate of the metric the alarm watches, so a
+    // dimension set that names the same one twice names no single metric — see
+    // [`duplicate_dimension_refusal`].
+    if let Some(message) = duplicate_dimension_refusal(input) {
+        return Some(message);
+    }
     // "For an alarm based on a metric, you must specify either Statistic or ExtendedStatistic
     // but not both." (`smithy_query(query="doc",shape="PutMetricAlarmInput",member="Statistic")`)
     // — one statistic is what the alarm folds each of its windows by, so a request naming a basic
@@ -616,7 +655,32 @@ fn configuration_refusal(input: &PutMetricAlarmInput) -> Option<String> {
             }
         }
     }
-    unresolvable_metrics(input)
+    unresolvable_metrics(input).or_else(|| anomaly_band_refusal(input))
+}
+
+/// The request member an anomaly-band alarm states its threshold with, as a refusal names it.
+const THRESHOLD_METRIC_ID: &str = "ThresholdMetricId";
+
+/// The request member a static-threshold alarm states its threshold with.
+const THRESHOLD: &str = "Threshold";
+
+/// The refusal of an alarm that states TWO thresholds for one comparison, or `None` when it
+/// states one the evaluation can grade against.
+///
+/// An alarm grades its watched series against exactly ONE threshold, and there are two kinds:
+/// a number (`Threshold`) and the pair of bounds an anomaly detection band computes, named by
+/// the query that computes it — "If this is an alarm based on an anomaly detection model, make
+/// this value match the ID of the `ANOMALY_DETECTION_BAND` function."
+/// (`PutMetricAlarmInput$ThresholdMetricId`) — and `Threshold` "is required for alarms based on
+/// static thresholds, but should not be used for alarms based on anomaly detection models"
+/// (`PutMetricAlarmInput$Threshold`). So a request carrying both names no single threshold to
+/// compare against, which is a relation between two members that the boundary walk cannot see.
+///
+/// Checked whichever form states the series the alarm watches, since the rule speaks about the
+/// threshold rather than the series.
+fn anomaly_band_refusal(input: &PutMetricAlarmInput) -> Option<String> {
+    (input.threshold_metric_id.is_some() && input.threshold.is_some())
+        .then(|| format!("{THRESHOLD} and {THRESHOLD_METRIC_ID} cannot both be set"))
 }
 
 /// The operation a refusal of this alarm write names, as the model declares it.
@@ -631,11 +695,73 @@ fn metrics_exclusive_refusal(member: &str) -> String {
     format!("{member} should not be set if list of Metrics is set.")
 }
 
+/// The refusal of a request whose dimension set names the same dimension twice, or `None` when
+/// every dimension set it carries names each dimension at most once.
+///
+/// A dimension "is a name/value pair that is part of the identity of a metric. Because
+/// dimensions are part of the unique identifier for a metric, whenever you add a unique
+/// name/value pair to one of your metrics, you are creating a new variation of that metric."
+/// (`smithy_query(query="doc",shape="Dimension")`) — so a dimension NAME is one coordinate of
+/// that identity and carries ONE value. A set repeating a
+/// name therefore states two values for one coordinate and identifies no single metric, so
+/// CloudWatch refuses the request instead of keeping one of the two values and binding the
+/// alarm to a metric identity the caller never named.
+///
+/// It is a relation BETWEEN the entries of a collection, which the modelled constraints cannot
+/// express (`Dimensions` declares only its length), so it is checked here — for every dimension
+/// set the request CONFIGURES, whichever form states the series the alarm watches: the
+/// request's own `Dimensions` with the single-metric form, and each metric a `Metrics` query
+/// array retrieves. The name reported is the first one the set repeats, in request order, which
+/// is the one a caller reading its own request finds first.
+fn duplicate_dimension_refusal(input: &PutMetricAlarmInput) -> Option<String> {
+    let retrieved = input
+        .metrics
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|query| query.metric_stat.as_ref())
+        .filter_map(|stat| stat.metric.dimensions.as_deref());
+    std::iter::once(input.dimensions.as_deref().unwrap_or_default())
+        .chain(retrieved)
+        .find_map(repeated_dimension_name)
+        .map(duplicate_dimension_message)
+}
+
+/// The first dimension name `dimensions` carries twice, in the order the request stated them,
+/// or `None` when each name appears once.
+fn repeated_dimension_name(dimensions: &[Dimension]) -> Option<&str> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    dimensions
+        .iter()
+        .find(|dimension| !seen.insert(dimension.name.as_str()))
+        .map(|dimension| dimension.name.as_str())
+}
+
+/// How CloudWatch states a dimension set that repeats a name: the requirement, and the name
+/// that was repeated.
+///
+/// Fixed text apart from that name, which is the only part of the request the sentence carries
+/// — the repeated name is what tells a caller which coordinate of its dimension set to repair,
+/// while neither value it gave that name is part of what has to change.
+fn duplicate_dimension_message(name: &str) -> String {
+    format!("Dimension names must be unique (duplicate: {name})")
+}
+
 /// Whether `period` is a cadence an alarm is evaluated at
 /// ([`HIGH_RESOLUTION_ALARM_PERIODS`], or a multiple of [`REGULAR_PERIOD_SECS`]).
 fn is_alarm_period(period: i32) -> bool {
     HIGH_RESOLUTION_ALARM_PERIODS.contains(&period)
         || (period >= REGULAR_PERIOD_SECS && period % REGULAR_PERIOD_SECS == 0)
+}
+
+/// Whether the alarm this request configures watches a Metrics Insights QUERY.
+///
+/// The ONE reading of that member this crate has
+/// ([`crate::state::queries_a_metrics_insights_query`]), which is also what counts the stored
+/// alarms, so the alarm this call would add and the alarms already counted against the
+/// Insights quota are the same kind of thing.
+fn watches_a_metrics_insights_query(input: &PutMetricAlarmInput) -> bool {
+    crate::state::queries_a_metrics_insights_query(input.metrics.as_deref().unwrap_or_default())
 }
 
 /// The request member a `MetricDataQuery` array arrives on here, as a refusal of one of its
@@ -893,6 +1019,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        let region = crate::state::request_region(ctx.parts());
+        // Each action ARN is judged BEFORE the members of the request are weighed against one
+        // another: an action is executed in the Region the alarm lives in, so one naming
+        // another Region could never run, and an action of a vendor whose actions CloudWatch
+        // carries out itself has to name one of that vendor's own actions. Both are read off
+        // the ARN alone, so neither waits on what the alarm watches — the refusal answers a
+        // request whose metric already names an instance exactly as it answers one whose
+        // metric does not. Refused before the write, so nothing is created and an alarm this
+        // call would have replaced keeps the actions it already had.
+        if let Some(message) =
+            crate::state::foreign_action_region_error(configured_action_lists(&input), &region)
+        {
+            return Err(crate::scaffolded::Scaffolded::validation_error(message));
+        }
+
+        if let Some(message) = unknown_action_relative_id(&input) {
+            return Err(crate::scaffolded::Scaffolded::validation_error(message));
+        }
+
         // An EC2 instance action executes against the instance the alarm's metric names, so
         // an alarm whose metric is not dimensioned by `InstanceId` could never carry one
         // out. CloudWatch refuses such a request outright rather than storing an alarm with
@@ -918,22 +1063,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // stand together at all. Refused before the write, like every precondition here.
         if let Some(refusal) = unsupported_extended_statistic(&input) {
             return Err(refusal);
-        }
-
-        let region = crate::state::request_region(ctx.parts());
-        // An alarm's actions are executed in the Region the alarm lives in, so one naming
-        // another Region could never run. Refused before the write, like the preconditions
-        // above, so nothing is created and an alarm this call would have replaced keeps the
-        // actions it already had.
-        if let Some(message) = crate::state::foreign_action_region_error(
-            [
-                input.ok_actions.as_deref(),
-                input.alarm_actions.as_deref(),
-                input.insufficient_data_actions.as_deref(),
-            ],
-            &region,
-        ) {
-            return Err(crate::scaffolded::Scaffolded::validation_error(message));
         }
 
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
@@ -1007,6 +1136,15 @@ fn write_alarm(
         .get(&input.alarm_name)
         .map(|stored| stored.tags.clone())
         .unwrap_or_default();
+    // The WARM-UP window this write leaves the alarm in: "After you create or update the alarm,
+    // the alarm stays in INSUFFICIENT_DATA for this duration"
+    // (`WarmUpConfiguration$WarmUpPeriodDurationInMinutes`), measured against the window the
+    // alarm is already standing in ([`crate::state::alarm_evaluation::warm_up::window_end_secs`]).
+    let warm_up_ends_secs = crate::state::alarm_evaluation::warm_up::window_end_secs(
+        store.alarms.get(&input.alarm_name),
+        input.warm_up_configuration.as_ref(),
+        now,
+    );
     let existing = previous.as_ref().map(|alarm| {
         (
             alarm.state_value.clone(),
@@ -1023,10 +1161,27 @@ fn write_alarm(
     // add one, so it is never refused here.
     if !is_update && store.alarm_count() >= crate::state::MAX_ALARMS {
         return Err(PutMetricAlarmErrorModeled::LimitExceededFault(LimitExceededFault {
-            message: Some(format!(
-                "the quota of {} alarms has already been reached",
-                crate::state::MAX_ALARMS
-            )),
+            message: Some(crate::state::ALARM_QUOTA_REACHED.to_string()),
+        })
+        .into());
+    }
+    // An alarm that watches a Metrics Insights QUERY counts against that kind's own published
+    // ceiling as well ([`crate::state::MAX_METRICS_INSIGHTS_ALARMS`]). Counted over the alarms
+    // of that kind alone, and only when this call ADDS one: a write that replaces an Insights
+    // alarm with another leaves the count where it was. The class and the sentence are the
+    // alarm quota's ([`crate::state::ALARM_QUOTA_REACHED`], the modelled fault's own text):
+    // both say a quota for this account's alarms is full.
+    if watches_a_metrics_insights_query(input)
+        && !store
+            .alarms
+            .get(&input.alarm_name)
+            .is_some_and(|stored| {
+                crate::state::watches_a_metrics_insights_query(&stored.alarm)
+            })
+        && store.metrics_insights_alarm_count() >= crate::state::MAX_METRICS_INSIGHTS_ALARMS
+    {
+        return Err(PutMetricAlarmErrorModeled::LimitExceededFault(LimitExceededFault {
+            message: Some(crate::state::ALARM_QUOTA_REACHED.to_string()),
         })
         .into());
     }
@@ -1098,8 +1253,13 @@ fn write_alarm(
         metrics: crate::state::configured_queries(input.metrics.as_deref()),
         threshold_metric_id: input.threshold_metric_id.clone(),
         // No evaluation has run for this alarm yet: its state is the one this write left
-        // it in until the first evaluation becomes due.
-        evaluation_state: None,
+        // it in until the first evaluation becomes due — and an alarm inside a warm-up window
+        // says so, that evaluation being WITHHELD until the window passes
+        // ([`crate::state::alarm_evaluation::warm_up`]).
+        evaluation_state: crate::state::alarm_evaluation::warm_up::evaluation_state(
+            warm_up_ends_secs,
+            now,
+        ),
         state_transitioned_timestamp: state_transitioned,
         evaluation_window: input.evaluation_window.clone(),
         warm_up_configuration: input.warm_up_configuration.clone(),
@@ -1125,6 +1285,27 @@ fn write_alarm(
         .map(|stored| stored.creation_id.clone())
         .unwrap_or_else(|| crate::state::alarm_creation_id(now));
 
+    // The CONFIGURATION CHANGE this write publishes onto the account's default event bus: a
+    // create for a name the store held no alarm of, an update for one whose configuration this
+    // write really changed, and nothing at all for a write that re-stated the configuration the
+    // alarm already had ([`crate::state::alarm_configuration_events`]). Built from the alarm
+    // this write stores and the one it replaces, and queued for the settle this handler runs
+    // with the lock released to publish.
+    let configuration_change =
+        crate::state::alarm_configuration_events::AlarmConfigurationChange::of_metric_write(
+            previous.as_ref(),
+            &alarm,
+            now,
+        );
+
+    // The MODEL this alarm's threshold is drawn from. A band is a MODEL's — "You can use the
+    // model to display a band of expected normal values when the metric is graphed."
+    // (`PutAnomalyDetector`) — and this alarm designates one as its threshold ("In an alarm based
+    // on an anomaly detection model, this is the ID of the ANOMALY_DETECTION_BAND function used
+    // as the threshold for the alarm", `PutMetricAlarmInput$ThresholdMetricId`), so the write
+    // that configures it creates the model for each metric that band is drawn from where the
+    // account holds none. An alarm thresholded by a number names no band and creates nothing.
+    store.create_band_models(&alarm, now);
     store.alarms.insert(
         input.alarm_name.clone(),
         crate::state::StoredAlarm {
@@ -1149,6 +1330,11 @@ fn write_alarm(
             // a caller FORCED: a configuration write hands the alarm back to its own
             // evaluation, so nothing is standing that the evaluation must not cut short.
             forced_state_until_secs: 0.0,
+            warm_up_ends_secs,
+            // The entries of the query this alarm watches are what its own evaluation grades,
+            // so this write records none of them: the first evaluation that is due for the
+            // alarm reads them out of the series the store holds.
+            contributors: Vec::new(),
         },
     );
     store.record_history(
@@ -1168,5 +1354,8 @@ fn write_alarm(
             alarm_contributor_attributes: None,
         },
     );
+    if let Some(change) = configuration_change {
+        store.enqueue_configuration_change(change);
+    }
     Ok(())
 }

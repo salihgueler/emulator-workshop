@@ -1,6 +1,5 @@
 # AWS Emulator's SQS, EventBridge, S3 and DynamoDB, compiled to WebAssembly.
-# vendor/ and services/ are copies of github.com/aws/aws-emulator at c479b9c7e
-# (v1.0.352). Only the crates those services reach are copied; the WebAssembly
+# vendor/ and services/ are copies of github.com/aws/aws-emulator at v1.0.598 (fc05151cc, tag 078bb708d). Only the crates those services reach are copied; the WebAssembly
 # changes are in wasm-port.patch.
 [workspace]
 members = [
@@ -25,6 +24,7 @@ exclude = [
     "vendor/build-support",
     "vendor/emulator-telemetry",
     "vendor/emulator-paths",
+    "vendor/rquickjs-sys",
 ]
 resolver = "2"
 
@@ -48,23 +48,40 @@ strip = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `emulator_full`: the browser build with every service (web/scripts/build-wasm.sh --full).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(emulator_full)'] }
 
 [workspace.dependencies]
+service-com-amazonaws-account-account = { path = "services/service-com-amazonaws-account-account" }
+service-com-amazonaws-acm-certificatemanager = { path = "services/service-com-amazonaws-acm-certificatemanager" }
+service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice = { path = "services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice" }
+service-com-amazonaws-cloudfront-cloudfront2020-05-31 = { path = "services/service-com-amazonaws-cloudfront-cloudfront2020-05-31" }
 service-com-amazonaws-cloudhsmv2-baldrapiservice = { path = "services/service-com-amazonaws-cloudhsmv2-baldrapiservice" }
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { path = "services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801" }
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { path = "services/service-com-amazonaws-cloudwatchlogs-logs-20140328" }
 service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { path = "services/service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice" }
 service-com-amazonaws-dynamodb-dynamodb-20120810 = { path = "services/service-com-amazonaws-dynamodb-dynamodb-20120810" }
 service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { path = "services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810" }
+service-com-amazonaws-ebs-ebs = { path = "services/service-com-amazonaws-ebs-ebs" }
+service-com-amazonaws-ec2-amazonec2 = { path = "services/service-com-amazonaws-ec2-amazonec2" }
 service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 = { path = "services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921" }
 service-com-amazonaws-eventbridge-awsevents = { path = "services/service-com-amazonaws-eventbridge-awsevents" }
 service-com-amazonaws-glue-awsglue = { path = "services/service-com-amazonaws-glue-awsglue" }
 service-com-amazonaws-iam-awsidentitymanagementv20100508 = { path = "services/service-com-amazonaws-iam-awsidentitymanagementv20100508" }
+service-com-amazonaws-iamtoolbox-authrequestservice = { path = "services/service-com-amazonaws-iamtoolbox-authrequestservice" }
 service-com-amazonaws-kinesis-kinesis-20131202 = { path = "services/service-com-amazonaws-kinesis-kinesis-20131202" }
 service-com-amazonaws-kms-trentservice = { path = "services/service-com-amazonaws-kms-trentservice" }
 service-com-amazonaws-lambda-awsgirapiservice = { path = "services/service-com-amazonaws-lambda-awsgirapiservice" }
+service-com-amazonaws-mq-mq = { path = "services/service-com-amazonaws-mq-mq" }
+service-com-amazonaws-observabilityadmin-observabilityadmin = { path = "services/service-com-amazonaws-observabilityadmin-observabilityadmin" }
+service-com-amazonaws-pricingplanmanager-awspricingplanmanager = { path = "services/service-com-amazonaws-pricingplanmanager-awspricingplanmanager" }
+service-com-amazonaws-rbin-amazonrecyclebin = { path = "services/service-com-amazonaws-rbin-amazonrecyclebin" }
+service-com-amazonaws-route53-awsdnsv20130401 = { path = "services/service-com-amazonaws-route53-awsdnsv20130401" }
+service-com-amazonaws-route53domains-route53domains-v20140515 = { path = "services/service-com-amazonaws-route53domains-route53domains-v20140515" }
 service-com-amazonaws-s3-amazons3 = { path = "services/service-com-amazonaws-s3-amazons3" }
 service-com-amazonaws-s3tables-s3tablebuckets = { path = "services/service-com-amazonaws-s3tables-s3tablebuckets" }
+service-com-amazonaws-secretsmanager-secretsmanager = { path = "services/service-com-amazonaws-secretsmanager-secretsmanager" }
+service-com-amazonaws-servicequotas-servicequotasv20190624 = { path = "services/service-com-amazonaws-servicequotas-servicequotasv20190624" }
 service-com-amazonaws-signer-wallabyservice = { path = "services/service-com-amazonaws-signer-wallabyservice" }
 service-com-amazonaws-sqs-amazonsqs = { path = "services/service-com-amazonaws-sqs-amazonsqs" }
 service-com-amazonaws-ssoadmin-swbexternalservice = { path = "services/service-com-amazonaws-ssoadmin-swbexternalservice" }
@@ -108,3 +125,10 @@ rustls-webpki = "0.103"
 aws-sigv4 = { version = "1", features = ["http1"] }
 aws-credential-types = "1"
 nix = { version = "0.31", features = ["signal"] }
+automod = "1.0.17"
+
+# rquickjs-sys 0.14.0 (MIT) with one file added: bindings for wasm32-wasip1-threads, a copy of
+# its wasm32-wasip1 bindings (same 32-bit WASI ABI). The crate picks its bindings by target
+# name and ships none for the threads target. See vendor/rquickjs-sys/WASM-THREADS.md.
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

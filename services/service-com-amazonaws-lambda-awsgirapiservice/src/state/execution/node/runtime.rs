@@ -11,11 +11,13 @@
 //! `Error`'s own `stack` is the trace.
 //!
 //! What it is NOT is the containment or the bounds. The whole host surface of a run is the
-//! three functions [`super::install_host`] installs — the invocation log, a package entry's
-//! source, and a core module's source — and this source takes all three off the global
-//! object once it holds them. The deadline, the step ceiling and the memory ceiling are the
-//! engine's and the host's ([`super::Bounds`]), so no rebinding or deletion of a name here
-//! can lift one.
+//! functions [`super::install_host`] installs — the invocation log, a package entry's source,
+//! a core module's source, the pure computations `crypto` and `zlib` are served by, the one
+//! reading of a host name the execution environment's own resolver answers, the one AWS SDK
+//! call and the one request a handler sends itself — and this source takes every one of them
+//! off the global object once it holds them. The deadline, the step ceiling and the memory
+//! ceiling are the engine's and the host's ([`super::Bounds`]), so no rebinding or deletion of
+//! a name here can lift one.
 //!
 //! The protocol between host and runtime is one frozen global, `__lambdaRuntime`, so the
 //! host's own engine surface stays as small as a string in and a string out:
@@ -46,32 +48,48 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // The host functions, taken off the global object as soon as they are held: from
     // here on the only way to reach one is through this closure.
     var hostLog = globalThis.__hostLog;
+    var hostRecord = globalThis.__hostRecord;
     var hostModuleSource = globalThis.__hostModuleSource;
     var hostModulePaths = globalThis.__hostModulePaths;
     var hostCoreSource = globalThis.__hostCoreSource;
+    var hostEphemeralBytes = globalThis.__hostEphemeralBytes;
     var hostDigest = globalThis.__hostDigest;
     var hostHmac = globalThis.__hostHmac;
     var hostCipher = globalThis.__hostCipher;
     var hostCiphers = globalThis.__hostCiphers;
     var hostHkdf = globalThis.__hostHkdf;
+    var hostPbkdf2 = globalThis.__hostPbkdf2;
+    var hostDeflate = globalThis.__hostDeflate;
+    var hostInflate = globalThis.__hostInflate;
+    var hostCrc32 = globalThis.__hostCrc32;
+    var hostResolve = globalThis.__hostResolve;
     var hostRandomHex = globalThis.__hostRandomHex;
     var hostAwsCall = globalThis.__hostAwsCall;
+    var hostHttpSend = globalThis.__hostHttpSend;
     var hostCompileScript = globalThis.__hostCompileScript;
     var hostZoneOffsetMs = globalThis.__hostZoneOffsetMs;
     var hostEncode = globalThis.__hostEncode;
     var hostDecode = globalThis.__hostDecode;
     var hostBeginInvocation = globalThis.__hostBeginInvocation;
     delete globalThis.__hostLog;
+    delete globalThis.__hostRecord;
     delete globalThis.__hostModuleSource;
     delete globalThis.__hostModulePaths;
     delete globalThis.__hostCoreSource;
+    delete globalThis.__hostEphemeralBytes;
     delete globalThis.__hostDigest;
     delete globalThis.__hostHmac;
     delete globalThis.__hostCipher;
     delete globalThis.__hostCiphers;
     delete globalThis.__hostHkdf;
+    delete globalThis.__hostPbkdf2;
+    delete globalThis.__hostDeflate;
+    delete globalThis.__hostInflate;
+    delete globalThis.__hostCrc32;
+    delete globalThis.__hostResolve;
     delete globalThis.__hostRandomHex;
     delete globalThis.__hostAwsCall;
+    delete globalThis.__hostHttpSend;
     delete globalThis.__hostCompileScript;
     delete globalThis.__hostZoneOffsetMs;
     delete globalThis.__hostEncode;
@@ -80,10 +98,18 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     // Dynamic import is the one way a module of the package is loaded as an ES module. It
     // is compiled here, once, so a run never depends on it being available at any later
-    // point.
+    // point — and through the same seam a module of the package is compiled by, under the
+    // name node holds its own ES loader at ([`internalUnitOf`]), so a frame taken inside it
+    // names a module of the runtime rather than an anonymous compilation of the host's.
     var dynamicImport = null;
     try {
-        dynamicImport = new Function('specifier', 'return import(specifier);');
+        dynamicImport = hostCompileScript(
+            internalUnitOf('modules/esm/loader'),
+            'export default function (specifier) {\n    return import(specifier);\n};\n'
+        );
+        if (typeof dynamicImport !== 'function') {
+            dynamicImport = null;
+        }
     } catch (error) {
         dynamicImport = null;
     }
@@ -98,6 +124,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // The major version of the managed runtime this invocation names, which is what the
     // layer search path's own `node<major>` directory is keyed by.
     var nodeMajor = '';
+    // The ENGINE's own `stack` accessor, kept as this runtime found it on `Error.prototype`
+    // before wrapping it ([`installErrorStack`]): it answers the frames of an error, which is
+    // what the wrapper reports under the head line a node runtime opens a stack with.
+    var engineStack = null;
 
     // ---------------------------------------------------------------- paths
 
@@ -130,17 +160,25 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     // The absolute path an id names: what the handler reads as `__filename`, as a module's
     // own url, and as the path in a filesystem error.
+    //
+    // A path carries ONE separator per step, and a mount's root is a directory in its own
+    // right: the id of a root carries no tail at all, and the path of that directory is the
+    // mount itself — `/var/task`, never `/var/task/`. That is what a module sitting at the
+    // root of the deployment package reads as its own `__dirname`, and what a path joined
+    // onto it has to be built from.
     function filenameOf(id) {
         if (id.indexOf(CORE_PREFIX) === 0) {
             return 'node:' + id.slice(CORE_PREFIX.length);
         }
-        if (id.indexOf(LAYER_PREFIX) === 0) {
-            return LAYER_ROOT + '/' + tailOf(id);
+        var root = rootOf(id);
+        var mount = TASK_ROOT;
+        if (root === LAYER_PREFIX) {
+            mount = LAYER_ROOT;
+        } else if (root === RUNTIME_PREFIX) {
+            mount = RUNTIME_ROOT;
         }
-        if (id.indexOf(RUNTIME_PREFIX) === 0) {
-            return RUNTIME_ROOT + '/' + tailOf(id);
-        }
-        return TASK_ROOT + '/' + id;
+        var tail = tailOf(id);
+        return tail === '' ? mount : mount + '/' + tail;
     }
 
     // The id an absolute path names, or `null` for a path that is on no mount of this
@@ -272,9 +310,182 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         return null;
     }
 
-    function packageCandidate(directory, request) {
+    // ---------------------------------------------------------------- package exports
+
+    // The conditions this runtime resolves a package's `exports` under, one set per KIND of
+    // load: a `require` takes the conditions node activates for one and an `import` takes its
+    // own, so a dependency that publishes a CommonJS entry point beside an ES one is resolved
+    // to the entry point for the way it is being loaded. `node` is the platform this is, and
+    // `default` is the unconditional fallback every map may end with.
+    //
+    // Which of a map's own keys applies is decided by the MAP's order — "the first condition
+    // that matches" — so these are sets a key has to be in, not an order.
+    var REQUIRE_CONDITIONS = ['node', 'node-addons', 'require', 'default'];
+    var IMPORT_CONDITIONS = ['node', 'node-addons', 'import', 'default'];
+
+    // The target a conditional value states, with `star` substituted for the `*` of a pattern
+    // key (and `null` where the key carried none). A string is the target itself, an array is
+    // the first of its alternatives that states one, and an object is a map of conditions.
+    // `null` for a value stating no target this resolution may take.
+    function exportTarget(held, star, conditions, hops) {
+        if (typeof held === 'string') {
+            return star === null ? held : held.split('*').join(star);
+        }
+        if (hops >= MAX_MANIFEST_HOPS || held === null || typeof held !== 'object') {
+            return null;
+        }
+        var picked = null;
+        var index = 0;
+        if (Array.isArray(held)) {
+            for (index = 0; index < held.length; index += 1) {
+                picked = exportTarget(held[index], star, conditions, hops + 1);
+                if (picked !== null) {
+                    return picked;
+                }
+            }
+            return null;
+        }
+        var keys = Object.keys(held);
+        for (index = 0; index < keys.length; index += 1) {
+            if (conditions.indexOf(keys[index]) >= 0) {
+                picked = exportTarget(held[keys[index]], star, conditions, hops + 1);
+                if (picked !== null) {
+                    return picked;
+                }
+            }
+        }
+        return null;
+    }
+
+    // Whether `held` is a SUBPATH MAP — every key of it names a subpath — as against the
+    // conditions of the single export `.` is, whose keys are condition names.
+    function subpathMap(held) {
+        var keys = Object.keys(held);
+        if (keys.length === 0) {
+            return false;
+        }
+        for (var index = 0; index < keys.length; index += 1) {
+            if (keys[index].charAt(0) !== '.') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The target a package's `exports` states for `subpath` — `.` for the package itself and
+    // `./x` for a subpath of it — or `null` for a subpath that package does not export.
+    //
+    // An exact key wins; past it a key carrying `*` is a PATTERN, and the one whose literal
+    // prefix is longest is the one that applies, with what the `*` stood for substituted into
+    // its target. A value that is not a subpath map states the one export `.` is, which is the
+    // shorthand form `"exports": "./index.js"` and the conditions-only form both take.
+    function exportedTarget(exported, subpath, conditions) {
+        if (typeof exported !== 'object' || exported === null || Array.isArray(exported)
+            || !subpathMap(exported)) {
+            return subpath === '.' ? exportTarget(exported, null, conditions, 0) : null;
+        }
+        if (Object.prototype.hasOwnProperty.call(exported, subpath)) {
+            var exact = exportTarget(exported[subpath], null, conditions, 0);
+            if (exact !== null) {
+                return exact;
+            }
+        }
+        var keys = Object.keys(exported);
+        var best = null;
+        var longest = -1;
+        for (var index = 0; index < keys.length; index += 1) {
+            var key = keys[index];
+            var star = key.indexOf('*');
+            if (star < 0) {
+                continue;
+            }
+            var head = key.slice(0, star);
+            var tail = key.slice(star + 1);
+            if (subpath.indexOf(head) !== 0 || subpath.length < head.length + tail.length) {
+                continue;
+            }
+            if (tail !== '' && subpath.slice(subpath.length - tail.length) !== tail) {
+                continue;
+            }
+            if (head.length > longest) {
+                longest = head.length;
+                best = exportTarget(
+                    exported[key],
+                    subpath.slice(head.length, subpath.length - tail.length),
+                    conditions,
+                    0
+                );
+            }
+        }
+        return best;
+    }
+
+    // The package a bare specifier names, and the subpath of that package it asks for: the
+    // first segment is the package's name, or the first two where the name is a scoped one.
+    function packageSpecifier(request) {
+        var segments = request.split('/');
+        var count = request.charAt(0) === '@' ? 2 : 1;
+        if (segments.length < count || segments[0] === '') {
+            return null;
+        }
+        var rest = segments.slice(count).join('/');
+        return {
+            name: segments.slice(0, count).join('/'),
+            subpath: rest === '' ? '.' : './' + rest
+        };
+    }
+
+    // The entry the package at `root` exports for `subpath`, for a package whose manifest
+    // declares `exports`, and `null` for one that does not declare it at all — which is what
+    // tells this resolution apart from the legacy one.
+    //
+    // A package that DOES declare it is resolved through that map and through nothing else:
+    // "the exports field … encapsulates the package, preventing consumers from reaching inside
+    // it", so a file the map does not state is not an entry of that package even though the
+    // package carries it. The suffix and directory forms are still tried on the target the map
+    // states, because a map may name a directory's index or a path without its extension.
+    function exportedCandidate(root, subpath, conditions) {
+        var manifest = sourceOf(root + '/package.json');
+        if (manifest === null) {
+            return null;
+        }
+        var declared = null;
+        try {
+            declared = JSON.parse(manifest).exports;
+        } catch (error) {
+            declared = null;
+        }
+        if (declared === null || declared === undefined) {
+            return null;
+        }
+        var target = exportedTarget(declared, subpath, conditions);
+        var joined = target === null ? null : packagePath(root, target);
+        if (joined === null) {
+            // The package states no such export, so it has none: the resolution stops here
+            // rather than falling through to the file the map left unstated, and WHY it
+            // stopped is held for the caller to report ([`unexported`]).
+            unexported = {
+                subpath: subpath,
+                manifest: filenameOf(root + '/package.json')
+            };
+            return { entry: null };
+        }
+        return { entry: sourceOf(joined) !== null ? joined : fileCandidate(joined) };
+    }
+
+    function packageCandidate(directory, request, conditions) {
+        var named = packageSpecifier(request);
         var current = directory;
         for (;;) {
+            var root = named === null
+                ? null
+                : packagePath(current, 'node_modules/' + named.name);
+            var exported = root === null
+                ? null
+                : exportedCandidate(root, named.subpath, conditions);
+            if (exported !== null) {
+                return exported.entry;
+            }
             var base = packagePath(current, 'node_modules/' + request);
             var found = base === null ? null : fileCandidate(base);
             if (found !== null) {
@@ -338,7 +549,11 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // of the HOST resolves to nothing, because the only files there are are this
     // function's own — every branch below answers with a [`packagePath`], which is inside
     // a mount or null.
-    function resolveRequest(directory, request) {
+    function resolveRequest(directory, request, conditions) {
+        var active = conditions === undefined ? REQUIRE_CONDITIONS : conditions;
+        // Whatever the last resolution refused is no longer this one's: a specifier that
+        // resolves to nothing for any other reason is the module-not-found it is.
+        unexported = null;
         if (typeof request !== 'string' || request === '') {
             return null;
         }
@@ -363,7 +578,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             var absolute = idOfPath(request);
             return absolute === null ? null : fileCandidate(absolute);
         }
-        return packageCandidate(directory, request);
+        return packageCandidate(directory, request, active);
     }
 
     // The modules the RUNTIME itself supplies under its own `node_modules`, which a bare
@@ -378,9 +593,39 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         return id === null || sourceOf(id) === null ? null : id;
     }
 
+    // What the last resolution refused because the package's own `exports` map does not state
+    // the subpath asked for, held until the caller reports it ([`packageNotExported`]).
+    //
+    // The package WAS found, and it states that it does not export that path, which is a
+    // different failure from a module that is nowhere: node reports it under its own code, and
+    // a program branching on that code is what the difference is for. It is set by
+    // [`exportedCandidate`] and cleared at the head of every resolution.
+    var unexported = null;
+
+    // That refusal, taken off the holder: it answers ONE failure, so a later resolution that
+    // refused nothing reports a module that could not be found.
+    function takeUnexported() {
+        var held = unexported;
+        unexported = null;
+        return held;
+    }
+
     function moduleNotFound(request) {
+        var refused = takeUnexported();
+        if (refused !== null) {
+            return packageNotExported(refused);
+        }
         var error = new Error("Cannot find module '" + request + "'");
         error.code = 'MODULE_NOT_FOUND';
+        return error;
+    }
+
+    // The failure a specifier the package does not export fails with: the message node writes
+    // for it, naming the subpath that was asked for and the manifest that does not state it.
+    function packageNotExported(held) {
+        var error = new Error("Package subpath '" + held.subpath
+            + '\' is not defined by "exports" in ' + held.manifest);
+        error.code = 'ERR_PACKAGE_PATH_NOT_EXPORTED';
         return error;
     }
 
@@ -394,6 +639,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // the engine's own loader resolves is reached through no require chain, so there is no
     // require stack to name.
     function requireNotFound(request, frames) {
+        var refused = takeUnexported();
+        if (refused !== null) {
+            return packageNotExported(refused);
+        }
         var stack = frames === undefined || frames === null ? requireStack() : frames;
         var error = new Error(
             "Cannot find module '" + request + "'\nRequire stack:\n- " + stack.join('\n- ')
@@ -477,13 +726,23 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     }
 
     // The module scope's function, compiled as a unit the engine knows by `name`. A core
-    // module is compiled the same way, under the `node:` name it is imported by.
+    // module is compiled the same way, under the internal name [`internalUnitOf`] states.
     function compileModule(name, wrapped) {
         var compiled = hostCompileScript(name, wrapped);
         if (typeof compiled !== 'function') {
             throw new Error("Cannot compile module '" + name + "'");
         }
         return compiled;
+    }
+
+    // The unit name the runtime's own implementation of the core module `name` is compiled
+    // under: node holds the implementation of a module a handler imports by its `node:`
+    // name under its INTERNAL namespace, and that is the name a frame taken inside one
+    // carries. It is not a name any specifier resolves to — module resolution answers
+    // package files and the `node:` core names alone ([`resolveModule`]) — so it names a
+    // source of this execution environment without being a module guest code can import.
+    function internalUnitOf(name) {
+        return 'node:internal/' + name;
     }
 
     // Whether `id` is an id this runtime itself would have produced: a core module's, or a
@@ -529,6 +788,9 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             paths: core ? [] : searchPaths(directory)
         };
         cache[id] = module;
+        // The exports object the module SCOPE is given, kept so the names its exports were
+        // assigned under can be stated once its body has run ([`nameModuleExports`]).
+        var scopeExports = module.exports;
         // Inside this module from here on: a require it makes that resolves to nothing names
         // this file as the innermost frame of its require stack, over the chain it was itself
         // reached through.
@@ -543,25 +805,18 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
                 // line, so every line of the module keeps the number it has in the file
                 // the caller wrote and a stack frame of it names that line.
                 //
-                // A CORE module is compiled by the engine's own function constructor
-                // instead: the name a compilation unit is known by is the name a module of
-                // it is IMPORTED by, and a core module's import name is the one its own ES
-                // wrapper is declared under ([`requiredWrapper`]), which must stay that
-                // wrapper's.
-                var compiled = core
-                    ? new Function(
-                        'exports',
-                        'require',
-                        'module',
-                        '__filename',
-                        '__dirname',
-                        source + '\n'
-                    )
-                    : compileModule(
-                        filename,
-                        'export default function (exports, require, module, __filename, '
-                            + '__dirname) {' + source + '\n};\n'
-                    );
+                // A CORE module is compiled as a unit of its own too, under the INTERNAL
+                // name the runtime holds its implementation of that module by: a frame
+                // taken inside it names that module, the way a frame inside one of node's
+                // own internals does, rather than the pseudo-file the engine's function
+                // constructor would give an anonymous compilation. The name cannot be the
+                // `node:` name the module is imported by, because that one is already the
+                // unit of its own ES wrapper ([`requiredWrapper`]).
+                var compiled = compileModule(
+                    core ? internalUnitOf(id.slice(CORE_PREFIX.length)) : filename,
+                    'export default function (exports, require, module, __filename, '
+                        + '__dirname) {' + source + '\n};\n'
+                );
                 compiled.call(
                     module.exports,
                     module.exports,
@@ -570,6 +825,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
                     filename,
                     core ? 'node:' + id.slice(CORE_PREFIX.length) : filenameOf(directory)
                 );
+                nameModuleExports(module, scopeExports, core);
             }
             module.loaded = true;
         } catch (error) {
@@ -579,6 +835,81 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             loading.pop();
         }
         return module.exports;
+    }
+
+    // State the name a function was ASSIGNED under, for a function carrying none of its own.
+    //
+    // A stack frame names the function it is in by the name that function carries, and a
+    // function written without one carries the name the language INFERS for it. The engine a
+    // managed node runtime embeds infers one for a function expression assigned to a PROPERTY
+    // as well, naming it by the assignment path it was written at; the engine embedded here
+    // infers one only where the language states it (a declaration, a variable initialiser, a
+    // member of an object literal), and a function it inferred nothing for reads as an
+    // anonymous one in every frame of it. A function that carries a name already — one the
+    // language stated, or one inferred at the position it was written at — keeps it, because
+    // that is the name the frame carries on a managed runtime too.
+    function nameAssigned(value, assigned) {
+        if (typeof value !== 'function') {
+            return;
+        }
+        try {
+            if (value.name !== '') {
+                return;
+            }
+            Object.defineProperty(value, 'name', {
+                value: assigned,
+                writable: false,
+                enumerable: false,
+                configurable: true
+            });
+        } catch (error) {
+            // A function whose name cannot be read or stated keeps the one it has: naming a
+            // frame is no reason for a module to fail to load.
+        }
+    }
+
+    // The names a CommonJS module's exports were assigned under, stated on the functions
+    // among them once the module's body has run ([`nameAssigned`]): the members of the
+    // exports object the module scope was given are `exports.<member>`, a module whose
+    // exports it REPLACED with a function is `module.exports`, and the members of an object
+    // it replaced them with are `module.exports.<member>`.
+    //
+    // Only a member held as a VALUE is named: reading an accessor would run the module's own
+    // code to decide a name. A module the RUNTIME supplies its own implementation of is left
+    // alone: node compiles its internals as its own and a frame inside one names that
+    // internal module, not an export of the package that imported it.
+    function nameModuleExports(module, scopeExports, core) {
+        if (core) {
+            return;
+        }
+        var exported = module.exports;
+        if (exported === null || exported === undefined) {
+            return;
+        }
+        var replaced = exported !== scopeExports;
+        nameAssigned(exported, 'module.exports');
+        if (typeof exported !== 'object' && typeof exported !== 'function') {
+            return;
+        }
+        var prefix = replaced ? 'module.exports.' : 'exports.';
+        var keys = [];
+        try {
+            keys = Object.keys(exported);
+        } catch (error) {
+            // Exports whose members cannot be enumerated are named by nothing.
+            return;
+        }
+        for (var index = 0; index < keys.length; index += 1) {
+            var held = null;
+            try {
+                held = Object.getOwnPropertyDescriptor(exported, keys[index]);
+            } catch (error) {
+                held = null;
+            }
+            if (held !== null && held !== undefined && 'value' in held) {
+                nameAssigned(held.value, prefix + keys[index]);
+            }
+        }
     }
 
     // The source the host declares an ES module from, for an id this runtime resolved.
@@ -689,7 +1020,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         }
         var baseId = idOfEngineName(base);
         var directory = baseId === null ? '' : directoryOf(baseId);
-        var resolved = resolveRequest(directory, name);
+        var resolved = resolveRequest(directory, name, IMPORT_CONDITIONS);
         return resolved === null ? null : engineName(resolved);
     }
 
@@ -697,18 +1028,155 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     var util = requireId('core:util');
 
-    function writeLine(args) {
-        hostLog(util.format.apply(null, Array.prototype.slice.call(args)) + '\n');
+    // The value of `AWS_LAMBDA_LOG_FORMAT` whose records are STRUCTURED, which is the member
+    // `LoggingConfig.LogFormat` carries: "the format in which Lambda sends your function's
+    // application and system logs to CloudWatch. Select between plain text and structured
+    // JSON".
+    var JSON_LOG_FORMAT = 'JSON';
+
+    // The frame a managed node runtime delivers a console line in, under the TEXT log
+    // format: the instant it was written, the invocation it belongs to, the LEVEL of the
+    // console method that wrote it, and the formatted text — four tab-separated fields, in
+    // that order, which is what lets a client correlate a line to an invocation and filter
+    // by level. It is the same frame the runtime's own `Invoke Error` record carries
+    // ([`logInvokeError`]), so one runtime writes one kind of line.
+    //
+    // Under the STRUCTURED format the same record is ONE JSON object instead — the level,
+    // the message, the invocation and the instant as named members — because a function whose
+    // `LogFormat` is JSON has its application records delivered as records rather than as
+    // text ([`jsonRecords`]).
+    //
+    // A line written while NO invocation is bound — at module load, before a request
+    // reaches the handler — belongs to no invocation, so it is delivered as the text it is
+    // rather than attributed to one.
+    //
+    // Every one of these is a record the RUNTIME framed, so it is handed to the platform as
+    // one record and reaches CloudWatch Logs as one event however many line breaks the
+    // formatted text carries — a multi-line `console.log`, the stack of an error. That is
+    // what tells it apart from a write the handler made straight to `process.stdout`, which
+    // the platform frames by its lines.
+    function writeLine(level, args) {
+        var text = util.format.apply(null, Array.prototype.slice.call(args));
+        if (state === null || state.requestId === null || state.requestId === undefined) {
+            hostRecord(text + '\n');
+            return;
+        }
+        if (!admittedLevel(level)) {
+            return;
+        }
+        if (jsonRecords()) {
+            hostRecord(jsonRecord(level, Array.prototype.slice.call(args), text) + '\n');
+            return;
+        }
+        hostRecord(new Date().toISOString() + '\t' + state.requestId + '\t' + level + '\t'
+            + text + '\n');
+    }
+
+    // How much DETAIL each level names, in the order `ApplicationLogLevel` documents —
+    // "TRACE is the highest level and FATAL is the lowest" — which is the ladder the level
+    // the invocation's environment states is read on.
+    //
+    // Source: the model's `ApplicationLogLevel` enum (TRACE | DEBUG | INFO | WARN | ERROR |
+    // FATAL).
+    var LOG_LEVEL_DETAIL = {
+        TRACE: 0,
+        DEBUG: 1,
+        INFO: 2,
+        WARN: 3,
+        ERROR: 4,
+        FATAL: 5
+    };
+
+    // Whether a record at `level` is one this runtime writes at all: "Lambda only sends
+    // application logs at the selected level of detail and lower", and the managed runtimes
+    // apply that where the record is written. A function filtered at no level writes every
+    // record, and so does a record at a level the ladder does not place.
+    function admittedLevel(level) {
+        var configured = state === null ? null : state.logLevel;
+        if (configured === null || configured === undefined || configured === '') {
+            return true;
+        }
+        var threshold = LOG_LEVEL_DETAIL[String(configured).toUpperCase()];
+        var detail = LOG_LEVEL_DETAIL[level];
+        if (threshold === undefined || detail === undefined) {
+            return true;
+        }
+        return detail >= threshold;
+    }
+
+    // ONE application record under the STRUCTURED format: the instant it was written, its
+    // level, the invocation it belongs to and the MESSAGE.
+    //
+    // A single argument stays the value it is — an object logged under this format is a JSON
+    // object a client parses rather than the runtime's inspect text of it, and an Error is
+    // the error document it describes ([`errorMessage`]) — while several arguments are the
+    // formatted line they make, exactly as the text format states it. An Error among several
+    // arguments names its own class, message and stack on the record beside that line, which
+    // is what makes a logged failure readable as a record.
+    function jsonRecord(level, args, text) {
+        var record = {
+            timestamp: new Date().toISOString(),
+            level: level,
+            requestId: state.requestId
+        };
+        if (args.length === 1 && args[0] !== undefined) {
+            record.message = errorDocument(args[0]);
+        } else {
+            record.message = text;
+            for (var index = 0; index < args.length; index += 1) {
+                if (args[index] instanceof Error) {
+                    var reported = raised(args[index]);
+                    record.errorType = reported.errorType;
+                    record.errorMessage = reported.errorMessage;
+                    record.stackTrace = reported.trace;
+                    break;
+                }
+            }
+        }
+        return recordText(record, text);
+    }
+
+    // `value` as a record's message states it: the error DOCUMENT for an error — its class,
+    // its message and its stack, which is how a structured record carries one — and the value
+    // itself for anything else.
+    function errorDocument(value) {
+        if (!(value instanceof Error)) {
+            return value;
+        }
+        var reported = raised(value);
+        return {
+            errorType: reported.errorType,
+            errorMessage: reported.errorMessage,
+            stackTrace: reported.trace
+        };
+    }
+
+    // `record` as the text of one record. A message the serializer cannot carry — a value
+    // holding a cycle — leaves the record carrying the formatted line instead, so a log call
+    // never fails the invocation that made it.
+    function recordText(record, text) {
+        try {
+            return JSON.stringify(record);
+        } catch (error) {
+            record.message = text;
+            return JSON.stringify(record);
+        }
+    }
+
+    // Whether this invocation's records are the structured ones, which the invocation's own
+    // environment states as the function's configured `LogFormat`.
+    function jsonRecords() {
+        return state !== null && state.logFormat === JSON_LOG_FORMAT;
     }
 
     var console = {
-        log: function () { writeLine(arguments); },
-        info: function () { writeLine(arguments); },
-        debug: function () { writeLine(arguments); },
-        dir: function () { writeLine(arguments); },
-        warn: function () { writeLine(arguments); },
-        error: function () { writeLine(arguments); },
-        trace: function () { writeLine(arguments); }
+        log: function () { writeLine('INFO', arguments); },
+        info: function () { writeLine('INFO', arguments); },
+        debug: function () { writeLine('DEBUG', arguments); },
+        dir: function () { writeLine('INFO', arguments); },
+        warn: function () { writeLine('WARN', arguments); },
+        error: function () { writeLine('ERROR', arguments); },
+        trace: function () { writeLine('TRACE', arguments); }
     };
     globalThis.console = console;
 
@@ -844,9 +1312,231 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             };
         }
         installAbort();
+        installErrorStack();
+        installErrorText();
+        // The performance clock, and the worker types a program holds a channel's two ends
+        // by: taken off the core module that implements each, so a handler that imports the
+        // module and one that reads the global hold the same object.
+        globalThis.performance = requireId(CORE_PREFIX + 'perf_hooks').performance;
+        var threads = requireId(CORE_PREFIX + 'worker_threads');
+        globalThis.MessageChannel = threads.MessageChannel;
+        globalThis.MessagePort = threads.MessagePort;
+        globalThis.Worker = threads.Worker;
+        // The rest of the WHATWG surface ([`super::web_globals`]), installed with this
+        // runtime's own `require` so that those globals and the core modules behind them are
+        // one and the same. The installer is taken off the global object here, before a line
+        // of the package is loaded, exactly as the host functions were.
+        if (typeof globalThis.__installWebGlobals === 'function') {
+            var installWebGlobals = globalThis.__installWebGlobals;
+            delete globalThis.__installWebGlobals;
+            installWebGlobals(requireFrom('', [RUNTIME_ENTRY]));
+        }
         // "Error.stackTraceLimit ... The default value is 10": the number of frames an
         // error's own stack carries, which `NODE_OPTIONS` can set.
         Error.stackTraceLimit = 10;
+    }
+
+    // ---------------------------------------------------------------- error stacks
+
+    // The frames the ENGINE took for `error`, as its own text: one `    at <name> (<unit>)`
+    // line per frame, and nothing else — the engine's stack carries no head line.
+    //
+    // Read through the accessor `Error.prototype` carried before this runtime wrapped it, so
+    // it answers the frames even for an error whose `stack` a handler has since assigned.
+    function engineFrames(error) {
+        if (engineStack === null) {
+            return undefined;
+        }
+        try {
+            return engineStack.call(error);
+        } catch (unavailable) {
+            return undefined;
+        }
+    }
+
+    // The line a stack OPENS with: the error's own string representation — `<name>: <message>`,
+    // the name alone for an error carrying no message, and the message alone for one carrying
+    // no name.
+    //
+    // The message is the one the RUNTIME words for that error class ([`decorated`]), not the
+    // raw text the engine built: this line is what a handler that CAUGHT the error reads off
+    // its `stack` and writes to its log, and what the error document of one that did not
+    // catch it reports, so both read one wording of one failure.
+    function errorHead(error) {
+        var name = error.name === undefined || error.name === null ? 'Error' : String(error.name);
+        var message = error.message === undefined || error.message === null
+            ? ''
+            : decorated(String(error.message), error);
+        if (name === '') {
+            return message;
+        }
+        return message === '' ? name : name + ': ' + message;
+    }
+
+    // The property a PROPERTY ACCESS failure named, for the error the engine raises when the
+    // value it was read from or written to is `undefined` or `null`; `null` for every other
+    // error. The wording the runtime reports for the class is [`decorated`]'s; this reads the
+    // engine's own, which is where the property the access named is stated.
+    function accessedProperty(error) {
+        if (!(error instanceof TypeError)) {
+            return null;
+        }
+        var access = propertyAccess(error.message);
+        return access === null ? null : access.property;
+    }
+
+    // The unit, line and column one frame line names, or `null` for a line that names no
+    // position at all (a frame inside the engine's own code, which carries none).
+    function framePosition(line) {
+        var tail = /:(\d+):(\d+)(\)?)$/.exec(line);
+        if (tail === null) {
+            return null;
+        }
+        var head = line.slice(0, line.length - tail[0].length);
+        var open = head.lastIndexOf('(');
+        return {
+            unit: open < 0 ? head.replace(/^\s*at\s*/, '') : head.slice(open + 1),
+            line: Number(tail[1]),
+            column: Number(tail[2]),
+            // The line up to the position it ends with, and the parenthesis that closes it:
+            // what [`withColumn`] states another column between.
+            head: head,
+            closed: tail[3]
+        };
+    }
+
+    // That same frame line, naming `column` instead of the one it carries.
+    function withColumn(position, column) {
+        return position.head + ':' + position.line + ':' + column + position.closed;
+    }
+
+    // Line `at` of the unit a frame names, as the file holding it was written, or `null` for
+    // a unit this function holds no source for — the runtime's own entry module among them.
+    function unitLine(unit, at) {
+        var path = unit.indexOf(FILE_URL_PREFIX) === 0
+            ? unit.slice(FILE_URL_PREFIX.length)
+            : unit;
+        var id = idOfPath(path);
+        var source = id === null ? null : sourceOf(id);
+        if (source === null) {
+            return null;
+        }
+        var lines = source.split('\n');
+        return at >= 1 && at <= lines.length ? lines[at - 1] : null;
+    }
+
+    // The column `property` is written at on `text`, at or after `column`, as the position a
+    // frame names it by — `0` where the line does not state that access, which is every line
+    // naming the property by an expression rather than writing it.
+    function propertyColumn(text, column, property) {
+        var from = column < 1 ? 0 : column - 1;
+        var written = '.' + property;
+        for (;;) {
+            var at = text.indexOf(written, from);
+            if (at < 0) {
+                return 0;
+            }
+            // The written name ends the token it is: a longer name beginning with it is
+            // another property, and the access that failed is not in it.
+            var after = text.charAt(at + written.length);
+            if (after === '' || !/[A-Za-z0-9_$]/.test(after)) {
+                return at + 2;
+            }
+            from = at + 1;
+        }
+    }
+
+    // The frames of a PROPERTY ACCESS failure, its innermost frame naming the position the
+    // property is written at.
+    //
+    // A managed runtime names that frame by the property the access named, which is what
+    // tells a client WHICH access on the line failed; the engine embedded here names the
+    // position the expression the property is read from begins at instead. The property is in
+    // the failure's own message and the module's own source says where on the line it is
+    // written, so the frame the access was made in — the innermost one, the frames under it
+    // being named by their own calls — is named by that position.
+    function atAccessedProperty(frames, property) {
+        var lines = frames.split('\n');
+        var innermost = lines.length === 0 ? null : framePosition(lines[0]);
+        if (innermost === null) {
+            return frames;
+        }
+        var text = unitLine(innermost.unit, innermost.line);
+        if (text === null) {
+            return frames;
+        }
+        var column = propertyColumn(text, innermost.column, property);
+        if (column === 0) {
+            return frames;
+        }
+        lines[0] = withColumn(innermost, column);
+        return lines.join('\n');
+    }
+
+    // `stack` as a node runtime reports it: the error's own head line ([`errorHead`]), then one
+    // line per frame the engine took.
+    //
+    // The engine answers the FRAMES alone, so this runtime wraps its accessor — on
+    // `Error.prototype`, which is where the engine keeps it and where no error carries one of
+    // its own, so EVERY error reads this way whether the engine raised it or the handler
+    // constructed it. That head line is what tells code reading a failure by its `stack` WHAT
+    // failed: a handler that reports an error's stack — which is what a custom resource
+    // provider sends CloudFormation as its failure — otherwise reports frames with no class and
+    // no message in front of them.
+    //
+    // Assigning `stack` still replaces it: the assignment puts an own property on the error, as
+    // it does on a managed runtime, so what a handler put there is what reads back.
+    function installErrorStack() {
+        var held = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        if (held === undefined || typeof held.get !== 'function') {
+            return;
+        }
+        engineStack = held.get;
+        Object.defineProperty(Error.prototype, 'stack', {
+            configurable: true,
+            get: function () {
+                var taken = engineFrames(this);
+                // `Error.prepareStackTrace`: where one is installed, what IT answers is the
+                // stack — head line and all — so nothing is put in front of it.
+                if (typeof Error.prepareStackTrace === 'function') {
+                    return taken;
+                }
+                var frames = typeof taken === 'string' ? taken : '';
+                while (frames !== '' && frames.charAt(frames.length - 1) === '\n') {
+                    frames = frames.slice(0, frames.length - 1);
+                }
+                // A property access that failed is named by the property it named
+                // ([`atAccessedProperty`]).
+                var property = frames === '' ? null : accessedProperty(this);
+                if (property !== null) {
+                    frames = atAccessedProperty(frames, property);
+                }
+                var head = errorHead(this);
+                return frames === '' ? head : head + '\n' + frames;
+            },
+            set: function (value) {
+                Object.defineProperty(this, 'stack', {
+                    value: value,
+                    writable: true,
+                    enumerable: false,
+                    configurable: true
+                });
+            }
+        });
+    }
+
+    // An error AS TEXT — `String(error)`, `` `${error}` `` and `error.toString()`, the three
+    // spellings a handler writes one to its log by: the head line a stack opens with
+    // ([`errorHead`]), which is the `<name>: <message>` an `Error.prototype.toString` answers
+    // and carries the wording this runtime states for the class.
+    function installErrorText() {
+        Object.defineProperty(Error.prototype, 'toString', {
+            configurable: true,
+            writable: true,
+            value: function () {
+                return errorHead(this);
+            }
+        });
     }
 
     // The abort pair a cancellable asynchronous call is given: a signal with the one event
@@ -1095,9 +1785,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
 
     // What a node runtime reports for a value a handler threw. An ERROR reports its own
     // class, its message and its stack — whose first line is the "<ErrorType>: <message>"
-    // line, which this engine's stack does not carry, so it is stated here. Anything else
-    // reports the TYPE of the value and the value as text, with no trace at all, because a
-    // value that is not an error carries no stack to report.
+    // line, stated here from the class and the message this runtime reports, so the wording
+    // it reports and the wording the trace opens with are one. Anything else reports the TYPE
+    // of the value and the value as text, with no trace at all, because a value that is not an
+    // error carries no stack to report.
     function raised(error) {
         if (!(error instanceof Error)) {
             return {
@@ -1109,21 +1800,31 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         }
         var type = typeof error.name === 'string' && error.name !== '' ? error.name : 'Error';
         var message = error.message === undefined ? '' : String(error.message);
-        var trace = traceLines(type + ': ' + decorated(message));
-        if (typeof error.stack === 'string' && error.stack !== '') {
-            var frames = error.stack.split('\n');
-            for (var index = 0; index < frames.length; index += 1) {
-                if (frames[index] !== '') {
-                    trace.push(frames[index]);
+        var trace = traceLines(type + ': ' + decorated(message, error));
+        var frames = tracedFrames(error);
+        if (frames !== '') {
+            var lines = frames.split('\n');
+            for (var index = 0; index < lines.length; index += 1) {
+                if (lines[index] !== '') {
+                    trace.push(lines[index]);
                 }
             }
         }
         return {
             outcome: 'raised',
             errorType: type,
-            errorMessage: decorated(message),
+            errorMessage: decorated(message, error),
             trace: trace
         };
+    }
+
+    // The part of an error's `stack` that follows the head line it opens with
+    // ([`errorHead`]) — which, for an error whose stack a handler ASSIGNED, is the text that
+    // handler put there, since an assigned stack opens with no head line of this runtime's.
+    function tracedFrames(error) {
+        var stack = typeof error.stack === 'string' ? error.stack : '';
+        var head = errorHead(error);
+        return head !== '' && stack.indexOf(head) === 0 ? stack.slice(head.length) : stack;
     }
 
     // How many entries of a reported trace its HEAD line occupies: one per line of the
@@ -1133,7 +1834,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     }
 
     // The message the RUNTIME reports for an error class whose own wording it states rather
-    // than the engine's. Four of them:
+    // than the engine's. Five of them:
     //
     // * `require` is not a binding of ES module scope, and a module that reaches for it is
     //   told which of the two module systems it is in and what to use instead;
@@ -1146,7 +1847,9 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     //   client reads in the function's log and in the error document the invocation answers.
     //   The class, the property name and the value read are the engine's own; only the
     //   wording is the runtime's.
-    function decorated(message) {
+    // * a CALL of a value that is not callable names the EXPRESSION the call named in front
+    //   of the failure — "<expression> is not a function" ([`calledExpression`]).
+    function decorated(message, error) {
         if (message === 'require is not defined') {
             var told = 'require is not defined in ES module scope, you can use import instead';
             return state !== null && state.esModuleHint !== null && state.esModuleHint !== undefined
@@ -1157,15 +1860,315 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         if (keyword !== null) {
             return "Unexpected token '" + keyword[1] + "'";
         }
-        var read = /^cannot read property '(.*)' of (undefined|null)$/.exec(message);
-        if (read !== null) {
-            return 'Cannot read properties of ' + read[2] + " (reading '" + read[1] + "')";
+        var access = propertyAccess(message);
+        if (access !== null) {
+            return access.read
+                ? 'Cannot read properties of ' + access.value
+                    + " (reading '" + access.property + "')"
+                : 'Cannot set properties of ' + access.value
+                    + " (setting '" + access.property + "')";
         }
-        var written = /^cannot set property '(.*)' of (undefined|null)$/.exec(message);
-        if (written !== null) {
-            return 'Cannot set properties of ' + written[2] + " (setting '" + written[1] + "')";
+        if (message === NOT_A_FUNCTION) {
+            var called = calledExpression(error);
+            return called === null ? message : called + ' is not a function';
         }
         return message;
+    }
+
+    // The property ACCESS the engine's own wording states: which direction the access was in,
+    // the property it named, and the value — `undefined` or `null` — it was made on. `null`
+    // for a message that is not that failure's.
+    //
+    // The ONE place this runtime reads that wording. Both what it reports for the class
+    // ([`decorated`]) and the position it names the access at ([`atAccessedProperty`]) are
+    // stated from what this answers, so one reading of the engine's message serves both.
+    function propertyAccess(message) {
+        var access = /^cannot (read|set) property '(.*)' of (undefined|null)$/.exec(
+            typeof message === 'string' ? message : ''
+        );
+        if (access === null) {
+            return null;
+        }
+        return { read: access[1] === 'read', property: access[2], value: access[3] };
+    }
+
+    // What the engine words a CALL of a value that is not callable as: the failure alone,
+    // naming nothing of the call it was made at.
+    var NOT_A_FUNCTION = 'not a function';
+
+    // The characters an identifier, a property name or a number is written with.
+    var WORD = /[A-Za-z0-9_$]/;
+
+    // The EXPRESSION a call that failed named, as the module's own source writes it — what a
+    // managed runtime reports in front of that failure, and `null` where this runtime cannot
+    // read it off the source.
+    //
+    // The engine states the failure alone, and its innermost frame names the position the
+    // call was made at: the property a MEMBER call names, and the start of the expression a
+    // call of any other form names. From that position the expression is read off the line
+    // the frame names — the chain the call is the end of, with any argument list INSIDE it
+    // elided, which is how a managed runtime renders one.
+    //
+    // Reading it is best-effort by nature: a frame of a module this function holds no source
+    // for (the runtime's own), and a position the line does not state a call at, are answered
+    // with nothing at all, so the engine's own wording stands rather than a guessed one.
+    function calledExpression(error) {
+        if (!(error instanceof TypeError)) {
+            return null;
+        }
+        try {
+            var frames = engineFrames(error);
+            var lines = typeof frames === 'string' ? frames.split('\n') : [];
+            var innermost = lines.length === 0 ? null : framePosition(lines[0]);
+            if (innermost === null || innermost.column < 1) {
+                return null;
+            }
+            var text = unitLine(innermost.unit, innermost.line);
+            return text === null ? null : calleeWritten(text, innermost.column - 1);
+        } catch (unreadable) {
+            // The wording of a failure is not itself a failure: an expression that cannot be
+            // read leaves the engine's own message as the one reported.
+            return null;
+        }
+    }
+
+    // The callee of the call written at `at` on `text`: from where the expression begins to
+    // the argument list the call hands it.
+    function calleeWritten(text, at) {
+        var before = lastWordlessBefore(text, at);
+        var connector = before < 0 ? '' : text.charAt(before);
+        var list = null;
+        if (connector === '.') {
+            // A member call: the position is the property, and the list follows it.
+            list = listAfter(text, wordEnd(text, at));
+        } else if (connector === '[') {
+            // A member call through a computed key: the list follows the key's brackets.
+            var closed = groupEnd(text, before);
+            list = closed < 0 ? null : listAfter(text, closed + 1);
+        } else {
+            // Any other call: the position is the start of the callee, whose own chain the
+            // list ends.
+            list = lastListOfChain(text, at);
+        }
+        if (list === null) {
+            return null;
+        }
+        var written = text.slice(calleeStart(text, at), list).trim();
+        return written === '' ? null : elidedLists(written);
+    }
+
+    // The index of the last character before `at` that is not a space, or `-1` for a position
+    // with nothing but spaces in front of it.
+    function lastWordlessBefore(text, at) {
+        var index = at;
+        while (index > 0 && /\s/.test(text.charAt(index - 1))) {
+            index -= 1;
+        }
+        return index - 1;
+    }
+
+    // The index just past the identifier, property name or number written at `from`.
+    function wordEnd(text, from) {
+        var index = from;
+        while (index < text.length && WORD.test(text.charAt(index))) {
+            index += 1;
+        }
+        return index;
+    }
+
+    // The index of the argument list opening at or after `from`, or `null` where what follows
+    // is not a call at all.
+    function listAfter(text, from) {
+        var index = from;
+        while (index < text.length && /\s/.test(text.charAt(index))) {
+            index += 1;
+        }
+        return text.charAt(index) === '(' ? index : null;
+    }
+
+    // The index of the bracket closing the group that opens at `open`, or `-1` for a group
+    // the line does not close. Nested groups and the text of a string literal are stepped
+    // over, so the bracket answered is the one that closes this group.
+    function groupEnd(text, open) {
+        var depth = 0;
+        var index = open;
+        while (index < text.length) {
+            var ch = text.charAt(index);
+            if (ch === "'" || ch === '"' || ch === '`') {
+                index = stringEnd(text, index);
+                continue;
+            }
+            if (ch === '(' || ch === '[' || ch === '{') {
+                depth += 1;
+            } else if (ch === ')' || ch === ']' || ch === '}') {
+                depth -= 1;
+                if (depth === 0) {
+                    return index;
+                }
+            }
+            index += 1;
+        }
+        return -1;
+    }
+
+    // The index just past the string literal that opens at `open`.
+    function stringEnd(text, open) {
+        var quote = text.charAt(open);
+        var index = open + 1;
+        while (index < text.length) {
+            var ch = text.charAt(index);
+            if (ch === '\\') {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            if (ch === quote) {
+                return index;
+            }
+        }
+        return index;
+    }
+
+    // The LAST argument list of the member-and-call chain that starts at `at`: the list of
+    // the call the chain ends in, which is the call that was made of the expression in front
+    // of it. `null` for a chain holding no call at all.
+    function lastListOfChain(text, at) {
+        var index = at;
+        var list = null;
+        while (index < text.length) {
+            var ch = text.charAt(index);
+            if (WORD.test(ch) || ch === '.' || ch === '?') {
+                index += 1;
+                continue;
+            }
+            if (ch === '(' || ch === '[') {
+                var closed = groupEnd(text, index);
+                if (closed < 0) {
+                    return ch === '(' ? index : list;
+                }
+                if (ch === '(') {
+                    list = index;
+                }
+                index = closed + 1;
+                continue;
+            }
+            return list;
+        }
+        return list;
+    }
+
+    // Where the expression a call was made of BEGINS, walking back from the position `at` the
+    // frame names: over each member step and the operand it was taken on, so the whole chain
+    // in front of the call is named and nothing in front of the chain is.
+    function calleeStart(text, at) {
+        var start = at;
+        for (;;) {
+            var before = lastWordlessBefore(text, start);
+            if (before < 0) {
+                return start;
+            }
+            var step = before;
+            var ch = text.charAt(before);
+            if (ch === '.') {
+                // The same step, written as an optional chain.
+                var optional = lastWordlessBefore(text, before);
+                step = optional >= 0 && text.charAt(optional) === '?' ? optional : before;
+            } else if (ch !== '[') {
+                return start;
+            }
+            var operand = operandStart(text, step);
+            if (operand === null) {
+                return start;
+            }
+            start = operand;
+        }
+    }
+
+    // Where the operand that ends just before `before` begins — an identifier or number, a
+    // bracketed group, or a string literal — or `null` for anything else, which is not part of
+    // the chain the call was made on.
+    function operandStart(text, before) {
+        var end = lastWordlessBefore(text, before);
+        if (end < 0) {
+            return null;
+        }
+        var ch = text.charAt(end);
+        if (ch === ')' || ch === ']') {
+            var open = groupStart(text, end);
+            return open < 0 ? null : open;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+            var quoted = stringStart(text, end);
+            return quoted < 0 ? null : quoted;
+        }
+        if (WORD.test(ch)) {
+            var index = end;
+            while (index > 0 && WORD.test(text.charAt(index - 1))) {
+                index -= 1;
+            }
+            return index;
+        }
+        return null;
+    }
+
+    // The index of the bracket that opens the group closing at `close`, or `-1` for a group
+    // the line does not open.
+    function groupStart(text, close) {
+        var depth = 0;
+        var index = close;
+        while (index >= 0) {
+            var ch = text.charAt(index);
+            if (ch === ')' || ch === ']' || ch === '}') {
+                depth += 1;
+            } else if (ch === '(' || ch === '[' || ch === '{') {
+                depth -= 1;
+                if (depth === 0) {
+                    return index;
+                }
+            }
+            index -= 1;
+        }
+        return -1;
+    }
+
+    // The index of the quote that opens the string literal closing at `close`, or `-1` for a
+    // literal the line does not open.
+    function stringStart(text, close) {
+        var quote = text.charAt(close);
+        var index = close - 1;
+        while (index >= 0) {
+            if (text.charAt(index) === quote && text.charAt(index - 1) !== '\\') {
+                return index;
+            }
+            index -= 1;
+        }
+        return -1;
+    }
+
+    // The chain `written` with every argument list in it elided: a managed runtime names what
+    // was called rather than what each call inside it was handed, so a list is reported as the
+    // one it is and not as its arguments.
+    function elidedLists(written) {
+        var out = '';
+        var index = 0;
+        while (index < written.length) {
+            var ch = written.charAt(index);
+            // A `(` that opens a CALL's list follows the expression called; one that opens a
+            // grouped expression follows nothing, and is written as the source has it.
+            var after = index === 0 ? '' : written.charAt(lastWordlessBefore(written, index));
+            if (ch === '(' && (WORD.test(after) || after === ')' || after === ']')) {
+                var closed = groupEnd(written, index);
+                if (closed < 0) {
+                    return out + written.slice(index);
+                }
+                out = out + '(...)';
+                index = closed + 1;
+                continue;
+            }
+            out = out + ch;
+            index += 1;
+        }
+        return out;
     }
 
     // Why the module that is running is being treated as an ES module, when that is the
@@ -1229,12 +2232,31 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // id, the ERROR level and the error document, which is where a client reads what a
     // failed invocation came to. Written once per invocation, because one invocation fails
     // once.
+    //
+    // Under the STRUCTURED format it is ONE JSON object like every other record of such a
+    // function, carrying the error's class, message and stack as named members.
     function logInvokeError(reported) {
         if (state === null || state.loggedError) {
             return;
         }
         state.loggedError = true;
-        hostLog(new Date().toISOString() + '\t' + state.requestId + '\tERROR\tInvoke Error \t'
+        if (!admittedLevel('ERROR')) {
+            return;
+        }
+        if (jsonRecords()) {
+            hostRecord(JSON.stringify({
+                timestamp: new Date().toISOString(),
+                level: 'ERROR',
+                requestId: state.requestId,
+                message: {
+                    errorType: reported.errorType,
+                    errorMessage: reported.errorMessage,
+                    stackTrace: reported.trace
+                }
+            }) + '\n');
+            return;
+        }
+        hostRecord(new Date().toISOString() + '\t' + state.requestId + '\tERROR\tInvoke Error \t'
             + JSON.stringify({
                 errorType: reported.errorType,
                 errorMessage: reported.errorMessage,
@@ -1546,7 +2568,19 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         settle(serialized(state.callbackValue));
     }
 
-    function callHandler(entry, event, context) {
+    // Call the handler the invocation resolved, with the event and the context held for it
+    // ([`invoke`]).
+    //
+    // The call is made from a JOB of the runtime's own, so this is the only frame of the
+    // runtime underneath the deployment package's own frames in a stack taken inside the
+    // handler: a managed runtime AWAITS the handler's answer, and what scheduled the call it
+    // awaits is no longer on the stack by the time the handler runs. The arguments are read
+    // off the invocation rather than passed in for that reason — a function that passed them
+    // on would be a frame of the runtime on that stack too.
+    function callHandler() {
+        var entry = state.invocation.entry;
+        var event = state.invocation.event;
+        var context = state.invocation.context;
         if (entry[STREAMING_MARK] === RESPONSE_STREAMING) {
             var chunks = [];
             return callStreamingHandler(entry, event, context, responseStream(chunks), chunks);
@@ -1615,7 +2649,14 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             // told the invoke phase begins now and answers the instant that `Timeout` is up
             // at — which is what the context reports as the time remaining.
             input.deadlineEpochMs = hostBeginInvocation();
-            return callHandler(entry, event, makeContext(input));
+            state.invocation = {
+                entry: entry,
+                event: event,
+                context: makeContext(input)
+            };
+            // The handler runs in a job of the runtime's own, which is what the only frame
+            // of the runtime on a stack taken inside it comes from ([`callHandler`]).
+            return Promise.resolve().then(callHandler);
         }, function (error) {
             // How the node runtime classifies a module that would not load: a module it
             // could not find, source that would not compile, and anything else the
@@ -1629,7 +2670,7 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             if (error instanceof SyntaxError) {
                 return runtimeFailure(
                     'Runtime.UserCodeSyntaxError',
-                    'SyntaxError: ' + decorated(error.message)
+                    'SyntaxError: ' + decorated(error.message, error)
                 );
             }
             return raised(error);
@@ -1646,9 +2687,18 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             callbackError: null,
             callbackValue: null,
             requestId: input.requestId,
+            // The FORM this invocation's records take, which its own environment states.
+            logFormat: input.environment.AWS_LAMBDA_LOG_FORMAT,
+            // The LEVEL its application records are filtered at, which its own environment
+            // states as the function's `ApplicationLogLevel`: a record more detailed than
+            // this is one the runtime does not write at all ([`admittedLevel`]).
+            logLevel: input.environment.AWS_LAMBDA_LOG_LEVEL,
             esModuleHint: null,
             loggedError: false,
-            rejections: []
+            rejections: [],
+            // What the handler is called with, once the invocation has resolved it
+            // ([`callHandler`]).
+            invocation: null
         };
         nodeMajor = input.nodeMajor;
         installProcess(input);
@@ -1709,6 +2759,54 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         // that resolves to nothing fails the way a `require` of the same specifier does.
         moduleNotFound: moduleNotFound,
         requireId: requireId,
+        // A FRESH instance of a module of this function's own mounts, which is what a
+        // WORKER's entry point is: a worker shares no module cache with the thread that
+        // started it, so the module is compiled and run again — with its own `module` and
+        // `exports`, its own `require` resolving from its own directory, and its own
+        // `__filename`/`__dirname`. `source` stands in for the file's own text, which is what
+        // an entry point passed as source rather than as a path is
+        // ([`core_modules`]'s `worker_threads`, `new Worker(code, { eval: true })`).
+        //
+        // It is no new reach: the path is resolved by the same [`idOfPath`] every other
+        // lookup goes through, so only an entry of this function's own mounts is read, and
+        // the `require` the instance is given is the one every module of the package gets.
+        freshModule: function (filename, source) {
+            var id = typeof filename === 'string' ? idOfPath(filename) : null;
+            if (id === null) {
+                return null;
+            }
+            var text = typeof source === 'string' ? source : sourceOf(id);
+            if (text === null) {
+                return null;
+            }
+            var named = filenameOf(id);
+            var directory = directoryOf(id);
+            return function () {
+                var module = {
+                    id: named,
+                    filename: named,
+                    exports: {},
+                    loaded: false,
+                    children: [],
+                    paths: searchPaths(directory)
+                };
+                var compiled = compileModule(
+                    named,
+                    'export default function (exports, require, module, __filename, '
+                        + '__dirname) {' + text + '\n};\n'
+                );
+                compiled.call(
+                    module.exports,
+                    module.exports,
+                    requireFrom(directory, [named, RUNTIME_ENTRY]),
+                    module,
+                    named,
+                    filenameOf(directory)
+                );
+                module.loaded = true;
+                return module.exports;
+            };
+        },
         // The three computations the `crypto` core module is served by, the symmetric
         // transform beside them, and the two reads the `fs` one answers from the read-only
         // mounts.
@@ -1747,6 +2845,49 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             }
             return derived;
         },
+        // The key the iterated construction derives from the parts a password-based
+        // derivation is given ([`super::digest::pbkdf2`]).
+        pbkdf2: function (parts, iterations, length) {
+            var derived = hostPbkdf2(parts, iterations, length);
+            if (derived === null || derived === undefined) {
+                throw new RangeError('Invalid key length');
+            }
+            return derived;
+        },
+        // The two directions of the DEFLATE stream the `zlib` core module computes
+        // ([`super::compress`]): the wrapper names the stream, and a wrapper this runtime
+        // does not compute — or a call past the host's own ceiling — is refused rather than
+        // answered with bytes of another stream.
+        deflate: function (format, level, data) {
+            var compressed = hostDeflate(format, level, data);
+            if (compressed === null || compressed === undefined) {
+                throw new Error('unsupported compression');
+            }
+            return compressed;
+        },
+        inflate: function (format, data) {
+            var inflated = hostInflate(format, data);
+            if (inflated === null || inflated === undefined) {
+                throw new Error('incorrect data check');
+            }
+            return inflated;
+        },
+        // The checksum that same module computes over bytes ([`super::compress::crc32`]).
+        crc32: function (data, seed) {
+            var checksum = hostCrc32(data, seed);
+            if (checksum === null || checksum === undefined) {
+                throw new RangeError('Invalid data length');
+            }
+            return checksum;
+        },
+        // The addresses a host name resolves to inside this execution environment, which is
+        // the ONE reading of a name the whole runtime shares
+        // ([`super::super::guest_resolver`]): a name no zone this emulator holds names an
+        // address under resolves to none.
+        resolveAddresses: function (host) {
+            var resolved = hostResolve(typeof host === 'string' ? host : '');
+            return resolved === null || resolved === undefined ? [] : resolved;
+        },
         randomHex: function (count) {
             var drawn = hostRandomHex(count);
             if (drawn === null || drawn === undefined) {
@@ -1766,10 +2907,32 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             }
             return out;
         },
+        // How large the `/tmp` of this execution environment is, which the filesystem module
+        // writes into and reports: the function's own `EphemeralStorage.Size`, as the host
+        // states it.
+        ephemeralBytes: function () {
+            return hostEphemeralBytes();
+        },
         // The ONE call the AWS SDK this runtime supplies makes: the host decides which
-        // services are reachable, signs the request and dispatches it.
-        awsCall: function (service, operation, region, body) {
-            return hostAwsCall(service, operation, region, body);
+        // services are reachable, signs the request and dispatches it. The credentials the
+        // CLIENT was built with travel with the call, so a client built with a session the
+        // handler was vended is signed as that session; one built with none is signed as the
+        // identity the invocation was given. The ENDPOINT it was built with travels for the
+        // same reason: that is where the SDK sends such a client's calls.
+        awsCall: function (service, operation, region, body, credentials, endpoint) {
+            return hostAwsCall(
+                service,
+                operation,
+                region,
+                body,
+                typeof credentials === 'string' ? credentials : '',
+                typeof endpoint === 'string' ? endpoint : ''
+            );
+        },
+        // The ONE request the `http` and `https` core modules send: the host decides which
+        // addresses are reachable, signs the request and dispatches it.
+        httpSend: function (method, url, headers, body) {
+            return hostHttpSend(method, url, headers, body);
         },
         // The offset of a named time zone at an instant, which `Intl` and the local reading
         // of `Date` stand on.

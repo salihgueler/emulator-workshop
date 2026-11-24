@@ -2,8 +2,9 @@
 
 //! @op BatchGetRepositoryScanningConfiguration
 //!
-//! Reports the scanning configuration of each named repository, computed from the
-//! stored repository records (see [`crate::state::Repo::to_scanning_configuration`]).
+//! Reports the scanning configuration in force on each named repository, computed from
+//! the stored repository record and the registry's own stored scanning configuration (see
+//! [`crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State::repository_scanning_configuration`]).
 //! This is a batch read: a name that matches no repository is reported in `failures`
 //! rather than failing the whole call.
 //!
@@ -159,9 +160,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .into(),
             );
         };
-        // Nothing here is regional or registry-scoped: the request names only repository
-        // names, and every repository this emulator holds is in its own registry.
-        let _ = ctx;
+        // The request names only repository names, and a name addresses the repository of
+        // that name in the registry of the Region the call was signed for: an Amazon ECR
+        // registry is one account's in one Region.
+        let region = crate::state::request_region(ctx.parts());
 
         let store = state.lock();
 
@@ -172,9 +174,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut scanning_configurations = Vec::with_capacity(input.repository_names.len());
         let mut failures = Vec::new();
         for name in &input.repository_names {
-            match store.repositories.get(name) {
-                Some(repo) => scanning_configurations.push(repo.to_scanning_configuration()),
-                None => failures.push(RepositoryScanningConfigurationFailure {
+            match store.repository(&region, name) {
+                // The configuration a repository reports is the registry configuration in
+                // force on it, which is the store's own projection of the two standing
+                // instructions — see
+                // [`crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State::repository_scanning_configuration`].
+                Ok(repo) => {
+                    scanning_configurations.push(store.repository_scanning_configuration(repo));
+                }
+                Err(_) => failures.push(RepositoryScanningConfigurationFailure {
                     repository_name: Some(name.clone()),
                     failure_code: Some(REPOSITORY_NOT_FOUND_FAILURE.to_string()),
                     failure_reason: Some(REPOSITORY_NOT_FOUND_FAILURE.to_string()),

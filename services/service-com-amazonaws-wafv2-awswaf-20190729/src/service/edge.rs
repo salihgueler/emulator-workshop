@@ -54,8 +54,13 @@
 //!   `CustomResponseBodyKey` names; with none, the protected resource's own service
 //!   renders its forbidden answer ([`EdgeDecision::custom_response`] is `None`).
 //! * `Captcha` and `Challenge` are terminating too, and a request carrying no
-//!   solved token is answered with the status WAF serves the puzzle under
-//!   ([`CAPTCHA_STATUS`], [`CHALLENGE_STATUS`]).
+//!   solved token is answered BY WAF, out of the envelope those two actions document:
+//!   the status WAF serves the puzzle under ([`CAPTCHA_STATUS`], [`CHALLENGE_STATUS`])
+//!   and [`ACTION_HEADER`] naming the action that intercepted the request
+//!   ([`EdgeDecision::response_headers`]), which is what a client's CAPTCHA or
+//!   challenge integration reads to tell an interception from an ordinary answer
+//!   carrying the same status. WAF's own record of the request reports that token
+//!   inspection as well ([`SampledHTTPRequest::captcha_response`]).
 //!
 //! # What this module does not inspect, and what it answers instead
 //!
@@ -114,6 +119,46 @@ pub const CAPTCHA_STATUS: u16 = 405;
 /// The status WAF serves a silent challenge under, the `Challenge` counterpart of
 /// [`CAPTCHA_STATUS`]: WAF answers with `202` and the challenge script.
 pub const CHALLENGE_STATUS: u16 = 202;
+
+/// The status a `Block` is refused under where the protected resource's own service
+/// words no refusal of its own.
+const BLOCK_STATUS: u16 = 403;
+
+/// The header WAF stamps on the response it serves ITSELF for a request a `Captcha` or
+/// a `Challenge` action intercepted.
+///
+/// `CaptchaAction` documents the whole envelope of such a response — "WAF generates a
+/// response that it sends back to the client, which includes the following: the header
+/// `x-amzn-waf-action` with a value of `captcha`" beside "the HTTP status code `405
+/// Method Not Allowed`" — and `ChallengeAction` states the same for its own token under
+/// `challenge` and `202`. The header is the fixed action token, and it is what a
+/// client's CAPTCHA or challenge integration reads, together with the status, to tell a
+/// WAF interception from an ordinary answer carrying that status.
+pub const ACTION_HEADER: &str = "x-amzn-waf-action";
+
+/// The [`ACTION_HEADER`] value of a `Captcha` interception (`CaptchaAction`: "the header
+/// `x-amzn-waf-action` with a value of `captcha`").
+pub const CAPTCHA_ACTION_TOKEN: &str = "captcha";
+
+/// The [`ACTION_HEADER`] value of a `Challenge` interception (`ChallengeAction`: "the
+/// header `x-amzn-waf-action` with a value of `challenge`").
+pub const CHALLENGE_ACTION_TOKEN: &str = "challenge";
+
+/// The cookie a client presents a WAF token in, which is the cookie WAF's own CAPTCHA
+/// and challenge scripts store the token they acquired in.
+///
+/// A request carrying none presents no token for the inspection a `Captcha` or
+/// `Challenge` action runs to evaluate, which is what that inspection reports as its
+/// `FailureReason` ([`TOKEN_MISSING_FAILURE`]).
+const TOKEN_COOKIE: &str = "aws-waf-token";
+
+/// `FailureReason$TOKEN_MISSING`: the request presented no token at all for the
+/// inspection to evaluate.
+const TOKEN_MISSING_FAILURE: &str = "TOKEN_MISSING";
+
+/// `FailureReason$TOKEN_INVALID`: the request presented a token the inspection could not
+/// verify as one WAF issued.
+const TOKEN_INVALID_FAILURE: &str = "TOKEN_INVALID";
 
 /// The most requests one web ACL's sample population holds: WAF draws a sample "from
 /// among the first 5,000 requests that your Amazon Web Services resource received
@@ -213,25 +258,49 @@ impl InspectedRequest {
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        // The address the request came from. A request served in process crossed no
-        // socket from a remote peer, so there is no connection address; one that
-        // traversed a proxy still states where it came from, in its forwarded-for header.
-        let client_ip = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(FORWARDED_FOR_HEADER))
-            .and_then(|(_, value)| value.split(',').next())
-            .map(str::trim)
-            .filter(|address| address.parse::<IpAddr>().is_ok())
-            .unwrap_or(IN_PROCESS_CLIENT_IP)
-            .to_string();
+        Self::of_parts(req.method(), uri_path, query_string, headers, body)
+    }
+
+    /// The same reading, for a protected resource's service that read the request off a
+    /// SOCKET of its own rather than through this emulator's front door — an endpoint served
+    /// on a core-owned listener, where the request arrives as its own method, target and
+    /// header list rather than as an already-routed request.
+    ///
+    /// The fields mean exactly what [`Self::of_http`] states they do, and the address the
+    /// request came from is derived the one way ([`client_ip_of`]), so the two callers cannot
+    /// differ on what a `FieldToMatch` names.
+    pub fn of_parts(
+        method: &str,
+        uri_path: &str,
+        query_string: &str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Self {
         Self {
-            method: req.method().to_string(),
+            method: method.to_string(),
             uri_path: uri_path.to_string(),
             query_string: query_string.to_string(),
+            client_ip: client_ip_of(&headers),
             headers,
             body,
-            client_ip,
         }
+    }
+
+    /// The WAF token this request PRESENTS, out of the cookie WAF's own scripts store
+    /// the token they acquired in ([`TOKEN_COOKIE`]); `None` for a request presenting
+    /// none.
+    ///
+    /// Read through [`cookies`], the one reading of a request's `Cookie` headers in this
+    /// module, so the token inspection and a `FieldToMatch$Cookies` statement cannot
+    /// differ on what a request carries.
+    ///
+    /// Presenting one is not holding a valid one: what the token inspection a `Captcha`
+    /// or `Challenge` action runs makes of it is that inspection's own report.
+    fn presented_token(&self) -> Option<String> {
+        cookies(self)
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(TOKEN_COOKIE))
+            .map(|(_, value)| value)
     }
 
     /// The first value of the header `name` (compared case-insensitively, as HTTP
@@ -287,6 +356,25 @@ impl InspectedRequest {
             headers: Some(headers),
         }
     }
+}
+
+/// The address one inbound request came from, as every protected resource's service reads
+/// it: the first address its forwarded-for header states, and [`IN_PROCESS_CLIENT_IP`] for a
+/// request that states none.
+///
+/// A request served in process crossed no socket from a remote peer, so there is no
+/// connection address; one that traversed a proxy still states where it came from, in its
+/// forwarded-for header. THE one reading of it, so no two callers can differ on the address
+/// an `IPSetReferenceStatement` or a rate-based rule aggregates on.
+pub fn client_ip_of(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(FORWARDED_FOR_HEADER))
+        .and_then(|(_, value)| value.split(',').next())
+        .map(str::trim)
+        .filter(|address| address.parse::<IpAddr>().is_ok())
+        .unwrap_or(IN_PROCESS_CLIENT_IP)
+        .to_string()
 }
 
 /// `value` cut to at most `budget` bytes, on a character boundary.
@@ -358,10 +446,47 @@ impl EdgeAction {
             // resource's own service, which words its own forbidden answer: WAF
             // serves `403` for it, and a service with a configurable refusal (API
             // Gateway's `WAF_FILTERED` gateway response) renders that instead.
-            Self::Block => Some(403),
+            Self::Block => Some(BLOCK_STATUS),
+            // The two actions WAF answers out of its own envelope, status and all.
+            Self::Captcha | Self::Challenge => self.served_status(),
+        }
+    }
+
+    /// The status WAF ITSELF answered a request this action terminated the evaluation
+    /// of with, or `None` for an action whose response the protected resource's own
+    /// service (or its origin) produced.
+    ///
+    /// `Captcha` and `Challenge` are the two actions WAF answers at the edge out of an
+    /// envelope of its own — the status and the [`ACTION_HEADER`] both documented on
+    /// `CaptchaAction` and `ChallengeAction` — so WAF knows the code the client was
+    /// sent and reports it. A `Block` with no `CustomResponse` is answered by the
+    /// protected resource's own service, which words its own refusal, and an `Allow`
+    /// is answered by the origin, so WAF sent neither of those.
+    pub fn served_status(self) -> Option<u16> {
+        match self {
             Self::Captcha => Some(CAPTCHA_STATUS),
             Self::Challenge => Some(CHALLENGE_STATUS),
+            Self::Allow | Self::Block => None,
         }
+    }
+
+    /// The [`ACTION_HEADER`] value this action is named by on the response WAF serves
+    /// itself, or `None` for an action that serves no such response.
+    pub fn action_token(self) -> Option<&'static str> {
+        match self {
+            Self::Captcha => Some(CAPTCHA_ACTION_TOKEN),
+            Self::Challenge => Some(CHALLENGE_ACTION_TOKEN),
+            Self::Allow | Self::Block => None,
+        }
+    }
+
+    /// The headers WAF puts on the response it serves ITSELF for a request this action
+    /// terminated the evaluation of: [`ACTION_HEADER`] naming the action, for the two
+    /// actions that document one, and nothing for every other action.
+    pub fn response_headers(self) -> Vec<(String, String)> {
+        self.action_token()
+            .map(|token| vec![(ACTION_HEADER.to_string(), token.to_string())])
+            .unwrap_or_default()
     }
 }
 
@@ -394,6 +519,15 @@ pub struct EdgeDecision {
     /// `CustomResponse`; `None` when the protected resource's own service words the
     /// refusal.
     pub custom_response: Option<EdgeResponse>,
+    /// The headers WAF stamps on the response it serves ITSELF for this request, on top
+    /// of whatever the refusal's own response carries: [`ACTION_HEADER`] naming the
+    /// action for a request a `Captcha` or a `Challenge` action intercepted, and nothing
+    /// at all for every other decision ([`EdgeAction::response_headers`]).
+    ///
+    /// Carried on the decision rather than left to each protected resource's own service
+    /// to know, because it is part of the response WAF generates for an interception
+    /// rather than of the resource's own answer.
+    pub response_headers: Vec<(String, String)>,
     /// The web ACL rule that decided, or `None` when the `DefaultAction` did.
     pub rule_name: Option<String>,
     /// The rule WITHIN a rule group that decided, as
@@ -445,6 +579,64 @@ struct Recorded {
     /// One entry per rule dimension that is sending metrics, and the action it
     /// applied.
     acted: Vec<super::metrics::ActedDimension>,
+    /// One entry per rule that MATCHED the request without ending the evaluation, and
+    /// the action it applied: the rule as a record names it, and
+    /// [`COUNT_ACTION_VALUE`] or [`EXCLUDED_AS_COUNT_ACTION_VALUE`]. Unlike the two
+    /// above, this is kept whatever the dimension's `VisibilityConfig` says, because
+    /// it is part of the LOG RECORD of the request ([`super::logs`]) rather than of
+    /// WAF's own reporting, and a logging configuration is enabled on the web ACL
+    /// rather than per rule.
+    non_terminating: Vec<(String, String)>,
+    /// One entry per rule GROUP the web ACL RAN the request against, in the order the
+    /// groups ran ([`GroupActivity`]). Kept for the same reason as
+    /// [`Self::non_terminating`]: it is part of the log record of the request rather
+    /// than of WAF's own per-dimension reporting.
+    rule_groups: Vec<GroupActivity>,
+}
+
+/// What ONE rule group the web ACL ran did to the request.
+///
+/// A rule group is a dimension of its own in a record: the rule that decided inside it
+/// and the rules of it that only counted the request are named by their GROUP-LOCAL
+/// names, under the group that ran them, because that is the name the group's own
+/// `RuleSummary` gives them — the web ACL rule that runs the group is what the record
+/// names as the rule that terminated the evaluation.
+///
+/// Every group the request was EVALUATED against has one, whether or not any of its rules
+/// matched: the group ran, so what it made of the request — possibly nothing — is part of
+/// the record. A group the request never reached has none, which is why a group whose
+/// `ScopeDownStatement` the request does not satisfy produces no entry.
+#[derive(Debug, Clone, Default)]
+pub struct GroupActivity {
+    /// How a record names the group ([`group_log_id`]).
+    pub id: String,
+    /// The group's rule that ended the evaluation, by its group-local name, and the
+    /// `ActionValue` it applied; `None` for a group that terminated nothing.
+    pub terminating_rule: Option<(String, String)>,
+    /// The group's rules that matched without ending the evaluation, each by its
+    /// group-local name and under the `ActionValue` it applied, in the order they ran.
+    pub non_terminating: Vec<(String, String)>,
+    /// The group's rules the web ACL took out of force and left counting the request
+    /// (`ExcludedRule`: "the rules in the referenced rule group whose actions are set to
+    /// Count"), by their group-local names, in the order they ran.
+    pub excluded: Vec<String>,
+}
+
+impl GroupActivity {
+    /// Note that the group's rule `rule_name` matched without ending the evaluation,
+    /// under the `ActionValue` `counted_as`.
+    ///
+    /// A rule the web ACL EXCLUDED is reported as an exclusion rather than as a match of
+    /// its own: the action in force for it is not the rule's but the web ACL's
+    /// instruction to count it, which is what [`EXCLUDED_AS_COUNT_ACTION_VALUE`] says.
+    fn counted(&mut self, rule_name: &str, counted_as: &str) {
+        if counted_as == EXCLUDED_AS_COUNT_ACTION_VALUE {
+            self.excluded.push(rule_name.to_string());
+            return;
+        }
+        self.non_terminating
+            .push((rule_name.to_string(), counted_as.to_string()));
+    }
 }
 
 /// The instants one rate-based aggregation instance has been seen at.
@@ -496,11 +688,26 @@ const RULE_NAME_QUALIFIER_SEPARATOR: &str = "#";
 /// read by a client that splits it, so a separator with nothing in front of it would
 /// name a group that does not exist.
 fn group_rule_name(group: &[&str], rule_name: &str) -> String {
-    group
-        .iter()
-        .copied()
+    qualified(group.iter().copied().chain(::std::iter::once(rule_name)))
+}
+
+/// How a log record NAMES one rule group the web ACL ran, from the segments that name
+/// that group.
+///
+/// A MANAGED group is named by its vendor and its own name, joined as the names of its
+/// rules are qualified ([`group_rule_name`]) — the same qualification without a rule's own
+/// segment — because that is all a web ACL holds of a group it does not own. A
+/// customer-owned group is named by the ARN its `RuleGroupReferenceStatement` names it by,
+/// which is the group's own identity, so that ARN is passed in rather than composed here.
+fn group_log_id(group: &[&str]) -> String {
+    qualified(group.iter().copied())
+}
+
+/// The ONE qualification both names above are composed by: the segments that are named,
+/// joined by [`RULE_NAME_QUALIFIER_SEPARATOR`].
+fn qualified<'a>(segments: impl Iterator<Item = &'a str>) -> String {
+    segments
         .filter(|segment| !segment.is_empty())
-        .chain(::std::iter::once(rule_name))
         .collect::<Vec<&str>>()
         .join(RULE_NAME_QUALIFIER_SEPARATOR)
 }
@@ -579,14 +786,9 @@ fn decided<Eng: Send + Sync + 'static>(
 ) -> Option<EdgeDecision> {
     let state: ::engine::ServiceState<ComAmazonawsWafv2Awswaf20190729State> =
         crate::state::service_state(engine)?;
-    // PHASE 1, under a shared read: the web ACL, the entities its rules reference, the
-    // rate counts already recorded for it, and the logging configuration in front of it.
-    let (entry, catalogue, counts, logging): (
-        WebAclEntry,
-        Catalogue,
-        HashMap<RateInstanceKey, Vec<RateBucket>>,
-        Option<LoggingConfiguration>,
-    ) = {
+    // PHASE 1, under a shared read: the web ACL, the entities its rules reference, and the
+    // logging configuration in front of it.
+    let (entry, catalogue, logging): (WebAclEntry, Catalogue, Option<LoggingConfiguration>) = {
         let store = state.lock();
         let entry = store.web_acl_by_arn(web_acl_arn)?.clone();
         let catalogue = Catalogue::referenced_by(
@@ -594,21 +796,31 @@ fn decided<Eng: Send + Sync + 'static>(
             &entry.scope,
             entry.web_acl.rules.as_deref().unwrap_or_default(),
         );
-        let counts = store
-            .rate_based_counts
-            .iter()
-            .filter(|(key, _)| {
-                key.scope == entry.scope && key.web_acl_id == entry.web_acl.id
-            })
-            .map(|(key, buckets)| (key.clone(), buckets.clone()))
-            .collect();
         // The customer-owned configuration, which is the one `PutLoggingConfiguration`
         // enables "to start logging from a web ACL"; a configuration of another
         // `LogScope` belongs to the service that owns that scope.
         let logging = store.logging_configuration(web_acl_arn, None).cloned();
-        (entry, catalogue, counts, logging)
+        (entry, catalogue, logging)
     };
     let now = crate::state::now_millis();
+
+    // The count one aggregation INSTANCE already holds over the window the rule asking
+    // looks back over, answered from the store at the moment the rule asks: a lookup of
+    // that one key and a sum over its buckets, under a shared lock held for no longer.
+    //
+    // The counts are NOT copied out ahead of the evaluation: how many instances a
+    // rate-based rule holds is chosen by the REQUESTS (each distinct address, header value
+    // or key combination is another one, up to
+    // [`crate::state::MAX_RATE_INSTANCES_PER_RULE`] per rule), so a copy of them all would
+    // make the work one request costs grow with the traffic that came before it. A request
+    // needs exactly the instance it belongs to, per rate-based rule it reaches.
+    let counted_within = |key: &RateInstanceKey, window: i64| -> u64 {
+        let store = state.lock();
+        store
+            .rate_based_counts
+            .get(key)
+            .map_or(0, |buckets| count_within(buckets, now, window))
+    };
 
     // PHASE 2, off the lock: the evaluation itself.
     let evaluation = Evaluation {
@@ -618,16 +830,22 @@ fn decided<Eng: Send + Sync + 'static>(
         scope: entry.scope.clone(),
         web_acl_id: entry.web_acl.id.clone(),
         now,
+        counted_within: &counted_within,
     };
-    let (decision, recorded, counted) = evaluation.run(&entry.web_acl, &counts);
+    let (decision, recorded, counted) = evaluation.run(&entry.web_acl);
 
     // PHASE 3, under an exclusive lock: the bookkeeping WAF keeps about the requests it
     // evaluated. Written here, once, for the request that has just been decided —
     // never on a read.
     {
         let mut store = state.lock();
+        // The instances nothing will count again are released ONCE for the request,
+        // whatever how many rate-based rules counted it.
+        if !counted.is_empty() {
+            release_spent_rate_instances(&mut store, now);
+        }
         for key in counted {
-            prune_rate_instances(&mut store, &key, now);
+            make_room_for_rate_instance(&mut store, &key);
             let buckets = store.rate_based_counts.entry(key).or_default();
             record_request(buckets, now);
         }
@@ -667,33 +885,42 @@ fn decided<Eng: Send + Sync + 'static>(
         protected_resource,
         request,
         &decision,
+        &recorded.non_terminating,
+        &recorded.rule_groups,
         now,
     );
     Some(decision)
 }
 
-/// Release the aggregation instances nothing will count again, and make room, if there
-/// is none, for one more instance of the rate-based rule `key` belongs to.
+/// Release the aggregation instances nothing will count again.
 ///
 /// A rate-based rule's aggregation instances are chosen by the REQUEST — each distinct
 /// forwarded address, header value or key combination is another one, and each is held
-/// under the value the request chose — so both how many of them one rule holds and how
-/// long each is held have to be this side's choice. An instance whose newest bucket is
-/// older than the longest window any rule can look back over can never be counted
-/// again, so it is dropped and its key released; and the instances per rule are capped
-/// at [`MAX_RATE_INSTANCES_PER_RULE`], the one evicted to make room being the instance
-/// whose newest request is oldest.
-fn prune_rate_instances(
-    store: &mut ComAmazonawsWafv2Awswaf20190729State,
-    key: &RateInstanceKey,
-    now: i64,
-) {
+/// under the value the request chose — so how long each is held has to be this side's
+/// choice. An instance whose newest bucket is older than the longest window any rule can
+/// look back over can never be counted again, so it is dropped and its key released.
+///
+/// Called ONCE per request that counted anything, not once per instance it counted.
+fn release_spent_rate_instances(store: &mut ComAmazonawsWafv2Awswaf20190729State, now: i64) {
     let oldest = now
         .div_euclid(1_000)
         .saturating_sub(crate::state::MAX_EVALUATION_WINDOW_SEC);
     store
         .rate_based_counts
         .retain(|_, buckets| buckets.iter().any(|bucket| bucket.second >= oldest));
+}
+
+/// Make room, if there is none, for one more instance of the rate-based rule `key` belongs
+/// to.
+///
+/// How MANY instances one rule holds is this side's choice for the reason
+/// [`release_spent_rate_instances`] gives: they are capped at
+/// [`MAX_RATE_INSTANCES_PER_RULE`], the one evicted to make room being the instance whose
+/// newest request is oldest.
+fn make_room_for_rate_instance(
+    store: &mut ComAmazonawsWafv2Awswaf20190729State,
+    key: &RateInstanceKey,
+) {
     if store.rate_based_counts.contains_key(key) {
         return;
     }
@@ -941,9 +1168,14 @@ struct Evaluation<'a> {
     scope: String,
     /// The web ACL's id, for the same key.
     web_acl_id: String,
-    /// The instant the request is being evaluated at, in milliseconds since the Unix
+    /// The instant the request is being decided at, in milliseconds since the Unix
     /// epoch.
     now: i64,
+    /// The count one aggregation instance ALREADY holds over a window, answered from the
+    /// store by the entry point that owns the lock discipline ([`decide`]): a rate-based
+    /// rule asks for the one instance this request belongs to, so the work one request
+    /// costs does not grow with how many instances the traffic before it created.
+    counted_within: &'a dyn Fn(&RateInstanceKey, i64) -> u64,
 }
 
 /// What one rule made of the request.
@@ -987,12 +1219,12 @@ impl Evaluation<'_> {
     /// Walk the web ACL's rules and settle on a terminating action, recording what WAF
     /// reports about the request ([`Recorded`]) and the rate counts the walk incurred.
     ///
-    /// `counts` are the rate counts already recorded for this web ACL; the counts this
-    /// request ADDS come back as the third element, so the walk itself writes nothing.
+    /// The counts this request ADDS come back as the third element, so the walk itself
+    /// writes nothing; the counts already recorded are asked for one instance at a time
+    /// ([`Self::counted_within`]).
     fn run(
         &self,
         web_acl: &WebACL,
-        counts: &HashMap<RateInstanceKey, Vec<RateBucket>>,
     ) -> (EdgeDecision, Recorded, Vec<RateInstanceKey>) {
         let mut cx = MatchContext {
             request: self.request,
@@ -1016,7 +1248,6 @@ impl Evaluation<'_> {
                 &mut cx,
                 &mut inserted,
                 &mut counted,
-                counts,
                 &namespace,
                 &mut recorded,
             );
@@ -1038,8 +1269,12 @@ impl Evaluation<'_> {
                 );
                 report_response_code(
                     &mut recorded.samples,
-                    custom.as_ref().map(|response| response.status),
+                    custom
+                        .as_ref()
+                        .map(|response| response.status)
+                        .or_else(|| action.served_status()),
                 );
+                report_token_inspection(&mut recorded.samples, action, self.request);
                 return (
                     EdgeDecision {
                         action,
@@ -1049,6 +1284,7 @@ impl Evaluation<'_> {
                             Vec::new()
                         },
                         custom_response: custom,
+                        response_headers: action.response_headers(),
                         rule_name: Some(rule.name.clone()),
                         rule_name_within_rule_group: group.inner_rule,
                         labels: cx.labels,
@@ -1088,8 +1324,12 @@ impl Evaluation<'_> {
         );
         report_response_code(
             &mut recorded.samples,
-            custom.as_ref().map(|response| response.status),
+            custom
+                .as_ref()
+                .map(|response| response.status)
+                .or_else(|| action.served_status()),
         );
+        report_token_inspection(&mut recorded.samples, action, self.request);
         (
             EdgeDecision {
                 action,
@@ -1099,6 +1339,7 @@ impl Evaluation<'_> {
                     Vec::new()
                 },
                 custom_response: custom,
+                response_headers: action.response_headers(),
                 rule_name: None,
                 rule_name_within_rule_group: None,
                 labels: cx.labels,
@@ -1118,7 +1359,6 @@ impl Evaluation<'_> {
         cx: &mut MatchContext<'_>,
         inserted: &mut Vec<(String, String)>,
         counted: &mut Vec<RateInstanceKey>,
-        counts: &HashMap<RateInstanceKey, Vec<RateBucket>>,
         namespace: &str,
         recorded: &mut Recorded,
     ) -> RuleOutcome {
@@ -1151,6 +1391,7 @@ impl Evaluation<'_> {
                 .unwrap_or_default();
             return self.run_referenced_group(
                 &rule.name,
+                &reference.arn,
                 &group_name,
                 &group,
                 reference.excluded_rules.as_deref(),
@@ -1159,14 +1400,13 @@ impl Evaluation<'_> {
                 cx,
                 inserted,
                 counted,
-                counts,
                 recorded,
                 &rule.visibility_config,
             );
         }
 
         let matched = if let Some(rate) = rule.statement.rate_based_statement.as_deref() {
-            self.rate_based_matches(rate, &rule_path(None, &rule.name), cx, counted, counts)
+            self.rate_based_matches(rate, &rule_path(None, &rule.name), cx, counted)
         } else {
             cx.matches(&rule.statement)
         };
@@ -1180,6 +1420,9 @@ impl Evaluation<'_> {
             // this request is one the rule COUNTED: it belongs to the rule's own
             // dimension exactly as a terminating match does, and the next rule runs.
             if let Some(counted_as) = counting_action_value(rule.action.as_ref()) {
+                recorded
+                    .non_terminating
+                    .push((rule.name.clone(), counted_as.to_string()));
                 self.record_outcome(
                     recorded,
                     &rule.visibility_config,
@@ -1220,6 +1463,10 @@ impl Evaluation<'_> {
             }
         }
         let counted_group = override_action.is_some_and(|action| action.count.is_some());
+        let mut activity = GroupActivity {
+            id: group_log_id(group),
+            ..GroupActivity::default()
+        };
         for group_rule in group_rules {
             if !group_rule.inspection.matches(cx) {
                 continue;
@@ -1243,12 +1490,26 @@ impl Evaluation<'_> {
                     overridden_action: decided.overridden_action.clone(),
                 },
             ) {
+                activity.terminating_rule = Some((
+                    group_rule.name.clone(),
+                    decided
+                        .action
+                        .as_ref()
+                        .and_then(action_value)
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+                recorded.rule_groups.push(activity);
                 return outcome;
             }
             // The group's rule matched and did not terminate, so it COUNTED this
             // request: it belongs to the dimension of the web ACL rule that runs the
             // group, named by the group rule that counted it.
             if let Some(counted_as) = decided.counted_as {
+                activity.counted(&group_rule.name, counted_as);
+                recorded
+                    .non_terminating
+                    .push((named.clone(), counted_as.to_string()));
                 self.record_outcome(
                     recorded,
                     visibility,
@@ -1260,6 +1521,8 @@ impl Evaluation<'_> {
                 );
             }
         }
+        // The group RAN, so the record names it whatever its rules made of the request.
+        recorded.rule_groups.push(activity);
         RuleOutcome::Continue
     }
 
@@ -1268,6 +1531,7 @@ impl Evaluation<'_> {
     fn run_referenced_group(
         &self,
         rule_name: &str,
+        group_arn: &str,
         group_name: &str,
         group_rules: &[Rule],
         excluded: Option<&[ExcludedRule]>,
@@ -1276,11 +1540,14 @@ impl Evaluation<'_> {
         cx: &mut MatchContext<'_>,
         inserted: &mut Vec<(String, String)>,
         counted: &mut Vec<RateInstanceKey>,
-        counts: &HashMap<RateInstanceKey, Vec<RateBucket>>,
         recorded: &mut Recorded,
         visibility: &VisibilityConfig,
     ) -> RuleOutcome {
         let counted_group = override_action.is_some_and(|action| action.count.is_some());
+        let mut activity = GroupActivity {
+            id: group_arn.to_string(),
+            ..GroupActivity::default()
+        };
         for group_rule in group_rules {
             let matched = if let Some(rate) = group_rule.statement.rate_based_statement.as_deref() {
                 self.rate_based_matches(
@@ -1288,7 +1555,6 @@ impl Evaluation<'_> {
                     &rule_path(Some(rule_name), &group_rule.name),
                     cx,
                     counted,
-                    counts,
                 )
             } else {
                 cx.matches(&group_rule.statement)
@@ -1321,12 +1587,26 @@ impl Evaluation<'_> {
                     overridden_action: decided.overridden_action.clone(),
                 },
             ) {
+                activity.terminating_rule = Some((
+                    group_rule.name.clone(),
+                    decided
+                        .action
+                        .as_ref()
+                        .and_then(action_value)
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+                recorded.rule_groups.push(activity);
                 return outcome;
             }
             // As in [`Self::run_group`]: a group rule that matched without
             // terminating counted the request, under the dimension of the web ACL
             // rule that runs the group.
             if let Some(counted_as) = decided.counted_as {
+                activity.counted(&group_rule.name, counted_as);
+                recorded
+                    .non_terminating
+                    .push((named.clone(), counted_as.to_string()));
                 self.record_outcome(
                     recorded,
                     visibility,
@@ -1338,6 +1618,8 @@ impl Evaluation<'_> {
                 );
             }
         }
+        // As in [`Self::run_group`]: the group ran, so the record names it.
+        recorded.rule_groups.push(activity);
         RuleOutcome::Continue
     }
 
@@ -1369,7 +1651,6 @@ impl Evaluation<'_> {
         rule_path: &str,
         cx: &MatchContext<'_>,
         counted: &mut Vec<RateInstanceKey>,
-        counts: &HashMap<RateInstanceKey, Vec<RateBucket>>,
     ) -> bool {
         if let Some(scope_down) = rate.scope_down_statement.as_deref() {
             if !cx.matches(scope_down) {
@@ -1389,9 +1670,7 @@ impl Evaluation<'_> {
             aggregate_key,
         };
         let window = evaluation_window_millis(rate.evaluation_window_sec);
-        let already = counts
-            .get(&key)
-            .map_or(0, |buckets| count_within(buckets, self.now, window));
+        let already = (self.counted_within)(&key, window);
         counted.push(key);
         already.saturating_add(1) > rate.limit.max(0) as u64
     }
@@ -1622,11 +1901,69 @@ impl Evaluation<'_> {
 /// request", which is a property of the REQUEST rather than of the dimension a sample
 /// of it was drawn under: a rule that counted the request sent no response of its own,
 /// so what was sent is whatever the action that terminated the evaluation (or the
-/// `DefaultAction`) served. `None` where the protected resource's own origin answered,
-/// because WAF sent nothing then.
+/// `DefaultAction`) served. `None` where the protected resource's own origin or its own
+/// refusal answered, because WAF sent nothing then — which is why a `Captcha` or
+/// `Challenge` interception, answered by WAF out of its own envelope, reports the status
+/// of that envelope ([`EdgeAction::served_status`]).
 fn report_response_code(samples: &mut [SampledRequestRecord], status: Option<u16>) {
     for record in samples {
         record.sample.response_code_sent = status.map(i32::from);
+    }
+}
+
+/// Report, on every sample of the request just evaluated, what the token inspection a
+/// `Captcha` or a `Challenge` action ran made of the request.
+///
+/// `SampledHTTPRequest$CaptchaResponse` is "the result from the inspection of the web
+/// request for a valid `CAPTCHA` token" — a property of the REQUEST, like the response
+/// code above — and its `ResponseCode` is "the HTTP response code indicating the status
+/// of the `CAPTCHA` token in the web request. If the token is missing, invalid, or
+/// expired, this code is `405 Method Not Allowed`", which is the status the inspection
+/// answered the request with. `ChallengeResponse` reports the same about a challenge
+/// token under its own status. An action that inspects no token — `Allow`, `Block`,
+/// `Count` — reports neither, because no such inspection ran.
+///
+/// `FailureReason` is "the reason for failure, populated when the evaluation of the token
+/// fails": a request presenting no token ([`InspectedRequest::presented_token`]) has none
+/// to evaluate, and a token presented here is one no WAF issued, because nothing solves a
+/// CAPTCHA puzzle or runs a challenge script against this emulator. That is also why
+/// `SolveTimestamp` — "the time that the `CAPTCHA` was last solved for the supplied
+/// token" — reports nothing: no token was ever solved.
+fn report_token_inspection(
+    samples: &mut [SampledRequestRecord],
+    action: EdgeAction,
+    request: &InspectedRequest,
+) {
+    let Some(status) = action.served_status() else {
+        return;
+    };
+    let failure_reason = Some(
+        match request.presented_token() {
+            None => TOKEN_MISSING_FAILURE,
+            Some(_) => TOKEN_INVALID_FAILURE,
+        }
+        .to_string(),
+    );
+    for record in samples {
+        match action {
+            EdgeAction::Captcha => {
+                record.sample.captcha_response = Some(CaptchaResponse {
+                    response_code: Some(i32::from(status)),
+                    solve_timestamp: None,
+                    failure_reason: failure_reason.clone(),
+                });
+            }
+            EdgeAction::Challenge => {
+                record.sample.challenge_response = Some(ChallengeResponse {
+                    response_code: Some(i32::from(status)),
+                    solve_timestamp: None,
+                    failure_reason: failure_reason.clone(),
+                });
+            }
+            // Neither action inspects a token, so [`EdgeAction::served_status`]
+            // answered `None` for it above.
+            EdgeAction::Allow | EdgeAction::Block => {}
+        }
     }
 }
 

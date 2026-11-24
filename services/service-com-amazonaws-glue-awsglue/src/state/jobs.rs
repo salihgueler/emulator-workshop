@@ -5,15 +5,25 @@
 
 use super::*;
 
-/// `JobCommand$Name` values the model documents: "For an Apache Spark ETL job, this
-/// must be `glueetl`. For a Python shell job, it must be `pythonshell`. For an Apache
-/// Spark streaming ETL job, this must be `gluestreaming`. For a Ray job, this must be
-/// `glueray`." A command naming anything else is not a job this service can run.
-pub const JOB_COMMAND_NAMES: [&str; 4] = ["glueetl", "pythonshell", "gluestreaming", "glueray"];
-
 /// The `JobMode` stored for a create that named none: "When the JobMode field is
 /// missing or null, SCRIPT is assigned as the default value" (`CreateJob$JobMode`).
 pub const DEFAULT_JOB_MODE: &str = "SCRIPT";
+
+/// The `JobCommand$PythonVersion` a stored job definition whose submitted command named
+/// none carries: "The Python version being used to run a Python shell job. Allowed values
+/// are 2 or 3."
+///
+/// RECORDED: a definition that sent a command without a Python version reads back with one
+/// INSIDE the command structure it sent, at the current major version of the language — the
+/// Python 2 of the other allowed value is end-of-life, so a job the service is to run is
+/// given the version it actually runs under.
+pub const DEFAULT_PYTHON_VERSION: &str = "3";
+
+/// The `JobCommand$Name` of a Ray job, the one command whose Python version is not this
+/// member's to state: "In Ray jobs, `Runtime` is used to specify the versions of Ray, Python
+/// and additional libraries available in your environment" (`JobCommand$Runtime`), so such a
+/// command is stored with the runtime it named and no Python version filled in.
+pub const RAY_COMMAND: &str = "glueray";
 
 /// The `GlueVersion` stored for a create that named none, which is the version the service
 /// runs such a job on and reports from every read of it.
@@ -119,6 +129,75 @@ pub fn admits_flex_execution_class(command: &JobCommand, glue_version: &str) -> 
 
 /// The first Glue major version that takes [`DEFAULT_TIMEOUT_MINUTES_FROM_GLUE_5`].
 pub(super) const FIRST_GLUE_MAJOR_VERSION_WITH_SHORT_DEFAULT_TIMEOUT: u32 = 5;
+
+/// The one `GlueVersion` that is not a version at all: the literal the member's `@pattern`
+/// admits beside a dotted version (`GlueVersionString`, `^((\w+\.)+\w+|auto)$`), with which
+/// a definition leaves the version the job runs on to the service.
+pub const AUTO_GLUE_VERSION: &str = "auto";
+
+/// The Glue versions a job definition may name — the versions of the Glue engine this
+/// service runs a job on, which is a published, DISCRETE set and not every string the
+/// member's `@pattern` happens to admit ("for more information about the available Glue
+/// versions and corresponding Spark and Python versions, see Glue version in the developer
+/// guide", `CreateJob$GlueVersion`).
+///
+/// Each of the earlier entries is a version the MODEL's own documentation names: 0.9
+/// ([`super::DEFAULT_ML_TRANSFORM_GLUE_VERSION`]), 1.0 and 2.0 ("for Glue version 1.0 or
+/// earlier jobs, using the standard worker type …", "for Glue version 2.0+ jobs, you cannot
+/// specify a Maximum capacity", `CreateJob$MaxCapacity`), 3.0 ("only jobs with Glue version
+/// 3.0 and above … may set ExecutionClass to FLEX", `CreateJob$ExecutionClass`), 4.0 ("Ray
+/// jobs should set GlueVersion to 4.0 or greater", `CreateJob$GlueVersion`), 5.0 ("480
+/// minutes for Glue version 5.0 and later", `Job$Timeout`) and 5.1 ("jobs that are created
+/// without specifying a Glue version default to Glue 5.1", `CreateJob$GlueVersion`).
+///
+/// The LAST entry is the version the service itself fills a definition in with
+/// ([`DEFAULT_GLUE_VERSION`]) — which is RECORDED rather than documented: the reads of a job
+/// created without a version, and of a run of it, report that version, so it is a version
+/// the service runs and a definition that names it explicitly asks for the engine the
+/// service would have given it anyway. A definition read back and resubmitted unchanged
+/// therefore stays admissible, which is why the constant is read here rather than restated.
+pub const SUPPORTED_GLUE_VERSIONS: [&str; 8] = [
+    "0.9",
+    "1.0",
+    "2.0",
+    "3.0",
+    "4.0",
+    "5.0",
+    "5.1",
+    DEFAULT_GLUE_VERSION,
+];
+
+/// Whether `glue_version` is one a job definition may name: a version the service runs
+/// ([`SUPPORTED_GLUE_VERSIONS`]), or the literal that leaves the choice to the service
+/// ([`AUTO_GLUE_VERSION`]).
+///
+/// The member's `@pattern` admits any dotted word (`4.9.9`, `9.9`), so the FORM being right
+/// does not make the version one the service has: a value outside this set names an engine
+/// nothing runs, which the write refuses
+/// ([`messages::glue_version_invalid`]).
+pub fn is_supported_glue_version(glue_version: &str) -> bool {
+    glue_version == AUTO_GLUE_VERSION || SUPPORTED_GLUE_VERSIONS.contains(&glue_version)
+}
+
+/// The `JobCommand` a submitted job definition is STORED with: the one submitted, with the
+/// members the SERVICE fills in present on it.
+///
+/// A nested structure is no exception to the defaults a create applies: the Python version a
+/// job runs under is the service's to decide when the command named none
+/// ([`DEFAULT_PYTHON_VERSION`]), so it is written INSIDE the structure the caller supplied
+/// rather than left for a client to guess — and a command that named one keeps it, whichever
+/// of the allowed values it is. The exception is a Ray job, whose versions its `Runtime`
+/// states (see [`RAY_COMMAND`]).
+///
+/// `CreateJob` and `UpdateJob` submit the same structure under the same documentation, so
+/// both store it through here.
+pub(super) fn stored_command(command: &JobCommand) -> JobCommand {
+    let mut stored = command.clone();
+    if stored.python_version.is_none() && command.name.as_deref() != Some(RAY_COMMAND) {
+        stored.python_version = Some(DEFAULT_PYTHON_VERSION.to_string());
+    }
+    stored
+}
 
 /// The capacity, in DPUs, a Spark job whose definition names none runs with: "When you
 /// specify an Apache Spark ETL job (`JobCommand.Name`="glueetl") or Apache Spark
@@ -373,6 +452,9 @@ pub struct JobBookmarkState {
     pub run_id: Option<String>,
     /// "The bookmark itself" — the position a resumed run reads from — and `None` for a
     /// bookmark no run has written a position into, which is the state a reset leaves.
+    ///
+    /// A position is written by the COMMIT of a run whose script ran with the bookmark
+    /// enabled ([`Self::record_commit`]), so a job whose runs never committed one has none.
     pub job_bookmark: Option<String>,
 }
 
@@ -397,20 +479,37 @@ impl JobBookmarkState {
         }
     }
 
-    /// Reset this bookmark: "Resets a bookmark entry" (`ResetJobBookmark`), so the
-    /// position a further run would resume from is dropped and the run counter starts
-    /// again, under the next version of the bookmark.
+    /// Record the position a run's own COMMIT left: "The bookmark itself" — the point a
+    /// further run of the job resumes processing from.
     ///
-    /// NOT recorded: what is pinned is that the reset clears the position the next run
-    /// would have resumed from and that the entry stays readable afterwards, which is what
-    /// a client resets a bookmark to achieve.
+    /// "Glue tracks data that has already been processed during a previous run of an ETL job
+    /// by persisting state information from the job run", and `job.commit()` is what writes
+    /// it — so this is called for a run whose script committed, with the position that run's
+    /// own reads reached ([`super::job_script`]). A run that committed nothing leaves the
+    /// position where it is, and a reset is what drops it ([`Self::reset`]).
+    pub fn record_commit(&mut self, position: String) {
+        self.job_bookmark = Some(position);
+    }
+
+    /// Reset this bookmark: "Resets a bookmark entry" (`ResetJobBookmark`), so the
+    /// position a further run would resume from is dropped and the next version of the
+    /// bookmark begins.
+    ///
+    /// The entry a reset leaves reports an EMPTY position rather than none: the reset wrote
+    /// the position, and what it wrote holds nothing, so a further run resumes from nothing
+    /// and reads its whole source again. A bookmark no run has written a position into at all
+    /// still reports none ([`Self::record_commit`] is the only thing that writes one).
+    ///
+    /// RECORDED: the run counter is MONOTONIC across a reset rather than rewound — the reset
+    /// advances it, so the entry it answers reports a run number past the last run's and no
+    /// two writes of a job's bookmark are reported under the same count.
     pub fn reset(&mut self) {
         self.version = self.version.saturating_add(1);
-        self.run = 0;
+        self.run = self.run.saturating_add(1);
         self.attempt = 0;
         self.previous_run_id = None;
         self.run_id = None;
-        self.job_bookmark = None;
+        self.job_bookmark = Some(String::new());
     }
 
     /// This bookmark in the `JobBookmarkEntry` shape every operation that answers one
@@ -439,12 +538,15 @@ impl JobEntry {
             .clone()
             .unwrap_or_else(|| DEFAULT_GLUE_VERSION.to_string());
         let max_concurrent_runs = max_concurrent_runs_of(input.execution_property.as_ref());
+        // The `Command` is stored with the members the service fills in added inside the
+        // structure the caller supplied ([`stored_command`]).
+        let command = stored_command(&input.command);
         let (worker_type, number_of_workers, max_capacity) = capacity_members(
             input.max_capacity,
             input.allocated_capacity,
             input.worker_type.as_deref(),
             input.number_of_workers,
-            &input.command,
+            &command,
             &glue_version,
         );
         Self {
@@ -462,7 +564,7 @@ impl JobEntry {
             execution_property: ExecutionProperty {
                 max_concurrent_runs,
             },
-            command: input.command.clone(),
+            command,
             default_arguments: input.default_arguments.clone(),
             non_overridable_arguments: input.non_overridable_arguments.clone(),
             connections: input.connections.clone(),
@@ -511,7 +613,7 @@ impl JobEntry {
             .clone()
             .unwrap_or_else(|| self.glue_version.clone());
         let max_concurrent_runs = max_concurrent_runs_of(update.execution_property.as_ref());
-        let command = update.command.clone().unwrap_or_default();
+        let command = stored_command(&update.command.clone().unwrap_or_default());
         let (worker_type, number_of_workers, max_capacity) = capacity_members(
             update.max_capacity,
             update.allocated_capacity,
@@ -701,20 +803,25 @@ impl JobEntry {
         }
     }
 
-    /// Whether this stored job definition is the one `input` asks to create, member for
-    /// member.
+    /// Whether this stored job definition is the one `input` asks to create.
     ///
     /// "It must be unique in your account" (`CreateJobRequest$Name`), so the name is what
     /// a create reuses when it submits a definition under one already taken: such a create
-    /// is a RETRY of the create that stored this record only when it asks for the very
-    /// same job, and otherwise it has associated one identifier with two different
+    /// is a RETRY of the create that stored this record — which the create answers with
+    /// the stored name, writing nothing — only when it asks for the very same job, and
+    /// otherwise it has associated one identifier with two different
     /// records — which is what the operation's `IdempotentParameterMismatchException`
     /// ("the same unique identifier was associated with two different records") states.
     ///
-    /// The comparison is over the whole stored definition, the tags included, because any
-    /// member of it is part of the job the caller asked for. It is made on the modelled
-    /// `Job` shape rendered by this service's own JSON codec rather than member by member:
-    /// the definition carries the `CodeGenConfigurationNodes` ETL graph, whose modelled
+    /// The comparison is over the job DEFINITION, which is the modelled `Job` shape a read
+    /// of this record reports. `Tags` are no part of that shape: they are a separately
+    /// addressed surface (`TagResource`/`UntagResource`/`GetTags`) that `CreateJob` merely
+    /// accepts alongside the definition, so a retry sending other tags — or, as a
+    /// retrying client's narrower request does, none at all — still asks for the same job.
+    ///
+    /// The definition is compared as the JSON this service's own codec renders for it
+    /// rather than member by member: the definition carries the `CodeGenConfigurationNodes`
+    /// ETL graph, whose modelled
     /// shapes derive no equality and hold `HashMap` members whose iteration order comes
     /// from a per-process hash seed, so neither `Debug` nor the rendered bytes of two equal
     /// graphs match while `serde_json::Value`'s own equality compares objects member by
@@ -727,9 +834,6 @@ impl JobEntry {
     pub fn matches_create_input(&self, input: &CreateJobInput) -> bool {
         let mut candidate = Self::from_create_input(input, self.created_on);
         candidate.last_modified_on = self.last_modified_on;
-        if self.tags != candidate.tags {
-            return false;
-        }
         match (
             rendered_shape(&Job::SCHEMA, &self.to_job()),
             rendered_shape(&Job::SCHEMA, &candidate.to_job()),
@@ -949,20 +1053,29 @@ pub const TERMINAL_JOB_RUN_STATES: [&str; 6] = [
     JOB_RUN_STATE_EXPIRED,
 ];
 
-/// How long a run stays in the state a call put it in before the clock owes it the next
-/// one: [`JOB_RUN_STATE_STARTING`] before the state the run comes to rest in, and
+/// How long a run stays in each state a call or an execution put it in before the clock
+/// owes it the next one: [`JOB_RUN_STATE_STARTING`] before [`JOB_RUN_STATE_RUNNING`],
+/// `RUNNING` before the state the run's own execution came to, and
 /// [`JOB_RUN_STATE_STOPPING`] before [`JOB_RUN_STATE_STOPPED`].
 ///
-/// CHOSEN, not documented: Glue publishes no duration for starting or for stopping a job
-/// run, so this is the emulator's own span — deliberately not zero, so a caller that
-/// polls `GetJobRun` straight after `StartJobRun` still observes the run in flight, and
-/// the concurrency limit that goes with it, and one that polls straight after a submitted
-/// stop still observes the run stopping. The due instant is stored on the run and
-/// materialised by whichever later call reads it; nothing sleeps.
-pub const JOB_RUN_SETTLES_AFTER: Duration = Duration::from_millis(500);
+/// CHOSEN, not documented: Glue publishes no duration for starting, running or stopping a
+/// job run, so this is the emulator's own span. It is deliberately neither zero nor
+/// sub-second: a client observes a job run by POLLING it, so each state the run passes
+/// through has to stand for long enough that a poll lands inside it — which is what lets a
+/// caller see the run start, then run, then come to rest, and see the concurrency limit and
+/// the state errors that go with each of those. The due instant is stored on the run and
+/// materialised by whichever later call reads it, or by this service's own clock pump;
+/// nothing sleeps for it.
+pub const JOB_RUN_SETTLES_AFTER: Duration = Duration::from_secs(3);
 
 /// The `JobRunState` a run is in while its script is being executed, before the state that
 /// execution comes to. See [`JOB_RUN_STATE_STARTING`].
+///
+/// A run OCCUPIES this state: it is owed it one span after its start, and the state its own
+/// execution came to is owed one further span after that execution answered
+/// ([`JobRunEntry::record_execution`]) — so a run passes through `RUNNING` on its way to
+/// rest, for at least one span and for as long as its script takes, and a client polling it
+/// for progress observes it there.
 pub const JOB_RUN_STATE_RUNNING: &str = "RUNNING";
 
 /// `JobRun$Attempt` of a run that is not a retry of an earlier one: "The number of the
@@ -1056,19 +1169,49 @@ pub struct JobRunEntry {
     pub completed_on: Option<SystemTime>,
     /// One of the modelled `JobRunState` values.
     pub state: String,
-    /// The instant the clock owes this run its next state; `None` once it has settled.
+    /// The instant the clock owes this run its next state; `None` while it owes none —
+    /// once the run has come to rest, and while it is in [`JOB_RUN_STATE_RUNNING`] waiting
+    /// for the one execution of its script it is still owed
+    /// ([`JobRunEntry::awaiting_script`]), which is what then decides the state it comes to
+    /// rest in and when ([`JobRunEntry::record_execution`]).
     pub settles_at: Option<SystemTime>,
     /// The `JobRunState` the clock owes this run at [`JobRunEntry::settles_at`]:
-    /// [`JOB_RUN_STATE_RUNNING`] while the run's script is still owed an execution, the
-    /// state that execution came to once it has been performed
-    /// ([`JobRunEntry::record_execution`]), and [`JOB_RUN_STATE_STOPPED`] once a stop has
-    /// been submitted for it.
+    /// [`JOB_RUN_STATE_RUNNING`] while the run has not been through that state yet, the
+    /// state its own execution came to once it has been there ([`JobRunEntry::rests_in`]),
+    /// and [`JOB_RUN_STATE_STOPPED`] once a stop has been submitted for it.
     pub settles_to: String,
     /// `JobRun$ErrorMessage` the run carries once it has come to rest, and `None` for a run
     /// that comes to rest having failed at nothing: the reason travels with the run from
     /// the instant the execution answered until the clock settles it, so the message a run
     /// reports is the one its own execution produced.
     pub settles_error: Option<String>,
+    /// The instant the clock owes this run the state it comes to REST in, once it has been
+    /// through [`JOB_RUN_STATE_RUNNING`] — and `None` while no execution has decided one.
+    ///
+    /// A run whose script has been executed is owed TWO further states: `RUNNING`, at
+    /// [`JobRunEntry::settles_at`], and then the state that execution came to, here. That is
+    /// what makes a run OCCUPY `RUNNING` for a span of its own instead of passing straight
+    /// from the state its start put it in to the state it ends in
+    /// ([`JobRunEntry::record_execution`]).
+    pub rests_at: Option<SystemTime>,
+    /// The `JobRunState` owed at [`JobRunEntry::rests_at`]: the state this run's own
+    /// execution came to, held until the run has been through [`JOB_RUN_STATE_RUNNING`].
+    pub rests_in: Option<String>,
+    /// The `JobRun$ErrorMessage` that goes with [`JobRunEntry::rests_in`], held with it.
+    pub rests_error: Option<String>,
+    /// Whether an EXECUTOR was provisioned for this run and ran its script.
+    ///
+    /// A run begins having had none — nothing has been provisioned for a run that has only
+    /// just been recorded — and the execution path sets this where the script really was
+    /// handed to the interpreter ([`super::job_script`]), so it says of a FINISHED run
+    /// whether anything of the job ever ran. The run of a job the service could not dispatch
+    /// at all — one whose execution role it cannot assume, whose script it cannot read, whose
+    /// language it cannot run — fails BEFORE any executor exists and so leaves this false.
+    ///
+    /// It is what `JobRun$ExecutionTime` is read off ([`JobRunEntry::execution_time_seconds`]):
+    /// that member is "the amount of time (in seconds) that the job run consumed resources",
+    /// and a run no executor was provisioned for consumed none.
+    pub executor_ran: bool,
     /// Whether this run still owes its job's script ONE execution.
     ///
     /// A run begins owing it, and the execution path clears this when the script has been
@@ -1087,12 +1230,28 @@ pub struct JobRunEntry {
     /// to rest. It is bookkeeping about the publication and no part of what any read of the
     /// run reports.
     pub state_change_published: bool,
-    /// The job's `DefaultArguments` with this run's `Arguments` applied over them, then
-    /// the job's `NonOverridableArguments`: "For this job run, they replace the default
-    /// arguments set in the job definition itself" (`StartJobRun$Arguments`), except for
-    /// the "arguments for this job that are not overridden when providing job arguments
-    /// in a job run" (`CreateJob$NonOverridableArguments`).
-    pub arguments: HashMap<String, String>,
+    /// `JobRun$Arguments`: "the job arguments associated with this run" — the arguments the
+    /// START of this run carried, and `None` for a run started with none at all.
+    ///
+    /// They are the run's OWN arguments: "for this job run, they replace the default
+    /// arguments set in the job definition itself" (`StartJobRun$Arguments`) says what they
+    /// do to the definition's `DefaultArguments` when the run is executed, not that the run
+    /// is recorded carrying them — those stay on the definition, where every read of the job
+    /// reports them. So a run a start sent no arguments with records none, however many the
+    /// job definition it runs carries.
+    ///
+    /// They are also what `JobRun$ExecutionArguments` reports, which differs only in being
+    /// reported whatever it holds: a run started with none carries the empty map there
+    /// ([`JobRunEntry::to_job_run`]).
+    pub arguments: Option<HashMap<String, String>>,
+    /// The arguments the run's SCRIPT is given: the job's `DefaultArguments` with this run's
+    /// own applied over them, then the job's `NonOverridableArguments` — the "arguments for
+    /// this job that are not overridden when providing job arguments in a job run"
+    /// (`CreateJob$NonOverridableArguments`).
+    ///
+    /// This is what one execution of the script resolves its arguments off
+    /// ([`super::JobScriptPlan`]) and no part of what a read of the run reports.
+    pub effective_arguments: HashMap<String, String>,
     pub error_message: Option<String>,
     pub max_capacity: Option<f64>,
     pub timeout: i32,
@@ -1151,16 +1310,16 @@ impl JobRunEntry {
         )
         .or(job.max_capacity);
 
-        let mut arguments = job.default_arguments.clone().unwrap_or_default();
+        let mut effective_arguments = job.default_arguments.clone().unwrap_or_default();
         if let Some(requested) = input.arguments.as_ref() {
-            arguments.extend(
+            effective_arguments.extend(
                 requested
                     .iter()
                     .map(|(name, value)| (name.clone(), value.clone())),
             );
         }
         if let Some(locked) = job.non_overridable_arguments.as_ref() {
-            arguments.extend(
+            effective_arguments.extend(
                 locked
                     .iter()
                     .map(|(name, value)| (name.clone(), value.clone())),
@@ -1190,10 +1349,17 @@ impl JobRunEntry {
             // ([`JobRunEntry::record_execution`]).
             settles_to: JOB_RUN_STATE_RUNNING.to_string(),
             settles_error: None,
+            // No execution has decided the state this run comes to rest in yet.
+            rests_at: None,
+            rests_in: None,
+            rests_error: None,
             awaiting_script: true,
+            // Nothing has been provisioned for a run the start has just recorded.
+            executor_ran: false,
             // Nothing has come to rest, so nothing has been published about this run.
             state_change_published: false,
-            arguments,
+            arguments: input.arguments.clone(),
+            effective_arguments,
             // Nothing has failed yet: a run carries an error message only once it has.
             error_message: None,
             max_capacity,
@@ -1238,32 +1404,70 @@ impl JobRunEntry {
     /// state carrying the script's own error for one that raised, and the state a run that
     /// ran past its `Timeout` reports ([`super::JobRunOutcome`]).
     ///
-    /// The state is owed from the instant the execution answered, but no earlier than the
-    /// span every run spends in the state its start put it in
-    /// ([`JOB_RUN_SETTLES_AFTER`]) — so a caller that polls straight after `StartJobRun`
-    /// still observes the run in flight however fast its script was, and a run whose script
-    /// took longer than that span comes to rest as soon as it answered.
+    /// The run does NOT go straight there. A started run occupies each state of its
+    /// lifecycle for a span of its own: it is [`JOB_RUN_STATE_STARTING`] until the span its
+    /// start owes it passes, [`JOB_RUN_STATE_RUNNING`] from then until one further span after
+    /// its script answered, and only then the state that execution came to. So what is
+    /// recorded here is the state the run comes to REST in ([`JobRunEntry::rests_in`]) and
+    /// WHEN — one span after `RUNNING` begins, and never before one span after the execution
+    /// answered, so a slow script keeps its run running for as long as it takes — while the
+    /// `RUNNING` transition the clock already owed stands. A client polling the run for
+    /// progress observes it running whether its script was quick or slow, and
+    /// `JobRun$ExecutionTime` — the whole elapsed time of the run — grows with what the
+    /// script took.
+    ///
+    /// A run that is already running is owed the rest directly, because the state it was
+    /// going to pass through is the one it is in.
     ///
     /// A run a stop has already been submitted for keeps the stop it was owed: a client
     /// asked for that run to stop, and the script's own outcome does not undo it. Nor does
     /// this move a run that has already come to rest.
-    pub fn record_execution(&mut self, outcome: &super::JobRunOutcome, now: SystemTime) {
+    ///
+    /// `executor_ran` is whether an executor was provisioned for this run and ran its script,
+    /// which is what the run's `ExecutionTime` is read off
+    /// ([`JobRunEntry::executor_ran`]): it is recorded whatever state the run is in, because
+    /// it states what HAPPENED rather than what the run is owed next.
+    pub fn record_execution(
+        &mut self,
+        outcome: &super::JobRunOutcome,
+        executor_ran: bool,
+        now: SystemTime,
+    ) {
         // Whatever happens below, this run no longer owes its script an execution: it has
         // had one.
         self.awaiting_script = false;
+        // An executor that ran is a fact about this run, so it is kept however the run came
+        // to rest, and nothing takes it back.
+        self.executor_ran |= executor_ran;
         if self.is_terminal()
             || self.state == JOB_RUN_STATE_STOPPING
             || self.settles_to == JOB_RUN_STATE_STOPPED
         {
             return;
         }
-        let span_ends = self
-            .started_on
+        // When this run is (or becomes) RUNNING: the instant the clock owes it that state,
+        // or the instant it entered it where that has already happened.
+        let running_from = match self.settles_at {
+            Some(due) => due,
+            None => self.last_modified_on,
+        };
+        let rests_at = running_from
+            .max(now)
             .checked_add(JOB_RUN_SETTLES_AFTER)
-            .unwrap_or(self.started_on);
-        self.settles_at = Some(span_ends.max(now));
-        self.settles_to = outcome.job_run_state().to_string();
-        self.settles_error = outcome.error_message();
+            .unwrap_or(now);
+        let rests_in = outcome.job_run_state().to_string();
+        let rests_error = outcome.error_message();
+        if self.settles_at.is_some() {
+            // The `RUNNING` transition is still owed, so the rest falls due after it.
+            self.rests_at = Some(rests_at);
+            self.rests_in = Some(rests_in);
+            self.rests_error = rests_error;
+        } else {
+            // The run is already running: the rest is the next state it is owed.
+            self.settles_at = Some(rests_at);
+            self.settles_to = rests_in;
+            self.settles_error = rests_error;
+        }
     }
 
     /// Whether this stored run has finished, by [`TERMINAL_JOB_RUN_STATES`].
@@ -1309,7 +1513,15 @@ impl JobRunEntry {
             // execution answers.
             settles_to: JOB_RUN_STATE_RUNNING.to_string(),
             settles_error: None,
+            // Nor has anything decided what this attempt comes to rest in: its own
+            // execution will.
+            rests_at: None,
+            rests_in: None,
+            rests_error: None,
             awaiting_script: true,
+            // Nothing has been provisioned for a fresh attempt either, whatever ran for the
+            // attempt it retries.
+            executor_ran: false,
             // A fresh attempt has come to rest at nothing, whatever was published about the
             // attempt it retries.
             state_change_published: false,
@@ -1323,24 +1535,37 @@ impl JobRunEntry {
     /// The run was due to leave the state a call put it in at [`JobRunEntry::settles_at`]
     /// whether or not anybody called, and the instants recorded are that DUE instant, not
     /// the instant somebody read it — so two reads of a settled run report the same run.
+    ///
+    /// A run can be owed MORE than one state at once: one whose script has been executed
+    /// owes [`JOB_RUN_STATE_RUNNING`] and then the state that execution came to
+    /// ([`JobRunEntry::rests_in`]). Every state already due is materialised, which is the
+    /// state the clock itself had reached; a state not yet due stops the walk, so a caller
+    /// reading inside the span the run spends running still sees it running.
     pub fn settle_if_due(&mut self, now: SystemTime) {
-        let Some(due) = self.settles_at else {
-            return;
-        };
-        if due > now {
-            return;
+        while let Some(due) = self.settles_at {
+            if due > now {
+                return;
+            }
+            self.settles_at = None;
+            self.state = self.settles_to.clone();
+            // `JobRun$ErrorMessage` is "the error message associated with this job run": the
+            // run carries the reason its own execution answered with, and a run that comes to
+            // rest having failed at nothing — one that succeeded, and one a submitted stop
+            // brought to rest — carries none.
+            if self.is_terminal() {
+                self.error_message = self.settles_error.take();
+                self.completed_on = Some(due);
+            }
+            self.last_modified_on = due;
+            // The state the run's own execution decided follows the one it has just reached,
+            // at the instant that execution made it due.
+            if let (Some(rests_at), Some(rests_in)) = (self.rests_at, self.rests_in.take()) {
+                self.rests_at = None;
+                self.settles_at = Some(rests_at);
+                self.settles_to = rests_in;
+                self.settles_error = self.rests_error.take();
+            }
         }
-        self.settles_at = None;
-        self.state = self.settles_to.clone();
-        // `JobRun$ErrorMessage` is "the error message associated with this job run": the
-        // run carries the reason its own execution answered with, and a run that comes to
-        // rest having failed at nothing — one that succeeded, and one a submitted stop
-        // brought to rest — carries none.
-        if self.is_terminal() {
-            self.error_message = self.settles_error.take();
-            self.completed_on = Some(due);
-        }
-        self.last_modified_on = due;
     }
 
     /// Submit a stop for this run, as `BatchStopJobRun` asks for one, and answer whether
@@ -1368,6 +1593,11 @@ impl JobRunEntry {
         // nothing.
         self.awaiting_script = false;
         self.settles_error = None;
+        // A stop a client submitted wins over whatever the run's own execution came to, so
+        // the state that execution decided is no longer owed.
+        self.rests_at = None;
+        self.rests_in = None;
+        self.rests_error = None;
         self.last_modified_on = now;
         true
     }
@@ -1375,7 +1605,16 @@ impl JobRunEntry {
     /// `JobRun$ExecutionTime`: "The amount of time (in seconds) that the job run consumed
     /// resources" — the whole seconds between the run starting and finishing, and the
     /// model's own default of 0 while it has not finished.
+    ///
+    /// A run NO EXECUTOR was provisioned for consumed no resources, so it reports that same
+    /// 0 however long it took the service to refuse it: a run that could not be dispatched
+    /// at all ([`JobRunEntry::executor_ran`]) spent nothing of the capacity its definition
+    /// asks for, and a figure derived from the record's age would report consumption for
+    /// work nothing ran.
     pub(super) fn execution_time_seconds(&self) -> i32 {
+        if !self.executor_ran {
+            return 0;
+        }
         let Some(completed_on) = self.completed_on else {
             return 0;
         };
@@ -1401,7 +1640,12 @@ impl JobRunEntry {
             last_modified_on: Some(to_date_time(self.last_modified_on)),
             completed_on: self.completed_on.map(to_date_time),
             job_run_state: Some(self.state.clone()),
-            arguments: Some(self.arguments.clone()),
+            arguments: self.arguments.clone(),
+            // `JobRun$ExecutionArguments` is the same map, reported whatever it holds: a run
+            // started with no arguments carries the EMPTY map rather than no member at all,
+            // so a client that reads the arguments a run was started with reads them off
+            // every run.
+            execution_arguments: Some(self.arguments.clone().unwrap_or_default()),
             error_message: self.error_message.clone(),
             // "A job run that was used in the predicate of a conditional trigger that
             // triggered this job run" (`Predecessor`): the runs that preceded this one, which

@@ -32,15 +32,15 @@
 //! Region — and a key the account does not manage itself, whose policy AWS manages for the
 //! service that owns it.
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::std::collections::HashMap;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use ::service_com_amazonaws_kms_trentservice::state::authorization as kms_authorization;
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 use super::*;
 
 /// The encryption-context entry EventBridge binds an event bus's cryptographic operations
@@ -54,7 +54,7 @@ pub const EVENT_BUS_CONTEXT_ENTRY: &str = "aws:events:event-bus:arn";
 /// key generated under that key ("GenerateDataKey returns a unique symmetric data key for
 /// use outside of KMS", which is how a service encrypts a payload under a customer managed
 /// key).
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 const BUS_KEY_OPERATION: &str = "GenerateDataKey";
 
 /// The sentence EventBridge refuses a configuration whose key withholds the use with: the
@@ -64,7 +64,7 @@ const BUS_KEY_OPERATION: &str = "GenerateDataKey";
 /// way a key policy can withhold a service principal's use of a key (the spelling
 /// `service_com_amazonaws_kms_trentservice::state::unauthorized_resource_message` words for
 /// a request made to KMS directly).
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 fn denied_message(key_arn: &str) -> String {
     let action = format!("{}:{BUS_KEY_OPERATION}", kms_store::ARN_SERVICE);
     format!(
@@ -90,7 +90,7 @@ fn denied_message(key_arn: &str) -> String {
 /// before it answers.
 /// WASM SPIKE: the browser build mounts no KMS, which the module docs record as evidence
 /// of nothing, so the configuration is let through.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn bus_key_denial<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _region: &str,
@@ -100,7 +100,7 @@ pub fn bus_key_denial<Eng: Send + Sync + 'static>(
     None
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn bus_key_denial<Eng: Send + Sync + 'static>(
     engine: &Eng,
     region: &str,

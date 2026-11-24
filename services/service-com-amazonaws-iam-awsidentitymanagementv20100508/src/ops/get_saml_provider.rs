@@ -162,11 +162,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // The only input member is an ARN, so the modelled `InvalidInputException` is the
-        // refusal of a value that is not one: an ARN "begins with arn:" (Amazon Resource
-        // Names, Amazon Web Services General Reference). A well-formed ARN naming no held
-        // provider is a different answer — the entity does not exist.
-        if !input.saml_provider_arn.starts_with("arn:") {
+        // The only input member is an ARN, and the value has to BE one that names a SAML
+        // provider: both readings happen before the store is consulted, in the two layers
+        // this crate takes an ARN member's form in. A value that is not an ARN at all —
+        // one "begins with arn:" and carries the six fields of the name (Amazon Resource
+        // Names, Amazon Web Services General Reference), which is what
+        // `crate::state::is_arn` reads — is the modelled `InvalidInputException`, while an
+        // ARN whose RESOURCE TYPE this member cannot address is refused on that type with
+        // the code and the sentence IAM answers it with
+        // (`crate::state::ARN_WRONG_RESOURCE_TYPE`). A well-formed SAML provider ARN
+        // naming no held provider is a third answer — the entity does not exist.
+        if !crate::state::is_arn(&input.saml_provider_arn) {
             return Err(GetSAMLProviderErrorModeled::InvalidInputException(
                 InvalidInputException {
                     message: Some(format!(
@@ -176,6 +182,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 },
             )
             .into());
+        }
+        if crate::state::parse_saml_provider_arn(&input.saml_provider_arn).is_none() {
+            return Err(crate::scaffolded::Scaffolded::validation_error(
+                crate::state::ARN_WRONG_RESOURCE_TYPE,
+            ));
         }
 
         // A pure read: nothing is written, so two calls report the same provider. The
@@ -211,10 +222,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             saml_provider_uuid: Some(provider.provider_uuid.clone()),
             saml_metadata_document: Some(provider.metadata_document.clone()),
             create_date: Some(provider.create_date),
-            valid_until: provider.valid_until,
-            tags: provider.tags.clone(),
-            assertion_encryption_mode: provider.assertion_encryption_mode.clone(),
+            valid_until: Some(provider.valid_until),
+            // "A list of tags that are attached to the specified IAM SAML provider"
+            // (`$Tags`): the set the provider carries, reported whether or not it carries
+            // any (`crate::state::reported_tags`).
+            tags: crate::state::reported_tags(provider.tags.clone()),
+            assertion_encryption_mode: Some(provider.assertion_encryption_mode.clone()),
             private_key_list: Some(provider.private_keys.clone()),
+            // The signing keys the provider's metadata document publishes, each identified
+            // by the hash derived when that document was uploaded
+            // (`crate::state::saml_key_hashes`), paired with the issuer the document names
+            // — so a client can tell WHICH key the provider trusts without the document.
+            saml_key_hash: Some(provider.key_hashes.clone()),
         })
     }
 }

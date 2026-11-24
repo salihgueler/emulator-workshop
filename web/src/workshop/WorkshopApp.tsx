@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { WorkerEmulator } from "../emulator/client.ts";
-import moduleUrl from "../generated/emulator_wasm.wasm.gz?url";
+import { MODULE_URLS } from "../emulator/modules.ts";
+import { setEmulatorBuild } from "./cli/services.ts";
 import type { RunResult } from "./cli/run.ts";
 import { Shell, type RealCli } from "./cli/shell.ts";
 import { ArrowLeft, ArrowRight, Check, Cross, Play, Reset } from "./icons.tsx";
@@ -146,7 +147,8 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
 
   useEffect(() => {
     const unmounted = new AbortController();
-    WorkerEmulator.load(moduleUrl)
+    setEmulatorBuild(workshop.build ?? "small");
+    WorkerEmulator.load(MODULE_URLS[workshop.build ?? "small"])
       .then(async ({ emulator, downloaded, ms }) => {
         if (unmounted.signal.aborted) {
           emulator.terminate();

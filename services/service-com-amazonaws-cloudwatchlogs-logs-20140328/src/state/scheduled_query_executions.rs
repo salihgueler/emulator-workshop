@@ -32,7 +32,12 @@
 //!   all, carrying the reason as the record's `errorMessage`.
 //!
 //! WHERE the results go follows the query's `destinationConfiguration`, and a destination is
-//! reported as processed only once the delivery really happened:
+//! reported as processed only once the delivery really happened — and a delivery happens only
+//! where the ROLE that destination names is allowed to make it
+//! ([`super::scheduled_query_delivery_authorization`]): each destination's `roleArn` is the
+//! role "that grants permissions" for that write, so the write is the role's rather than this
+//! service's, and a role IAM does not allow it writes nothing and carries the refusal as that
+//! destination's own `errorMessage`:
 //!
 //! * a lookup-table destination "automatically populate[s] or refresh[es] the specified lookup
 //!   table with query results on each scheduled execution", which is a resource of THIS
@@ -41,21 +46,27 @@
 //! * an Amazon S3 destination is "the Amazon S3 URI where query results are delivered": the
 //!   results are written there as an object of the object store, over the in-process callback
 //!   the way every other hop of this service to a sibling service is made, so nothing opens a
-//!   socket or leaves the host.
+//!   socket or leaves the host. One settled run writes ONE object, keyed under the URI's own
+//!   prefix by the query the results belong to and the run's `queryId`, holding the run's result
+//!   rows as the JSON document a consumer of a published result set parses
+//!   ([`results_object_key`], [`results_json`]).
 //!
 //! WHAT BOUNDS IT: one history read materialises at most [`MAX_CATCHUP_INSTANTS`] schedule
 //! instants, keeps at most [`MAX_TRIGGER_HISTORY_RECORDS`] of them per query and carries out at
 //! most [`MAX_RUNS_PER_READ`] runs, each spending the same bounded budget every Insights run
 //! spends; and each run lands once — a second read of the same execution re-runs nothing.
 //!
-//! WHICH UNIT the instants are stated in follows the members themselves: a scheduled query's
-//! schedule window (`scheduleStartTime`, `scheduleEndTime`) and its history's window and
-//! `triggeredTimestamp` are all stated "in Unix epoch format", which on this surface is the
-//! epoch SECONDS its windows and offsets are stated in (`startTimeOffset`, `endTimeOffset`,
-//! `StartQuery$startTime`) — while the instants of the RESOURCE (`creationTime`,
-//! `lastUpdatedTime`, `lastTriggeredTime`) are the epoch milliseconds every record of this
-//! service keeps. The store keeps every instant in milliseconds and converts at the edge
-//! ([`ScheduledQueryExecution::triggered_secs`], [`schedule_instant_ms`]).
+//! WHICH UNIT the instants are stated in follows each member's own documentation: an epoch
+//! instant of this service is stated in MILLISECONDS unless the member itself says it is a
+//! number of seconds. A scheduled query's schedule window (`scheduleStartTime`,
+//! `scheduleEndTime`) and its history's window and `triggeredTimestamp` say only "in Unix
+//! epoch format", so they carry the milliseconds the instants of the RESOURCE (`creationTime`,
+//! `lastUpdatedTime`, `lastTriggeredTime`) and every other record of this service carry —
+//! which is the unit the store keeps them in, so nothing is converted at that edge. Only a
+//! member that states a number of seconds is seconds: the lookback OFFSETS (`startTimeOffset`,
+//! `endTimeOffset`) and the window of the query a run starts (`StartQuery$startTime`,
+//! "specified as epoch time, the number of seconds since January 1, 1970"), which is what
+//! [`execution_window_secs`] converts into.
 
 use ::std::sync::Arc;
 
@@ -87,6 +98,12 @@ pub const DESTINATION_STATUS_COMPLETE: &str = "COMPLETE";
 
 /// A destination the results could not be delivered to, from the model's `ActionStatus` enum.
 pub const DESTINATION_STATUS_FAILED: &str = "FAILED";
+
+/// A destination whose delivery was REFUSED — the role it names is not allowed the write — as
+/// the service reports such a destination. The recorded refusal of a delivery reports this
+/// value, which the model's `ActionStatus` does not declare; the statuses above are the ones
+/// it does.
+pub const DESTINATION_STATUS_ERROR: &str = "ERROR";
 
 /// An Amazon S3 destination, from the model's `ScheduledQueryDestinationType` enum (`S3` |
 /// `LOOKUP_TABLE`).
@@ -140,9 +157,8 @@ pub struct ScheduledQueryExecution {
     /// this run's own rows under it.
     pub query_id: String,
     /// `TriggerHistoryRecord$triggeredTimestamp` — "The timestamp when the scheduled query
-    /// execution was triggered". Kept in the epoch MILLISECONDS the run's own query is created
-    /// at; the history reports it in the epoch seconds that surface states its instants in
-    /// ([`Self::triggered_secs`]).
+    /// execution was triggered". Kept — and reported — in the epoch MILLISECONDS this service
+    /// states an epoch instant in, which is the unit the run's own query is created at.
     pub triggered_ms: i64,
     /// `TriggerHistoryRecord$executionStatus` — "The execution status of the scheduled query
     /// run", one of the [`EXECUTION_STATUS_RUNNING`] family.
@@ -184,14 +200,6 @@ impl ScheduledQueryExecution {
         }
     }
 
-    /// The instant this run was triggered, in the epoch SECONDS this operation states its
-    /// instants in: `triggeredTimestamp`, and the `startTime`/`endTime` of the window a read
-    /// selects by, are "in Unix epoch format" — the unit this same surface states every window
-    /// and offset of a query in (`startTimeOffset`, `endTimeOffset`, `StartQuery$startTime`).
-    pub fn triggered_secs(&self) -> i64 {
-        self.triggered_ms.div_euclid(MILLIS_PER_SECOND)
-    }
-
     /// This execution as the model's `TriggerHistoryRecord`, which is what
     /// `GetScheduledQueryHistory` reports — so one stored execution renders the same way
     /// through any reader of it.
@@ -199,7 +207,7 @@ impl ScheduledQueryExecution {
         TriggerHistoryRecord {
             query_id: Some(self.query_id.clone()),
             execution_status: Some(self.status.clone()),
-            triggered_timestamp: Some(self.triggered_secs()),
+            triggered_timestamp: Some(self.triggered_ms),
             error_message: self.error_message.clone(),
             // A query configured with no destination delivers to none, so the member is
             // reported by nothing rather than as an empty list.
@@ -286,6 +294,19 @@ impl DeliveryOutcome {
             error_message: Some(error_message),
         }
     }
+
+    /// A delivery the destination's own role is not allowed to make, carrying the refusal.
+    ///
+    /// Nothing was written and nothing was produced at the destination, so the entry names no
+    /// processed result at all — the member is reported by nothing rather than as a value a
+    /// client could read as an object that exists.
+    fn denied(error_message: String) -> Self {
+        Self {
+            status: DESTINATION_STATUS_ERROR,
+            processed_identifier: None,
+            error_message: Some(error_message),
+        }
+    }
 }
 
 impl ScheduledQueryRecord {
@@ -322,9 +343,9 @@ impl ScheduledQueryRecord {
 /// query the SERVICE manages rather than one this store runs
 /// ([`super::log_alarm_queries`]), so none of them has an instant due here.
 ///
-/// The two ends of the schedule window are the caller's own "Unix epoch format" instants, so
-/// they are read in the epoch SECONDS this surface states its instants in
-/// ([`ScheduledQueryExecution::triggered_secs`]).
+/// The two ends of the schedule window are the caller's own "Unix epoch format" instants,
+/// which state no number of seconds and so are read in the epoch MILLISECONDS this service
+/// states an epoch instant in — the very unit the store keeps its clock in.
 fn due_instants(record: &ScheduledQueryRecord, now_ms: i64) -> Vec<i64> {
     let Some(created_ms) = record.creation_time_ms else {
         return Vec::new();
@@ -335,10 +356,11 @@ fn due_instants(record: &ScheduledQueryRecord, now_ms: i64) -> Vec<i64> {
     let Some(schedule) = super::schedule_of(&record.schedule_expression) else {
         return Vec::new();
     };
-    let eligible_from = schedule_instant_ms(record.schedule_start_time)
+    let eligible_from = record
+        .schedule_start_time
         .unwrap_or(created_ms)
         .max(created_ms);
-    let stops_after = schedule_instant_ms(record.schedule_end_time);
+    let stops_after = record.schedule_end_time;
     let timezone = record.timezone.as_deref();
     let mut candidate = match record.last_triggered_time_ms {
         // Every run after the first falls at the next instant the schedule names after the
@@ -375,9 +397,10 @@ fn due_instants(record: &ScheduledQueryRecord, now_ms: i64) -> Vec<i64> {
 /// time the query searches from the execution time", and `endTimeOffset` "the time offset in
 /// seconds that defines the end of the lookback period". A query that states no end offset
 /// ends its window at the execution instant ([`super::DEFAULT_END_TIME_OFFSET_SECONDS`]); one
-/// that states no lookback at all reads the period since the run before it, which for a
-/// schedule naming instants at regular intervals is the gap between two of them — so
-/// consecutive runs of such a query tile the time line rather than reading nothing.
+/// that states no lookback at all reads back over one whole period of its own schedule — the
+/// gap between two instants the expression names ([`super::Schedule::interval_after`]) — so
+/// consecutive runs of such a query tile the time line rather than reading nothing, and the
+/// first run, which falls off the schedule's grid, reads a whole period too.
 fn execution_window_secs(
     record: &ScheduledQueryRecord,
     triggered_ms: i64,
@@ -397,17 +420,10 @@ fn execution_window_secs(
     (start_ms / MILLIS_PER_SECOND, end_ms / MILLIS_PER_SECOND)
 }
 
-/// The milliseconds one second holds, the conversion between the epoch seconds this surface
-/// states a scheduled query's windows and instants in and the epoch milliseconds the store
-/// keeps them in.
+/// The milliseconds one second holds, the conversion between the epoch milliseconds this
+/// service states an instant in and the SECONDS the members that say so are stated in — a
+/// query's lookback offsets and the window of the query one run starts.
 const MILLIS_PER_SECOND: i64 = 1_000;
-
-/// One end of a scheduled query's schedule window as an instant of the store's clock:
-/// `scheduleStartTime` and `scheduleEndTime` are stated "in Unix epoch format", the epoch
-/// seconds this surface states its instants in, so the stored value is read as seconds.
-fn schedule_instant_ms(stated: Option<i64>) -> Option<i64> {
-    stated.map(|seconds| seconds.saturating_mul(MILLIS_PER_SECOND))
-}
 
 impl State {
     /// Materialise the executions the clock has ALREADY made due for the scheduled query
@@ -447,6 +463,19 @@ impl State {
             query.status = super::QUERY_STATUS_COMPLETE.to_string();
             query.running_due_ms = None;
             query.complete_due_ms = None;
+            // Its execution ended at that same instant, which is the span its reported
+            // duration is measured over ([`super::QueryRecord::query_duration_ms`]).
+            query.ended_time_ms = Some(triggered_ms);
+            // "The ARN of the user who ran the query": an automated execution is run by the
+            // scheduled query's own role ("The ARN of the IAM role used to execute the query
+            // and deliver results"), not by whoever read the history that materialised it.
+            query.user_identity = Some(record.execution_role_arn.clone());
+            // The configuration names the log groups and the lookback window outside the query
+            // string, so the query this run stores is the effective one those name
+            // ([`super::QueryRecord::set_effective_query_string`]).
+            query.set_effective_query_string(
+                super::query_admission::pipeline_selects_its_own_sources(&record.query_string),
+            );
             self.queries.insert(query_id.clone(), query);
             self.enforce_query_ceiling();
             let mut execution = ScheduledQueryExecution::new(
@@ -554,7 +583,36 @@ pub async fn settle<Eng: Send + Sync + 'static>(
             continue;
         };
         let execution = super::insights::run(prepared).await;
-        let results = results_csv(&execution);
+        // Each destination is handed the rows in the encoding IT takes: a lookup table holds the
+        // CSV body its own operations read ([`super::parse_table_body`]), and an Amazon S3
+        // destination the JSON document a consumer of a published result set parses.
+        let table_body = results_csv(&execution);
+        let object_body = results_json(&execution);
+
+        // The lookup table a run refreshes is written under the role that destination's own
+        // configuration names, so whether that write may happen at all is decided BEFORE the
+        // store's guard is taken: the decision is IAM's, over the in-process hop, and the
+        // refresh itself then happens under the guard
+        // ([`super::scheduled_query_delivery_authorization`]).
+        let lookup_target = {
+            let store = state.lock();
+            lookup_table_delivery(&store, identifier, region)
+        };
+        let lookup_refusal = match (&execution.failed, &lookup_target) {
+            (None, Some(target)) => {
+                super::scheduled_query_delivery_authorization::withheld(
+                    callback,
+                    region,
+                    &target.role_arn,
+                    target.action(),
+                    &target.table_arn,
+                )
+                .await
+            }
+            // A run that could not run at all delivered nothing, so there is no write to
+            // authorize; a query configured with no lookup table has no such delivery either.
+            _ => None,
+        };
 
         let deliveries = {
             let mut store = state.lock();
@@ -568,16 +626,39 @@ pub async fn settle<Eng: Send + Sync + 'static>(
                 &mut store,
                 identifier,
                 &query_id,
-                execution.failed.as_deref(),
-                results.as_deref(),
                 region,
+                RunProduct {
+                    failed: execution.failed.as_deref(),
+                    table_body: table_body.as_deref(),
+                    object_body: &object_body,
+                    lookup_refusal,
+                },
             )
         };
 
         // An Amazon S3 destination belongs to the object store rather than to this service,
         // so the write happens with this store's guard released.
         for delivery in deliveries {
-            let outcome = deliver_to_s3(callback, region, &delivery).await;
+            // The object is written under the role the destination names, so the write happens
+            // only where the permissions in force on that role allow it: a delivery the role is
+            // not allowed to make writes NOTHING and carries the refusal instead of naming an
+            // object that would never have been there.
+            let refusal = super::scheduled_query_delivery_authorization::withheld(
+                callback,
+                region,
+                &delivery.role_arn,
+                super::scheduled_query_delivery_authorization::S3_DELIVERY_ACTION,
+                &super::scheduled_query_delivery_authorization::object_arn(
+                    &delivery.role_arn,
+                    &delivery.bucket,
+                    &delivery.key,
+                ),
+            )
+            .await;
+            let outcome = match refusal {
+                Some(refusal) => DeliveryOutcome::denied(refusal),
+                None => deliver_to_s3(callback, region, &delivery).await,
+            };
             let mut store = state.lock();
             if let Some(execution) = store
                 .scheduled_query_mut(identifier)
@@ -603,16 +684,20 @@ pub async fn settle<Eng: Send + Sync + 'static>(
 /// destination this service OWNS — the lookup table — and answer the Amazon S3 deliveries the
 /// execution still owes.
 ///
-/// `failed` is why the run could not run at all, for a query string this service cannot
-/// execute, and `results` the rows it produced as the CSV a destination is handed.
+/// What the run produced, and what is already known about its deliveries, is [`RunProduct`].
 fn record_run(
     store: &mut State,
     identifier: &str,
     query_id: &str,
-    failed: Option<&str>,
-    results: Option<&str>,
     region: &str,
+    product: RunProduct<'_>,
 ) -> Vec<S3Delivery> {
+    let RunProduct {
+        failed,
+        table_body,
+        object_body,
+        lookup_refusal,
+    } = product;
     let Some(configuration) = store
         .scheduled_query(identifier)
         .map(|record| record.destination_configuration.clone())
@@ -621,13 +706,16 @@ fn record_run(
     };
 
     // A query this service cannot run produced nothing to deliver, so every destination it is
-    // configured with reports that same reason rather than a delivery that did not happen.
+    // configured with reports that same reason rather than a delivery that did not happen; a
+    // table the destination's role may not write is not written either, and carries the
+    // refusal.
     let lookup_outcome = configuration
         .as_ref()
         .and_then(|configuration| configuration.lookup_table_configuration.as_ref())
-        .map(|table| match failed {
-            Some(reason) => DeliveryOutcome::failed(reason.to_string()),
-            None => refresh_lookup_table(store, table, results, region),
+        .map(|table| match (failed, lookup_refusal) {
+            (Some(reason), _) => DeliveryOutcome::failed(reason.to_string()),
+            (None, Some(refusal)) => DeliveryOutcome::denied(refusal),
+            (None, None) => refresh_lookup_table(store, table, table_body, region),
         });
 
     if let Some(execution) = store
@@ -660,13 +748,11 @@ fn record_run(
     else {
         return Vec::new();
     };
-    // What this run OWES the object store: an object holding its rows, or nothing at all —
-    // a run that could not run delivered nothing and says why, and one that produced no rows
-    // has no rows to write, which is a processing that completed over nothing.
-    let owed = match (failed, results) {
-        (Some(reason), _) => Err(DeliveryOutcome::failed(reason.to_string())),
-        (None, None) => Err(DeliveryOutcome::complete(None)),
-        (None, Some(body)) => match s3_uri_parts(&s3.destination_identifier) {
+    // What this run OWES the object store: the one object holding the result set it produced —
+    // a run that could not run at all delivered nothing and says why instead.
+    let owed = match failed {
+        Some(reason) => Err(DeliveryOutcome::failed(reason.to_string())),
+        None => match s3_uri_parts(&s3.destination_identifier) {
             Some((bucket, prefix)) => {
                 let name = store
                     .scheduled_query(identifier)
@@ -676,7 +762,11 @@ fn record_run(
                     uri: s3.destination_identifier.clone(),
                     bucket,
                     key: results_object_key(&prefix, &name, query_id),
-                    body: body.to_string(),
+                    body: object_body.to_string(),
+                    // The role "that grants permissions to write query results to the
+                    // specified Amazon S3 destination": the write is made under it, so it
+                    // travels with the delivery it authorizes.
+                    role_arn: s3.role_arn.clone(),
                 })
             }
             // A destination that is no Amazon S3 URI addresses no bucket, so there is nowhere
@@ -701,6 +791,20 @@ fn record_run(
     }
 }
 
+/// What one run produced, as [`record_run`] is handed it.
+struct RunProduct<'a> {
+    /// Why the run could not run at all, for a query string this service cannot execute.
+    failed: Option<&'a str>,
+    /// The rows it produced as the CSV a lookup table holds.
+    table_body: Option<&'a str>,
+    /// The same rows as the JSON document an Amazon S3 destination is handed.
+    object_body: &'a str,
+    /// Why the lookup-table destination's own role may not make that write
+    /// ([`super::scheduled_query_delivery_authorization`]), decided before the store's guard
+    /// was taken: such a delivery does not happen at all.
+    lookup_refusal: Option<String>,
+}
+
 /// One object a run writes to its Amazon S3 destination.
 #[derive(Debug)]
 struct S3Delivery {
@@ -711,8 +815,62 @@ struct S3Delivery {
     bucket: String,
     /// The key the results are written under.
     key: String,
-    /// The results, as the CSV a destination is handed.
+    /// The results, as the JSON document the destination is handed.
     body: String,
+    /// The role the write is made under, whose permissions decide whether it happens at all
+    /// ([`super::scheduled_query_delivery_authorization`]).
+    role_arn: String,
+}
+
+/// The lookup-table write one run owes, as the decision about it is taken with no store guard
+/// held.
+#[derive(Debug)]
+struct LookupTableDelivery {
+    /// The role the table is created or updated under (`LookupTableConfiguration$roleArn`).
+    role_arn: String,
+    /// The table the rows are written to, which is the resource that write is authorized
+    /// against.
+    table_arn: String,
+    /// Whether this account already holds that table, which is what decides WHICH of the two
+    /// calls the refresh makes.
+    held: bool,
+}
+
+impl LookupTableDelivery {
+    /// The IAM action this delivery performs: the role's permissions are the ones to "create
+    /// or update the lookup table with query results", and which of the two the refresh makes
+    /// follows whether the table is there to update.
+    fn action(&self) -> &'static str {
+        if self.held {
+            super::scheduled_query_delivery_authorization::LOOKUP_TABLE_UPDATE_ACTION
+        } else {
+            super::scheduled_query_delivery_authorization::LOOKUP_TABLE_CREATE_ACTION
+        }
+    }
+}
+
+/// The lookup-table write the scheduled query `identifier` names owes, or `None` when it is
+/// configured with no such destination.
+///
+/// Read under the store's guard and answered as owned values, so the authorization decision it
+/// feeds is taken with that guard released.
+fn lookup_table_delivery(
+    store: &State,
+    identifier: &str,
+    region: &str,
+) -> Option<LookupTableDelivery> {
+    let table = store
+        .scheduled_query(identifier)?
+        .destination_configuration
+        .as_ref()?
+        .lookup_table_configuration
+        .clone()?;
+    let held = store.lookup_tables.contains_key(&table.table_name);
+    Some(LookupTableDelivery {
+        role_arn: table.role_arn,
+        table_arn: super::lookup_table_arn(region, &table.table_name),
+        held,
+    })
 }
 
 /// The bucket and the key prefix an `s3://bucket/prefix` URI names, or `None` for a value that
@@ -727,14 +885,16 @@ fn s3_uri_parts(uri: &str) -> Option<(String, String)> {
 }
 
 /// The key one run's results are written under: the prefix the destination URI names, then the
-/// scheduled query the results belong to and the id of the run that produced them — so one
-/// prefix holds the results of several queries and of several runs without collision.
+/// scheduled query the results belong to and the id of the run that produced them, with the
+/// suffix of the JSON document the object holds — so one prefix holds the results of several
+/// queries and of several runs without collision, and a consumer that knows the run's `queryId`
+/// knows the key without listing anything.
 fn results_object_key(prefix: &str, name: &str, query_id: &str) -> String {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
-        format!("{name}/{query_id}.csv")
+        format!("{name}/{query_id}.json")
     } else {
-        format!("{prefix}/{name}/{query_id}.csv")
+        format!("{prefix}/{name}/{query_id}.json")
     }
 }
 
@@ -868,16 +1028,48 @@ fn refresh_lookup_table(
     DeliveryOutcome::complete(Some(arn))
 }
 
-/// One run's results as the CSV a destination is handed: a header row naming the fields the
-/// first row carries, then one row per result in the order the query ordered them.
+/// The fields of one result row a DESTINATION is handed: the ones the query PROJECTED.
+///
+/// `@ptr` is not among them: "the fields you specify in your query are returned, along with a
+/// @ptr field, which is the identifier for the log record. You can use the value of @ptr in a
+/// GetLogRecord operation to get the full log record" (`GetQueryResults`) — that pointer is the
+/// handle the interactive read hands a caller for fetching the whole record, not a field of the
+/// result set a delivery carries.
+fn delivered_fields(row: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
+    row.iter()
+        .filter(|(field, _)| field != super::insights::FIELD_PTR)
+}
+
+/// One run's results as the JSON document the run's Amazon S3 destination is handed: an array
+/// holding one object per result row, each carrying exactly the fields that row projected, in
+/// the order the query ordered the rows.
+///
+/// A run that produced no rows delivers the empty array: the run settled, and the object it owes
+/// its destination holds the result set it produced, which holds nothing.
+fn results_json(execution: &super::insights::Execution) -> String {
+    let rows: Vec<::serde_json::Value> = execution
+        .rows
+        .iter()
+        .map(|row| {
+            ::serde_json::Value::Object(
+                delivered_fields(row)
+                    .map(|(field, value)| {
+                        (field.clone(), ::serde_json::Value::String(value.clone()))
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    ::serde_json::Value::Array(rows).to_string()
+}
+
+/// One run's results as the CSV a lookup-table destination holds: a header row naming the fields
+/// the first row carries, then one row per result in the order the query ordered them.
 ///
 /// `None` for a run that produced no rows: there is no header row to name, so there is nothing
 /// to deliver.
 fn results_csv(execution: &super::insights::Execution) -> Option<String> {
-    let fields: Vec<String> = execution
-        .rows
-        .first()?
-        .iter()
+    let fields: Vec<String> = delivered_fields(execution.rows.first()?)
         .map(|(field, _)| field.clone())
         .collect();
     let mut writer = ::csv::Writer::from_writer(Vec::new());

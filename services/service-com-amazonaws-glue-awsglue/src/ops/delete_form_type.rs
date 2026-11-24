@@ -11,14 +11,12 @@
 //!
 //! Two things this delete does:
 //!
-//! * It HOLDS UP the delete of a form type an ASSET TYPE still references: "a form type
-//!   cannot be deleted if it is still referenced by an asset type", so a request made while
-//!   an asset type declares a form of that type — or while an asset carries one — is refused
-//!   with the operation's modelled `ConflictException` and the form type stays exactly where
-//!   it was ([`crate::state::ComAmazonawsGlueAwsglueState::asset_types_using_form_type`],
-//!   whose doc carries what counts as a reference). The guard is a live reference check
-//!   rather than a permanent lock: once the referencing records are gone, the identical
-//!   request removes the form type as asked.
+//! * It removes the form type whatever ELSE the catalog holds against it. The operation's
+//!   own documentation states "a form type cannot be deleted if it is still referenced by an
+//!   asset type", but the recorded contract SERVES the delete of a form type an asset type's
+//!   form list names: an asset type's form references are written by that asset type's own
+//!   puts and are not a lock on the form type namespace, so nothing is scanned before the
+//!   record is removed and no reference is rewritten by removing it.
 //! * It reports no miss. `GetFormType` models `EntityNotFoundException` and this operation
 //!   does not model it at all, so an identifier this account holds no form type under is
 //!   answered as the delete of something already absent: the caller asked for the state the
@@ -174,31 +172,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let mut store = state.lock();
 
-        // An ASSET TYPE that still references this form type HOLDS THE DELETE UP: "a form
-        // type cannot be deleted if it is still referenced by an asset type"
-        // (`DeleteFormType`), so the request is refused and nothing is removed. Every
-        // dependency that holds it up is named, each by the asset type that references the
-        // form type — whether through its own declaration or through an asset of that type.
-        let referencing = store.asset_types_using_form_type(&input.identifier);
-        if !referencing.is_empty() {
-            let form_type = store
-                .form_type_by_reference(&input.identifier)
-                .map(|stored| stored.name.clone())
-                .unwrap_or_else(|| input.identifier.clone());
-            return Err(DeleteFormTypeErrorModeled::ConflictException(
-                ConflictException {
-                    message: Some(crate::state::form_type_referenced_message(
-                        &form_type,
-                        &referencing,
-                    )),
-                },
-            )
-            .into());
-        }
-
         // The record is removed under the name it is keyed by, which is the identifier a
         // client addresses it by. An identifier that resolves to nothing removes nothing
-        // and is still served: this operation models no miss.
+        // and is still served: this operation models no miss. An ASSET TYPE whose form list
+        // names this form type, and an ASSET that carries a form of it, keep the references
+        // their own puts wrote
+        // ([`crate::state::ComAmazonawsGlueAwsglueState::remove_form_type_by_reference`]).
         match store.remove_form_type_by_reference(&input.identifier) {
             Some(removed) => ::tracing::info!(
                 operation = "DeleteFormType",

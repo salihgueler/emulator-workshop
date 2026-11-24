@@ -3,16 +3,17 @@
 //! @op StartCrawler
 //!
 //! Starts a crawl of the crawler's data stores: the crawler leaves the state with no run in
-//! it, the objects under each of its Amazon S3 targets are walked, and the datasets found
-//! behind them are written into the crawler's target database as tables — their columns read
-//! off the data, their partition keys off the folder levels below each target, and one
-//! partition per distinct value of those levels. The clock owes the crawler its way back to
+//! it, the data behind each of its targets is read — the objects under each Amazon S3 path,
+//! the items of each Amazon DynamoDB table — and the datasets found behind them are written
+//! into the crawler's target database as tables: their columns read off the data, their
+//! partition keys off the folder levels below each Amazon S3 target, and one partition per
+//! distinct value of those levels. The clock owes the crawler its way back to
 //! `READY` one span later, which is when the crawl's `LastCrawl` and its table counts become
 //! readable.
 //!
 //! What a crawl READS and how a dataset is classified live in
-//! [`crate::state::crawl_source`]; what it WRITES into the catalog in
-//! [`crate::state::ComAmazonawsGlueAwsglueState::apply_crawl`].
+//! [`crate::state::crawl_source`] and [`crate::state::dynamodb_crawl_source`]; what it WRITES
+//! into the catalog in [`crate::state::ComAmazonawsGlueAwsglueState::apply_crawl`].
 //!
 //! ## Shape of an operation
 //!
@@ -165,13 +166,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // as one in progress.
             store.settle_due_crawls(now);
             let Some(crawler) = store.crawler(&input.name) else {
-                return Err(StartCrawlerErrorModeled::EntityNotFoundException(
-                    EntityNotFoundException {
-                        message: Some(crate::state::messages::crawler_not_found(&input.name)),
-                        from_federation_source: None,
-                    },
-                )
-                .into());
+                return Err(not_found(&input.name));
             };
             // "If the crawler is already running, returns a CrawlerRunningException": a
             // crawl in progress is what blocks another of the SAME crawler, whatever any
@@ -182,20 +177,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::CrawlPlan::of(crawler)
         };
 
-        // Only an Amazon S3 target is a data store this crawl reads. A crawler whose
-        // targets name another kind would have its data walked by machinery that is not
-        // written yet, and answering 200 for a crawl that read none of it would report a
-        // crawl nothing carried out — so the start says so instead.
+        // A target of a kind whose data store this crawl reads is what it needs: an Amazon S3
+        // path, or an Amazon DynamoDB table. A crawler whose targets name another kind would
+        // have its data walked by machinery that is not written yet, and answering 200 for a
+        // crawl that read none of it would report a crawl nothing carried out — so the start
+        // says so instead.
         if !plan.has_readable_target() {
             return Err(crate::scaffolded::Scaffolded::not_implemented(
-                "StartCrawler for a crawler whose Targets name no Amazon S3 path",
+                "StartCrawler for a crawler whose Targets name no Amazon S3 path and no Amazon \
+                 DynamoDB table",
             ));
         }
 
         // The crawl is PERFORMED here, with no store guard held: it walks the objects under
         // each target out of the emulator's own Amazon S3 and classifies the datasets behind
-        // them. What it answered is what the crawl writes and what its status reports.
-        let outcome = crate::state::perform_crawl(ctx, &region, &plan).await;
+        // them. What it answered is what the crawl writes and what its status reports. The
+        // engine is handed over because the crawl reads its targets AS the crawler's role, and
+        // what that role is permitted is read out of the account's own IAM records, which live
+        // in the same shared engine.
+        let outcome = crate::state::perform_crawl(&*self.engine, ctx, &region, &plan).await;
 
         // The catalog's security configuration is "applied to every catalog write
         // thereafter" (`PutDataCatalogEncryptionSettings`), so the key the crawl's own
@@ -220,13 +220,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The crawler is re-read under the guard the crawl is recorded under: a delete or
         // another start that landed while the data was being walked decides this start.
         let Some(crawler) = store.crawler(&input.name) else {
-            return Err(StartCrawlerErrorModeled::EntityNotFoundException(
-                EntityNotFoundException {
-                    message: Some(crate::state::messages::crawler_not_found(&input.name)),
-                    from_federation_source: None,
-                },
-            )
-            .into());
+            return Err(not_found(&input.name));
         };
         if crawler.crawl_in_progress() {
             return Err(already_running(&input.name));
@@ -258,9 +252,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The crawler leaves the state with no run in it, and the clock owes it its way
         // back; what the crawl did is published when that falls due.
         if let Some(crawler) = store.crawlers.get_mut(&input.name) {
-            crawler.start_crawl(record, started_at);
+            crawler.start_crawl(record, started_at, &region);
         }
         drop(store);
+
+        // The finish the clock now owes this crawler is handed to the store's clock pump,
+        // which waits for the due instant, materialises it and publishes the crawler state
+        // change onto the account's default event bus — so a client that reacts to the crawl
+        // through EventBridge alone, making no further Glue call, still observes it.
+        crate::state::drive_clock(ctx.callback(), &state);
 
         ::tracing::info!(
             operation = "StartCrawler",
@@ -274,6 +274,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         Ok(StartCrawlerOutput {})
     }
+}
+
+/// This operation's modelled miss: "a specified entity does not exist" — a `Name` no crawler
+/// in this account has.
+///
+/// ONE constructor, so the miss reads the same whether it is seen before the data is walked
+/// or after it. The sentence is the one THIS operation words
+/// ([`crate::state::messages::start_crawler_not_found`]), not the crawler-definition read's:
+/// the two are recorded differently for one and the same absent name.
+fn not_found(name: &str) -> StartCrawlerError {
+    StartCrawlerErrorModeled::EntityNotFoundException(EntityNotFoundException {
+        message: Some(crate::state::messages::start_crawler_not_found(name)),
+        from_federation_source: None,
+    })
+    .into()
 }
 
 /// This operation's modelled conflict: "the operation cannot be performed because the

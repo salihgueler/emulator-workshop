@@ -60,13 +60,33 @@ aws-sdk-xray = { version = "1", default-features = false }
 # needed — the emulator supplies the transport, so the SDK's own HTTPS stack and runtime
 # are left out and the client can reach nothing off this process.
 aws-sdk-kinesis = { version = "1", default-features = false }
+# `sqs_client`: the in-process Amazon SQS client a service DELIVERING a message sends through,
+# built once here for the same reason and with the same features left out, so it too can reach
+# nothing off this process.
+aws-sdk-sqs = { version = "1", default-features = false }
+# `firehose_client`: the in-process Amazon Data Firehose client a service REACHING a delivery
+# stream a client named drives — resolving whether that stream exists before a destination
+# naming it is stored among them — built once here for every such service, with the same
+# features left out for the same reason.
+aws-sdk-firehose = { version = "1", default-features = false }
 # `dynamodb_stream_event`: the record TYPE a DynamoDB stream's data plane answers, which
 # the envelope rendered there is built from — taken from the SDK rather than re-declared,
 # for the same reason and with the same features left out.
 aws-sdk-dynamodbstreams = { version = "1", default-features = false }
+# `kms_key`: the in-process AWS KMS client a service RESOLVING a caller-supplied key
+# identifier asks `DescribeKey` through — whether this account and Region hold a key that
+# identifier names — built once here for every such service, with the same features left
+# out for the same reason.
+aws-sdk-kms = { version = "1", default-features = false }
 # `resolve_route_key` / `ROOT_PATH_SEGMENT`: the framework's own routing-key rule,
 # which this crate narrows rather than replaces.
 emulator-server = { workspace = true }
+# `published_data_planes`: the SHARED ENGINE the records of which service answers at an
+# address this emulator published live in, as every store two services hand off through
+# does — the state handle, and nothing else of the engine. `clock`: the emulator's own
+# CLOCK is one of those stores, so a service reads the clock of the emulator it is serving
+# rather than one per crate.
+engine = { workspace = true }
 http = { workspace = true }
 # `front_door`: the operation wrapper, the schema it reads a member's HTTP binding
 # off, the constraint walk it runs and the request/response types it serves.
@@ -88,11 +108,20 @@ aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types = { workspace = true }
 # `stable_hex_id`'s mixing function: a maintained digest, so a derived id that travels on
 # the wire is reproducible across builds rather than tied to the algorithm `std`'s default
-# hasher happens to use.
+# hasher happens to use. `posix_shell_text_filters`: the digest the `sha256sum`/`sha512sum`
+# utilities of a shell session answer with.
 sha2 = { workspace = true }
+# ... and the lowercase hexadecimal those utilities write that digest as, from the maintained
+# encoder this workspace already encodes one with rather than a loop here.
+hex = { workspace = true }
 # `iam_trust_policy`: an IAM trust policy IS a JSON document, so it is read with a
 # maintained JSON parser rather than by hand.
 serde_json = { workspace = true }
+# `catalog_table_rows`: the objects under a Data Catalog table's location are DELIMITED
+# TEXT, so the records and fields a read decodes out of them are read by the maintained
+# reader for that format rather than by a splitter written here — the separator, the
+# quoting and the line terminators come from the table's own SerDe.
+csv = "1.4"
 # `submitted_collections`: reads the ORDER a request's JSON object wrote a map member's
 # entries in, which the built input (a `HashMap`) does not keep. Only the deserializer
 # seam is used; no shape here derives `Serialize`.
@@ -106,7 +135,60 @@ uuid = { version = "1", features = ["v4"] }
 # `in_band_tls`: the async read/write traits a data-plane connection is read through
 # (`io-util`'s `AsyncReadExt` for the one sniffed byte, and the `AsyncRead`/`AsyncWrite`
 # the replaying stream implements), for a plane whose encryption is negotiated in band.
-tokio = { workspace = true, features = ["io-util"] }
+# `sql_wire_planes`: the same traits each wire reads and writes its own protocol through,
+# the blocking pool every statement of a SQL-wire session runs on (`rt`, from the
+# workspace's own feature set), and the clock its own cases wait on.
+# `iot_mqtt_broker`: `sync` carries the per-connection channel the broker hands a live
+# client's session its deliveries over, and the notification that closes one.
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+# `iot_mqtt_broker`: the MQTT packet codec the broker reads a client's CONNECT,
+# SUBSCRIBE and PUBLISH with and writes its own CONNACK, SUBACK, PUBLISH and PINGRESP
+# with — the maintained serializer of the protocol, so the wire a stock MQTT client
+# speaks is read by that codec rather than by a framing reader written here. A codec
+# over bytes: it opens no socket (the core owns it) and reaches nothing off this process.
+# `v5` carries the MQTT 5 half of it — the version's own reason codes and a publication's
+# message properties — which is the second of the two versions the broker serves.
+mqttbytes = { version = "0.6", features = ["v5"] }
+# `iot_mqtt_broker`: the published broker address serves the IoT HTTPS data plane as well
+# as MQTT — one address, both wires, as the host AWS publishes for an account's data
+# endpoint does — so that socket speaks HTTP/1.1 with the same server its sibling planes
+# are served by. `hyper-util` carries the tokio IO and timer adapters for it, and
+# `http-body-util` the bounded body reader and the whole-body answer.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# `sql_wire_planes`: the SQL engine a database endpoint's statements run against, in memory
+# and per resource — the `bundled` SQLite already in this workspace, at the version and
+# feature set the Amazon RDS engine endpoint builds (`vendor/emulator-telemetry` and the
+# Athena, Redshift Data and RDS Data services build the same one). `column_decltype`
+# carries the declared type of a column, which is what each wire maps to its own type code;
+# `limits` installs the per-connection bounds on a statement, a value and a row;
+# `functions` registers the server functions a statement may call (`version()`,
+# `database()`); `hooks` carries the default-deny authorizer that confines a client's SQL to
+# its own database and the progress handler that bounds one statement's run. An in-process
+# library over data: it opens no listener (the core owns the socket), writes no host file
+# (every database is opened in memory, with its temp store in memory too) and spawns
+# nothing.
+rusqlite = { version = "0.41", features = [
+    "bundled",
+    "column_decltype",
+    "functions",
+    "hooks",
+    "limits",
+] }
+# `sqlparser`: `sql_wire_planes::dialect` reads a statement as the TOKENS of the wire's own
+# SQL dialect — which is how a keyword that is part of a string literal, a quoted
+# identifier, a dollar-quoted body or a comment stays part of it — rather than by a scan of
+# its own. The same maintained parser every other service in this workspace reads SQL with,
+# at the version they already lock.
+sqlparser = "0.59"
+# `sql_wire_planes`: `sha1` is the digest the MySQL `mysql_native_password` handshake is
+# defined in terms of, and the only form a native-password login can be verified against.
+sha1 = "0.10"
+# ... and `getrandom` draws the per-connection nonce that handshake challenges a client
+# with from the operating system's own entropy, so the proof the client answers with cannot
+# be replayed.
+getrandom = "0.3"
 # `iam_authorization`: the reading of an IP address or a range in CIDR notation that the
 # IAM `IpAddress`/`NotIpAddress` condition operators compare an address against, taken from
 # the maintained crate rather than by splitting the notation by hand.
@@ -130,6 +212,18 @@ serde_json_path = "0.7"
 # Not a pure-Rust elliptic-curve stack, whose `crypto-bigint` this repository's dependency
 # audit blocks (RUSTSEC-2026-0387).
 ring = "0.17"
+# `jws_signing`: the SIGNING half of the JOSE primitives above — the RSA and P-384 key
+# pairs an emulated OIDC issuer signs its tokens with, and those signatures. `ring` cannot
+# GENERATE an RSA key pair, so the generation and the signature come from the other
+# cryptography library this workspace already builds (the user-pool, KMS and private-CA
+# services among its users), which is why no capability class arrives with this
+# declaration. Not the pure-Rust `rsa` crate, whose two timing advisories this
+# repository's dependency audit blocks.
+# ... and the PKCS#8 / PKCS#1 structures that library encodes a generated RSA key pair as,
+# which the PUBLIC modulus and exponent a JWK publishes are read out of (RFC 5958 §2),
+# rather than keeping a second copy of them beside the key.
+pkcs8 = { version = "0.10", features = ["std"] }
+pkcs1 = { version = "0.7", features = ["pkcs8"] }
 # `in_process_sigv4`: the SigV4 signer a service signs an in-process call to another
 # emulated service with — the SDK's own signer, which is what the emulator's verifier
 # re-signs with, rather than a second implementation of the signature.
@@ -156,7 +250,9 @@ rand = "0.9"
 bumpalo = "=3.20.3"
 # `feature_store_offline_store`: the caller-supplied Amazon S3 URI a feature group's offline
 # store is configured with is read by the maintained URL parser rather than split by hand.
-url = "2"
+# At least 2.5.9: that release is where `Url::origin()` stops recursing through a nested
+# `blob:` URL, which an earlier release overflowed the stack on.
+url = "2.5.9"
 # `posix_shell_session`: the POSIX/bash TOKENIZER AND GRAMMAR every service that performs
 # caller-supplied shell text reads it with. The PARSER only: it is a library that computes
 # over data in process — it builds a syntax tree and runs nothing, opens nothing and reaches
@@ -174,6 +270,62 @@ brush-parser = { version = "0.4", default-features = false }
 # ... and the path of that URI spells an Amazon S3 key, so its percent-escaping is resolved
 # by the maintained encoder the URL parser itself uses.
 percent-encoding = "2"
+# `posix_shell_text_filters`: the Base64 encoder and decoder the `base64` utility of a shell
+# session computes with, from the maintained codec this workspace already encodes with rather
+# than a second implementation of the alphabet here.
+base64 = "0.22"
+# `acm_certificate_termination`: the TLS server a service terminating a connection under a
+# Certificate Manager certificate answers a handshake with — one statement of the
+# certificate selection and the key loading for every presenting service. The TLS
+# implementation this workspace already terminates every handshake with, at the workspace's
+# own version, so no second one arrives with this declaration.
+# ... and the reader that turns the PEM material a certificate was imported as into the DER
+# that handshake sends: the maintained PEM reader this tree already reads certificate
+# material with, rather than a hand-written framing reader.
+# `h264_mp4`: the MP4 file an H.264 byte stream is written into, and the track a
+# stored file's samples are read out of — through the maintained ISO base media
+# implementation this workspace already reads and writes those containers with,
+# rather than a second laying-out of the boxes.
+mp4 = "0.14"
+# ... and the buffer type that writer takes one sample's bytes as.
+bytes = { workspace = true }
+# `schedule_expression`: the cron grammar a caller-supplied `cron(…)` schedule is read with,
+# from the maintained parser this workspace already reads cron expressions with rather than a
+# grammar written here.
+cron = "0.15"
+# `posix_shell_text_filters`: the regular expressions the `grep` utility of a shell session
+# MATCHES with, from the maintained engine this workspace already matches caller-supplied
+# patterns with (its linear-time matcher, so a pattern a caller wrote cannot cost the host
+# more than the input it is run over) rather than a matcher written here.
+# `unapplied_patterns`: the same engine the framework's boundary validator compiles a
+# `@pattern` with, asked whether it compiles one at all.
+regex = "1.13"
+# `pattern_syntax_fault`: the PARSER behind that crate, whose structured syntax error is what
+# places and names the fault in a caller's own regular expression — so a refusal relays that
+# statement rather than one engine's rendered diagnostic.
+regex-syntax = "0.8"
+# `unapplied_patterns`: applies a modelled `@pattern` the engine above cannot compile — one
+# carrying look-around, which that engine treats as satisfied. Bounded range (0.16.x), and
+# every match runs under an explicit backtrack budget (`PATTERN_BACKTRACK_LIMIT`), so a
+# backtracking engine cannot spin on a caller's value.
+fancy-regex = "0.16"
+# `code_signing_signature`: a signed code package IS a .zip archive carrying the signature
+# envelope as one added entry, so the entries a signature covers are read by the maintained
+# zip implementation this workspace already reads and writes those archives with. Read with
+# `deflate` alone — no other compression method is linked in — and never extracted to a host
+# path.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# `record_identicon`: the PNG encoder the image a service serves for a record whose own image
+# bytes it does not hold is written with — the maintained codec this workspace already encodes
+# PNGs with, so the one renderer every such service shares writes a real image rather than
+# hand-assembled bytes.
+png = "0.18"
+
+# WASM SPIKE: not in the browser build.
+[target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]
+aws-lc-rs = "1"
+rustls = { workspace = true }
+rustls-pemfile = "2"
 
 [lints]
 workspace = true

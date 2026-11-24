@@ -55,7 +55,7 @@ const EVENT_REMOVE: &str = "REMOVE";
 /// ([`MAX_KINESIS_DESTINATIONS_PER_TABLE`]).
 /// WASM SPIKE: the browser build holds no Kinesis store, so no destination is ever
 /// enabled and there is nothing to deliver to.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(emulator_full)))]
 pub fn deliver_item_changes<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _store: &ComAmazonawsDynamodbDynamodb20120810State,
@@ -64,7 +64,7 @@ pub fn deliver_item_changes<Eng: Send + Sync + 'static>(
 ) {
 }
 
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
 pub fn deliver_item_changes<Eng: Send + Sync + 'static>(
     engine: &Eng,
     store: &ComAmazonawsDynamodbDynamodb20120810State,
@@ -77,6 +77,10 @@ pub fn deliver_item_changes<Eng: Send + Sync + 'static>(
     // state is never read under both locks.
     let deliveries: Vec<(&PendingStreamRecord, String, String)> = changes
         .iter()
+        // A write that changed nothing about the item is no item-level change, so no
+        // destination is owed a record for it
+        // ([`PendingStreamRecord::modifies_item`]).
+        .filter(|change| change.modifies_item())
         .flat_map(|change| {
             store
                 .table(&change.region, &change.table_name)

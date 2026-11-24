@@ -6,6 +6,11 @@
 //! narrowed by `ShardFilter`. An ARN no stream is registered under is
 //! `ResourceNotFoundException`, never a success with an empty description.
 //!
+//! A `StreamArn` that is not WRITTEN as a stream's ARN is refused before that lookup
+//! runs (`ValidationException`): it names no stream anywhere, so reporting it as a
+//! resource that happens to be missing would tell a polling consumer to wait for
+//! something that can never arrive.
+//!
 //! The shards reported are the ones the stream SERVES at this instant: a stream whose
 //! asynchronous enable has not fallen due yet reports `ENABLING` and lists no shard,
 //! so a consumer that waits for shards before it reads is never handed a stream that
@@ -14,6 +19,11 @@
 //! `Limit`'s documented ceiling of 100 shard objects is a bound the service ENFORCES:
 //! a wider page request is refused (`ValidationException`), not quietly served a
 //! narrower page.
+//!
+//! `LastEvaluatedShardId` names the shard the page STOPPED at whenever the page
+//! evaluated one, whether or not a further shard follows — the member documents that
+//! a non-empty value "does not necessarily mean that there is more data in the result
+//! set" — and is empty only for a page that evaluated no shard at all.
 //!
 //! ## Shape of an operation
 //!
@@ -181,6 +191,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // documented 24 hours of its disable is gone, so it is not described as if
         // it were still there.
         let _ = ctx;
+        // The SHAPE of the identifier this request names, decided before anything is
+        // looked up: a value that is not written as a stream's ARN names no stream in
+        // any account, so it is a permanent fault in the request rather than a
+        // resource that happens to be absent. The distinction is what a caller acts
+        // on — `ResourceNotFoundException` is the refusal a consumer and its waiters
+        // keep polling through, and a malformed ARN can never become found.
+        if !crate::state::is_stream_arn(&input.stream_arn) {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::INVALID_STREAM_ARN,
+            ));
+        }
         let now = std::time::SystemTime::now();
         // The bound the service enforces on this request's parameters, which the model
         // does not express (`Limit` is declared 1.. with no maximum): a page wider than
@@ -272,9 +293,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let remaining = &shards[start_at.min(shards.len())..];
         let page = &remaining[..remaining.len().min(limit)];
-        let last_evaluated_shard_id = (remaining.len() > page.len())
-            .then(|| page.last().map(|shard| shard.shard_id.clone()))
-            .flatten();
+        // The RESUME POINT a truncated page offers: the last shard this page carried,
+        // reported only while shards of this stream remain after it. The member is the
+        // pagination cursor of this operation — "the shard ID of the item where the
+        // operation stopped, inclusive of the previous result set. Use this value to start a
+        // new operation, excluding this value in the new request"
+        // (`StreamDescription$LastEvaluatedShardId`) — and an empty one is what says the
+        // last page of results has been processed, so a page that carried the shard list to
+        // its END offers no cursor at all, and neither does one that evaluated no shard (a
+        // stream whose enable is not due, a filter nothing matched, a resume point past the
+        // last shard). That is what terminates a consumer's walk.
+        let last_evaluated_shard_id = page
+            .last()
+            .filter(|_| remaining.len() > page.len())
+            .map(|shard| shard.shard_id.clone());
 
         let shards_out: Vec<Shard> = page
             .iter()

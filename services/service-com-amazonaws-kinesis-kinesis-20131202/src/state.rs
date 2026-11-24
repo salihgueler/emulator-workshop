@@ -20,21 +20,43 @@
 //! `ENABLED_UNTIL_EARLIEST_ALLOWED_END` -> `DISABLED` transitions decided in one place
 //! ([`Commitment::status`]).
 
-//! Four concerns of that state live in their own files beside this one, because each is a
-//! rule of its own that several operations consult: the per-shard WRITE quota a producer is
-//! metered by ([`write_quota`]), what KMS says about the key a stream is encrypted with
-//! ([`kms_key`]), whether a channel's service execution role may use that key
-//! ([`channel_key_access`]), and where in a shard a reader starts and what one read of it
-//! from there delivers ([`shard_reading`]).
+//! The other concerns of that state live in their own files beside this one, because each is
+//! a rule of its own that several operations consult: the stored channel record itself
+//! ([`channels`]), the per-shard WRITE quota a producer is metered by ([`write_quota`]), what
+//! KMS says about the key a stream is encrypted with ([`kms_key`]), whether this service can
+//! assume a channel's service execution role at all ([`service_execution_role`]), whether
+//! that role may use that key ([`channel_key_access`]), where in a shard a reader starts and
+//! what one read of it from there delivers ([`shard_reading`]), the destination streaming
+//! table a channel's create provisions in S3 Tables ([`streaming_table`]), and the delivery
+//! of a channel's source records to its general purpose bucket destination
+//! ([`channel_delivery`]), the layout an expiry refusal spells the instant it names in
+//! ([`expiry_instant`]), and the `AWS/Kinesis` series a stream's data plane publishes about
+//! itself ([`stream_metrics`]), and the resolution every instant it reports and every
+//! instant a request hands it are taken at ([`reported_instants`]).
 
+pub mod channel_delivery;
 mod channel_key_access;
+mod channels;
+mod expiry_instant;
 mod kms_key;
+mod reported_instants;
+mod reserved_tag_keys;
+mod service_execution_role;
 mod shard_reading;
+mod stream_metrics;
+mod streaming_table;
 mod write_quota;
 
 pub use channel_key_access::*;
+pub use channels::*;
+pub use expiry_instant::*;
 pub use kms_key::*;
+pub use reported_instants::*;
+pub use reserved_tag_keys::*;
+pub use service_execution_role::*;
 pub use shard_reading::*;
+pub use stream_metrics::*;
+pub use streaming_table::*;
 pub use write_quota::*;
 
 use std::collections::HashMap;
@@ -167,13 +189,16 @@ pub const CONSUMER_ACTIVE: &str = "ACTIVE";
 /// never slept on.
 pub const CONSUMER_ACTIVATION_DELAY: Duration = ACTIVATION_DELAY;
 
-/// How long one consumer's subscription to one shard holds that shard: "If you call
-/// SubscribeToShard again with the same ConsumerARN and ShardId within 5 seconds of a
-/// successful call, you'll get a ResourceInUseException. If you call SubscribeToShard 5
-/// seconds or more after a successful call, the second call takes over the subscription and
-/// the previous connection expires or fails with a ResourceInUseException"
-/// (`SubscribeToShard`) — an AWS-documented duration, counted from the instant the stored
-/// subscription was established ([`ConsumerRecord::holds_subscription`]).
+/// How long at most one consumer's subscription to one shard goes on holding that shard
+/// while its event stream has not ended: "If you call SubscribeToShard again with the same
+/// ConsumerARN and ShardId within 5 seconds of a successful call, you'll get a
+/// ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a successful
+/// call, the second call takes over the subscription and the previous connection expires or
+/// fails with a ResourceInUseException" (`SubscribeToShard`) — an AWS-documented duration,
+/// counted from the instant the stored subscription was established
+/// ([`ConsumerRecord::holds_subscription`]), and a CEILING on a marker whose stream ended
+/// without releasing it rather than a quiet period after a subscription that is over
+/// ([`ConsumerRecord::subscription_ended`]).
 pub const SUBSCRIPTION_TAKEOVER_WINDOW: Duration = Duration::from_secs(5);
 
 /// The most consumers one stream carries: "With On-demand Standard and Provisioned
@@ -913,11 +938,12 @@ pub struct ConsumerRecord {
     /// "attached to the specified data stream or consumer" (`GetResourcePolicy`), so the
     /// consumer it governs is where it is stored, and it is gone when the consumer is.
     pub policy: Option<String>,
-    /// When a `SubscribeToShard` last established a subscription of this consumer to a
-    /// shard, keyed by that shard's id — the instant a later subscription to the same shard
-    /// is judged against ([`SUBSCRIPTION_TAKEOVER_WINDOW`]). An entry the window has rolled
-    /// past is dropped as the next one is recorded ([`Self::subscribed_at`]), so what the
-    /// record holds is bounded by the shards being subscribed to right now.
+    /// The subscriptions of this consumer whose event stream is STILL LIVE, keyed by the
+    /// shard each one holds and carrying the instant it was established — what a later
+    /// subscription to the same shard is judged against. An entry is written as a
+    /// subscription is established ([`Self::subscribed_at`]) and dropped as its event stream
+    /// ends ([`Self::subscription_ended`]), so a consumer whose last subscription is over
+    /// holds no shard here and the shards this map names are the ones being read right now.
     pub subscriptions: HashMap<String, SystemTime>,
 }
 
@@ -947,12 +973,14 @@ impl ConsumerRecord {
         }
     }
 
-    /// Whether this consumer still holds a subscription to `shard_id` at `now`, so a second
-    /// one is refused rather than taking it over: "If you call SubscribeToShard again with
-    /// the same ConsumerARN and ShardId within 5 seconds of a successful call, you'll get a
-    /// ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a
-    /// successful call, the second call takes over the subscription"
-    /// (`SubscribeToShard`). Decided from the stored instant, so two reads at the same
+    /// Whether a subscription of this consumer to `shard_id` is still LIVE at `now`, so a
+    /// second one is refused rather than taking it over: "If you call SubscribeToShard again
+    /// with the same ConsumerARN and ShardId within 5 seconds of a successful call, you'll
+    /// get a ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a
+    /// successful call, the second call takes over the subscription" (`SubscribeToShard`).
+    /// Only a subscription that has not ended is recorded at all, and the window above
+    /// bounds even that one, so a renewal of a subscription whose event stream is over
+    /// contends with nothing. Decided from the stored instant, so two reads at the same
     /// instant agree.
     pub fn holds_subscription(&self, shard_id: &str, now: SystemTime) -> bool {
         self.subscriptions.get(shard_id).is_some_and(|established| {
@@ -963,16 +991,27 @@ impl ConsumerRecord {
         })
     }
 
-    /// Record that a subscription of this consumer to `shard_id` was established at `at`,
-    /// which is what the window above is then counted from. The entries the window has
-    /// rolled past are dropped with it, so the record holds at most the subscriptions that
-    /// are live.
+    /// Record that a subscription of this consumer to `shard_id` was established at `at` and
+    /// is now live, which is what the window above is then counted from. The entries the
+    /// window has rolled past are dropped with it, so the record holds at most the
+    /// subscriptions that are live.
     pub fn subscribed_at(&mut self, shard_id: &str, at: SystemTime) {
         self.subscriptions.retain(|_, established| {
             !at.duration_since(*established)
                 .is_ok_and(|since| since >= SUBSCRIPTION_TAKEOVER_WINDOW)
         });
         self.subscriptions.insert(shard_id.to_string(), at);
+    }
+
+    /// Release the shard a subscription of this consumer to `shard_id` held: its event
+    /// stream has ENDED, so the subscription is no longer one a later call contends with.
+    /// "Your consumer starts receiving events of type SubscribeToShardEvent over the HTTP/2
+    /// connection for up to 5 minutes, after which time you need to call SubscribeToShard
+    /// again to renew the subscription if you want to continue to receive records"
+    /// (`SubscribeToShard`) — that renewal is what this makes possible, because a stream
+    /// that is over holds nothing.
+    pub fn subscription_ended(&mut self, shard_id: &str) {
+        self.subscriptions.remove(shard_id);
     }
 
     /// The consumer's status at `now`: `CREATING` until the transition its registration
@@ -984,6 +1023,13 @@ impl ConsumerRecord {
         } else {
             CONSUMER_ACTIVE
         }
+    }
+
+    /// The consumer's tags as the modelled `Tag` list, ordered by key, through the one
+    /// projection every tagged resource of this service is reported through
+    /// ([`tags_ordered`]).
+    pub fn tags_ordered(&self) -> Vec<Tag> {
+        tags_ordered(&self.tags)
     }
 
     /// This record as the modelled `Consumer`, which is what a registration answers with.
@@ -1828,165 +1874,6 @@ impl Stream {
     }
 }
 
-/// One stored Kinesis channel: the authoritative record every channel operation reads.
-/// `CreateChannel` inserts it and `DescribeChannel` projects it onto its output shape.
-///
-/// The destinations and the logging configuration are stored as the DESCRIPTION shapes,
-/// with every documented default already resolved, so what a create accepted is exactly
-/// what every later read reports.
-#[derive(Debug, Clone)]
-pub struct Channel {
-    /// The `ChannelName` the create carried, which is half of this record's key.
-    pub name: String,
-    /// The region the creating request was signed for.
-    pub region: String,
-    /// The `ChannelARN`, as [`channel_arn`] builds it.
-    pub arn: String,
-    /// The `ChannelId`, as [`channel_id`] derives it.
-    pub id: String,
-    /// When `CreateChannel` minted the channel.
-    pub created_at: SystemTime,
-    /// When the channel's `CREATING` -> `ACTIVE` transition falls due: "Upon receiving the
-    /// request, Amazon Kinesis Data Streams returns immediately with the channel in the
-    /// CREATING state. After provisioning is complete, Amazon Kinesis Data Streams sets the
-    /// state to ACTIVE" (`CreateChannel`).
-    pub active_at: SystemTime,
-    /// The `ServiceExecutionRoleARN` the create carried.
-    pub service_execution_role_arn: String,
-    /// The channel's source streams, each carrying the stored stream's own creation instant.
-    pub streams: Vec<ChannelStreamDescription>,
-    /// The general purpose bucket destination, when the create named one.
-    pub s3_destination: Option<S3DestinationDescription>,
-    /// The streaming table destination, when the create named one.
-    pub s3_tables_destination: Option<S3TablesDestinationDescription>,
-    /// The server-side encryption configuration, when the create named one.
-    pub encryption_configuration: Option<ChannelEncryptionConfiguration>,
-    /// The CloudWatch Logs configuration, with the documented default names resolved.
-    pub logging_configuration: ChannelLoggingConfiguration,
-    /// The tags the create carried.
-    pub tags: HashMap<String, String>,
-    /// When the channel's `UPDATING` -> `ACTIVE` transition falls due, once a configuration
-    /// change has been accepted for it: "Upon receiving the request, Amazon Kinesis Data
-    /// Streams sets the channel to the UPDATING state and returns immediately. After the
-    /// change is applied, Amazon Kinesis Data Streams sets the channel back to the ACTIVE
-    /// state" (`UpdateChannel`). `None` on a channel no change has been accepted for.
-    pub updating_until: Option<SystemTime>,
-    /// The resource-based policy attached to the channel, `None` while none is. A
-    /// `ResourceARN` the resource-policy operations address a resource by names a resource of
-    /// either kind this service holds
-    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`), so a channel holds one the
-    /// same way a stream does.
-    pub policy: Option<String>,
-}
-
-impl Channel {
-    /// The channel's status at `now`: `CREATING` until the transition the create armed falls
-    /// due, `UPDATING` until the one an accepted configuration change armed falls due,
-    /// `ACTIVE` from then on. Derived from the stored instants, so two reads at the same
-    /// instant agree and no read has to write.
-    pub fn status(&self, now: SystemTime) -> &'static str {
-        if now < self.active_at {
-            CHANNEL_CREATING
-        } else if self.updating_until.is_some_and(|due| now < due) {
-            CHANNEL_UPDATING
-        } else {
-            CHANNEL_ACTIVE
-        }
-    }
-
-    /// Where the channel delivers, as `ChannelDestinationType` spells it: "S3 - Delivery to
-    /// a general purpose Amazon S3 bucket", "S3_TABLES - Delivery to streaming tables on
-    /// Apache Iceberg" (`ChannelSummary$ChannelDestinationType`). Derived from the stored
-    /// destination, exactly one of which a channel carries — which is also the one thing an
-    /// update cannot change: "You cannot change the destination ... of an existing channel"
-    /// (`UpdateChannel`).
-    pub fn destination_type(&self) -> &'static str {
-        if self.s3_tables_destination.is_some() {
-            CHANNEL_DESTINATION_S3_TABLES
-        } else {
-            CHANNEL_DESTINATION_S3
-        }
-    }
-
-    /// The stored record projected onto `ChannelSummary`, which is what `ListChannels`
-    /// reports: "A summary of a channel". The members it shares with
-    /// [`Self::to_description`] come from the same stored fields, so a listing and a read of
-    /// one channel never disagree, and its source streams are reported as the identifier
-    /// pair (`ChannelStreamIdentifier`) a summary carries rather than the fuller
-    /// description.
-    pub fn to_summary(&self, now: SystemTime) -> ChannelSummary {
-        ChannelSummary {
-            channel_name: self.name.clone(),
-            channel_arn: self.arn.clone(),
-            channel_id: self.id.clone(),
-            channel_status: self.status(now).to_string(),
-            // See [`Self::to_description`]: a channel this emulator holds provisions, so
-            // none of them is `FAILED` and none carries a reason.
-            channel_status_reason: None,
-            channel_creation_timestamp: timestamp(self.created_at),
-            channel_destination_type: self.destination_type().to_string(),
-            streams: self
-                .streams
-                .iter()
-                .map(|stream| ChannelStreamIdentifier {
-                    stream_arn: stream.stream_arn.clone(),
-                    stream_creation_timestamp: stream.stream_creation_timestamp,
-                })
-                .collect(),
-        }
-    }
-
-    /// The channel's tags as the modelled `Tag` list, ordered by key — the SAME projection
-    /// of the SAME kind of stored tag set a stream's tags are reported through
-    /// ([`Stream::tags_ordered`]), because one rule orders the tags of any Kinesis resource.
-    pub fn tags_ordered(&self) -> Vec<Tag> {
-        tags_ordered(&self.tags)
-    }
-
-    /// Whether one of the channel's source streams is the stream `stream_arn` names, created
-    /// at `created_at` when the caller pinned an instant.
-    ///
-    /// An ARN a delete released and a later create took again names another stream, so a
-    /// caller that pins the creation instant is answered about THAT incarnation only; one
-    /// that pins none is answered about whichever stream the ARN holds. Instants are compared
-    /// at the millisecond precision this service's stored instants carry.
-    pub fn sources_stream(
-        &self,
-        stream_arn: &str,
-        created_at: Option<::aws_smithy_types::DateTime>,
-    ) -> bool {
-        self.streams.iter().any(|stream| {
-            stream.stream_arn == stream_arn
-                && created_at.is_none_or(|pinned| {
-                    pinned.to_millis().ok() == stream.stream_creation_timestamp.to_millis().ok()
-                })
-        })
-    }
-
-    /// The stored record projected onto `ChannelDescription`, which is what `CreateChannel`
-    /// and `DescribeChannel` both answer with: "The configuration and current status of the
-    /// channel, including its ARN, destination configuration, and lifecycle state".
-    pub fn to_description(&self, now: SystemTime) -> ChannelDescription {
-        ChannelDescription {
-            channel_name: self.name.clone(),
-            channel_arn: self.arn.clone(),
-            channel_id: self.id.clone(),
-            channel_status: self.status(now).to_string(),
-            // "A message describing the reason for a FAILED status"
-            // (`ChannelDescription$ChannelStatusReason`) — a channel this emulator holds
-            // provisions, so none of them is `FAILED` and none carries a reason.
-            channel_status_reason: None,
-            channel_creation_timestamp: timestamp(self.created_at),
-            service_execution_role_arn: self.service_execution_role_arn.clone(),
-            stream_configuration_list: self.streams.clone(),
-            s3_destination_configuration: self.s3_destination.clone(),
-            s3_tables_destination_configuration: self.s3_tables_destination.clone(),
-            encryption_configuration: self.encryption_configuration.clone(),
-            logging_configuration: self.logging_configuration.clone(),
-        }
-    }
-}
-
 /// The minimum throughput billing commitment this account holds: the instant it started, the
 /// earliest instant it may end at, and the instant it ends at once an end has been reached or
 /// scheduled.
@@ -2095,6 +1982,15 @@ pub struct ComAmazonawsKinesisKinesis20131202State {
     /// is "the minimum throughput billing commitment for your Amazon Web Services account",
     /// so every endpoint of the one account this emulator holds reads the same commitment.
     pub commitment: Option<Commitment>,
+    /// Whether a channel delivery task already runs against this store, so at most one does
+    /// — see [`channel_delivery::drive_delivery_clock`].
+    pub(crate) delivery_task_running: bool,
+    /// Which claim on that task is the current one, so a task releases its OWN claim and not
+    /// the claim of the task that replaced it.
+    pub(crate) delivery_task_generation: u64,
+    /// The running delivery task's handle, kept so the task it replaces is aborted rather
+    /// than merely forgotten.
+    pub(crate) delivery_task: Option<::tokio::task::JoinHandle<()>>,
 }
 
 impl ComAmazonawsKinesisKinesis20131202State {
@@ -2435,6 +2331,21 @@ impl ComAmazonawsKinesisKinesis20131202State {
             .unwrap_or_else(no_commitment)
     }
 
+    /// Whether this account holds a standing minimum throughput billing commitment at `now`,
+    /// which is the precondition an operation served only for a committed account is judged
+    /// against: a commitment a disable has been accepted for still STANDS until its scheduled
+    /// end falls due ([`COMMITMENT_ENABLED_UNTIL_EARLIEST_ALLOWED_END`]), so only the account
+    /// whose commitment reads [`COMMITMENT_DISABLED`] — the status an account that has never
+    /// asked for one carries — holds none.
+    ///
+    /// Read off the stored commitment's own status rather than through [`Self::commitment_at`],
+    /// which builds the whole reported shape: the precondition needs the status alone.
+    pub fn commitment_is_enabled_at(&self, now: SystemTime) -> bool {
+        self.commitment
+            .as_ref()
+            .is_some_and(|commitment| commitment.status(now) != COMMITMENT_DISABLED)
+    }
+
     /// Take this account's minimum throughput billing commitment to the status the request
     /// asks for at `now`, and answer what it carries once the change is stored.
     ///
@@ -2502,18 +2413,29 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// when this account and region hold no resource under that ARN.
     ///
     /// A `ResourceARN` addresses "the Kinesis resource" rather than one kind of it
-    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`), and a stream and a channel
-    /// each carry ONE stored tag set, so ONE lookup spans both kinds: whichever kind the ARN
-    /// names, the tags answered are the stored set every tag write of that resource wrote.
+    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`, which the ARN of a consumer
+    /// registered with a stream satisfies too), and a stream, a channel and a stream consumer
+    /// each carry ONE stored tag set, so ONE lookup spans every kind this service holds:
+    /// whichever kind the ARN names, the tags answered are the stored set every tag write of
+    /// that resource wrote.
     pub fn resource_tags_by_arn(
         &self,
         now: SystemTime,
         region: &str,
         arn: &str,
     ) -> Option<Vec<Tag>> {
-        self.stream_by_arn(now, region, arn)
-            .map(Stream::tags_ordered)
-            .or_else(|| self.channel_by_arn(region, arn).map(Channel::tags_ordered))
+        if let Some(channel) = self.channel_by_arn(region, arn) {
+            return Some(channel.tags_ordered());
+        }
+        // A consumer's ARN is its stream's ARN extended, so the stream holding the resource
+        // is resolved first and the kind decided from which record inside it the ARN names —
+        // the very walk the resource-policy lookups of this service resolve through.
+        let stream = self.stream_holding_resource(now, region, arn)?;
+        if stream.arn == arn {
+            Some(stream.tags_ordered())
+        } else {
+            stream.consumer_by_arn(arn).map(ConsumerRecord::tags_ordered)
+        }
     }
 
     /// The resource-policy slot of the Kinesis resource `arn` names at `now` — `Some(None)`
@@ -2635,9 +2557,9 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// [`Self::resource_tags_by_arn`] for a caller that WRITES the set it finds: one rule,
     /// one lookup, so the stored set a tag write changes is the very set a read reports.
     ///
-    /// It spans exactly the resource kinds that read spans, because a stream and a channel
-    /// each carry ONE stored tag set: whichever kind the ARN names, an assignment and an
-    /// unassignment reach that very set.
+    /// It spans exactly the resource kinds that read spans, because a stream, a channel and a
+    /// stream consumer each carry ONE stored tag set: whichever kind the ARN names, an
+    /// assignment and an unassignment reach that very set.
     pub fn resource_tags_by_arn_mut(
         &mut self,
         now: SystemTime,
@@ -2655,8 +2577,17 @@ impl ComAmazonawsKinesisKinesis20131202State {
         self.streams
             .values_mut()
             .filter(|stream| stream.region == region && stream.is_held(now))
-            .find(|stream| stream.arn == arn)
-            .map(|stream| &mut stream.tags)
+            .find_map(|stream| {
+                if stream.arn == arn {
+                    Some(&mut stream.tags)
+                } else {
+                    // A consumer's ARN extends its stream's, so such an ARN names a consumer
+                    // of this stream, and that consumer's own set is what the write reaches.
+                    stream
+                        .consumer_by_arn_mut(arn)
+                        .map(|consumer| &mut consumer.tags)
+                }
+            })
     }
 }
 
@@ -2759,6 +2690,44 @@ pub fn stream_not_found_message(identifier: &str) -> String {
     format!(
         "Stream {} under account {} not found.",
         stream_name_in(identifier),
+        ::engine::emulator_account_id()
+    )
+}
+
+/// How an operation served only for an account that holds a standing minimum throughput
+/// billing commitment refuses one that holds none, worded the way this service words that
+/// error class: "Account `<accountId>` is not enabled for minimum throughput billing
+/// commitment".
+///
+/// The rule the sentence states is the one the operation publishes — "This operation is only
+/// supported for data streams with the on-demand capacity mode in accounts that have
+/// MinimumThroughputBillingCommitment enabled" (`UpdateStreamWarmThroughput`) — carried by the
+/// modelled `ValidationException` of that operation.
+///
+/// Built from the emulator's own account: the one variable part is the 12-digit account id the
+/// caller's credentials name, since the commitment the refusal is about is the ACCOUNT's and
+/// not any one stream's.
+pub fn account_not_enabled_for_commitment_message() -> String {
+    format!(
+        "Account {} is not enabled for minimum throughput billing commitment",
+        ::engine::emulator_account_id()
+    )
+}
+
+/// How a create refuses a name this account and region already hold a stream under, worded
+/// the way this service words that error class: "Stream `<name>` under account `<account>`
+/// already exists."
+///
+/// The rule is the one `CreateStream` publishes for its `StreamName` — a stream is addressed
+/// by its name inside its account and region, so a name that region already holds a stream
+/// under names that stream rather than a second one — which is the modelled "resource is not
+/// available for this operation" refusal. Built FROM the request and the emulator's own
+/// account: the name at fault and the 12-digit account id holding the stream that already
+/// carries it, in the same fixed spans [`stream_not_found_message`] and
+/// [`channel_already_exists_message`] state their own sentence with.
+pub fn stream_already_exists_message(stream_name: &str) -> String {
+    format!(
+        "Stream {stream_name} under account {} already exists.",
         ::engine::emulator_account_id()
     )
 }
@@ -2913,6 +2882,16 @@ fn record_encryption_change(instants: &mut Vec<SystemTime>, at: SystemTime) {
 pub const ON_DEMAND_SHARD_COUNT_MESSAGE: &str =
     "ShardCount cannot be set while creating stream in On-Demand StreamMode";
 
+/// How `CreateStream` refuses a request that names the provisioned capacity mode and NO
+/// `ShardCount`: "for the data streams with a provisioned mode, you must specify the number
+/// of shards for the data stream" (`CreateStream`), so the member is one such a create must
+/// carry. The counterpart of [`ON_DEMAND_SHARD_COUNT_MESSAGE`] for the other mode, and like
+/// it one sentence of fixed text with nothing taken from the request — the member and the
+/// mode it is required for are the only two things the refusal is about, and both are the
+/// same every time.
+pub const PROVISIONED_SHARD_COUNT_MESSAGE: &str =
+    "ShardCount cannot be null when creating stream in PROVISIONED StreamMode";
+
 /// How an operation that only serves a provisioned stream refuses one whose shard count
 /// the service manages itself: "specifies that you tried to invoke this API for a data
 /// stream with the on-demand capacity mode. This API is only supported for data streams
@@ -3054,12 +3033,11 @@ pub fn retention_period_too_short_message(requested_hours: i32) -> String {
     )
 }
 
-/// How `IncreaseStreamRetentionPeriod` refuses a window shorter than the one the stream
-/// already carries: its member is "the new retention period of the stream, in hours. Must
-/// be more than the current retention period"
-/// (`IncreaseStreamRetentionPeriodInput$RetentionPeriodHours`), and shortening a window is
-/// the other operation's to serve, which the sentence names. Built FROM the request and the
-/// stored record, so the window at fault and the one the stream carries both name it.
+/// How `IncreaseStreamRetentionPeriod` refuses a window strictly SHORTER than the one the
+/// stream already carries: shortening a window is the other operation's to serve, which the
+/// sentence names. Built FROM the request and the stored record, so the window at fault and
+/// the one the stream carries both name it. A window equal to the stored one shortens
+/// nothing, so it never reaches this refusal.
 pub fn retention_period_not_longer_message(
     stream_identifier: &str,
     requested_hours: i32,
@@ -3072,11 +3050,10 @@ pub fn retention_period_not_longer_message(
     )
 }
 
-/// How `DecreaseStreamRetentionPeriod` refuses a window longer than the one the stream
-/// already carries: its member is "the new retention period of the stream, in hours. Must
-/// be less than the current retention period"
-/// (`DecreaseStreamRetentionPeriodInput$RetentionPeriodHours`), and lengthening a window is
-/// the other operation's to serve. The same sentence as
+/// How `DecreaseStreamRetentionPeriod` refuses a window strictly LONGER than the one the
+/// stream already carries: lengthening a window is the other operation's to serve, and a
+/// window equal to the stored one lengthens nothing, so it never reaches this refusal.
+/// The same sentence as
 /// [`retention_period_not_longer_message`] with the direction and the operation it names
 /// turned around: ONE wording for the one rule, in both directions.
 pub fn retention_period_not_shorter_message(
@@ -3315,7 +3292,7 @@ pub fn stream_has_consumers_message(stream_name: &str) -> String {
         "DeleteStream can\u{2019}t delete {}:{stream_name} because there are consumers \
          associated with this data stream. To delete {stream_name} anyway, set the \
          EnforceConsumerDeletion parameter to true to force the deletion of all the \
-         consumers associated with this data stream.",
+         consumers that are associated with it.",
         ::engine::emulator_account_id()
     )
 }
@@ -3369,13 +3346,17 @@ pub fn epoch_seconds(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// How a create refuses a request that names no destination, or names both: "You must
-/// specify either S3DestinationConfiguration or S3TablesDestinationConfiguration, but not
-/// both" (`CreateChannel`). FIXED text for the one rule both halves break — it names no
-/// request- or state-derived value.
+/// How a create refuses a request that names no destination, or names both.
+///
+/// The RULE is the one `CreateChannel` publishes ("You must specify either
+/// S3DestinationConfiguration or S3TablesDestinationConfiguration, but not both"); the text
+/// below is the sentence the service ANSWERS for it, which is not the documented sentence —
+/// so it is not to be "corrected" back to the doc's wording. FIXED text for the one rule
+/// both halves break: it names no request- or state-derived value, and it is the SAME
+/// sentence either way, since what it reports is that exactly one of the two is wanted.
 pub const CHANNEL_DESTINATION_REQUIRED_MESSAGE: &str =
-    "You must specify either S3DestinationConfiguration or S3TablesDestinationConfiguration, \
-     but not both.";
+    "Exactly one of S3DestinationConfiguration or S3TablesDestinationConfiguration is \
+     required.";
 
 /// The channel name an identifier carries: a `ChannelARN` ends in the resource
 /// `channel/<name>` (pattern `^arn:aws.*:kinesis:.*:\d{12}:channel/\S+$`) and a `ChannelName`
@@ -3442,15 +3423,27 @@ pub fn policy_too_large_message(sent: usize) -> String {
 
 /// How an attach refuses a `Policy` that is no policy document at all: a resource-based
 /// policy "is formatted as a JSON string" (`PutResourcePolicyInput$Policy`) and names "the
-/// identity of the principal and the actions allowed on this resource", which is a JSON
-/// object — anything else is the modelled "a specified parameter ... is not supported, or
-/// can't be used" refusal, stated as the service's policy-document validation states it.
+/// identity of the principal and the actions allowed on this resource", which is a document
+/// in the IAM JSON policy language — anything else is the modelled "a specified parameter ...
+/// is not supported, or can't be used" refusal, stated as the service's policy-document
+/// validation states it.
 ///
 /// FIXED text: the refusal quotes neither the document, nor an offset, nor a member name, so
-/// a document that does not parse and one that parses as something other than a policy
-/// object are refused with the one sentence.
+/// every text the policy reading rejects without naming a value — one that does not parse as
+/// JSON, and one that parses as JSON the language cannot read as a policy — is refused with
+/// the very same sentence. The one clause whose refusal does name a value is the statement's
+/// effect ([`policy_invalid_effect_message`]).
 pub const POLICY_INVALID_JSON_MESSAGE: &str =
     "Policy validation error: This policy contains invalid Json";
+
+/// How an attach refuses a statement declaring an `Effect` the policy language does not
+/// define — "the Effect element is required and specifies whether the statement results in an
+/// allow or an explicit deny", so the two values it may take are the only ones a statement is
+/// read with. Built FROM the request: the fixed text names the clause, and the one variable
+/// part is the effect as the document declared it.
+pub fn policy_invalid_effect_message(effect: &str) -> String {
+    format!("Policy validation error: Invalid effect: {effect}")
+}
 
 /// What a read reports for a resource that carries no resource-based policy: a policy "is
 /// formatted as a JSON string" (`GetResourcePolicyOutput$Policy`) holding "the identity of
@@ -3459,16 +3452,13 @@ pub const POLICY_INVALID_JSON_MESSAGE: &str =
 /// the stored slot stays empty until an attach writes a document into it.
 pub const EMPTY_RESOURCE_POLICY: &str = "{}";
 
-/// How a delete states that the resource the request named carries no policy to
-/// remove, worded with the fixed tail this service states every not-found with
-/// ("... under account `<account>` not found."): the thing not found is the POLICY of that
-/// resource, and the resource is named the way the request addressed it — by its
-/// `ResourceARN`, the only identifier these operations have.
+/// How a delete states that the resource the request named carries no policy to remove: the
+/// thing not found is the POLICY of that resource, so the sentence names the policy and the
+/// RESOURCE ARN the request addressed it by — the only identifier these operations have — and
+/// nothing else. The account is not part of it: a `ResourceARN` carries the account the
+/// resource belongs to already.
 pub fn resource_policy_not_found_message(arn: &str) -> String {
-    format!(
-        "Policy for resource {arn} under account {} not found.",
-        ::engine::emulator_account_id()
-    )
+    format!("No resource policy found for resource ARN {arn}.")
 }
 
 /// Whether `arn`'s resource segment names a CHANNEL, which is the other resource kind a
@@ -3545,13 +3535,33 @@ pub fn one_stream_per_channel_message(requested: usize) -> String {
 
 /// How a create refuses a source stream whose capacity the caller provisions: "This
 /// operation is only supported for data streams with the on-demand capacity mode"
-/// (`CreateChannel`). Built FROM the request and the stored record, so the stream and the
-/// mode at fault name it.
-pub fn stream_not_on_demand_message(identifier: &str, stream_mode: &str) -> String {
+/// (`CreateChannel`). Built FROM the request and the stored record: the stream is named the
+/// way every other refusal of this family names one — by NAME, under the account that holds
+/// it — and the mode at fault is the stored stream's, worded as a sentence spells it
+/// ([`capacity_mode_prose`]).
+pub fn stream_not_on_demand_message(stream_name: &str, stream_mode: &str) -> String {
     format!(
-        "stream {identifier} is in {stream_mode} mode; a channel is only supported for data \
-         streams with the {STREAM_MODE_ON_DEMAND} capacity mode"
+        "Request is invalid. Stream {stream_name} under account {} is in {} mode. Please \
+         enable {} mode to use this feature.",
+        ::engine::emulator_account_id(),
+        capacity_mode_prose(stream_mode),
+        capacity_mode_prose(STREAM_MODE_ON_DEMAND),
     )
+}
+
+/// A `StreamMode` value as a SENTENCE spells it: the enumerated value is the wire form
+/// (`ON_DEMAND`, `PROVISIONED`), and prose names the mode itself — `On-demand`, `Provisioned`.
+///
+/// One rule for every value of the enumeration rather than a row per value: the word is the
+/// value in lower case with its separators spelled as hyphens and its first letter
+/// capitalised, so a mode added to the model is worded without a change here.
+pub fn capacity_mode_prose(stream_mode: &str) -> String {
+    let spelled = stream_mode.to_ascii_lowercase().replace('_', "-");
+    let mut characters = spelled.chars();
+    match characters.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), characters.as_str()),
+        None => spelled,
+    }
 }
 
 /// How a create refuses a record format the channel's destination does not admit: the
@@ -3706,14 +3716,6 @@ pub fn unassign_tags<'keys>(
 ) {
     for key in keys {
         tags.remove(key);
-    }
-}
-
-/// The modelled timestamp for a stored instant.
-pub fn timestamp(at: SystemTime) -> ::aws_smithy_types::DateTime {
-    match at.duration_since(UNIX_EPOCH) {
-        Ok(since) => ::aws_smithy_types::DateTime::from_secs_f64(since.as_secs_f64()),
-        Err(_) => ::aws_smithy_types::DateTime::from_secs(0),
     }
 }
 
@@ -3949,6 +3951,26 @@ pub fn record_sequence_number(shard_starting_sequence_number: &str, written: u64
     )
 }
 
+/// Whether `sequence_number` is one of the SHARD whose own numbers start at
+/// `shard_starting_sequence_number`.
+///
+/// A sequence number is shard-scoped: "the unique identifier of the record within its shard"
+/// (`Record$SequenceNumber`), minted from the shard's own starting number and its write
+/// counter ([`record_sequence_number`]), so the shard a value names is read back off the high
+/// digits it carries. The shard's PUBLISHED starting number is one of its own too — it is what
+/// a read of the shard reports as the beginning of its range
+/// (`SequenceNumberRange$StartingSequenceNumber`) — and a value of any other shard of the
+/// stream, or of none, is a position in this shard no more than a value outside its range is.
+pub fn sequence_number_of_shard(
+    shard_starting_sequence_number: &str,
+    sequence_number: &str,
+) -> bool {
+    sequence_number == shard_starting_sequence_number
+        || (sequence_number.len()
+            == shard_starting_sequence_number.len() + RECORD_SEQUENCE_NUMBER_DIGITS
+            && sequence_number.starts_with(shard_starting_sequence_number))
+}
+
 /// Whether `left` is a sequence number no larger than `right`.
 ///
 /// `SequenceNumber` is a decimal integer without leading zeros (`^(0|([1-9]\d{0,128}))$`),
@@ -4157,19 +4179,27 @@ fn unseal_token(token: &str) -> Option<String> {
 /// Why a `NextToken` a request carries names no page of the listing it was handed to.
 ///
 /// The two are DISJOINT, and the modelled refusals they map to are too: a token that does not
-/// decode and verify is not one this service ever issued, which is a parameter that "can't be
-/// used" (`InvalidArgumentException`), while a token that decodes and verifies but whose mint
-/// instant is past the cursor lifetime is the one `ExpiredNextTokenException` publishes ("The
-/// pagination token passed to the operation is expired"). Deciding the first before the
-/// second is what keeps a corrupt cursor from being reported as a stale one — the two carry
-/// opposite advice to a paginating client.
+/// decode and verify is not one this service ever issued, so it is a malformed request
+/// parameter, refused under the input-validation class the listing models for one
+/// (`ValidationException` where the operation binds it, otherwise the generic
+/// `InvalidArgumentException` for a parameter that "can't be used"), while a token that
+/// decodes and verifies but whose mint instant is past the cursor lifetime is the one
+/// `ExpiredNextTokenException` publishes ("The pagination token passed to the operation is
+/// expired"). Deciding the first before the second is what keeps a corrupt cursor from being
+/// reported as a stale one — the two carry opposite advice to a paginating client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextTokenRefusal {
     /// Not a token this service issued for this listing: it does not decode, its digest does
     /// not verify it, it is tagged for another listing, or it names another region.
     NotIssued,
-    /// A token this service issued whose lifetime has elapsed ([`PAGE_TOKEN_TTL`]).
-    Expired,
+    /// A token this service issued whose lifetime has elapsed ([`PAGE_TOKEN_TTL`]), carrying
+    /// the instant it was minted at — the instant it lapsed is that one plus the lifetime, and
+    /// the refusal names it ([`next_token_expired_message`]).
+    Expired {
+        /// When the page that handed this token out was served, in milliseconds since the
+        /// epoch.
+        issued_at_millis: u128,
+    },
 }
 
 /// How a listing refuses a `NextToken` that is not one it issued: the sentence Kinesis
@@ -4340,7 +4370,9 @@ impl ShardPageToken {
     pub fn resume(token: &str, now: SystemTime) -> Result<Self, NextTokenRefusal> {
         let decoded = Self::decode(token).ok_or(NextTokenRefusal::NotIssued)?;
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4433,7 +4465,9 @@ impl ConsumerPageToken {
     pub fn resume(token: &str, now: SystemTime) -> Result<Self, NextTokenRefusal> {
         let decoded = Self::decode(token).ok_or(NextTokenRefusal::NotIssued)?;
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4560,7 +4594,9 @@ impl RegionalPageToken {
             return Err(NextTokenRefusal::NotIssued);
         }
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4784,9 +4820,16 @@ impl ShardIteratorToken {
     }
 }
 
-/// How a read states that the stream the request named holds no shard under the `ShardId`
-/// it named, worded the way this service words that error class: "Shard `<shardId>` in
+/// How a read states that the shard the request named is no shard of the stream it
+/// addresses, worded the way this service words that error class: "Shard `<shardId>` in
 /// stream `<streamName>` under account `<account>` does not exist".
+///
+/// ONE sentence for the whole class: a request asked for one shard, so the refusal is worded
+/// at the SHARD rather than at the stream, whether the stream this account and region hold
+/// nothing for is the reason the shard is not there, or the stream IS held and its shard map
+/// carries no such entry — a shard id of no shape this service mints, one of another
+/// stream's map, or one a reshard closed and removed. Nothing about the shard can be stated
+/// beyond the identifiers the request carried either way.
 ///
 /// Built FROM the request and the emulator's own account: the shard id at fault, and the
 /// stream NAME, which an identifier that is a `StreamARN` carries in its resource segment
@@ -4843,24 +4886,22 @@ pub const NEXT_TOKEN_STREAM_MISMATCH_MESSAGE: &str =
 /// used at, and the lifetime `GetShardIterator` documents ("A shard iterator expires 5
 /// minutes after it is returned to the requester"), all taken from the iterator and the
 /// clock.
+///
+/// Both instants are spelled in the layout this service's expiry refusals name an instant in
+/// ([`expiry_instant_text`]) rather than in the date-time form the wire carries a modelled
+/// `Timestamp` in: the sentence is read by a client, not deserialized into a member.
 pub fn iterator_expired_message(issued_at_millis: u128, now_millis: u128) -> String {
     format!(
         "Iterator expired. The iterator was created at time {} while right now it is {} \
-         which is further in the past than the tolerated delay of {} milliseconds.",
-        instant_text(issued_at_millis),
-        instant_text(now_millis),
+         which is further in the future than the tolerated delay of {} milliseconds.",
+        expiry_instant_text(issued_at_millis),
+        expiry_instant_text(now_millis),
         SHARD_ITERATOR_TTL.as_millis()
     )
 }
 
-/// An instant as a refusal spells one out, in the date-time form the wire carries a
-/// modelled `Timestamp` in.
-fn instant_text(millis: u128) -> String {
-    instant_at(i64::try_from(millis).unwrap_or(i64::MAX))
-}
-
-/// [`instant_text`] for an instant a REQUEST carried, which the wire admits on either side
-/// of the epoch.
+/// An instant a REQUEST carried as a refusal spells one out, in the date-time form the wire
+/// carries a modelled `Timestamp` in, which the wire admits on either side of the epoch.
 fn instant_at(millis: i64) -> String {
     ::aws_smithy_types::DateTime::from_millis(millis)
         .fmt(::aws_smithy_types::date_time::Format::DateTime)
@@ -4879,15 +4920,30 @@ pub fn next_token_conflict_message(member: &str) -> String {
     )
 }
 
-/// How a read refuses a `NextToken` that is past its lifetime: the rule
-/// `ExpiredNextTokenException` publishes ("The pagination token passed to the operation is
-/// expired") together with the lifetime a cursor of this service carries
-/// ([`PAGE_TOKEN_TTL`]). A token this service never issued is NOT this refusal — it is
-/// [`INVALID_NEXT_TOKEN_MESSAGE`].
-pub fn next_token_expired_message() -> String {
+/// How a listing refuses a `NextToken` that is past its lifetime: the sentence Kinesis
+/// answers for `ExpiredNextTokenException` ("The pagination token passed to the operation is
+/// expired"), which names the instant the token LAPSED and the listing to invoke again for a
+/// new one — never the lifetime itself.
+///
+/// Both variable parts are taken from the request and from the token it carried: `operation`
+/// is the listing that was invoked, and the instant is the mint instant sealed inside the
+/// token plus the one lifetime every cursor of this service carries
+/// ([`page_token_expiry_millis`]), spelled in the layout this service's expiry refusals name
+/// an instant in ([`expiry_instant_text`]).
+///
+/// A token this service never issued is NOT this refusal — it is
+/// [`INVALID_NEXT_TOKEN_MESSAGE`], and it names no instant because it names no page.
+pub fn next_token_expired_message(operation: &str, token_issued_at_millis: u128) -> String {
     format!(
-        "the pagination token passed to the operation is expired; a NextToken is usable for \
-         {} seconds after the page that returned it",
-        PAGE_TOKEN_TTL.as_secs()
+        "NextToken expired at time {}. Invoke {operation} again to get a new pagination \
+         token.",
+        expiry_instant_text(page_token_expiry_millis(token_issued_at_millis))
     )
+}
+
+/// The instant a cursor minted at `issued_at_millis` lapses at: its mint instant plus
+/// [`PAGE_TOKEN_TTL`], the one lifetime every cursor of this service is judged by
+/// ([`is_past_token_lifetime`]).
+pub fn page_token_expiry_millis(issued_at_millis: u128) -> u128 {
+    issued_at_millis.saturating_add(PAGE_TOKEN_TTL.as_millis())
 }

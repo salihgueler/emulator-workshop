@@ -18,7 +18,10 @@
 //! has finished.
 //!
 //! What the TASK runs into is reported on the record rather than answered to the caller:
-//! a source bucket the object store holds none of, a target name that is already a
+//! a source bucket the object store holds none of, a source the policies in force do not let
+//! the CALLER read — an import reads its source with the permissions of the principal that
+//! asked for it ([`crate::state::import_listing_denial`],
+//! [`crate::state::import_read_denial`]) — a target name that is already a
 //! table's, and a source carrying an item the table could not hold, each leave the import
 //! `FAILED` with the reason — the last of them after the items that DID pass validation
 //! were written, which is what `ErrorCount` counts. The one conflict answered to
@@ -248,6 +251,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 parameters.provisioned_throughput.as_ref(),
             )
             .map_err(bad_request)?;
+        // And the per-table throughput quota the capacity this declaration asks for is held
+        // to, exactly as a create is: an import creates a table
+        // ([`crate::state::check_table_capacity_quota`]).
+        if let Some(refusal) = crate::state::check_table_capacity_quota(
+            &region,
+            parameters.provisioned_throughput.iter().chain(
+                declared
+                    .global_secondary_indexes
+                    .iter()
+                    .filter_map(|index| index.provisioned_throughput.as_ref()),
+            ),
+        ) {
+            return Err(limit_exceeded(refusal));
+        }
         // An on-demand capacity ceiling cannot hold on a table created in the
         // PROVISIONED capacity mode, whichever resource it was named for, and each
         // ceiling is held to the values the member takes — the same two checks a create
@@ -301,9 +318,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .unwrap_or_else(|| crate::state::DEFAULT_INPUT_COMPRESSION_TYPE.to_string());
         // What this request ASKED FOR, in the one form two requests are compared in: a
         // replayed `ClientToken` answers the import it already started only if every
-        // other member is the one that import was started with.
+        // other member is the one that import was started with. The source is compared
+        // with its bucket owner RESOLVED, the way the compression is resolved to the value
+        // its member defaults to: a request naming the requester's own account and one
+        // naming no owner at all ask for the same import.
         let signature = crate::state::import_request_signature(
-            &input.s3_bucket_source,
+            &crate::state::resolved_bucket_source(&input.s3_bucket_source),
             &input.input_format,
             input.input_format_options.as_ref(),
             input.input_compression_type.as_deref(),
@@ -325,6 +345,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the instant in its ARN, the instant it reports and the instant a client can
         // send back are all the same one.
         let started_at = crate::state::at_timestamp_precision(now);
+
+        // The log group an import this call records reports its per-row errors in, made for
+        // it where CloudWatch Logs holds log groups ([`crate::state::import_log_group`]).
+        // Called only where an import IS recorded, so a request refused before anything is
+        // recorded makes no log group either.
+        let log_group = || crate::state::import_log_group(&*self.engine, &region, now);
+
+        // WHO this request speaks for, and whether the policies in force let it import a
+        // table of this name: the target table does not exist yet, so no resource-based
+        // policy is in force and the decision rests on the caller's own documents, against
+        // the ARN the imported table would carry ([`crate::state::authorization`]). Taken
+        // before the store is locked, so a refused import records nothing and makes no log
+        // group.
+        let caller = crate::state::request_caller(&*self.engine, ctx);
+        if let Some(denial) = crate::state::authorization::identity_only_denial(
+            &caller,
+            "dynamodb:ImportTable",
+            &crate::state::table_arn(&region, &name),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
 
         // Everything this call decides about the catalogue and the target name is decided
         // under the store's own guard, and the guard is released at the end of this
@@ -363,6 +404,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     &name,
                     &compression,
                     started_at,
+                    log_group(),
                     TaskOutcome {
                         failure: Some(crate::state::ImportFailure {
                             code: crate::state::IMPORT_FAILURE_TABLE_ALREADY_EXISTS.to_string(),
@@ -383,6 +425,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // engine: a bucket that store holds none of is a source nothing can be read from,
         // which FAILS the task — the import is accepted, so the reason is reported on the
         // record rather than answered here.
+        let source_bucket = input.s3_bucket_source.s3_bucket.clone();
         let objects = match crate::state::read_import_source(&*self.engine, &input.s3_bucket_source)
         {
             Ok(objects) => Ok(objects),
@@ -399,6 +442,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 })
             }
         };
+        // The source read is the CALLER's: an import reads its source with the permissions
+        // of the principal that asked for it, so the listing that selects the objects and
+        // the read of each one are authorized exactly as those calls by that principal are —
+        // against the policies in force on it and the source bucket's own policy
+        // ([`crate::state::import_listing_denial`],
+        // [`crate::state::import_read_denial`]). A call the policies refuse is a call the
+        // task does not make, so NO source data reaches the new table and the task fails
+        // with the refusal.
+        let objects = objects.and_then(|objects| {
+            if let Some(denied) =
+                crate::state::import_listing_denial(&*self.engine, &caller, &source_bucket)
+            {
+                return Err(denied);
+            }
+            match crate::state::import_read_denial(&*self.engine, &caller, &source_bucket, &objects)
+            {
+                Some(denied) => Err(denied),
+                None => Ok(objects),
+            }
+        });
         // The attribute types the declaration DECLARES, which is what a CSV column's
         // value is read as.
         let declared_types: ::std::collections::BTreeMap<String, String> = parameters
@@ -480,7 +543,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // stream: the declaration carries a member for none of them, so the imported
             // table starts life exactly as a create that named none of them would.
             table_class: None,
-            table_class_updated_at: None,
+            table_class_changes: crate::state::TableClassChanges::default(),
             deletion_protection_enabled: false,
             point_in_time_recovery: crate::state::PointInTimeRecovery::default(),
             tags: crate::state::ResourceTags::default(),
@@ -541,6 +604,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &name,
                 &compression,
                 started_at,
+                log_group(),
                 TaskOutcome {
                     failure: Some(crate::state::ImportFailure {
                         code: crate::state::IMPORT_FAILURE_TABLE_ALREADY_EXISTS.to_string(),
@@ -578,15 +642,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &name,
             &compression,
             started_at,
+            log_group(),
             TaskOutcome {
                 table_id: Some(table.id.clone()),
                 processed_item_count: read.processed_item_count,
                 imported_item_count: keyed.imported_item_count,
                 error_count,
-                // A source that could not be read processed nothing, so there are no
-                // bytes to report for it. An import that READ its source processed its
-                // bytes whether every item it carried could be written or not.
-                processed_size_bytes: failure.is_none().then_some(read.processed_size_bytes),
+                // A source that could not be read processed nothing, so the figure it
+                // reports is 0. An import that READ its source processed its bytes whether
+                // every item it carried could be written or not.
+                processed_size_bytes: if failure.is_none() {
+                    read.processed_size_bytes
+                } else {
+                    0
+                },
                 // An import that could not write every item it read did not import the
                 // source it was given, so its task ends FAILED with the validation its
                 // items failed — the items that passed are in the table either way. A
@@ -724,7 +793,8 @@ struct TaskOutcome {
     processed_item_count: i64,
     imported_item_count: i64,
     error_count: i64,
-    processed_size_bytes: Option<i64>,
+    /// The bytes of source the task read, 0 for a task that read none.
+    processed_size_bytes: i64,
     /// Why the task did not finish, where it did not.
     failure: Option<crate::state::ImportFailure>,
 }
@@ -744,6 +814,7 @@ fn recorded_import(
     name: &str,
     compression: &str,
     started_at: ::std::time::SystemTime,
+    log_group: Option<String>,
     outcome: TaskOutcome,
 ) -> crate::state::Import {
     crate::state::Import {
@@ -755,10 +826,12 @@ fn recorded_import(
         } else {
             crate::state::IMPORT_STATUS_COMPLETED.to_string()
         },
-        s3_bucket_source: input.s3_bucket_source.clone(),
-        // No log group: this emulator writes no import error log, so there is none to
-        // report. The member is reported only where one was made.
-        cloud_watch_log_group_arn: None,
+        // The source as the import READS it, with the bucket owner the request left to
+        // the requester's own account resolved ([`crate::state::resolved_bucket_source`]).
+        s3_bucket_source: crate::state::resolved_bucket_source(&input.s3_bucket_source),
+        // The log group this import's errors are reported in, made for it where CloudWatch
+        // Logs holds log groups ([`crate::state::import_log_group`]).
+        cloud_watch_log_group_arn: log_group,
         input_format: input.input_format.clone(),
         started_at,
         // One span after it began, which is when the table it filled is ready too.

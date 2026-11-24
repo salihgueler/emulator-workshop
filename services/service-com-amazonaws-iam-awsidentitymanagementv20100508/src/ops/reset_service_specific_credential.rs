@@ -315,10 +315,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The new password "is Amazon Web Services generated and cryptographically
         // strong. It cannot be configured by the user", so it comes from the one
         // component that generates credential material, exactly as the create takes
-        // it; the id minted alongside it is dropped, because a reset keeps the
-        // credential the account already holds and replaces only its secret.
-        let Some((_, password)) =
-            crate::state::mint_service_specific_credential(ctx.credential_store())
+        // it. No identifier is minted here: a reset keeps the credential the account
+        // already holds and replaces only its secret.
+        let Some(password) =
+            crate::state::mint_service_specific_credential_secret(ctx.credential_store())
         else {
             // No secret was minted, and this operation will not invent one; it models
             // no server fault, so the honest answer is "this emulator did not serve
@@ -327,6 +327,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "ResetServiceSpecificCredential",
             ));
         };
+
+        // What the account holds of the fresh secret: its verifier, which is what lets the
+        // issuing service authenticate a bearer credential a client presents later, and
+        // which REPLACES the one the superseded secret was held under — "resetting the
+        // password immediately invalidates the previous password". It is taken from the
+        // minted secret itself, before that secret is moved into the member the credential's
+        // form reports it in.
+        let held = store.hold_password(&password);
+        store
+            .service_specific_credential_secrets
+            .insert(credential.service_specific_credential_id.clone(), held);
 
         // Which member carries the fresh secret is the FORM the credential was minted
         // in, which the stored record itself records: a user-name-and-password

@@ -160,6 +160,11 @@ use md5::{Digest, Md5};
 use sha2::Sha256;
 
 pub mod encryption;
+/// The data key a queue on a customer managed KMS key seals its messages under: where it
+/// comes from, how long it is reused before this service calls KMS again, and what the
+/// account's audit record says about each of those calls.
+pub mod data_keys;
+pub use data_keys::{MessageDataKey, QueueDataKey};
 
 use crate::ops::types::{
     InvalidAddress, InvalidAttributeName, InvalidAttributeValue, ListMessageMoveTasksResultEntry,
@@ -174,9 +179,14 @@ use crate::ops::types::{
 pub mod authorization;
 /// What a message attribute a send supplies has to look like, name and typed value alike.
 mod message_attributes;
+/// When a consumer waiting for this store's next message is told that one is there.
+pub mod message_arrivals;
 /// The bounds a queue policy is held to, and the wording of every refusal a grant or a
 /// revoke answers with.
 mod permissions;
+/// The url this service reports for a queue, and what a value supplied where a `QueueUrl`
+/// is expected addresses.
+pub mod queue_addressing;
 /// The `AWS/SQS` series a queue publishes about itself: the backlog gauges it is sampled into
 /// and the counters its data-plane calls are counted into, with the clock that keeps taking
 /// those readings.
@@ -184,8 +194,17 @@ pub mod queue_depth_metrics;
 /// The two redrive attributes a queue carries, and what each document has to look like to
 /// be stored at all.
 mod redrive;
+/// Whether a send is a delivery another service is handing the queue as its own service
+/// principal, on behalf of one of its own resources, rather than a client's own request.
+pub mod service_delivery;
+/// The wording of every parameter-level and attribute-level refusal this service answers,
+/// and the checks that raise them.
+mod refusals;
+pub use refusals::*;
+pub use message_arrivals::*;
 pub use message_attributes::*;
 pub use permissions::*;
+pub use queue_addressing::*;
 pub use queue_depth_metrics::*;
 pub use redrive::*;
 
@@ -1032,6 +1051,14 @@ pub struct StoredMessage {
     /// triaged by where each message came from; a later redrive re-stamps it with the
     /// queue that one moved the message out of.
     pub dead_letter_source_arn: Option<String>,
+    /// The data key this message was sealed under, for a message sent to a queue on a
+    /// customer managed KMS key — the sealed copy KMS answered with, naming the key and the
+    /// queue the data key was obtained for ([`MessageDataKey`]). `None` for a message of a
+    /// queue on the Amazon SQS owned key, which needs no data key of the account's.
+    ///
+    /// It travels with the message, so a message a redrive or a movement task moves into
+    /// another queue is still opened under the data key it was sealed under.
+    pub data_key: Option<MessageDataKey>,
 }
 
 impl StoredMessage {
@@ -1140,6 +1167,17 @@ pub struct ComAmazonawsSqsAmazonsqsState {
     /// The task of that clock, so it can be stopped: a clock that outlives its claim is
     /// aborted when the next one takes it over.
     pub depth_clock: Option<::tokio::task::JoinHandle<()>>,
+    /// The data key each queue on a customer managed KMS key is sealing its messages under,
+    /// keyed by the same `(region, QueueName)` pair the queue itself is held under — at most
+    /// one entry per queue, so the map never holds more than [`queues`](Self::queues) does.
+    /// Read through [`Self::live_data_key`], which answers only a key that may still be
+    /// reused; see [`data_keys`] for the window.
+    pub data_keys: BTreeMap<(String, String), data_keys::QueueDataKey>,
+    /// What a consumer waiting for this store's next message waits on: every send signals it,
+    /// so an in-process consumer is handed the message as soon as it is enqueued rather than
+    /// on the next tick of a cadence of its own. A wake-up and not state — see
+    /// [`message_arrivals`].
+    pub arrivals: message_arrivals::MessageArrivals,
 }
 
 /// A stored queue: the state the reported `Attributes` map is rebuilt from, plus the
@@ -1157,9 +1195,6 @@ pub struct Queue {
     /// ([`mint_receipt_handle`](Self::mint_receipt_handle)), which is what lets a handle
     /// be traced back to the queue that issued it after the queue is gone.
     pub incarnation: String,
-    /// The url minted when the queue was created, and the one every later reference
-    /// to this queue reports.
-    pub url: String,
     pub arn: String,
     /// The configuration attributes the queue carries: what the create supplied,
     /// overlaid on the documented defaults, plus whatever a later
@@ -1229,6 +1264,12 @@ pub struct Queue {
     /// this service has not published yet — see [`Queue::count_traffic`]. Drained by the
     /// seam every request passes through, and bounded there.
     pub counted_traffic: Vec<CountedTraffic>,
+    /// Which publishing period each of this queue's counters last counted an event in,
+    /// keyed by that counter and held as the minute that period is — what tells a period
+    /// whose own observations report it from one that carried nothing and so owes an
+    /// explicit zero ([`Queue::counter_zeroes`]). At most one entry per counter, so this
+    /// never holds more than [`QueueTraffic`] has variants.
+    pub counted_minutes: BTreeMap<QueueTraffic, u64>,
 }
 
 impl Queue {
@@ -1237,8 +1278,12 @@ impl Queue {
     ///
     /// The one place a queue record comes into being, so every API that provisions one —
     /// `CreateQueue`, and the Cloud Control API resource handler that stands behind
-    /// `AWS::SQS::Queue` — makes the SAME record: the same url and ARN for the name, a
-    /// fresh incarnation, and a queue nothing has sent to, purged or received from.
+    /// `AWS::SQS::Queue` — makes the SAME record: the same ARN for the name, a fresh
+    /// incarnation, and a queue nothing has sent to, purged or received from.
+    ///
+    /// No url is stored with it: a queue is addressed by its `(account, QueueName)` pair,
+    /// and the url a call REPORTS names the endpoint that call reached
+    /// ([`queue_addressing::reported_queue_url`]), so there is no one string to keep here.
     pub fn created(
         region: &str,
         name: &str,
@@ -1253,7 +1298,6 @@ impl Queue {
             // carried it before: the handles the previous one minted name that one, so
             // presenting one to this queue is presenting a handle of a queue that is gone.
             incarnation: new_identifier(),
-            url: queue_url(region, name),
             arn: queue_arn(region, name),
             attributes,
             tags,
@@ -1281,6 +1325,9 @@ impl Queue {
             // Nothing has been sent to, received from or deleted out of this queue yet, so
             // its counters have nothing to publish.
             counted_traffic: Vec::new(),
+            // Nor has any period of this queue counted an event, so the first reading of it
+            // owes a zero in every counter.
+            counted_minutes: BTreeMap::new(),
         }
     }
 
@@ -2333,6 +2380,21 @@ impl ComAmazonawsSqsAmazonsqsState {
         self.queues.contains_key(&queue_key(region, name))
     }
 
+    /// Every region whose namespace holds a queue called `name`, in region order.
+    ///
+    /// For a CALLER that holds a queue url and has to address its call to ONE region: the
+    /// url's `/<accountId>/<QueueName>` path names the queue and its authority names the
+    /// region, so a url whose authority names NO region leaves the regions this store holds
+    /// that name in as the whole of what it addresses
+    /// ([`queue_addressing::holding_region`]).
+    pub fn regions_holding_queue(&self, name: &str) -> Vec<&str> {
+        self.queues
+            .keys()
+            .filter(|(_, held)| held == name)
+            .map(|(region, _)| region.as_str())
+            .collect()
+    }
+
     /// Every queue of ONE region, in name order: the set a listing of that region pages
     /// over, since a queue belongs to the region its create addressed and nothing outside
     /// it is addressable.
@@ -2368,10 +2430,11 @@ impl ComAmazonawsSqsAmazonsqsState {
 
     /// The queue a `QueueUrl` addresses in `region`, for reading.
     ///
-    /// The url names the account and the queue ([`queue_name_from_url`]); which region's
-    /// queue it resolves is the region the REQUEST addressed, exactly as the real service
-    /// serves a url against the endpoint the call reached — so a url minted in another
-    /// region resolves only where that region holds a queue of the same name too.
+    /// The url names the queue, and the account when it carries an account segment
+    /// ([`queue_name_from_url`]); which region's queue it resolves is the region the
+    /// REQUEST addressed, exactly as the real service serves a url against the endpoint
+    /// the call reached — so a url minted in another region resolves only where that
+    /// region holds a queue of the same name too.
     pub fn queue_by_url(&self, region: &str, queue_url: &str) -> Option<&Queue> {
         self.queue(region, queue_name_from_url(queue_url)?)
     }
@@ -2430,6 +2493,9 @@ impl ComAmazonawsSqsAmazonsqsState {
     ) -> Option<Queue> {
         let key = queue_key(region, queue_name_from_url(queue_url)?);
         let removed = self.queues.remove(&key)?;
+        // The data key the queue was sealing its messages under goes with the queue: a
+        // name created again is another incarnation, which seals under its own.
+        self.data_keys.remove(&key);
         self.forget_lapsed_deletions(at);
         self.recently_deleted.insert(key, at);
         // The ledger is bounded; the oldest record goes first, so the names deleted most
@@ -3369,58 +3435,91 @@ pub fn queue_arn(region: &str, name: &str) -> String {
     ::engine::emulator_arn(ARN_SERVICE, region, name)
 }
 
-/// The DNS suffix AWS publishes its commercial-partition service endpoints under: the tail
-/// of the authority a queue url names. Named rather than spelled inline, as the other
-/// crates in this tree that report an endpoint host do.
-const ENDPOINT_DNS_SUFFIX: &str = "amazonaws.com";
-
-/// The url of the queue named `name` in `region`, as Amazon SQS names it:
-/// `https://<endpoint prefix>.<region>.<dns suffix>/<accountId>/<QueueName>`.
+/// The url of the queue named `name` in `region` written against Amazon SQS's own REGIONAL
+/// endpoint: `https://<endpoint prefix>.<region>.amazonaws.com/<accountId>/<QueueName>`.
 ///
-/// The authority is the service's REGIONAL endpoint — the endpoint prefix the model
-/// publishes ([`ARN_SERVICE`], which is also this service's signing name and
-/// `arnNamespace`) under the region the call was made in — and never the socket a request
-/// happened to arrive on, because this value is what a client stores, derives the queue
-/// ARN from, embeds in a policy document and reads the region and the account back out of:
-/// it has to be ONE string for one queue, whatever address its caller reached this
-/// emulator at and across restarts. The account segment is this emulator's own
-/// ([`::engine::emulator_account_id`]) — the account every resource it mints belongs to —
-/// rather than anything the request carried.
+/// The form AWS publishes a queue url in, for a caller that resolves AWS's own names and
+/// for every reference another service of this emulator RECORDS for a queue (a dead-letter
+/// destination, an event source, a resource identifier): it names the service, the region
+/// and the queue and depends on no request, so it is the same string however the queue is
+/// reached.
 ///
-/// What that authority is NOT is an address anything here connects to. This service opens
-/// no client, no socket and no resolver: it answers the requests that arrive and makes
-/// none of its own. Nor does the authority decide anything, even for the urls this service
-/// is HANDED back: a `QueueUrl` resolves to its queue by its `/<accountId>/<QueueName>`
-/// path alone ([`queue_name_from_url`]). So a caller holding one of these keeps reaching
-/// its queue here — it is already talking to this emulator, which is how it was handed the
-/// url — and one that instead took the authority for an endpoint would be asking a public
-/// endpoint about a queue of the emulator's own account, which holds nothing of that
-/// caller's to read or to change.
+/// It is NOT what this service REPORTS to a client, because a reported url is a string the
+/// client sends straight back and so has to name an endpoint this emulator answers on:
+/// [`queue_addressing::reported_queue_url`] is that reading, and this authority is its last
+/// resort. Which authority a url carries decides nothing about WHICH queue it addresses
+/// either way — that is its `/<accountId>/<QueueName>` path alone
+/// ([`queue_name_from_url`]) — so a caller holding either form keeps reaching its queue
+/// here.
 pub fn queue_url(region: &str, name: &str) -> String {
-    format!(
-        "https://{ARN_SERVICE}.{region}.{ENDPOINT_DNS_SUFFIX}/{}/{name}",
-        ::engine::emulator_account_id()
+    queue_url_of_account(region, ::engine::emulator_account_id(), name)
+}
+
+/// The same address written for the queue called `name` of the account `account` holds in
+/// `region`, whichever account that is: the FORM of a queue address, which carries the
+/// owning account in its path.
+///
+/// Every url this service hands out is its own account's ([`queue_url`], which is this with
+/// that account filled in). The form is stated separately because an address is also what
+/// another account's queue is NAMED by: a caller holding a queue ARN resolves it to the
+/// address `/<accountId>/<QueueName>` of the account the ARN carries, and this endpoint
+/// answers for exactly one account's addresses ([`queue_name_from_url`]) — so an address of
+/// any other account is one whose queue it does not hold.
+pub fn queue_url_of_account(region: &str, account: &str, name: &str) -> String {
+    queue_addressing::queue_url_at(
+        &::service_common::data_plane_addressing::service_endpoint_host(ARN_SERVICE, region),
+        account,
+        name,
     )
 }
 
-/// The `QueueName` a `QueueUrl` addresses, or `None` for a value that is not a queue
-/// url of this account at all.
+/// The error code Amazon SQS refuses an address it does not serve under, from the model's
+/// `awsQueryError` for `InvalidAddress` ("The specified ID is invalid.").
+pub const INVALID_ADDRESS_CODE: &str = "InvalidAddress";
+
+/// How Amazon SQS words the refusal of a value that is no queue address this endpoint
+/// serves, for the `address` that value names.
 ///
-/// A queue url is `<endpoint>/<accountId>/<QueueName>`, so the name is its last path
-/// segment and the account the segment before it. Keying on that pair rather than on
-/// the whole string is what lets a client reach its queue through any endpoint this
-/// emulator answers on — the url it was handed, or one built for another host name —
-/// while a url naming a different account resolves to nothing.
+/// RECORDED: a `GetQueueAttributes` whose `QueueUrl` names an endpoint no queue path
+/// follows is refused with exactly this sentence
+/// ([`queue_addressing::QueueAddress::NotForThisEndpoint`], whose address is
+/// [`queue_addressing::addressed_endpoint`]), and the same wording is what another service
+/// reports when the address a reference of its own resolves to is one nothing here answers
+/// for.
+///
+/// The address is the ONE variable part: the fixed text states that this endpoint is not
+/// where that address is served, and the address names which one the caller has to fix or
+/// re-address.
+pub fn invalid_address_for_endpoint_message(address: &str) -> String {
+    format!("The address {address} is not valid for this endpoint.")
+}
+
+/// The `QueueName` the value supplied for a `QueueUrl` addresses, or `None` for a value
+/// that addresses no queue of this account at all.
+///
+/// The ONE reading of a queue address is [`queue_addressing::queue_address`] — a queue is
+/// named by the `(account, QueueName)` pair an address carries, and a bare `QueueName` is
+/// an address like any other — and this is that reading narrowed to the queues this
+/// endpoint can resolve: this account's, under a name a queue of it could carry.
+///
+/// So this answers `None` for an address of another account, for a value that is no queue
+/// address of this endpoint at all (which the operations that take a `QueueUrl` tell apart
+/// when they refuse it, [`queue_addressing::unresolved_queue_address`]), and for a last
+/// segment longer than a queue name can be ([`MAX_QUEUE_NAME_LENGTH`]), which no queue of
+/// any account carries.
+///
+/// WHICH region's queue the name resolves in is the caller's to decide
+/// ([`ComAmazonawsSqsAmazonsqsState::queue_by_url`]), because a queue belongs to the region
+/// its create addressed.
 pub fn queue_name_from_url(queue_url: &str) -> Option<&str> {
-    let (prefix, name) = queue_url.trim_end_matches('/').rsplit_once('/')?;
-    if name.is_empty() {
-        return None;
+    match queue_addressing::queue_address(queue_url) {
+        queue_addressing::QueueAddress::OfThisAccount(name)
+            if name.chars().count() <= MAX_QUEUE_NAME_LENGTH =>
+        {
+            Some(name)
+        }
+        _ => None,
     }
-    let (_, account) = prefix.rsplit_once('/')?;
-    if account != ::engine::emulator_account_id() {
-        return None;
-    }
-    Some(name)
 }
 
 /// The modelled refusal for a `SourceArn` or `DestinationArn` that is not an ARN naming
@@ -3445,17 +3544,6 @@ pub fn resource_not_found(member: &str) -> ResourceNotFoundException {
         message: Some(format!(
             "The resource that you specified for the {member} parameter doesn't exist."
         )),
-    }
-}
-
-/// The modelled refusal for a `TaskHandle` no recorded message movement task answers to
-/// (`ResourceNotFoundException`: "One or more specified resources don't exist.").
-///
-/// The service words this one for the task rather than for the parameter, and carries no
-/// value the request supplied.
-pub fn unknown_message_move_task() -> ResourceNotFoundException {
-    ResourceNotFoundException {
-        message: Some("Task does not exist.".to_string()),
     }
 }
 
@@ -3554,24 +3642,49 @@ pub fn queue_name_from_arn<'a>(arn: &'a str, region: &str) -> Option<&'a str> {
     }
 }
 
-/// The message every `QueueDoesNotExist` refusal carries, whatever the request named.
+/// One sentence per wire protocol, because the two surfaces of this one API word this class
+/// differently.
 ///
-/// Amazon SQS answers this error with ONE fixed string — "The specified queue does not
-/// exist." — for every operation and every queue: the error CODE
-/// (`AWS.SimpleQueueService.NonExistentQueue` / `QueueDoesNotExist`, from the model's
-/// `awsQueryError`) is what identifies the condition, and the message is a constant a
-/// client can match on. It deliberately does not name the queue, so a caller probing for
-/// a queue it may not address is never handed the name it probed back.
+/// RECORDED: a request naming a queue this account does not hold — by its `QueueUrl` on every
+/// operation that takes one, and by its `QueueName` on the one operation that resolves a name
+/// — is refused `AWS.SimpleQueueService.NonExistentQueue` with the sentence of the protocol it
+/// arrived in, and nothing further. It is the COMPLETE fixed text of the refusal: the error
+/// CODE (`AWS.SimpleQueueService.NonExistentQueue` / `QueueDoesNotExist`, from the model's
+/// `awsQueryError`) is what identifies the condition, and the message is a constant a client
+/// can match on. Neither sentence names the queue, so a caller probing for a queue it may not
+/// address is never handed the url or the name it probed back.
+///
+/// [`QUEUE_DOES_NOT_EXIST_MESSAGE`] is what the `awsJson1_0` surface answers, and
+/// [`QUEUE_DOES_NOT_EXIST_IN_THIS_VERSION`] what the WSDL-versioned AWS Query surface — the
+/// one a query request names its `Version` of — has gone on answering for the clients that
+/// still read it ([`crate::service::query_protocol`]). One sentence per surface for both
+/// addressing forms, because the form the caller used is not part of the condition: the
+/// queue is absent either way.
 pub const QUEUE_DOES_NOT_EXIST_MESSAGE: &str = "The specified queue does not exist.";
+pub const QUEUE_DOES_NOT_EXIST_IN_THIS_VERSION: &str =
+    "The specified queue does not exist for this wsdl version.";
 
-/// The modelled refusal for a `QueueUrl` or `QueueName` no queue of this account answers
-/// to, carrying [`QUEUE_DOES_NOT_EXIST_MESSAGE`] verbatim.
+/// The sentence a `QueueDoesNotExist` refusal carries for a request that arrived as `parts`:
+/// the sentence of the wire protocol that request is answered in.
+pub fn queue_does_not_exist_message(parts: &::http::request::Parts) -> &'static str {
+    if crate::service::query_protocol::parts_address_the_query_api(parts) {
+        QUEUE_DOES_NOT_EXIST_IN_THIS_VERSION
+    } else {
+        QUEUE_DOES_NOT_EXIST_MESSAGE
+    }
+}
+
+/// The modelled refusal for a queue this account does not hold — a `QueueUrl` no queue
+/// answers to, or a `QueueName` it holds nothing under — carrying the sentence the protocol
+/// the request arrived in words it with ([`queue_does_not_exist_message`]).
 ///
-/// Takes no argument on purpose: nothing of the request may reach this payload, so no
-/// caller can word a message of its own that echoes a url, a name or an owner.
-pub fn queue_does_not_exist() -> QueueDoesNotExist {
+/// Takes the request's PARTS and nothing else on purpose: no value of the request may reach
+/// this payload, so no caller can word a message of its own that echoes a url, a name or an
+/// owner, and the one thing the request decides is which of this service's two surfaces is
+/// answering.
+pub fn queue_does_not_exist(parts: &::http::request::Parts) -> QueueDoesNotExist {
     QueueDoesNotExist {
-        message: Some(QUEUE_DOES_NOT_EXIST_MESSAGE.to_string()),
+        message: Some(queue_does_not_exist_message(parts).to_string()),
     }
 }
 
@@ -3642,10 +3755,13 @@ pub enum UnresolvableReceiptHandle {
 
 /// Which refusal answers a receipt handle the queue addressed cannot resolve, so every
 /// operation that takes one classifies it the same way.
-pub fn unresolvable_receipt_handle(origin: ReceiptHandleOrigin<'_>) -> UnresolvableReceiptHandle {
+pub fn unresolvable_receipt_handle(
+    origin: ReceiptHandleOrigin<'_>,
+    parts: &::http::request::Parts,
+) -> UnresolvableReceiptHandle {
     match origin {
         ReceiptHandleOrigin::PreviousIncarnation => {
-            UnresolvableReceiptHandle::QueueIsGone(queue_does_not_exist())
+            UnresolvableReceiptHandle::QueueIsGone(queue_does_not_exist(parts))
         }
         ReceiptHandleOrigin::Unrecognised | ReceiptHandleOrigin::AnotherQueue(_) => {
             UnresolvableReceiptHandle::HandleIsInvalid(receipt_handle_is_invalid(origin))
@@ -3659,8 +3775,9 @@ pub fn unresolvable_receipt_handle(origin: ReceiptHandleOrigin<'_>) -> Unresolva
 /// `awsQueryError` code for that error shape.
 pub fn unresolvable_receipt_handle_batch_failure(
     origin: ReceiptHandleOrigin<'_>,
+    parts: &::http::request::Parts,
 ) -> (&'static str, Option<String>) {
-    match unresolvable_receipt_handle(origin) {
+    match unresolvable_receipt_handle(origin, parts) {
         UnresolvableReceiptHandle::QueueIsGone(error) => (QUEUE_DOES_NOT_EXIST_CODE, error.message),
         UnresolvableReceiptHandle::HandleIsInvalid(error) => {
             (RECEIPT_HANDLE_IS_INVALID_CODE, error.message)
@@ -3919,444 +4036,6 @@ pub fn maximum_batch_payload_bytes() -> i64 {
     integer_bounds(MAXIMUM_MESSAGE_SIZE).1
 }
 
-// ---------------------------------------------------------------------------
-// Parameter-level refusals
-// ---------------------------------------------------------------------------
-//
-// This service's model shapes an error for an ATTRIBUTE fault — `InvalidAttributeName`,
-// `InvalidAttributeValue` — and one for each batch fault, but a fault in a PARAMETER is
-// carried by two codes it documents without shaping: one for a parameter the call
-// requires and did not get, one for a parameter whose value it does not accept. The
-// error channel owns those two codes and their variants
-// ([`crate::scaffolded::Scaffolded::missing_parameter`] and
-// [`crate::scaffolded::Scaffolded::invalid_parameter_value`]); the TEXT they carry is
-// worded HERE, once, in the templates the service builds from the request, so no handler
-// and no batch entry invents a second wording for the same class of refusal.
-
-/// How a refusal states that `parameter` was absent. The one wording for that class:
-/// [`crate::scaffolded::MissingParameter`] builds its payload from it, and a batch entry
-/// reporting the condition per entry uses it too.
-pub fn missing_parameter_message(parameter: &str) -> String {
-    format!("The request must contain the parameter {parameter}.")
-}
-
-/// How a refusal states that `value`, supplied for `parameter`, is not one this service
-/// accepts: the offending value, the parameter it was supplied for, and the rule it
-/// broke. `reason` is a whole sentence and carries its own terminal period.
-pub fn invalid_parameter_message(value: &str, parameter: &str, reason: &str) -> String {
-    format!("Value {value} for parameter {parameter} is invalid. Reason: {reason}")
-}
-
-/// The same template for a refusal that does NOT name the value: the one to use where
-/// the value is a string whose length is the very thing being refused, so echoing it
-/// would hand an unbounded value back to the caller.
-pub fn invalid_parameter_message_without_value(parameter: &str, reason: &str) -> String {
-    format!("Value for parameter {parameter} is invalid. Reason: {reason}")
-}
-
-/// How a refusal states a rule the request broke as a whole rather than through one
-/// named parameter. `reason` is a whole sentence and carries its own terminal period.
-pub fn invalid_parameters_message(reason: &str) -> String {
-    format!("One or more parameters are invalid. Reason: {reason}")
-}
-
-/// The same class of fault as [`invalid_parameters_message`], as a batch RESULT ENTRY
-/// states it: the entry's own members could not be validated, so the sentence is about
-/// the entry rather than about the request.
-pub fn unvalidated_parameters_message(reason: &str) -> String {
-    format!("One or more parameters cannot be validated. Reason: {reason}")
-}
-
-/// Why a message is larger than the queue will carry, as the reason of either sentence
-/// above: the bound is the queue's own `MaximumMessageSize`, which applies to ONE message
-/// whether it was sent on its own or as one entry of a batch.
-pub fn message_too_long_reason(maximum: i64) -> String {
-    format!("Message must be shorter than {maximum} bytes.")
-}
-
-/// The message system attribute names in the order the model DECLARES them, which is the
-/// order a refusal lists the accepted set in.
-///
-/// Source: `smithy_query(query="shape", shape="MessageSystemAttributeName",
-/// model_path="services/service-com-amazonaws-sqs-amazonsqs/smithy-model/com-amazonaws-sqs-amazonsqs.json")`.
-/// It holds exactly the values the generated
-/// `MESSAGE_SYSTEM_ATTRIBUTE_NAME_VALUES` carries — membership is still checked against
-/// that generated set — but the generated one is sorted, and a published value set is
-/// stated in the order it is published.
-pub const MESSAGE_SYSTEM_ATTRIBUTE_NAMES: &[&str] = &[
-    "All",
-    "SenderId",
-    "SentTimestamp",
-    "ApproximateReceiveCount",
-    "ApproximateFirstReceiveTimestamp",
-    "SequenceNumber",
-    "MessageDeduplicationId",
-    "MessageGroupId",
-    "AWSTraceHeader",
-    "DeadLetterQueueSourceArn",
-];
-
-/// How a refusal states that the queue a message movement task names as its source is
-/// not one it can move messages out of.
-///
-/// The sentence states the pre-condition the named source does not meet — the queue has
-/// to be the dead-letter queue of another queue — and nothing else: the whole message is
-/// fixed text, because the parameter whose value is refused is already named by the
-/// parameter-refusal class this is answered as. The documentation sentence of the
-/// service's `UnsupportedOperation` class ("This action is currently limited to
-/// supporting message redrive from queues that are configured as dead-letter queues
-/// (DLQs) ... only") belongs to that OTHER class and is not reused here.
-pub const DEAD_LETTER_SOURCE_REQUIRED: &str =
-    "Source queue must be configured as a Dead Letter Queue.";
-
-/// How a refusal states that the source queue a message movement task names already has
-/// one running: "only one active message movement task is supported per queue at any
-/// given time", so the request is refused for the source arn it named rather than for the
-/// kind of queue that arn is. Fixed text — the condition clears on its own, and nothing of
-/// the request tells the caller anything the sentence does not.
-pub const TASK_ALREADY_RUNNING: &str =
-    "There is already a task running. Only one active task is allowed for a source queue \
-     arn at a given time.";
-
-/// How a refusal states that a message movement task was asked to move a queue's messages
-/// onto the queue they are already in.
-///
-/// Fixed text: the two parameters that cannot be equal are the only thing the sentence is
-/// about, and the ARN they both carry is the caller's own and tells it nothing it did not
-/// send. The rule is a cross-member one the model does not carry — `SourceArn` and
-/// `DestinationArn` are plain strings with no modelled relationship — so it is stated here
-/// once, where every refusal wording of this service lives.
-pub const SAME_SOURCE_AND_DESTINATION: &str =
-    "Source queue arn and destination queue arn cannot be the same.";
-
-/// How a refusal states that a message movement task was asked to move the messages of one
-/// kind of queue onto the other kind.
-///
-/// A move carries a queue's messages across unchanged, so the destination has to be able to
-/// hold them: only a FIFO queue carries the group and deduplication members a FIFO queue's
-/// messages have, and only a standard queue takes a message carrying none. It is the same
-/// rule a dead-letter association is held to — "the dead-letter queue of a FIFO queue must
-/// also be a FIFO queue. Similarly, the dead-letter queue of a standard queue must also be a
-/// standard queue" ([`DEAD_LETTER_TARGET_TYPE_REASON`]) — stated for the pair of queues this
-/// call names. Fixed text: the rule is about the two KINDS and the ARNs the caller sent tell
-/// it nothing it did not send.
-pub const SAME_QUEUE_TYPE_REQUIRED: &str =
-    "The source queue and destination queue must be of the same queue type.";
-
-/// The reason a refusal gives for a parameter that does not apply to the KIND of queue
-/// the call addresses: a FIFO-only member supplied to a standard queue, or a
-/// per-message member a FIFO queue accepts only as a queue attribute.
-pub const QUEUE_TYPE_PARAMETER_REASON: &str =
-    "The request include parameter that is not valid for this queue type.";
-
-/// How a refusal states that a FIFO send carried no deduplication token and the queue it
-/// addresses derives none: "If you don't provide a MessageDeduplicationId and the queue
-/// doesn't have ContentBasedDeduplication set, the action fails with an error"
-/// (`SendMessageRequest$MessageDeduplicationId`).
-pub const NO_DEDUPLICATION_ID: &str = "The queue should either have ContentBasedDeduplication \
-                                       enabled or MessageDeduplicationId provided explicitly";
-
-/// How a refusal states that a parameter's value is not one this service accepts, where
-/// it names the parameter and nothing else: what that parameter accepts is published
-/// with the parameter, not restated per call.
-pub fn invalid_value_message(parameter: &str) -> String {
-    format!("Invalid value for the parameter {parameter}.")
-}
-
-/// The same template with the rule the value broke stated after it, in the `Reason:`
-/// clause every refusal of this service that HAS a rule to state carries.
-///
-/// A value refused for what ANOTHER attribute holds cannot be repaired from the refused
-/// attribute's own published value set, so the rule that rejected the pair is the only
-/// thing that tells the caller what to change. `reason` is a whole sentence and carries
-/// its own terminal period.
-pub fn invalid_value_message_with_reason(parameter: &str, reason: &str) -> String {
-    format!("{} Reason: {reason}", invalid_value_message(parameter))
-}
-
-/// The rule the FIFO throughput limit and the deduplication scope have to satisfy
-/// TOGETHER, as the reason a refusal of either half states: "The perMessageGroupId value
-/// is allowed only when the value for DeduplicationScope is messageGroup"
-/// ([`FIFO_THROUGHPUT_LIMIT`]'s own documentation), stated as the change the caller has
-/// to make.
-pub fn fifo_throughput_pair_reason() -> String {
-    format!(
-        "To set {FIFO_THROUGHPUT_LIMIT} to {FIFO_THROUGHPUT_LIMIT_PER_MESSAGE_GROUP}, the \
-         {DEDUPLICATION_SCOPE} must be {DEDUPLICATION_SCOPE_MESSAGE_GROUP}."
-    )
-}
-
-/// Why a retry under a `ReceiveRequestAttemptId` can no longer be served, as the reason
-/// of the refusal that turns it away: the token replays its batch only "if none of the
-/// messages have been modified (deleted or had their visibility changes)"
-/// (`ReceiveMessageRequest$ReceiveRequestAttemptId`), so once one of them was, the
-/// receive that token names is not a retryable call any more.
-pub const RECEIVE_ATTEMPT_NOT_RETRYABLE: &str = "The receiveRequestAttemptId is not valid \
-                                                 anymore since the receive call is not \
-                                                 retryable.";
-
-/// The modelled refusal for an attribute value the call does not accept: it names the
-/// attribute whose value was refused, which is all this refusal states.
-pub fn invalid_attribute_value(attribute: &str) -> InvalidAttributeValue {
-    InvalidAttributeValue {
-        message: Some(invalid_value_message(attribute)),
-    }
-}
-
-/// The modelled refusal for an attribute name the call does not accept: it names no
-/// attribute of the value set that member carries, or none this call can set on the queue
-/// it addresses.
-///
-/// One wording for every call that takes attribute names — a queue attribute map, a
-/// queue attribute name list, or a message system attribute name list — so two
-/// operations cannot drift on how they word the same defect. Amazon SQS reports every name
-/// it does not HAVE for the call as an UNKNOWN one, whatever made it unacceptable: a name
-/// outside the value set, one the service only ever reports and one the queue the call
-/// addresses does not have at all — a FIFO-only attribute, or the designator of the FIFO
-/// kind, on a standard queue — are all refused in this single sentence, with the name
-/// exactly as the request spelled it.
-///
-/// An attribute the queue the call addresses DOES have and the call may not CHANGE is a
-/// different class: see [`unmodifiable_attribute_value`].
-pub fn unknown_attribute_name(name: &str) -> InvalidAttributeName {
-    InvalidAttributeName {
-        message: Some(format!("Unknown Attribute {name}.")),
-    }
-}
-
-/// The rule a refusal states for a write that would change what KIND of queue an existing
-/// queue is: "You can provide this attribute only during queue creation. You can't change
-/// it for an existing queue" ([`FIFO_QUEUE_ATTRIBUTE`]'s own documentation), stated as the
-/// change that is not supported, because that is what such a call asked for.
-pub const QUEUE_TYPE_NOT_MODIFIABLE: &str = "Modifying queue type is not supported.";
-
-/// The modelled refusal for an attribute the queue a call addresses HAS and only a create
-/// may supply.
-///
-/// Such an attribute is one that queue carries and reports: a call naming it has not named
-/// an attribute that does not exist, it has asked for a change the attribute's value cannot
-/// carry — so the refusal is the one for an attribute VALUE ([`invalid_attribute_value`]'s
-/// class), in the same template, with the rule it broke stated in the `Reason:` clause every
-/// refusal of this service that has a rule to state carries.
-///
-/// A queue that does NOT have the attribute is the other case: there the call named a name
-/// outside that queue's own vocabulary ([`unknown_attribute_name`]).
-pub fn unmodifiable_attribute_value(attribute: &str) -> InvalidAttributeValue {
-    InvalidAttributeValue {
-        message: Some(invalid_value_message_with_reason(
-            attribute,
-            QUEUE_TYPE_NOT_MODIFIABLE,
-        )),
-    }
-}
-
-/// Why an `Attributes` map was refused. Each handler renders it as its own modelled
-/// error variant, so the wire code is the one that operation declares.
-#[derive(Debug)]
-pub enum AttributeRefusal {
-    /// The map named an attribute the call does not have for the queue it addresses: one
-    /// that does not exist, one no call sets, or one that queue does not carry at all.
-    Name(InvalidAttributeName),
-    /// The map gave an attribute that queue DOES have a value outside what the attribute
-    /// accepts, or asked an attribute only a create supplies to change on an existing queue.
-    Value(InvalidAttributeValue),
-}
-
-/// Check an `Attributes` map a caller supplied.
-///
-/// `on_create` is true for `CreateQueue`, which is the only call that may supply a
-/// `create_only` attribute; `fifo` says whether the queue the map applies to is a FIFO
-/// queue, which is what makes the FIFO-only attributes applicable. Names are visited
-/// in order, so a map with two bad attributes is always refused for the same one.
-///
-/// A name the queue this call addresses does not HAVE is an UNKNOWN attribute whichever rule
-/// put it out of reach ([`unknown_attribute_name`]): an attribute only `GetQueueAttributes`
-/// reports, one that applies only to the other kind of queue, the designator of a kind the
-/// addressed queue is not ([`AttributeKind::Designator`] — a standard queue carries no
-/// attribute saying it is FIFO), and a designator given a value that designates nothing are
-/// each simply not an attribute THAT queue has.
-///
-/// A `create_only` attribute of a queue that DOES have it is the one case that is not about
-/// the name: the queue carries the attribute and reports it, so a later call naming it is
-/// refused for the change its value asks for ([`unmodifiable_attribute_value`]). Which of
-/// the two a call draws therefore follows the kind of queue it addresses, and the order the
-/// checks below are written in is that rule: whether the queue HAS the attribute is settled
-/// before whether this call may change it.
-pub fn validate_attributes(
-    supplied: &HashMap<String, String>,
-    on_create: bool,
-    fifo: bool,
-) -> Result<(), AttributeRefusal> {
-    let mut names: Vec<&String> = supplied.keys().collect();
-    names.sort();
-    for name in names {
-        let value = &supplied[name];
-        if !QUEUE_ATTRIBUTE_NAME_VALUES.contains(&name.as_str()) {
-            return Err(AttributeRefusal::Name(unknown_attribute_name(name)));
-        }
-        // Reported-but-not-settable: an attribute the queue record derives is one no call
-        // has as a settable attribute at all.
-        let Some(spec) = settable_attribute(name) else {
-            return Err(AttributeRefusal::Name(unknown_attribute_name(name)));
-        };
-        // An attribute of the FIFO kind of queue on a queue that is not of that kind: a
-        // modelled name the queue this call addresses does not have, whether it applies
-        // only to FIFO queues or DESIGNATES one — a standard queue carries no attribute
-        // saying it is FIFO, which is why a read of one reports none.
-        if !applies_to_queue(spec, fifo) {
-            return Err(AttributeRefusal::Name(unknown_attribute_name(name)));
-        }
-        // Create-only on a later call, for a queue that HAS the attribute: the queue
-        // carries it and reports it, so this call has asked for a change the attribute's
-        // value cannot carry, and the refusal is about the value rather than the name.
-        if spec.create_only && !on_create {
-            return Err(AttributeRefusal::Value(unmodifiable_attribute_value(name)));
-        }
-        check_attribute_value(spec, value)?;
-    }
-    Ok(())
-}
-
-/// Apply the attribute map a call supplied to a queue's stored attributes, with the two
-/// rules that are about the VALUE rather than about the attribute.
-///
-/// * An attribute whose form admits text of any length is REMOVED by a value holding no
-///   text ("You can remove the ... attribute by setting it to an empty string"), so a
-///   cleared policy leaves the queue carrying no `Policy` at all rather than one that is
-///   not a document.
-/// * A `Policy` is stored in its normalised form
-///   ([`authorization::normalised_policy`]), so every later read reports the principals
-///   in the spelling AWS canonicalises them to.
-/// * A redrive policy attribute is stored in its canonical rendering
-///   ([`canonical_redrive_document`]), so every later read reports one document whatever
-///   spacing, member order or quoting the caller wrote it with.
-///
-/// Both `CreateQueue` and `SetQueueAttributes` store through this, so the two cannot
-/// disagree about what a supplied value means.
-pub fn apply_attributes<'a>(
-    attributes: &mut BTreeMap<String, String>,
-    supplied: impl IntoIterator<Item = (&'a String, &'a String)>,
-) {
-    for (name, value) in supplied {
-        match stored_attribute(name, value) {
-            Some(stored) => attributes.insert(name.clone(), stored),
-            None => attributes.remove(name),
-        };
-    }
-}
-
-/// One value as an attribute's wire text carries it: a string stays itself, and every other
-/// JSON form is its own compact JSON (`30`, `true`, `{"maxReceiveCount":3}`).
-///
-/// An `Attributes` value is TEXT on this service's wire, while the same value is typed
-/// wherever a resource model declares it — an `AWS::SQS::Queue`'s `VisibilityTimeout` is a
-/// number and its `RedrivePolicy` an object. Several services need that conversion, so the
-/// rule itself is stated once in the shared crate
-/// ([`::service_common::json_wire_values::value_text`]) and named here, beside the attribute
-/// vocabulary it belongs to, for the callers that hand this service an attribute map.
-pub fn attribute_text(value: &::serde_json::Value) -> String {
-    ::service_common::json_wire_values::value_text(value)
-}
-
-/// The form attribute `name` is STORED in when a call supplies `value` for it, or `None`
-/// when that value removes the attribute. See [`apply_attributes`].
-pub fn stored_attribute(name: &str, value: &str) -> Option<String> {
-    let removable = settable_attribute(name)
-        .is_some_and(|spec| matches!(spec.kind, AttributeKind::Json | AttributeKind::Text));
-    if value.is_empty() && removable {
-        return None;
-    }
-    if name == POLICY {
-        return Some(authorization::normalised_policy(value));
-    }
-    if let Some((_, numeric_members)) = CANONICAL_JSON_ATTRIBUTES
-        .iter()
-        .find(|(attribute, _)| *attribute == name)
-    {
-        return Some(canonical_redrive_document(value, numeric_members));
-    }
-    Some(value.to_string())
-}
-
-/// Why the attribute set a call would LEAVE a queue carrying cannot hold together, or
-/// `None` when it can.
-///
-/// Some attributes are each individually valid yet constrain one another, so the pair
-/// can only be judged over the resulting set rather than over the map one call supplies:
-/// the per-message-group FIFO throughput limit "is allowed only when the value for
-/// DeduplicationScope is messageGroup".
-pub fn attribute_combination_refusal(
-    attributes: &BTreeMap<String, String>,
-) -> Option<InvalidAttributeValue> {
-    let per_message_group = attributes
-        .get(FIFO_THROUGHPUT_LIMIT)
-        .is_some_and(|value| value == FIFO_THROUGHPUT_LIMIT_PER_MESSAGE_GROUP);
-    let message_group_scope = attributes
-        .get(DEDUPLICATION_SCOPE)
-        .is_some_and(|value| value == DEDUPLICATION_SCOPE_MESSAGE_GROUP);
-    (per_message_group && !message_group_scope).then(|| InvalidAttributeValue {
-        // The fixed text Amazon SQS words a refused attribute value in, instantiated with
-        // the attribute whose value the pair rule rejects, and carrying the `Reason:`
-        // clause stating that rule — without it the refusal names no way to repair the
-        // request, because the value is outside nothing the named attribute itself
-        // publishes. The attribute named is the one the rule is stated ON, whichever half
-        // of the pair the call supplied: it is the value that is only conditionally
-        // allowed, and the scope is what has to change for it.
-        message: Some(invalid_value_message_with_reason(
-            FIFO_THROUGHPUT_LIMIT,
-            &fifo_throughput_pair_reason(),
-        )),
-    })
-}
-
-/// Check one attribute value against what its own documentation says it accepts.
-fn check_attribute_value(spec: &AttributeSpec, value: &str) -> Result<(), AttributeRefusal> {
-    // An attribute whose form admits text of any length is also the kind a caller REMOVES
-    // by supplying no text for it: "You can remove the ... attribute by setting it to an
-    // empty string", so the empty value is accepted and stored as the attribute's absence
-    // ([`stored_attribute`]) rather than refused as a malformed document.
-    if value.is_empty() && matches!(spec.kind, AttributeKind::Json | AttributeKind::Text) {
-        return Ok(());
-    }
-    // Every attribute value is stored for the queue's lifetime, so the two kinds whose
-    // form admits text of any length are bounded FIRST: a caller looping on
-    // `CreateQueue`/`SetQueueAttributes` must not be able to grow this store without
-    // end (see "Store bounds" above). The ceiling is the one AWS publishes for the
-    // largest of them — "The policy size is limited to 8,192 bytes" (the `Policy`
-    // attribute's own documentation) — applied to each of them.
-    let bounded = match spec.kind {
-        AttributeKind::Json | AttributeKind::Text => value.len() <= MAX_ATTRIBUTE_VALUE_BYTES,
-        _ => true,
-    };
-    if !bounded {
-        return Err(AttributeRefusal::Value(invalid_attribute_value(spec.name)));
-    }
-    let accepted = match spec.kind {
-        AttributeKind::Integer { min, max } => match value.parse::<i64>() {
-            Ok(parsed) => (min..=max).contains(&parsed),
-            Err(_) => false,
-        },
-        AttributeKind::Boolean => value == "true" || value == "false",
-        AttributeKind::OneOf(allowed) => allowed.contains(&value),
-        AttributeKind::Json => ::serde_json::from_str::<::serde_json::Value>(value).is_ok(),
-        AttributeKind::Text => true,
-        AttributeKind::Designator(designating) => value == designating,
-    };
-    if accepted {
-        return Ok(());
-    }
-    // The refusal names the attribute and nothing else: what that attribute accepts is
-    // published with the attribute, not restated per call.
-    Err(match spec.kind {
-        // A designator carries the one value that designates and nothing else, so a value
-        // that designates nothing is not a value of this attribute to repair: the
-        // attribute the request named is one the service does not have for it, and that is
-        // what the refusal states.
-        AttributeKind::Designator(_) => AttributeRefusal::Name(unknown_attribute_name(spec.name)),
-        _ => AttributeRefusal::Value(invalid_attribute_value(spec.name)),
-    })
-}
-
 /// Why a `QueueName` was refused, as the text of the refusal a caller has to fix the
 /// request from, or `None` when the name is one this service accepts.
 ///
@@ -4483,17 +4162,21 @@ pub fn tag_refusal(
 /// existing queue instead of creating a new one. If you attempt to create a queue with a
 /// name that already exists but with different attribute names or values, the CreateQueue
 /// action will return an error" — and `QueueNameExists` itself: "Amazon SQS returns this
-/// error only if the request includes attributes whose values differ from those of the
+/// error only if the request INCLUDES attributes whose values differ from those of the
 /// existing queue."
 ///
-/// `requested` is the attribute map the request would leave the queue with (the
-/// documented defaults overlaid with what it supplied), compared attribute by attribute
-/// in name order so a request differing in two is always refused for the same one. EVERY
-/// settable attribute is part of that comparison, including the queue's access policy —
-/// see [`attribute_value_unchanged`] for how each one is compared. `tags` is the tag map
-/// the request supplied, and `None` when it supplied no `tags` member at all: tags carry
-/// no default, so a request that supplies none includes nothing about them, while one
-/// that supplies them has to name the set the queue already holds.
+/// `requested` is the attribute map the request would leave the queue carrying: the
+/// attributes the queue carries NOW with what the request supplied overlaid, compared
+/// attribute by attribute in name order so a request differing in two is always refused
+/// for the same one. So the comparison is against the queue's CURRENT configuration, and an
+/// attribute the request did not name takes no part in it — a re-create naming the value a
+/// `SetQueueAttributes` left in force is idempotent, and one naming no attribute at all
+/// always is. EVERY settable attribute the request names is part of the comparison,
+/// including the queue's access policy — see [`attribute_value_unchanged`] for how each one
+/// is compared. `tags` is the tag map the request supplied, and `None` when it supplied no
+/// `tags` member at all: tags carry no default, so a request that supplies none includes
+/// nothing about them, while one that supplies them has to name the set the queue already
+/// holds.
 ///
 /// The two refusals are worded apart because a tag is not an attribute: an attribute
 /// conflict is repaired with `SetQueueAttributes` and a tag conflict with `TagQueue`, so a

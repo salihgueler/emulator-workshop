@@ -155,13 +155,14 @@ impl<Eng: Send + Sync + 'static> AuditedService for SqsAudit<Eng> {
 /// A SHARED type ([`service_common::management_events::ManagementEventLog`]) and not a
 /// field of this service's own state: CloudTrail reports the management calls of every
 /// service, and the service that served a call is the only one that knows it happened, so
-/// recorder and reporter reach one log rather than two copies of it.
+/// recorder and reporter reach one log rather than two copies of it. Resolved by the shared
+/// accessor ([`service_common::on_behalf_of_calls::management_event_log`]), so this service
+/// and the recorder of the calls it makes to another service on a caller's behalf cannot
+/// reach two different logs.
 pub fn management_event_log<Eng: Send + Sync + 'static>(
     engine: &Eng,
 ) -> Option<::engine::ServiceState<ManagementEventLog>> {
-    (engine as &dyn ::std::any::Any)
-        .downcast_ref::<::engine::InMemoryEngine>()
-        .map(::engine::InMemoryEngine::state::<ManagementEventLog>)
+    ::service_common::on_behalf_of_calls::management_event_log(engine)
 }
 
 /// The account's SESSION directory in that same shared engine: the sessions the token
@@ -173,15 +174,13 @@ pub fn management_event_log<Eng: Send + Sync + 'static>(
 pub fn session_audit_directory<Eng: Send + Sync + 'static>(
     engine: &Eng,
 ) -> Option<::engine::ServiceState<SessionAuditDirectory>> {
-    (engine as &dyn ::std::any::Any)
-        .downcast_ref::<::engine::InMemoryEngine>()
-        .map(::engine::InMemoryEngine::state::<SessionAuditDirectory>)
+    ::service_common::on_behalf_of_calls::session_audit_directory(engine)
 }
 
 /// The envelope a pre-dispatch failure of one of this service's operations renders in:
 /// this service speaks `awsJson1_0`, which is the same value the generated per-operation
 /// shim passes.
-const JSON_ENVELOPE: PreDispatchProtocol<'static> = PreDispatchProtocol::Json {
+pub const JSON_ENVELOPE: PreDispatchProtocol<'static> = PreDispatchProtocol::Json {
     content_type: "application/x-amz-json-1.0",
     // The awsJson families convey the error type in the body's `__type`, not in a header.
     errortype_header: false,
@@ -256,8 +255,23 @@ pub const DATA_PLANE_OPERATIONS: &[&str] = &[
 /// and change none of it, and `mutates` for every operation that creates, configures,
 /// tags, purges, moves or removes something the account then holds.
 pub fn audited_table<Eng: Send + Sync + 'static>(engine: &Arc<Eng>) -> OperationRoutingTable {
+    audited_table_in(engine, JSON_ENVELOPE)
+}
+
+/// The same table, rendering a pre-dispatch failure in `envelope`.
+///
+/// One API, two wire protocols: this service answers the same operations as `awsJson1_0`
+/// and as the AWS Query protocol (`crate::service::query_protocol`), and a request the
+/// framework refuses BEFORE a handler runs is rendered from the envelope the operation was
+/// filed with. So the table is built once per protocol this service serves, from the same
+/// operations and the same recorder — a call is audited identically whichever protocol it
+/// arrived in, and only the envelope its pre-dispatch failures render in differs.
+pub fn audited_table_in<Eng: Send + Sync + 'static>(
+    engine: &Arc<Eng>,
+    envelope: PreDispatchProtocol<'static>,
+) -> OperationRoutingTable {
     let recorder = Arc::new(SqsAudit::new(Arc::clone(engine)));
-    let mut table = AuditedTable::new(recorder, JSON_ENVELOPE);
+    let mut table = AuditedTable::new(recorder, envelope);
     audited!(
         table, engine,
         add_permission::AddPermission => mutates,

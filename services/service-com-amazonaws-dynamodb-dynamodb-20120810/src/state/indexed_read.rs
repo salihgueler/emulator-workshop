@@ -21,7 +21,7 @@ use crate::ops::types::{ConsumedCapacity, KeySchemaElement};
 use crate::state::{
     consumed_capacity, consumed_index_capacity, enum_value_requirement, expression_conflict,
     invalid_member, unknown_index_named, AttributeValueKey, DocumentPath, IndexItemKey, Item,
-    ItemKey, RequestError, SecondaryIndex, Substitutions, Table,
+    ItemKey, KindReport, RequestError, SecondaryIndex, Substitutions, Table,
 };
 
 /// How a strongly consistent read of a GLOBAL secondary index is refused: "The
@@ -45,6 +45,16 @@ pub fn all_attributes_unprojected(index_name: &str) -> String {
     )
 }
 
+/// How a read of a table's VECTOR index is refused: a vector index is searched rather than
+/// queried or scanned — `SearchVectors` "performs a vector similarity search on a vector
+/// index" and takes its own `IndexName` — so an index of that kind answers neither of the
+/// two readers, whichever one named it. The sentence names the OPERATION that cannot read
+/// it and nothing of the index, because the refusal is about the kind of index the name
+/// resolved to.
+pub fn unsupported_index_type(operation: &str) -> String {
+    format!("{operation} operation not supported on this index type.")
+}
+
 /// The secondary index a read is served from, or `None` when it reads the table itself.
 ///
 /// Three facts of the request are settled here, in the order a reader meets them:
@@ -52,7 +62,9 @@ pub fn all_attributes_unprojected(index_name: &str) -> String {
 /// * "The name of a secondary index to [read]. This index can be any local secondary
 ///   index or global secondary index" (`Query$IndexName`): a name this table declares no
 ///   index for is the request's own mistake, stated over the name it sent
-///   ([`unknown_index_named`]);
+///   ([`unknown_index_named`]) — while a name the table does carry an index for, of a kind
+///   `operation` cannot read, is refused as the index type it is
+///   ([`unsupported_index_type`]) rather than reported absent;
 /// * a strongly consistent read of a global secondary index is refused
 ///   ([`CONSISTENT_READ_ON_GLOBAL_INDEX_MESSAGE`]);
 /// * a read of every item attribute can only be served from a global index that projects
@@ -62,6 +74,7 @@ pub fn all_attributes_unprojected(index_name: &str) -> String {
 /// request rather than to retry it.
 pub fn resolve_index<'t>(
     table: &'t Table,
+    operation: &str,
     index_name: Option<&str>,
     consistent_read: bool,
     selection: &Selection,
@@ -69,9 +82,20 @@ pub fn resolve_index<'t>(
     let Some(index_name) = index_name else {
         return Ok(None);
     };
-    let index = table
-        .secondary_index(index_name)
-        .ok_or_else(|| unknown_index_named(index_name))?;
+    let index = table.secondary_index(index_name).ok_or_else(|| {
+        // An index of this name the table DOES carry, that this reader cannot be served
+        // from, is reported as the kind of index it is: the table has it, so saying it is
+        // absent would send the caller looking for a resource that is there.
+        if table
+            .vector_indexes
+            .iter()
+            .any(|vector| vector.name == index_name)
+        {
+            RequestError::Validation(unsupported_index_type(operation))
+        } else {
+            unknown_index_named(index_name)
+        }
+    })?;
     if consistent_read && index.global {
         return Err(RequestError::Validation(
             CONSISTENT_READ_ON_GLOBAL_INDEX_MESSAGE.to_string(),
@@ -103,6 +127,21 @@ pub enum Selection {
     /// "COUNT - Returns the number of matching items, rather than the matching items
     /// themselves."
     Count,
+}
+
+impl Selection {
+    /// The document paths this read REPORTS by, or none at all for a read that reports
+    /// whole items or only a count.
+    ///
+    /// What they are for: the paths of a projection are held to the addressed table's key
+    /// schema once it is resolved ([`check_scalar_key_paths`]), which is the one path rule
+    /// that cannot be settled where the member is read.
+    pub fn projected_paths(&self) -> &[DocumentPath] {
+        match self {
+            Self::Specific(paths) => paths,
+            Self::AllAttributes | Self::AllProjected | Self::Count => &[],
+        }
+    }
 }
 
 /// How a refusal of the `Select`/projection pair names what was asked for: `COUNT`
@@ -222,6 +261,10 @@ pub fn requested_projection(
     attributes_to_get: Option<&[String]>,
     names: Option<&HashMap<String, String>>,
 ) -> Result<Option<Vec<DocumentPath>>, RequestError> {
+    // A key of the substitution table that is no substitution TOKEN defines nothing an
+    // expression could dereference, so that defect is settled before the projection that
+    // would dereference one is read ([`Substitutions::check_keys_are_tokens`]).
+    Substitutions::new(names, None).check_keys_are_tokens(&[member])?;
     let legacy = attributes_to_get.filter(|names| !names.is_empty());
     // Whichever member the request stated its projection through is the member its
     // refusals name: a caller that sent no `ProjectionExpression` at all is told about
@@ -274,6 +317,30 @@ fn duplicate_attribute_name(name: &str) -> RequestError {
 /// used it have to say.
 const LEGACY_PROJECTION_MEMBER: &str = "AttributesToGet";
 
+/// Which of `names` an index does NOT project, in name order — the ONE projection test
+/// every reader asks, over whatever set of attribute names it needs.
+///
+/// An index holds "attributes that are copied (projected) from the table into the index"
+/// (`GlobalSecondaryIndex$Projection`), and which names those are is
+/// [`SecondaryIndex::projects`]'s answer: this is that answer over a SET of names, so
+/// "can this index serve these attributes" has one implementation — for the members a
+/// classic read states its projection and filter in, and for the paths a statement
+/// spells alike.
+pub fn unprojected_of(
+    index: &SecondaryIndex<'_>,
+    table_key_schema: &[KeySchemaElement],
+    names: &BTreeSet<String>,
+) -> Vec<String> {
+    if index.projects_all() {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|name| !index.projects(table_key_schema, name))
+        .cloned()
+        .collect()
+}
+
 /// Whether a read needs an attribute its index does not project, which is what sends it
 /// on to the parent table.
 ///
@@ -297,9 +364,7 @@ pub fn needs_unprojected(
     if let Selection::Specific(paths) = selection {
         needed.extend(paths.iter().map(|path| path.attribute().to_string()));
     }
-    needed
-        .iter()
-        .any(|name| !index.projects(table_key_schema, name))
+    !unprojected_of(index, table_key_schema, &needed).is_empty()
 }
 
 /// The attributes one read's PROJECTION names that a GLOBAL secondary index does not
@@ -325,17 +390,14 @@ pub fn unprojected_projection_attributes(
     let Selection::Specific(paths) = selection else {
         return Vec::new();
     };
-    if !index.global || index.projects_all() {
+    if !index.global {
         return Vec::new();
     }
     let named: BTreeSet<String> = paths
         .iter()
         .map(|path| path.attribute().to_string())
         .collect();
-    named
-        .into_iter()
-        .filter(|name| !index.projects(table_key_schema, name))
-        .collect()
+    unprojected_of(index, table_key_schema, &named)
 }
 
 /// How a projection a global secondary index cannot answer is refused: the index the
@@ -365,14 +427,7 @@ pub fn unprojected_read_filter_attributes(
     table_key_schema: &[KeySchemaElement],
     filter_attributes: &BTreeSet<String>,
 ) -> Vec<String> {
-    if index.projects_all() {
-        return Vec::new();
-    }
-    filter_attributes
-        .iter()
-        .filter(|name| !index.projects(table_key_schema, name))
-        .cloned()
-        .collect()
+    unprojected_of(index, table_key_schema, filter_attributes)
 }
 
 /// One row a read evaluated: the stored item, and the entry the index it was read
@@ -445,6 +500,44 @@ pub enum ReadResume {
     Index(IndexItemKey),
 }
 
+impl ReadResume {
+    /// The PARTITION-key component of the place this token resumes from, in the key space
+    /// being walked — the same component a row of that walk sits at
+    /// ([`ReadPosition::partition`]), which is what decides which SEGMENT of a parallel
+    /// walk a place belongs to.
+    pub fn partition(&self, index: Option<&SecondaryIndex<'_>>) -> &[AttributeValueKey] {
+        match self {
+            Self::Table(key) => std::slice::from_ref(&key.partition),
+            Self::Index(key) => index_partition(key, index),
+        }
+    }
+}
+
+/// The leading `HASH` components of one index key.
+///
+/// An index may declare several partition-key elements
+/// ([`crate::state::MAX_INDEX_PARTITION_KEYS`]) and an index key lays its `HASH` values
+/// first ([`Table::index_item_key`]), so the partition of a place in an index walk is
+/// that leading run. Stated once, for the two places that hold one: a row the walk
+/// reached ([`ReadPosition::partition`]) and the place a token resumes from
+/// ([`ReadResume::partition`]).
+fn index_partition<'k>(
+    key: &'k IndexItemKey,
+    index: Option<&SecondaryIndex<'_>>,
+) -> &'k [AttributeValueKey] {
+    let leading = index
+        .map(|index| {
+            index
+                .key_schema
+                .iter()
+                .filter(|element| element.key_type == "HASH")
+                .count()
+        })
+        .unwrap_or(1)
+        .clamp(1, key.index.len().max(1));
+    key.index.get(..leading).unwrap_or(&key.index)
+}
+
 impl ReadPosition<'_> {
     /// The PARTITION-key component of this row's place in the key space being walked:
     /// the table's partition key value, or the `HASH` values of the index's key when the
@@ -458,19 +551,7 @@ impl ReadPosition<'_> {
     pub fn partition(&self, index: Option<&SecondaryIndex<'_>>) -> &[AttributeValueKey] {
         match self {
             Self::Table(key) => std::slice::from_ref(&key.partition),
-            Self::Index(key) => {
-                let leading = index
-                    .map(|index| {
-                        index
-                            .key_schema
-                            .iter()
-                            .filter(|element| element.key_type == "HASH")
-                            .count()
-                    })
-                    .unwrap_or(1)
-                    .clamp(1, key.index.len().max(1));
-                key.index.get(..leading).unwrap_or(&key.index)
-            }
+            Self::Index(key) => index_partition(key, index),
         }
     }
 
@@ -501,6 +582,28 @@ impl ReadPosition<'_> {
     }
 }
 
+/// Which sentence a paged read states for an EMPTY `S`/`B` element of the
+/// `ExclusiveStartKey` it was handed.
+///
+/// The non-emptiness a key value must have is one rule ("Attribute values of type String
+/// and Binary must have a length greater than zero if the attribute is used as a key
+/// attribute for a table or index"), and DynamoDB states it in two wordings: the plain
+/// sentence naming the key attribute, and the one that states a value is not supported for
+/// a SECONDARY INDEX key and names the index beside the element. Which of the two a
+/// resume token earns follows the READ the token was handed to, so each reader names its
+/// own ([`resume_from`]) rather than the rule guessing from the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyStartKeyElement<'i> {
+    /// The plain sentence, naming the key attribute alone: what `Query` states, whichever
+    /// schema it pages.
+    NamesTheKey,
+    /// The secondary-index sentence, over the index named here: what `Scan` states, which
+    /// validates its token against a secondary index of the table and reports that index
+    /// beside the element — for EVERY element of the token, the table key attributes that
+    /// index does not declare included.
+    NamesTheIndexKey(&'i str),
+}
+
 /// The place an `ExclusiveStartKey` resumes a read from, read back through the schema
 /// that read walks.
 ///
@@ -511,12 +614,15 @@ pub fn resume_from(
     table: &Table,
     index: Option<&SecondaryIndex<'_>>,
     start: Option<&Item>,
+    empty_element: EmptyStartKeyElement<'_>,
 ) -> Result<Option<ReadResume>, RequestError> {
     match (start, index) {
         (None, _) => Ok(None),
-        (Some(start), None) => Ok(Some(ReadResume::Table(table.key_of_start_key(start)?))),
+        (Some(start), None) => Ok(Some(ReadResume::Table(
+            table.key_of_start_key(start, empty_element)?,
+        ))),
         (Some(start), Some(index)) => Ok(Some(ReadResume::Index(
-            table.index_key_of_start_key(index, start)?,
+            table.index_key_of_start_key(index, start, empty_element)?,
         ))),
     }
 }
@@ -550,15 +656,23 @@ pub fn reports_stop_key(limit: Option<i32>, evaluated: usize, more: bool) -> boo
 /// The `ConsumedCapacity` a read reports, billed to the index it was served from when it
 /// named one ([`consumed_index_capacity`]) and to the table otherwise
 /// ([`consumed_capacity`]).
+///
+/// `units` is what reading the SOURCE cost, rounded the way the reader charges its own
+/// rows — a `Scan` is charged "a read unit for every item it examined" and a `Query` once
+/// over the page it read — and `fetched` is what the read spent going on to the parent
+/// table for attributes the index it read does not project, which is the table's own arm
+/// of an index read ([`fetch_capacity_units`]); a base-table read spends everything on the
+/// table and so has none.
 pub fn consumed_read_capacity(
     requested: Option<&str>,
     table_name: &str,
     index: Option<&SecondaryIndex<'_>>,
     units: f64,
+    fetched: f64,
 ) -> Option<ConsumedCapacity> {
     match index {
-        Some(index) => consumed_index_capacity(requested, table_name, index, units),
-        None => consumed_capacity(requested, table_name, units),
+        Some(index) => consumed_index_capacity(requested, table_name, index, units, fetched),
+        None => consumed_capacity(requested, table_name, units, KindReport::Itemised),
     }
 }
 

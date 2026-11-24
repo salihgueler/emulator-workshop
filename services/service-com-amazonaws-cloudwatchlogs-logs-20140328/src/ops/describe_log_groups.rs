@@ -4,8 +4,12 @@
 //! Implemented: enumerates the log groups in the shared store, honouring the prefix,
 //! pattern, class and identifier filters and the page bounds. A lookup by
 //! `logGroupNamePattern` answers the REDUCED projection of each group the service serves
-//! for a pattern search — its identity and classification members only. This is the ONLY
-//! file to touch for this operation.
+//! for a pattern search — its identity and classification members only — and is a WALK over
+//! the account's log groups, so its `nextToken` reports how far that walk got rather than
+//! what is left to report. `storedBytes` is the figure the group's METERING last measured
+//! ([`crate::state::LOG_GROUP_METERING_INTERVAL_MS`]) rather than the volume the group holds
+//! at the instant of the read, so a listing taken straight after an ingest does not count
+//! what that ingest wrote. This is the ONLY file to touch for this operation.
 //!
 //! A 501 from this operation means "nobody has written it yet", never "the emulator is
 //! broken". Replace the `Err(..)` in [`DescribeLogGroups::handle`] with real behaviour and
@@ -258,7 +262,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ),
             )
         })?;
-        let store = state.lock();
+        let mut store = state.lock();
+
+        // The volume a log group stores is METERED on the service's own cycle rather than
+        // counted off each write, so the figure this listing reports is owed by the clock:
+        // every pass the cycle has already made due is materialised here, before anything is
+        // read, so what is reported is the measurement that was owed whether or not anybody
+        // called ([`crate::state::LogGroupRecord::materialize_due_metering`]).
+        store.materialize_due_log_group_metering(crate::state::now_ms());
 
         let invalid = |message: &str| {
             DescribeLogGroupsError::from(DescribeLogGroupsErrorModeled::InvalidParameterException(
@@ -267,6 +278,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 },
             ))
         };
+
+        // The one modelled bound on `logGroupNamePattern` this operation judges itself, the
+        // member carrying `skip_validation`: its LENGTH. Its character class is not a bound on
+        // what the service takes — the value is literal text for a substring search, so one
+        // carrying a character no log group name can hold matches nothing and is answered with
+        // an empty page ([`crate::state::check_log_group_name_substring_pattern`]). Judged
+        // before the cross-member rules below, which is the order the boundary walk judged it
+        // in.
+        if let Some(pattern) = input.log_group_name_pattern.as_deref() {
+            if let Err(message) = crate::state::check_log_group_name_substring_pattern(pattern) {
+                return Err(invalid(&message));
+            }
+        }
 
         // "logGroupNamePattern and logGroupNamePrefix are mutually exclusive. Only one
         // of these parameters can be passed." The refusal is the service's one
@@ -282,9 +306,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "Use this array [logGroupIdentifiers] to filter the list of log groups returned. If
         // you specify this parameter, the only other filter that you can choose to specify is
         // includeLinkedAccounts." So naming the groups to report excludes every OTHER filter
-        // of this listing, and the refusal states that rule IN THE MODEL'S OWN WORDS
-        // ([`crate::state::LOG_GROUP_IDENTIFIERS_EXCLUDE_FILTERS_MESSAGE`]) rather than in a
-        // sentence of this service's own: fixed text, carrying nothing of the request.
+        // of this listing, and the refusal is the sentence the service refuses that request
+        // with ([`crate::state::LOG_GROUP_IDENTIFIERS_EXCLUDE_FILTERS_MESSAGE`]): fixed text
+        // for the class, carrying nothing of the request.
         if input.log_group_identifiers.is_some()
             && (input.log_group_name_prefix.is_some()
                 || input.log_group_name_pattern.is_some()
@@ -341,39 +365,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .collect()
         });
 
-        // The store keys groups by name, so iteration is already in name order.
-        let matching: Vec<&crate::state::LogGroupRecord> = store
-            .log_groups
-            .values()
-            .filter(|group| {
-                input
-                    .log_group_name_prefix
-                    .as_deref()
-                    .is_none_or(|prefix| group.name.starts_with(prefix))
-            })
-            // "the operation returns only log groups that have names that match the
-            // string based on a case-sensitive substring search".
-            .filter(|group| {
-                input
+        // Which log groups this request selects, whichever members it selects them with.
+        let selects = |group: &crate::state::LogGroupRecord| {
+            input
+                .log_group_name_prefix
+                .as_deref()
+                .is_none_or(|prefix| group.name.starts_with(prefix))
+                // "the operation returns only log groups that have names that match the
+                // string based on a case-sensitive substring search".
+                && input
                     .log_group_name_pattern
                     .as_deref()
                     .is_none_or(|pattern| group.name.contains(pattern))
-            })
-            .filter(|group| {
-                input
+                && input
                     .log_group_class
                     .as_deref()
                     .is_none_or(|class| group.log_group_class == class)
-            })
-            .filter(|group| {
-                wanted
+                && wanted
                     .as_ref()
                     .is_none_or(|names| names.contains(&group.name.as_str()))
-            })
-            .collect();
+        };
 
-        let first = match &cursor {
-            Some(cursor) => matching.partition_point(|group| group.name <= cursor.after),
+        // A `logGroupNamePattern` selection is a case-sensitive SUBSTRING search, which no
+        // index over log group names can serve: the service WALKS the account's log groups and
+        // reports the matches it comes across. A name prefix, an identifier list and a class
+        // each select a known set of groups instead, which the walk below reaches directly.
+        let pattern_search = input.log_group_name_pattern.is_some();
+
+        // The account's log groups in the ASCII name order a listing reports them in ("The
+        // results are ASCII-sorted by log group name"); the store is keyed by name, so
+        // iteration is already that order, and it is the order the walk takes them in.
+        let scanned: Vec<&crate::state::LogGroupRecord> = store.log_groups.values().collect();
+
+        // Where this page starts: just past the group the inbound token left off at.
+        let from = match &cursor {
+            Some(cursor) => scanned.partition_point(|group| group.name <= cursor.after),
             None => 0,
         };
         // `limit` is modelled `range 1..50`, so the boundary validator has already
@@ -381,16 +407,52 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let limit = usize::try_from(input.limit.unwrap_or(crate::state::DEFAULT_DESCRIBE_LIMIT))
             .unwrap_or(0)
             .max(1);
-        let last = first.saturating_add(limit).min(matching.len());
-        let page = &matching[first..last];
 
-        let next_token = page.last().filter(|_| last < matching.len()).map(|group| {
+        // The walk: take the selected groups in name order until the page holds `limit` of
+        // them ("The maximum number of items returned") or the account's groups run out.
+        // `walked` ends one past the last group the walk EXAMINED, which is the last one it
+        // reported when the page filled and the last group of the account when it did not.
+        let mut page: Vec<&crate::state::LogGroupRecord> = Vec::new();
+        let mut walked = from;
+        while walked < scanned.len() {
+            let group = scanned[walked];
+            walked = walked.saturating_add(1);
+            if selects(group) {
+                page.push(group);
+                if page.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        // "The token for the next set of items to return." What the token reports is where
+        // this read STOPPED, and how much that says about what is left depends on how the
+        // request selected its groups:
+        //
+        // * a substring search knows only how far its walk got, so the page it stopped on is
+        //   reported as resumable from the last group the walk examined — whether or not that
+        //   group matched, and whether or not the page it filled was full. Only a page whose
+        //   walk examined nothing is past the end of the account's log groups, and that page
+        //   finishes the enumeration;
+        // * a selection the service can address directly (a name prefix, an identifier list,
+        //   a class, or no filter at all) knows what it has left: the page that reported the
+        //   last selected group carries no token, and the absence of the token is how a client
+        //   learns the enumeration is finished.
+        let stopped_at = match pattern_search {
+            true => (walked > from).then(|| scanned[walked.saturating_sub(1)].name.clone()),
+            false => scanned[walked..]
+                .iter()
+                .any(|group| selects(group))
+                .then(|| page.last().map(|group| group.name.clone()))
+                .flatten(),
+        };
+        let next_token = stopped_at.map(|after| {
             Cursor {
                 log_group_name_prefix: input.log_group_name_prefix.clone(),
                 log_group_name_pattern: input.log_group_name_pattern.clone(),
                 log_group_class: input.log_group_class.clone(),
                 log_group_identifiers: input.log_group_identifiers.clone(),
-                after: group.name.clone(),
+                after,
             }
             .encode()
         });
@@ -401,7 +463,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the group HOLDS or how it is configured (its retention, its stored bytes, its
         // encryption, its data protection and its per-group switches), which only the prefix
         // lookup of the same group carries.
-        let pattern_search = input.log_group_name_pattern.is_some();
 
         Ok(DescribeLogGroupsOutput {
             log_groups: Some(
@@ -412,7 +473,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         arn: Some(group.arn.clone()),
                         retention_in_days: group.retention_in_days.filter(|_| !pattern_search),
                         metric_filter_count: Some(group.metric_filter_count()),
-                        stored_bytes: (!pattern_search).then_some(group.stored_bytes),
+                        // "The number of bytes stored": the figure the group's metering last
+                        // MEASURED, not the volume it holds at this instant — events ingested
+                        // since that pass are not counted until the next one falls due.
+                        stored_bytes: (!pattern_search).then_some(group.metered_bytes),
                         kms_key_id: group.kms_key_id.clone().filter(|_| !pattern_search),
                         data_protection_status: group
                             .data_protection_status()

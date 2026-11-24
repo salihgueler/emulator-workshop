@@ -235,18 +235,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // malformed REQUEST rather than one item the service could not create: the whole
         // batch is refused with `InvalidInputException` BEFORE any item is applied, so a
         // batch carrying one such item creates nothing and reports no `Errors` list at
-        // all. The counts the request and the table disagree on travel with the refusal,
-        // in the same sentence a single-partition create is refused with.
+        // all. The refusal is the same fixed sentence a single-partition create is refused
+        // with, chosen by the one reading both share
+        // (`crate::state::PartitionCreateRefusal::for_value_count`): it discloses neither
+        // count, and a table declaring no partition keys at all is worded apart from a
+        // partitioned table whose key count the list missed.
         let keys = table.partition_key_count();
-        if let Some(values) = input.partition_input_list.iter().find_map(|requested| {
-            let values = requested.values.as_ref().map_or(0, Vec::len);
-            (values != keys).then_some(values)
-        }) {
+        if let Some(refusal) = input
+            .partition_input_list
+            .iter()
+            .find_map(|requested| {
+                crate::state::PartitionCreateRefusal::for_value_count(
+                    keys,
+                    requested.values.as_ref().map_or(0, Vec::len),
+                )
+            })
+        {
             return Err(BatchCreatePartitionErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::messages::partition_values_do_not_match_keys(
-                        keys, values,
-                    )),
+                    message: Some(refusal.message()),
                     from_federation_source: None,
                 },
             )

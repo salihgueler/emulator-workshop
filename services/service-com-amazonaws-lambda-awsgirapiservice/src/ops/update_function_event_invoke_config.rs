@@ -205,8 +205,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The `FunctionName`/`Qualifier` pair names the function, version or alias whose
         // configuration is updated, resolved exactly the way the put that stored it
-        // resolved the same pair.
-        let (record, qualifier) = crate::state::resolve_function(
+        // resolved the same pair — and refused, where it names none of them, with this
+        // resource's own sentence rather than the one that names the ARN the reference
+        // resolved to (`crate::state::FUNCTION_DOES_NOT_EXIST_MESSAGE`).
+        let (record, qualifier) = crate::state::resolve_event_invoke_config_target(
             &mut store,
             &input.function_name,
             input.qualifier.as_deref(),
@@ -229,9 +231,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         }
 
-        // The same gate the put passes through, on the destinations THIS request names: a
-        // role that may not write one of them names a destination no invocation record
-        // could ever reach, so the configuration is left exactly as it stands.
+        // The same gates the put passes through, on the destinations THIS request names: a
+        // FIFO queue or FIFO topic is not one of the kinds an asynchronous invocation's
+        // record is delivered to, and a role that may not write a destination names one no
+        // record could ever reach — so in both cases the configuration is left exactly as it
+        // stands.
+        if let Some(message) =
+            crate::state::invalid_destination_config(input.destination_config.as_ref())
+        {
+            return Err(invalid_parameter(message));
+        }
         let Some(role) = record.config_of(&qualifier).map(|config| config.role.clone()) else {
             return Err(service_error(
                 "Lambda resolved the function without a configuration to read its execution \
