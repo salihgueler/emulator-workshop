@@ -19,6 +19,7 @@ concurrency:
 
 env:
   WASI_SDK_VERSION: "34"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
   build:
@@ -31,6 +32,17 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
+
+      # rustc builds several large AWS SDK crates at once (aws-sdk-ec2 among them),
+      # which runs the runner out of memory. Add swap and limit the parallel jobs.
+      - name: Add swap
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
       - name: Rust 1.99.1 with the WebAssembly targets
         uses: dtolnay/rust-toolchain@master
