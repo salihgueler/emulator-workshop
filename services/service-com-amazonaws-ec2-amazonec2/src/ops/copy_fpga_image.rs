@@ -8,13 +8,18 @@
 //!
 //! Three rules this handler keeps:
 //!
-//! 1. a source AFI this copy cannot resolve is refused with ONE answer — 400
-//!    `InvalidFpgaImageID.Malformed` naming the id ([`unresolvable_source_fpga_image_id`]) —
-//!    whether the id is not an AFI id at all or is well formed and names no AFI, because the
-//!    copy's subject lives in the Region `SourceRegion` names rather than in the Region this
-//!    call is made in, so it validates the id instead of resolving a resource of its own
-//!    Region (which is what `DeleteFpgaImage` and `ResetFpgaImageAttribute` do, keeping the
-//!    malformed-before-not-found pair);
+//! 1. a source AFI this copy cannot resolve is told apart by the AFI id kind's
+//!    malformed-before-not-found pair, the same pair every operation of this service that
+//!    resolves an AFI by id answers: a value outside the form EC2 could have ISSUED an AFI id
+//!    in, and a value inside that form no issue of this kind ever produced, are each 400
+//!    `InvalidFpgaImageID.Malformed` ([`crate::state::invalid_fpga_image_id_malformed`]),
+//!    because EC2's id form is an obfuscated identifier the service decodes before it looks
+//!    anything up; only an identifier this service DID issue and holds no AFI under any
+//!    longer is 400 `InvalidFpgaImageID.NotFound`
+//!    ([`crate::state::invalid_fpga_image_id_not_found`]) — the same two answers
+//!    `DeleteFpgaImage` and `ResetFpgaImageAttribute` give the same two causes, because which
+//!    of them a request earns is a fact of the ID it carried and not of the member or the
+//!    Region member beside it;
 //! 2. "The Region that contains the source AFI" (`CopyFpgaImageRequest$SourceRegion`) has
 //!    to name a Region of the account's partition, so a value that names no Region is
 //!    refused with `InvalidParameterValue` rather than copied from. It is VALIDATED ONLY:
@@ -120,26 +125,29 @@ impl From<CopyFpgaImageErrorModeled> for CopyFpgaImageError {
     }
 }
 
-/// Refuse a copy whose SOURCE AFI could not be resolved: HTTP 400
-/// `InvalidFpgaImageID.Malformed`, naming the id the copy could not resolve.
+/// Refuse a copy whose `SourceFpgaImageId` is not an AFI id at all: HTTP 400
+/// `InvalidFpgaImageID.Malformed`, naming the id the request sent — the FIRST half of the id
+/// kind's malformed-before-not-found pair, answered before there is anything to look up.
 ///
-/// This operation is the one here whose subject does not live in the Region the call is made
-/// in — "the Region that contains the source AFI" (`CopyFpgaImageRequest$SourceRegion`) — so
-/// it VALIDATES the source id rather than resolving a resource of its own Region, and it has
-/// ONE answer for a source id it cannot resolve: an id that is not an AFI id at all and a
-/// well-formed id no AFI is stored under are refused alike. That is why this is not the
-/// malformed-before-not-found pair `crate::state::invalid_fpga_image_id_malformed` /
-/// `crate::state::invalid_fpga_image_id_not_found` that every operation resolving an AFI of
-/// its own Region keeps: the recorded service answers a copy whose well-formed source id
-/// names no AFI with the MALFORMED answer, whichever way the id failed to resolve.
-///
-/// What it answers with is the one `crate::state::invalid_fpga_image_id_malformed` every AFI
-/// refusal of this service words — the code and the `Image ID '<id>' is invalid.` sentence of
-/// the FPGA-image id kind, built from the request's own id — so the copy path cannot word an
-/// unreadable AFI id a second way. Only the CHOICE of that answer for a source nothing is
-/// stored under is this operation's own, which is why the choice lives here.
-fn unresolvable_source_fpga_image_id(fpga_image_id: &str) -> CopyFpgaImageError {
+/// What it answers with is the one [`crate::state::invalid_fpga_image_id_malformed`] every
+/// unreadable-AFI refusal of this service words — the code and the `Image ID '<id>' is
+/// invalid.` sentence of the FPGA-image id kind, built from the request's own id — so the
+/// copy path cannot word an unreadable AFI id a second way.
+fn unreadable_source_fpga_image_id(fpga_image_id: &str) -> CopyFpgaImageError {
     crate::state::invalid_fpga_image_id_malformed(fpga_image_id)
+}
+
+/// Refuse a copy whose `SourceFpgaImageId` is an AFI id this service ISSUED and holds no AFI
+/// for any longer: HTTP 400 `InvalidFpgaImageID.NotFound`, naming the id the request sent —
+/// the SECOND half of that pair.
+///
+/// An identifier this service issued is one it can READ, so a source it no longer holds is a
+/// resource that is MISSING rather than an id it cannot read: that is the one cause this half
+/// states, exactly as it is on the operations that act on an AFI of their own Region. Which
+/// half a request earns is a fact of the id it carried, so the `SourceRegion` member beside it
+/// changes neither answer.
+fn unknown_source_fpga_image_id(fpga_image_id: &str) -> CopyFpgaImageError {
+    crate::state::invalid_fpga_image_id_not_found(fpga_image_id)
 }
 
 /// The `CopyFpgaImage` operation.
@@ -188,13 +196,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // Something that is not an AFI id at all names no source AFI, so it is refused
-        // before there is anything to look up — with the ONE answer this operation has for
-        // a source it cannot resolve (see [`unresolvable_source_fpga_image_id`]), which is
+        // before there is anything to look up — the MALFORMED half of this operation's
+        // malformed-before-not-found pair ([`unreadable_source_fpga_image_id`]), which is
         // a fact of the request and so comes before the `DryRun` probe below.
         if !fpga_image_id_is_well_formed(&input.source_fpga_image_id) {
-            return Err(unresolvable_source_fpga_image_id(
-                &input.source_fpga_image_id,
-            ));
+            return Err(unreadable_source_fpga_image_id(&input.source_fpga_image_id));
         }
 
         // "The Region that contains the source AFI" (`CopyFpgaImageRequest$SourceRegion`):
@@ -208,20 +214,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the same catalog, so text that is no Region's code is refused without building the
         // partition's list; only a real Region is then narrowed to this account's partition.
         //
-        // The refusal is EC2's parameter-validation sentence, in the form and with the
-        // reason clause this crate already gives a parameter that has to name a Region
-        // (`crate::ops::create_ipam`'s `operatingRegion`), so one wording covers the class;
-        // the parameter name is the request member's own and the value is the request's.
+        // The refusal is the sentence EC2 answers a value that names no Region with,
+        // wherever that value arrived (`crate::scaffolded::Scaffolded::invalid_region_name`):
+        // it names the value the request sent, which is what a caller has to correct.
         let region = request_region(ctx.parts());
         let source_region = input.source_region.as_str();
         let names_a_region = source_region == region
             || (crate::state::is_catalog_region(source_region)
                 && regions_in_partition_of(&region).contains(&source_region));
         if !names_a_region {
-            return Err(Scaffolded::invalid_parameter_value(format!(
-                "Value ({source_region}) for parameter sourceRegion is invalid. \
-                 This is not a valid Region name."
-            )));
+            return Err(Scaffolded::invalid_region_name(source_region));
         }
 
         if input
@@ -283,15 +285,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // The copy's source is an AFI of this account's store, which is keyed by AFI id
-        // alone — "an AFI carries no Region member of its own", so nothing about resolving
-        // one depends on a Region: the `SourceRegion` checked above is validated, not
-        // resolved against, since this emulator keeps no per-Region AFI store. An id the
-        // store holds no AFI under is one this copy cannot resolve, and is refused with the
-        // same answer as an id that is not an AFI id at all.
+        // alone — "an AFI carries no Region member of its own", so resolving one reads no
+        // Region: the store holds the AFIs of the Region this call was signed for, and the
+        // `SourceRegion` checked above is validated rather than resolved against.
+        //
+        // The source id is DECODED before it is resolved — EC2's long id form is an
+        // obfuscated identifier the service reads ahead of the lookup — so a value no issue
+        // of this kind ever produced is one this service cannot read, and it earns the
+        // malformed half of the pair exactly as it does on the operations that act on an AFI
+        // of their own Region ([`crate::state::ComAmazonawsEc2Amazonec2State::id_was_issued`]
+        // is the one reader of what was issued). Which half a request earns is a fact of the
+        // ID it carried, so the NOT-FOUND half ([`unknown_source_fpga_image_id`]) is reserved
+        // for an identifier this service DID issue and holds no AFI under any longer.
+        if !store.id_was_issued(FPGA_IMAGE_ID_PREFIX, &input.source_fpga_image_id) {
+            return Err(unreadable_source_fpga_image_id(&input.source_fpga_image_id));
+        }
         let source = store
             .fpga_images
             .get(&input.source_fpga_image_id)
-            .ok_or_else(|| unresolvable_source_fpga_image_id(&input.source_fpga_image_id))?
+            .ok_or_else(|| unknown_source_fpga_image_id(&input.source_fpga_image_id))?
             .clone();
 
         // "The name for the new AFI. The default is the name of the source AFI"

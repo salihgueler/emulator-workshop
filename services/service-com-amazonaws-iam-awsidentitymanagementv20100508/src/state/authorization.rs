@@ -11,13 +11,9 @@
 //! deny). A refused call is answered HTTP 403 with the error code `AccessDenied`
 //! ([`crate::scaffolded::Scaffolded::access_denied`]) and a message built from the three
 //! things the decision was made about — the principal, the action and the resource —
-//! closed by why the decision went that way ([`not_authorized`]) — the refusal AWS
-//! documents. For the few actions whose refusal AWS continues with the pointer at the
-//! request's authorization details ([`NAMES_AUTHORIZATION_DETAILS`]), a refusal that
-//! WITHHELD the call — nothing in force allowed it, the implicit deny — says where those
-//! details are read and under which authorization id ([`not_authorized_with_details`]);
-//! every other refusal, and any refusal explained by an explicit `Deny` (the statement the
-//! reason already names IS the explanation), ends at the reason.
+//! closed by why the decision went that way and then by the pointer at that decision's own
+//! authorization detail ([`details`]), which is where the sentence ENDS, whichever action
+//! was asked for and whichever document decided it.
 //!
 //! The five pieces, each held in exactly one place:
 //!
@@ -80,8 +76,9 @@
 //!   MANAGED POLICY, the ARN of the policy it names (`iam:PolicyARN`), which those call
 //!   sites hand the gate ([`authorize_policy_attachment`]);
 //! * the CONNECTION the request arrived on — the address it was made from
-//!   (`aws:SourceIp`), which is what a network clause is decided against
-//!   ([`source_address`]);
+//!   (`aws:SourceIp`), which is what a network clause is decided against, and whether it
+//!   arrived encrypted (`aws:SecureTransport`), which is what a transport clause is decided
+//!   against ([`Connection`]);
 //! * the CLOCK, which is what a date clause is decided against (`aws:CurrentTime`, and the
 //!   same instant as epoch seconds in `aws:EpochTime`).
 //!
@@ -98,12 +95,18 @@
 //!
 //! ## The callers that are not IAM users
 //!
+//! * **A credential whose CLASS cannot call IAM at all.** The ban AWS states per class of
+//!   temporary credential — a federated-user credential "cannot call any IAM operations",
+//!   and a `GetSessionToken` credential cannot "unless MFA authentication information is
+//!   included in the request" — is a fact about the credential and not a document, so it is
+//!   decided before any policy is read and no `Allow` anywhere lifts it
+//!   ([`class_refusal`], over the class the mint recorded in
+//!   [`super::TemporaryCredentialRecord`]).
 //! * **A credential this account holds no identity for.** The emulator's own published
 //!   credential is not a key this account's `access_keys` map holds, and no role session
 //!   was vended for it. It carries no identity-based policies at all, which is the position
 //!   AWS account root credentials are in, so such a request is allowed rather than refused
-//!   on evidence that does not exist. The same holds for a session credential of an
-//!   identity that is not a role of this account — a federated user — and for a role
+//!   on evidence that does not exist. The same holds for a role
 //!   session whose role has since been deleted.
 //! * **A principal holding a grant this emulator cannot read.** An AWS-managed policy is
 //!   owned by AWS, so the account's store holds no document for it and
@@ -116,6 +119,9 @@
 //!   it caps nothing rather than refusing what AWS would permit.
 
 use ::service_common::iam_authorization::{self as iam, Decision};
+use ::service_common::temporary_credential_classes::{
+    PRINCIPAL_TYPE_CONDITION_KEY, TemporaryCredentialClass,
+};
 
 use crate::ops::types::{DelegationRequest, Role, Tag, User};
 use crate::scaffolded::AccessDenied;
@@ -134,6 +140,11 @@ pub mod actions;
 /// request speaks for", resolved from the same access key id this gate judges the call on
 /// and read by every operation of this service whose `UserName` is optional.
 pub mod caller_identity;
+
+/// Where the detail of a refusal is filed and how its message points a caller at it: the
+/// authorization id minted per refused request, the clause naming it, and the record it
+/// resolves to.
+pub mod details;
 
 pub use actions::*;
 
@@ -260,6 +271,28 @@ const POLICY_ARN_KEY: &str = "iam:PolicyARN";
 /// the requester's IP address", which is what an IP clause compares against.
 const SOURCE_IP_KEY: &str = "aws:SourceIp";
 
+/// The condition key saying whether the request arrived over a secure transport:
+/// "`aws:SecureTransport` — whether the request was sent using SSL", which is what a
+/// `Bool` clause requiring — or refusing — encryption in flight compares against.
+const SECURE_TRANSPORT_KEY: &str = "aws:SecureTransport";
+
+/// The two values that key carries, as IAM's boolean literals spell them: "true" for a
+/// request that arrived over a secure transport and "false" for one that did not.
+const SECURE_TRANSPORT_TRUE: &str = "true";
+
+/// See [`SECURE_TRANSPORT_TRUE`].
+const SECURE_TRANSPORT_FALSE: &str = "false";
+
+/// The header a proxy in front of this emulator states the SCHEME it forwarded a request
+/// over in, whose FIRST entry is the hop the client itself made — the transport's
+/// counterpart of [`FORWARDED_FOR_HEADER`], read the same way.
+const FORWARDED_PROTO_HEADER: &str = "x-forwarded-proto";
+
+/// The scheme a request made over a PLAINTEXT hop states, and the one value that makes
+/// [`SECURE_TRANSPORT_KEY`] false: every other hop this emulator is reachable over
+/// terminates TLS.
+const PLAINTEXT_SCHEME: &str = "http";
+
 /// The header a proxy in front of this emulator states the address it forwarded a request
 /// for in, whose FIRST entry is the client's own — the same reading every other service in
 /// this tree takes of a request's source address.
@@ -278,17 +311,37 @@ const CURRENT_TIME_KEY: &str = "aws:CurrentTime";
 /// in epoch or Unix time".
 const EPOCH_TIME_KEY: &str = "aws:EpochTime";
 
+/// The condition key carrying the Region the request was made TO: "`aws:RequestedRegion` —
+/// the Region that was called in the request", which is what a clause scoping a grant to
+/// one Region compares against.
+const REQUESTED_REGION_KEY: &str = "aws:RequestedRegion";
+
+/// The Region every request to this service was made to, whatever Region the caller
+/// addressed it from: the one the single global IAM endpoint lives in.
+///
+/// IAM is a GLOBAL service — one endpoint for the whole partition, in the Region
+/// [`super::IAM_CONSOLE_REGION`] names — so a call signed for any other Region is still a
+/// call made to that one endpoint, and the Region it REQUESTED is that endpoint's. The
+/// Region a request named in its SigV4 credential scope is therefore not what this key
+/// answers, and the same signed request decides the same way wherever the client was
+/// configured.
+const REQUESTED_REGION: &str = super::IAM_CONSOLE_REGION;
+
 /// The keys every request to this gate models about ITSELF: the tags it writes, the
-/// address it was made from and the instant it is decided at.
+/// address it was made from, the transport it arrived over and the instant it is decided
+/// at.
 ///
 /// Published for every call, because each is answered from the call itself — a request
 /// that writes no tag carries no `aws:RequestTag/` and no `aws:TagKeys` value, which is
 /// exactly what a clause over one of them is then decided from, while the connection and
-/// the clock always have an answer.
+/// the clock always have an answer. [`REQUESTED_REGION_KEY`] is published beside them for
+/// a decision about THIS request, and left undeclared for one about a request nobody has
+/// made yet ([`request_context`]).
 const PUBLISHED_REQUEST_KEYS: &[&str] = &[
     REQUEST_TAG_PREFIX,
     TAG_KEYS_KEY,
     SOURCE_IP_KEY,
+    SECURE_TRANSPORT_KEY,
     CURRENT_TIME_KEY,
     EPOCH_TIME_KEY,
 ];
@@ -313,6 +366,77 @@ fn source_address(parts: &::http::request::Parts) -> String {
         .to_string()
 }
 
+/// Whether the request `parts` arrived over a secure transport, as `aws:SecureTransport`
+/// carries it.
+///
+/// Like the address, this is a fact of the CONNECTION and not of anything the request body
+/// says: the scheme the request itself states — on its own URI, or in
+/// [`FORWARDED_PROTO_HEADER`] where a proxy stated the hop it forwarded for — and
+/// otherwise secure, because this emulator's API listener terminates TLS, so a request
+/// that reached this gate without saying how it arrived arrived encrypted. A hop stated as
+/// [`PLAINTEXT_SCHEME`] is the one that did not, so the TLS-enforcement idiom — an
+/// unconditional `Allow` beside a `Deny` conditioned on the key being false — permits an
+/// encrypted call and refuses a plaintext one, rather than leaving both undecided.
+fn secure_transport(parts: &::http::request::Parts) -> bool {
+    let stated = parts
+        .uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            parts
+                .headers
+                .get(FORWARDED_PROTO_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(',').next())
+                .map(|hop| hop.trim().to_ascii_lowercase())
+        })
+        .filter(|scheme| !scheme.is_empty());
+    stated.is_none_or(|scheme| scheme != PLAINTEXT_SCHEME)
+}
+
+/// What the CONNECTION a request arrived on contributes to the condition context: the
+/// address it was made from and whether it was encrypted, the two things IAM publishes
+/// about a request's transport rather than about its parameters.
+///
+/// Read once per decision, off the request's own head ([`Self::of`]), so every decision
+/// taken about one request is decided against one reading of the connection it arrived on.
+#[derive(Debug, Clone)]
+struct Connection {
+    /// The address the request was made from, as [`SOURCE_IP_KEY`] carries it
+    /// ([`source_address`]).
+    source_ip: String,
+    /// Whether it arrived over a secure transport, as [`SECURE_TRANSPORT_KEY`] carries it
+    /// ([`secure_transport`]).
+    secure_transport: bool,
+}
+
+impl Connection {
+    /// The connection the request `parts` arrived on.
+    fn of(parts: &::http::request::Parts) -> Self {
+        Self {
+            source_ip: source_address(parts),
+            secure_transport: secure_transport(parts),
+        }
+    }
+
+    /// The `(key, value)` context entries it contributes, under the keys IAM publishes
+    /// them as.
+    fn context(&self) -> Vec<(String, String)> {
+        vec![
+            (SOURCE_IP_KEY.to_string(), self.source_ip.clone()),
+            (
+                SECURE_TRANSPORT_KEY.to_string(),
+                if self.secure_transport {
+                    SECURE_TRANSPORT_TRUE
+                } else {
+                    SECURE_TRANSPORT_FALSE
+                }
+                .to_string(),
+            ),
+        ]
+    }
+}
+
 /// The condition keys a request that reaches THIS decision structurally cannot carry, so
 /// that a clause over one of them is decided from its absence rather than left undecided.
 ///
@@ -324,9 +448,8 @@ fn source_address(parts: &::http::request::Parts) -> String {
 /// Every OTHER key stays undeclared, and a clause over one of those is left UNDECIDED by
 /// the evaluation — fail-closed in both directions — because for those absence from the
 /// context means this emulator does not model the key rather than that the request carries
-/// no value for it: a real signed request does carry `aws:PrincipalArn`,
-/// `aws:RequestedRegion`, `aws:SecureTransport` and their peers, and this gate must not
-/// decide a clause over them from their absence here.
+/// no value for it: a real signed request does carry `aws:PrincipalArn` and its peers, and
+/// this gate must not decide a clause over them from their absence here.
 const PUBLISHED_ABSENT_KEYS: &[&str] = &[
     "aws:PrincipalOrgID",
     "aws:PrincipalOrgPaths",
@@ -456,7 +579,9 @@ fn principal_tags(role: &Role, session_tags: &[(String, String)]) -> Vec<(String
 ///
 /// The keys it fills are the caller's own ([`PUBLISHED_PRINCIPAL_KEYS`]), the target's
 /// ([`PUBLISHED_RESOURCE_TAG_KEYS`], both spellings of the one tag set), the request's own
-/// tags and the clock's ([`PUBLISHED_REQUEST_KEYS`]). The resource-tag families are
+/// tags, the `connection` it arrived on, the Region it was made to when it is a request at
+/// all ([`REQUESTED_REGION_KEY`]) and the clock's
+/// ([`PUBLISHED_REQUEST_KEYS`]). The resource-tag families are
 /// DECLARED only for a resource whose tag set the account knows in full; for an ARN naming
 /// nothing it holds, a clause over one of its tags stays undecided, which is the
 /// fail-closed reading the shared evaluation gives every key this emulator cannot answer
@@ -482,7 +607,8 @@ fn request_context(
     resource: &str,
     written: WrittenTags<'_>,
     policy_arn: Option<&str>,
-    source_ip: String,
+    connection: &Connection,
+    requested_region: Option<&str>,
 ) -> (Vec<(String, String)>, Vec<&'static str>) {
     let mut context = Vec::new();
     let mut published = Vec::new();
@@ -515,6 +641,20 @@ fn request_context(
             published.push(PRINCIPAL_TAG_PREFIX);
         }
     }
+    // What the CLASS of the presented credential answers `aws:PrincipalType` with: a role
+    // session is an `AssumedRole`, and an IAM user's own long-term key is a `User`. Answered
+    // for every request this gate decides, because the signing credential was resolved
+    // before anything was decided, so a clause over the key decides rather than standing
+    // undecided. The third class a credential can be, a federated user, never reaches a
+    // decision here: such a credential may not call IAM at all ([`class_refusal`]).
+    let class = match caller {
+        Caller::User(_) => None,
+        Caller::RoleSession { .. } => Some(TemporaryCredentialClass::AssumedRole),
+    };
+    context.extend(::service_common::temporary_credential_classes::principal_type_conditions(
+        Some(::service_common::temporary_credential_classes::principal_type(class)),
+    ));
+    published.push(PRINCIPAL_TYPE_CONDITION_KEY);
     // The tags of the entity the request addresses, under both spellings of the key: one
     // tag, two names for it. Declared only where that tag set is the account's to read.
     if let Some(tags) = store.resource_tags(resource) {
@@ -534,9 +674,21 @@ fn request_context(
         context.push((POLICY_ARN_KEY.to_string(), policy_arn.to_string()));
         published.push(POLICY_ARN_KEY);
     }
-    // Where the call came from, read from the connection the same way every request's
-    // source address is read here ([`source_address`]).
-    context.push((SOURCE_IP_KEY.to_string(), source_ip));
+    // Where the call came from and how it arrived, read from the connection and from
+    // nothing the request's own parameters say ([`Connection`]).
+    context.extend(connection.context());
+    // The Region the call was made TO, for a decision about THIS request: for this global
+    // service that is the Region its one endpoint lives in, whatever Region the caller
+    // addressed ([`REQUESTED_REGION`]). A decision about a request nobody has made yet is
+    // handed `None` and the key stays undeclared, because the Region such a request would
+    // address is not this one's.
+    if let Some(requested_region) = requested_region {
+        context.push((
+            REQUESTED_REGION_KEY.to_string(),
+            requested_region.to_string(),
+        ));
+        published.push(REQUESTED_REGION_KEY);
+    }
     let now = super::now();
     // The instant the call is decided at, in the two spellings IAM publishes it under.
     if let Ok(stated) = now.fmt(::aws_smithy_types::date_time::Format::DateTime) {
@@ -571,11 +723,17 @@ pub fn authorize(
 /// the ARN the decision is made against (`resource`).
 ///
 /// A denial reports "the resource the request was made on" ("Troubleshoot access denied
-/// error messages", IAM User Guide), and for a request that addresses a single entity by
-/// name that is the entity, not the collection it lives in — so such an operation words
-/// it as the entity's TYPE followed by the name the request carried (`user Bob`), with the
-/// type that disambiguates which entity a name belongs to. The ARN stays what the DECISION
-/// is made against, because a policy statement's `Resource` matches ARNs.
+/// error messages", IAM User Guide), and for a request that addresses an entity the account
+/// ALREADY HOLDS that is the entity, not the collection it lives in — so such an operation
+/// words it as the entity's TYPE followed by the name the request carried (`user Bob`),
+/// with the type that disambiguates which entity a name belongs to. The ARN stays what the
+/// DECISION is made against, because a policy statement's `Resource` matches ARNs.
+///
+/// A CREATE has no such entity to name: the request is made on the entity it is creating,
+/// which does not exist yet, so the only name the refusal can carry for it is the ARN it
+/// WOULD have — the very value the decision is made against. Those operations therefore
+/// take [`authorize`], or hand that ARN in for both, and the refusals of a create and of a
+/// read of the same entity differ in exactly that.
 pub fn authorize_named(
     store: &IamState,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -657,6 +815,7 @@ fn authorize_request(
     let SigningPrincipal {
         caller,
         arn: principal,
+        identity,
         policies,
         scope,
     } = signer;
@@ -666,7 +825,8 @@ fn authorize_request(
         resource,
         written,
         policy_arn,
-        source_address(ctx.parts()),
+        &Connection::of(ctx.parts()),
+        Some(REQUESTED_REGION),
     );
 
     let principals = [principal.clone()];
@@ -741,6 +901,8 @@ fn authorize_request(
     } else {
         format!("because no permissions boundary allows the {action} action")
     };
+    let explicit_deny =
+        decided == Decision::Denied || scoped == Decision::Denied || capped == Decision::Denied;
     // Audit record for the refusal: the acting principal, what it asked for and the
     // decision, so the refusal is reviewable after the fact. The policy documents
     // themselves are not logged.
@@ -750,92 +912,64 @@ fn authorize_request(
         principal = %principal,
         action = %action,
         resource = %resource,
-        explicit_deny = decided == Decision::Denied
-            || scoped == Decision::Denied
-            || capped == Decision::Denied,
+        explicit_deny,
         "the policies in force on the caller do not permit this call"
     );
-    // AWS's refusal is the sentence that ENDS at the reason, which is what this gate
-    // answers unless the call asked for one of the actions whose refusal AWS CONTINUES
-    // with the pointer at the request's authorization details
-    // ([`NAMES_AUTHORIZATION_DETAILS`]). WHICH of the two wordings a refusal carries is a
-    // fact about the ACTION alone: the evaluation whose details the pointer names ran
-    // whatever the decision was, so a refusal explained by an explicit `Deny` carries the
-    // pointer exactly as one that withheld a grant does — recorded behaviour for a
-    // `GetUser` an identity-based statement explicitly denies, whose message carries the
-    // pointer after the explicit-deny reason.
-    if NAMES_AUTHORIZATION_DETAILS.contains(&action) {
-        return Err(not_authorized_with_details(
-            &principal,
+    // The refusal states the decision and then points at its DETAIL: the authorization id
+    // the message names is minted here and the record it resolves to is filed under it
+    // ([`details::record_denial`]), out of what this decision was made from.
+    Err(not_authorized_detailed(
+        store,
+        &details::DeniedRequest {
+            principal: &principal,
+            identity: &identity,
             action,
-            named_as,
-            &reason,
-            &authorization_id(ctx, &principal, action, resource),
-        ));
-    }
-    Err(not_authorized(&principal, action, named_as, &reason))
+            resource,
+            context: &context,
+            explicit_deny,
+            boundary: boundary.as_deref(),
+            session_policies: scope.documents.len(),
+        },
+        named_as,
+        &reason,
+    ))
 }
 
-/// The actions whose refusal AWS CONTINUES with the pointer at the request's authorization
-/// details, instead of ending at the reason the decision went that way.
+/// The `AccessDenied` text AWS words a call it will not perform for its caller with:
+/// what the refusal is about — the principal that signed the request, the action it
+/// asked for and the resource it asked for it on — closed by `reason`, which says why,
+/// and then by the POINTER at the detail of that decision ([`details::pointer_clause`]),
+/// naming the authorization id its record is filed under ([`details::record_denial`]) — so a
+/// caller that reads the id out of the message and calls the API the message names is served
+/// the detail of this very decision.
 ///
-/// The refusal AWS documents ("Troubleshoot access denied error messages", IAM User Guide)
-/// is the single sentence naming the principal, the action, the resource and why — which
-/// is what [`not_authorized`] words and what EVERY action here is refused with: this list
-/// is the positive evidence for the continuation, so an action nobody has observed the
-/// pointer for is answered the documented sentence rather than a continuation nothing
-/// supports. Which of the two an action carries is a fact about THAT action — nothing
-/// about the caller, the resource, the Region, the number of attempts or whether the call
-/// reads or writes selects it — and the `AccessDenied` of an authorization refusal is
-/// service-common, its text modelled nowhere (`smithy_query(query="operation",
-/// operation="ListUsers,ListAccessKeys")` declares only `ServiceFailureException` and, for
-/// a request naming an entity, `NoSuchEntityException`), so the continuation cannot be read
-/// off the model either.
-///
-/// SOURCE, for adding an entry: the message the service answers that action's withheld
-/// call with, where it carries the pointer.
-/// `tests/all/access_denied_message_wording.rs` is the table that reads both wordings back.
-const NAMES_AUTHORIZATION_DETAILS: &[&str] = &[
-    GENERATE_CREDENTIAL_REPORT,
-    GET_CREDENTIAL_REPORT,
-    GET_OUTBOUND_WEB_IDENTITY_FEDERATION_INFO,
-    GET_USER,
-    // The two reads of what a USER embeds, each recorded answering its withheld call with
-    // the pointer — the same wording their role counterparts below are recorded with, which
-    // is why each is here per the SOURCE above rather than derived from the other.
-    GET_USER_POLICY,
-    LIST_USER_POLICIES,
-    LIST_ACCESS_KEYS,
-    LIST_ATTACHED_ROLE_POLICIES,
-    LIST_OPEN_ID_CONNECT_PROVIDERS,
-    LIST_ROLE_POLICIES,
-    LIST_ROLE_TAGS,
-    LIST_USER_TAGS,
-    PUT_ACCOUNT_PROPERTIES,
-    SET_SECURITY_TOKEN_SERVICE_PREFERENCES,
-    TAG_USER,
-];
+/// ONE wording for the code, so a refusal an operation reaches for a reason of its own
+/// is worded exactly as the policy decision above is, differing only in that reason.
+/// Every part of it besides that id is a fact of the request and of the account's state, so
+/// the same refused call is worded the same on every run and in every Region; the id is
+/// minted per request, so it is the one part two refusals of the same call differ in.
+/// [`not_authorized_without_reason`] is the OTHER wording this service answers: the one
+/// for a refusal no evaluation of the policies in force explains, which therefore has no
+/// reason to state and no decision to point at.
+fn not_authorized_detailed(
+    store: &IamState,
+    denied: &details::DeniedRequest<'_>,
+    named_as: &str,
+    reason: &str,
+) -> AccessDenied {
+    let authorization_id = details::record_denial(store, denied);
+    worded(
+        denied.principal,
+        denied.action,
+        named_as,
+        reason,
+        &authorization_id,
+    )
+}
 
-/// Where the authorization details of ONE refused request are read: the console page for
-/// an authorization id.
-///
-/// The host and the Region parameter are IAM's own endpoint Region whichever Region the
-/// caller addressed, because IAM is a global service: there is one place its authorization
-/// details are served from, so a refusal answered to a caller elsewhere still points
-/// there.
-///
-/// LIMITATION, stated so the pointer is not mistaken for more than it is: this gate names
-/// the id of the refusal it is answering, and nothing here records the evaluation behind
-/// it, so a reader that follows the id into the authorization-details reader is told the
-/// details are not available. Recording them is the work of the operation that serves
-/// them, not of the refusal that names one.
-const AUTHORIZATION_DETAILS_PAGE: &str =
-    "https://us-east-1.console.aws.amazon.com/iam/home?region=us-east-1#/authorization-details/";
-
-/// [`not_authorized`], closed by the pointer to the authorization details of the
-/// evaluation that withheld the call: the page those details are read on, and the
-/// authorization id a reader of them takes.
-fn not_authorized_with_details(
+/// The sentence [`not_authorized_detailed`] answers, closed by the pointer at the
+/// authorization detail filed under `authorization_id`.
+fn worded(
     principal: &str,
     action: &str,
     named_as: &str,
@@ -844,71 +978,8 @@ fn not_authorized_with_details(
 ) -> AccessDenied {
     AccessDenied::new(format!(
         "User: {principal} is not authorized to perform: {action} on resource: {named_as} \
-         {reason}. Go to {AUTHORIZATION_DETAILS_PAGE}{authorization_id} for complete \
-         details, or call the GetRequestAuthorizationDetails API with the following \
-         authorization id: {authorization_id}"
-    ))
-}
-
-/// The authorization id of THIS request: the handle its refusal points at.
-///
-/// Derived from what the request itself carries — the instant it was signed, the digest of
-/// its content, and what the decision was made about — rather than drawn at random, so two
-/// refusals over different content, at different instants or about different subjects are
-/// pointed at under different ids, and nothing has to be remembered for an id to stay the
-/// id of that refusal. It is a FUNCTION of those facts and nothing else: two refusals that
-/// agree on every one of them — the same caller refused the same call on the same content
-/// within the same second — are pointed at under one id, which is the determinism the
-/// wording this gate answers with is asserted on. The credential and signature a request is
-/// signed with are deliberately NOT part of it: the id travels back to the caller, so
-/// nothing derived from signing material goes into it.
-///
-/// Rendered by the tree's ONE derivation of an id from a seed
-/// ([`::service_common::caller_principal::aws_unique_id`]), in the lower case an
-/// authorization id is spelled in; it carries no type prefix, because an authorization id
-/// names a request rather than an entity.
-fn authorization_id(
-    ctx: &::smithy_server_runtime::OperationContext<'_>,
-    principal: &str,
-    action: &str,
-    resource: &str,
-) -> String {
-    /// The header fields that say WHEN a request was signed and WHAT it carried, neither
-    /// of which is credential material.
-    const REQUEST_HEADERS: &[&str] = &["x-amz-date", "x-amz-content-sha256"];
-    /// The separator between the seed's parts, so two different splittings of the same
-    /// text cannot seed the same id.
-    const SEPARATOR: char = '\n';
-
-    let headers = &ctx.parts().headers;
-    let mut seed = String::new();
-    for header in REQUEST_HEADERS {
-        if let Some(value) = headers.get(*header).and_then(|value| value.to_str().ok()) {
-            seed.push_str(value);
-        }
-        seed.push(SEPARATOR);
-    }
-    for part in [principal, action, resource] {
-        seed.push_str(part);
-        seed.push(SEPARATOR);
-    }
-    ::service_common::caller_principal::aws_unique_id("", &seed).to_lowercase()
-}
-
-/// The `AccessDenied` text AWS words a call it will not perform for its caller with:
-/// what the refusal is about — the principal that signed the request, the action it
-/// asked for and the resource it asked for it on — closed by `reason`, which says why.
-///
-/// ONE wording for the code, so a refusal an operation reaches for a reason of its own
-/// is worded exactly as the policy decision above is, differing only in that reason.
-/// Every part of it is a fact of the request and of the account's state, so the same
-/// refused call is worded the same on every run and in every Region.
-/// [`not_authorized_with_details`] is this sentence continued by the pointer at the
-/// authorization details of an evaluation that withheld a grant.
-pub fn not_authorized(principal: &str, action: &str, named_as: &str, reason: &str) -> AccessDenied {
-    AccessDenied::new(format!(
-        "User: {principal} is not authorized to perform: {action} on resource: {named_as} \
-         {reason}"
+         {reason}{}",
+        details::pointer_clause(authorization_id)
     ))
 }
 
@@ -1008,10 +1079,16 @@ pub fn delegation_permission_check(
         arn: principal,
         policies,
         scope,
+        // A permission check reports a verdict rather than refusing, so it files no
+        // authorization detail and has no use for the identity the documents came from.
+        identity: _,
     } = signer;
 
     let principals = [principal];
     let documents = iam::prepare_documents(&policies.documents);
+    // The connection this check's own request arrived on, read once for every ask it
+    // decides.
+    let connection = Connection::of(ctx.parts());
     let mut short_of_an_ask = false;
     for (action, resource) in &asks {
         // The same question [`authorize_written`] asks, so it is asked with the same
@@ -1026,7 +1103,12 @@ pub fn delegation_permission_check(
             // An ask is an `(action, resource)` pair read out of a policy document, not a
             // call: it carries no request parameter, so no managed policy ARN either.
             None,
-            source_address(ctx.parts()),
+            &connection,
+            // Nor any Region: an ask names a resource of another service that no request
+            // has addressed yet, so the Region such a request would be made to is not this
+            // call's, and a grant conditioned on it stays undecided — which is what makes
+            // the answer the third value rather than a verdict.
+            None,
         );
         let request = iam::Request::new(action, resource, &principals)
             .with_context(&ask_context)
@@ -1079,6 +1161,10 @@ struct SigningPrincipal<'a> {
     /// ARN, which is what `sts:GetCallerIdentity` reports for the credential and so what
     /// the caller reads back for the key it signed with.
     arn: String,
+    /// The ARN of the IAM IDENTITY whose documents were collected — the same ARN for a
+    /// long-term key, and the ROLE's for a session of it, whose policies such a credential
+    /// has. What the detail of a refusal reports the evaluated policies as attached to.
+    identity: String,
     /// The identity-based documents in force on it, and the attachments whose documents
     /// the account does not hold.
     policies: PrincipalPolicies,
@@ -1108,6 +1194,7 @@ fn signing_principal<'a>(
         return Some(SigningPrincipal {
             caller: Caller::User(user),
             arn: user.arn.clone(),
+            identity: user.arn.clone(),
             policies,
             // A long-term key is the identity's own credential: no mint scoped it.
             scope: ScopingPolicies::default(),
@@ -1129,9 +1216,19 @@ fn signing_principal<'a>(
             session_tags: &session.tags,
         },
         arn: session.session_arn.clone(),
+        identity: role.arn.clone(),
         policies,
         // What the CREDENTIAL itself was scoped to, resolved at the instant of the request
         // so a managed session policy edited since the mint scopes by what it says NOW.
         scope: super::session_scoping_documents(Some(store), &session.scope),
     })
 }
+
+// The CLASS of a temporary credential is NOT read here: whether a credential of the
+// presented class may call IAM at all is an AUTHENTICATION outcome rather than an
+// authorization one — "you cannot call any IAM operations using the Amazon Web Services CLI
+// or the Amazon Web Services API" (`GetFederationToken`, the STS model) bans the credential
+// and not the identity behind it, and no `Allow` anywhere lifts it. It is therefore decided
+// before any document is read, by this service's pre-dispatch admission (`crate::service`,
+// which reads `TemporaryCredentialClass::may_call_iam`), and what the class contributes to
+// this gate is only the value `aws:PrincipalType` answers (`request_context`).

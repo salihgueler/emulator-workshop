@@ -532,6 +532,47 @@ impl VolumeRecord {
             .retain(|key, due_at| now < *due_at && held.contains(key));
     }
 
+    /// Start taking the attachment `key` names down: it reads `detaching` from now, and the
+    /// clock owes its removal [`TRANSITION_DELAY`] later.
+    ///
+    /// The ONE writer of that move, so `ec2:DetachVolume` and a service of this account that
+    /// detaches a volume from a resource of its own take an attachment down the same way. The
+    /// instant `detached` falls due is owed by the call that STARTED the move, so an
+    /// attachment already on its way down keeps the instant it has: overwriting would let a
+    /// caller that polls with a detach postpone the move for as long as it keeps asking.
+    pub fn begin_detachment(&mut self, key: &(String, String), now: Instant) {
+        for stored in self.view.attachments.iter_mut().flatten() {
+            if &Self::attachment_key(stored) == key {
+                stored.state = Some(VOLUME_ATTACHMENT_STATE_DETACHING.to_string());
+            }
+        }
+        if !self.detaching_at.contains_key(key) {
+            self.detaching_at
+                .insert(key.clone(), now + TRANSITION_DELAY);
+        }
+    }
+
+    /// Drop the attachment at `key` that a detach has already taken down, if the volume still
+    /// holds one, and the removal that was owed with it.
+    ///
+    /// One `(InstanceId, Device)` pair identifies ONE attachment of a volume
+    /// ([`Self::attachment_key`]), so an attachment at that key whose detach has started is
+    /// not one a NEW attachment can sit beside: the detach decided it is going. Without this,
+    /// a volume attached again at the device it was just detached from would report two rows
+    /// under one key, and the removal the clock still owed the old one would take the new one
+    /// with it ([`Self::materialize_due_detachments`] and [`Self::attachments_at`] read the
+    /// key, not the row). Called by the writer that records an attachment, which is the only
+    /// place a second row under one key could arise.
+    pub fn drop_detaching_attachment(&mut self, key: &(String, String)) {
+        if let Some(attachments) = self.view.attachments.as_mut() {
+            attachments.retain(|attachment| {
+                &Self::attachment_key(attachment) != key
+                    || attachment.state.as_deref() != Some(VOLUME_ATTACHMENT_STATE_DETACHING)
+            });
+        }
+        self.detaching_at.remove(key);
+    }
+
     /// The volume's `VolumeState` at `now`.
     ///
     /// A volume being created is `creating`; one an instance still holds an attachment of
@@ -742,20 +783,15 @@ pub fn require_known_volume<E>(
 /// The ONE definition of how this service resolves a volume id a request named: an id it
 /// cannot READ as a volume id ([`volume_id_is_readable`]) is answered as malformed, and a
 /// readable one this account holds no volume for as not found — the way the service orders
-/// the two, the FORM question before the EXISTENCE question. A volume whose
-/// withdrawal the clock has made due is one the account no longer holds
-/// ([`ComAmazonawsEc2Amazonec2State::volume_is_withdrawn`]), so it resolves as not found.
+/// the two, the FORM question before the EXISTENCE question. Each half has one body: the form
+/// one [`require_readable_volume_id`], the existence one [`require_held_volume`] (where the
+/// clock's own withdrawals are read).
 pub fn require_volume<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
     volume_id: &str,
 ) -> Result<&'store VolumeRecord, crate::scaffolded::Scaffolded<E>> {
     require_readable_volume_id(store, volume_id)?;
-    let now = Instant::now();
-    store
-        .volumes
-        .get(volume_id)
-        .filter(|record| !record.is_withdrawn_at(now))
-        .ok_or_else(|| invalid_volume_id_not_found(volume_id))
+    require_held_volume(store, volume_id)
 }
 
 /// [`require_volume`] for an operation that WRITES the volume it resolved.
@@ -813,6 +849,26 @@ pub fn require_readable_volume_id<E>(
     } else {
         Err(invalid_volume_id_malformed(volume_id))
     }
+}
+
+/// The volume the account HOLDS under `volume_id`, or the not-found refusal: the EXISTENCE
+/// half of [`require_volume`] on its own, for an operation that reads the id's FORM its own
+/// way.
+///
+/// A volume whose withdrawal the clock has made due is one the account no longer holds
+/// ([`ComAmazonawsEc2Amazonec2State::volume_is_withdrawn`]), so it resolves as not found here
+/// too — the two halves of the rule stay one definition each, whichever reading of the FORM
+/// the operation that calls this made.
+pub fn require_held_volume<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    volume_id: &str,
+) -> Result<&'store VolumeRecord, crate::scaffolded::Scaffolded<E>> {
+    let now = Instant::now();
+    store
+        .volumes
+        .get(volume_id)
+        .filter(|record| !record.is_withdrawn_at(now))
+        .ok_or_else(|| invalid_volume_id_not_found(volume_id))
 }
 
 /// Refuse a request that named something that is not a volume id at all: HTTP 400
@@ -1095,6 +1151,143 @@ impl ComAmazonawsEc2Amazonec2State {
         Some(volume_id)
     }
 
+    /// Record `attachment` on the volume `volume_id`, for a volume a SERVICE of this account
+    /// attached to a resource of its own, and answer whether the volume was there to attach.
+    ///
+    /// The ONE writer of such an attachment: `VolumeAttachment$AssociatedResource` is "the
+    /// ARN of the Amazon Web Services-managed resource to which the volume is attached" and
+    /// `InstanceOwningService` "the service principal of the Amazon Web Services service that
+    /// owns the underlying resource", each "returned only for volumes that are attached to
+    /// Amazon Web Services-managed resources" — so a service that provisions a volume for a
+    /// resource of its own records the attachment here and `DescribeVolumes` reports the
+    /// volume `in-use` with it, exactly as it reports an instance's own attachment
+    /// ([`VolumeRecord::attachments_at`]). `ec2:AttachVolume` keeps its own path: the
+    /// attachment it makes is to an INSTANCE and is one the clock owes `attached`.
+    ///
+    /// The moves the clock already finished for this volume are materialised first, so the
+    /// record holds only what a reader is already being shown and nothing is owed on an
+    /// attachment that is gone — the same order `ec2:AttachVolume` writes in.
+    pub fn attach_volume_to_managed_resource(
+        &mut self,
+        volume_id: &str,
+        attachment: AttachVolumeOutput,
+    ) -> bool {
+        self.record_volume_attachment(volume_id, attachment, None)
+    }
+
+    /// Record `attachment` on the volume `volume_id`, for a volume a SERVICE of this account
+    /// attached to an INSTANCE of the account on its behalf, and answer whether the volume
+    /// was there to attach.
+    ///
+    /// The attachment such a service makes is an instance's own — it names the `InstanceId`
+    /// the volume is exposed to and the `Device` it is exposed at — so it is stored exactly
+    /// as `ec2:AttachVolume` stores one: in the non-terminal `attaching` state with the
+    /// clock owing it `attached` [`TRANSITION_DELAY`] later, so a caller that reads straight
+    /// after the attach still sees the transient state, and the volume reports `in-use` from
+    /// the moment it holds the attachment. An attachment handed over already `attached` owes
+    /// no move and is stored as it stands.
+    pub fn attach_volume_to_instance(
+        &mut self,
+        volume_id: &str,
+        attachment: AttachVolumeOutput,
+    ) -> bool {
+        let attached_at = (attachment.state.as_deref() == Some(VOLUME_ATTACHMENT_STATE_ATTACHING))
+            .then(|| Instant::now() + TRANSITION_DELAY);
+        self.record_volume_attachment(volume_id, attachment, attached_at)
+    }
+
+    /// Store `attachment` on the volume `volume_id`, owing its `attached` move at
+    /// `attached_at` where one is owed, and answer whether the volume was there to attach.
+    ///
+    /// The ONE push of a stored attachment that is not an `ec2:AttachVolume`'s own: the
+    /// moves the clock already finished for this volume are materialised first, so the
+    /// record holds only what a reader is already being shown and nothing is owed on an
+    /// attachment that is gone — the same order `ec2:AttachVolume` writes in.
+    fn record_volume_attachment(
+        &mut self,
+        volume_id: &str,
+        attachment: AttachVolumeOutput,
+        attached_at: Option<Instant>,
+    ) -> bool {
+        let now = Instant::now();
+        let key = VolumeRecord::attachment_key(&attachment);
+        let Some(record) = self.volumes.get_mut(volume_id) else {
+            return false;
+        };
+        record.materialize_due_detachments(now);
+        record.materialize_due_attachments(now);
+        // One `(InstanceId, Device)` pair is one attachment, so an attachment at this key
+        // that a detach has already taken down makes way for this one rather than staying
+        // beside it.
+        record.drop_detaching_attachment(&key);
+        record
+            .view
+            .attachments
+            .get_or_insert_with(Vec::new)
+            .push(attachment);
+        if let Some(attached_at) = attached_at {
+            record.attaching_at.insert(key, attached_at);
+        }
+        true
+    }
+
+    /// Take the attachment of the volume `volume_id` to the instance `instance_id` at
+    /// `device` down, for a volume a SERVICE of this account detached from an instance on
+    /// its behalf, and answer whether the volume held that attachment.
+    ///
+    /// The mirror of [`Self::attach_volume_to_instance`], through the one writer of that
+    /// move ([`VolumeRecord::begin_detachment`]): the attachment reads `detaching` from now
+    /// and the clock owes its removal, exactly as `ec2:DetachVolume` takes one down. `false`
+    /// for a volume the account does not hold and for one holding no such attachment, so a
+    /// caller cannot report a detach that removed nothing.
+    pub fn detach_volume_from_instance(
+        &mut self,
+        volume_id: &str,
+        instance_id: &str,
+        device: &str,
+    ) -> bool {
+        let now = Instant::now();
+        let Some(record) = self.volumes.get_mut(volume_id) else {
+            return false;
+        };
+        record.materialize_due_detachments(now);
+        record.materialize_due_attachments(now);
+        let key = (instance_id.to_string(), device.to_string());
+        if !record
+            .attachments_at(now)
+            .iter()
+            .any(|held| VolumeRecord::attachment_key(held) == key)
+        {
+            return false;
+        }
+        record.begin_detachment(&key, now);
+        true
+    }
+
+    /// Whether the volume `volume_id` holds an attachment to the instance `instance_id` at
+    /// `device` at `now`.
+    ///
+    /// Read through [`VolumeRecord::attachments_at`], the crate's one clock-aware reading of
+    /// an attachment, so an attachment whose detach the clock has already finished is not
+    /// one the volume holds and one still `attaching` is. Asked by a service of this account
+    /// that recorded such an attachment here, so its own view of the volume follows this
+    /// store's.
+    pub fn volume_is_attached_at(
+        &self,
+        volume_id: &str,
+        instance_id: &str,
+        device: &str,
+        now: Instant,
+    ) -> bool {
+        let key = (instance_id.to_string(), device.to_string());
+        self.volumes.get(volume_id).is_some_and(|record| {
+            record
+                .attachments_at(now)
+                .iter()
+                .any(|held| VolumeRecord::attachment_key(held) == key)
+        })
+    }
+
     /// Whether the account holds an EBS snapshot under `snapshot_id`.
     ///
     /// The ONE reading of "does this snapshot exist" for a validator that only has to
@@ -1103,6 +1296,48 @@ impl ComAmazonawsEc2Amazonec2State {
     /// Recycle Bin has been deleted, so it is not one the account holds.
     pub fn holds_snapshot(&self, snapshot_id: &str) -> bool {
         self.snapshots.contains_key(snapshot_id)
+    }
+
+    /// The bytes the volume `volume_id` HOLDS — "all the blocks that were written to the
+    /// source volume" a snapshot of it measures (`Snapshot$FullSnapshotSizeInBytes`) — or
+    /// `None` when `volume_id` names no volume of the account.
+    ///
+    /// A volume's data plane is not emulated: nothing here writes a block to a volume, so the
+    /// blocks a volume holds are the ones it was RESTORED with. A volume created empty holds
+    /// NONE of its blocks, however large it is, so a snapshot of it measures nothing; one
+    /// restored from a snapshot ("the snapshot from which to create the volume",
+    /// `CreateVolumeRequest$SnapshotId` — an instance's root volume, restored from its image's
+    /// snapshot) holds the blocks that snapshot carried, which is the full size that snapshot
+    /// itself reports.
+    ///
+    /// The ONE reading of that measurement, asked by the one writer of a snapshot
+    /// ([`Self::insert_snapshot_completing_at`]), so two snapshots of one volume cannot report
+    /// two sizes for it.
+    pub fn volume_written_bytes(&self, volume_id: &str) -> Option<i64> {
+        let record = self.volumes.get(volume_id)?;
+        let restored_from = record
+            .view
+            .snapshot_id
+            .as_deref()
+            .filter(|snapshot_id| !snapshot_id.is_empty());
+        let Some(snapshot_id) = restored_from else {
+            return Some(0);
+        };
+        Some(
+            self.snapshots
+                .get(snapshot_id)
+                .and_then(|snapshot| snapshot.view.full_snapshot_size_in_bytes)
+                // A source snapshot this store holds no record of — one of the images the
+                // Region publishes — carried the whole of the volume it fills, there being no
+                // account here of which of its blocks held data.
+                .or_else(|| {
+                    record
+                        .view
+                        .size
+                        .and_then(super::volume_full_snapshot_size_in_bytes)
+                })
+                .unwrap_or(0),
+        )
     }
 
     /// Whether the volume `volume_id` has already been withdrawn at `now`: the account holds

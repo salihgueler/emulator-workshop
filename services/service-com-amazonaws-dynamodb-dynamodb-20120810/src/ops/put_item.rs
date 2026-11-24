@@ -336,7 +336,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table this write addresses, resolved in the Region the request reached. A
+        // DATA-plane operation states a refusal about a FIELD of the ARN — its resource
+        // type, its region — as the table-name member's own constraint, the ARN echoed
+        // over the `tableName` path, rather than as the sentence alone
+        // ([`crate::state::resolve_table_name_in_clause`] holds both forms).
+        let name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         if input.return_values_on_condition_check_failure.is_some()
             && !matches!(
@@ -458,6 +464,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.expected.as_ref(),
             input.conditional_operator.as_deref(),
             substitutions,
+            // This request carries the item its condition guards, so a refusal about an
+            // `Expected` entry's shape is stated inside the validation envelope
+            // ([`crate::state::ExpectedShapeRefusals`]).
+            crate::state::ExpectedShapeRefusals::Enveloped,
         )
         .map_err(lift)?;
 
@@ -474,9 +484,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // `active_table` above has just answered. The rules that bound the REQUEST
             // itself — the nesting depth, the collection ceilings, the condition's own
             // grammar — are asked before the lookup, because none of them depends on the
-            // table.
-            let size = crate::state::item_size(&item);
-            if size > crate::state::MAX_ITEM_SIZE_BYTES {
+            // table. What the item is charged is its own bytes PLUS the entry a local
+            // secondary index of this table would hold for it, which is how the quota is
+            // published ([`crate::state::Table::item_size_exceeded`]).
+            if table.item_size_exceeded(&item) {
                 return Err(crate::scaffolded::Scaffolded::validation(
                     crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
                 ));
@@ -502,6 +513,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // fault is reported and NOTHING is written
             // ([`crate::state::check_table_key_accessible`]).
             crate::state::check_table_key_accessible(&*self.engine, table).map_err(lift)?;
+            // The one fact of this write's CONDITION that the table settles: a key
+            // attribute is declared as a scalar, so a path reaching inside one addresses no
+            // location this table can hold
+            // ([`crate::state::check_scalar_condition_key_paths`]). Every rule about the
+            // condition's own text was settled before the lookup.
+            crate::state::check_scalar_condition_key_paths(
+                input.condition_expression.as_deref(),
+                substitutions,
+                table,
+            )
+            .map_err(lift)?;
             // The key attributes are bounded by the documented key-value limits, for
             // this table's own key schema (inside `key_of_item`) and for every index
             // key the item would be projected into — which is also where an index key
@@ -525,6 +547,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.conditional_operator.as_deref(),
             substitutions,
             replaced_before.as_ref(),
+            crate::state::ExpectedShapeRefusals::Enveloped,
         )
         .map_err(lift)?;
         if !satisfied {
@@ -614,6 +637,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &name,
                 &capacity,
                 crate::state::CapacityKind::Write,
+                crate::state::KindReport::Itemised,
             ),
             item_collection_metrics: item_collection_metrics.flatten(),
         })

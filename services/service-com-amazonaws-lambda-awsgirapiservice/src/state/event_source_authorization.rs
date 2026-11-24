@@ -43,10 +43,13 @@
 //!    itself carries, read out of the owning service's own store
 //!    ([`super::event_source_resource_policy`]). A read of a source is a call on another
 //!    service's resource, and such a resource is fenced by its own document whoever calls:
-//!    an explicit `Deny` about one of the poller's reads withholds it whatever the role is
-//!    granted, and a grant in it stands on its own, because "the resource-based policy and
-//!    the identity-based policy are evaluated together, and access is granted if either
-//!    allows it" ([`read_is_withheld`]);
+//!    an explicit `Deny` the source states about its READERS — about every principal, or
+//!    about the whole account consuming it — withholds the poller's reads whatever the role
+//!    is granted, while one naming that role alone is about the calls the role itself signs
+//!    and leaves these reads to the role's own documents; a grant in it stands on its own,
+//!    because "the resource-based policy and the identity-based policy are evaluated
+//!    together, and access is granted if either allows it"
+//!    ([`read_is_withheld`], [`reader_principals`]);
 //! 5. **the decision** — [`::service_common::iam_authorization`], the tree's ONE evaluation
 //!    of policy documents against a request, so this service and every other one handed the
 //!    same documents decide alike. How the documents in force combine — an attachment whose
@@ -70,7 +73,7 @@
 //! explicit `Deny` refuses, a grant allows, and policies that state nothing about a read
 //! withhold it, because the documents in force are the authority on what may be done. A role
 //! nothing is known about is the one case where only the SOURCE's document can withhold a
-//! read: an explicit `Deny` in it is evidence this emulator does have.
+//! read: a `Deny` it states about its readers is evidence this emulator does have.
 //!
 //! This reading is a service's own because [`::service_common`] cannot hold it: the IAM
 //! store's type lives in the IAM service's crate, which depends on `service_common` itself.
@@ -129,6 +132,21 @@ enum Refusal {
         noun: &'static str,
         /// How it names the source: the member of the request that named it.
         named: &'static str,
+        /// What closes the sentence after the noun it ends on.
+        tail: &'static str,
+    },
+    /// An Amazon MSK CLUSTER, whose bootstrap brokers Lambda reads off the cluster itself
+    /// before it can connect at all: one sentence naming the cluster the request named and
+    /// the grant a reader of it is written, worded as the shard sources' is.
+    ///
+    /// The grant is stated as its own PHRASE rather than as the action table rendered: this
+    /// sentence names the describe AWS recommends and the pair that stands in for it, in
+    /// AWS's own words, which no listing of an action set produces.
+    Cluster {
+        /// What that sentence calls the source.
+        noun: &'static str,
+        /// The grant it advises, as the sentence words it.
+        grant: &'static str,
         /// What closes the sentence after the noun it ends on.
         tail: &'static str,
     },
@@ -199,9 +217,12 @@ struct EventSourceAccess {
 /// What makes a Kinesis `stream/…` ARN name a stream CONSUMER rather than the data stream
 /// itself: `EventSourceArn` admits both ("the ARN of the data stream or a stream
 /// consumer"), and a consumer is read through the consumer's own calls as well as the
-/// stream's, on two different resources — so this module states no reads for one rather
-/// than hold a consumer to the stream's own set, which would refuse a correctly granted
-/// enhanced fan-out role. It is left to the change that implements consumer polling.
+/// stream's, on two different resources — the consumer's `SubscribeToShard`, which is how
+/// such a mapping is delivered its records
+/// ([`crate::state::event_source_poller::kinesis_stream`]), beside the stream's own listing
+/// — so this module states no reads for one rather than hold a consumer to the stream's own
+/// set, which would refuse a correctly granted enhanced fan-out role. Which SET a consumer
+/// is decided on is a question of its own, and no mapping is refused for it here.
 const KINESIS_CONSUMER_SEGMENT: &str = "/consumer/";
 
 /// What the refusal of each KIND of event source names, and which of it the decision is
@@ -276,7 +297,14 @@ const EVENT_SOURCE_ACCESS: &[EventSourceAccess] = &[
             advises("GetBootstrapBrokers"),
             advises("ListScramSecrets"),
         ],
-        refusal: Refusal::Call { service: "MSK" },
+        refusal: Refusal::Cluster {
+            noun: "cluster",
+            // The describe AWS recommends, and the pair a role may carry instead, as the
+            // sentence words them.
+            grant: "DescribeClusterV2 (recommended) or DescribeCluster and \
+                    GetBootstrapBrokers",
+            tail: " in IAM.",
+        },
     },
     EventSourceAccess {
         vendor: super::EVENT_SOURCE_VENDOR_MQ,
@@ -355,6 +383,10 @@ impl EventSourceAccess {
                  {actions} action on your {noun}{tail}",
                 actions = self.action_list()
             ),
+            Refusal::Cluster { noun, grant, tail } => format!(
+                "Cannot access {noun} {event_source_arn}. Please ensure the role can perform \
+                 the {grant} actions on your {noun}{tail}"
+            ),
         }
     }
 
@@ -397,35 +429,45 @@ fn access_of(event_source_arn: &str) -> Option<&'static EventSourceAccess> {
 /// ([`super::vpc_attachment_authorization`]). Only the CALL and the service it would have
 /// been made to vary with the request; the rest is fixed text.
 ///
-/// Shared with the gate on the destination an asynchronous invocation record is delivered to
-/// ([`super::event_invoke_config`]), so one error class is worded one way. The refusal of a
-/// read of a mapping's event SOURCE is a sentence of its own ([`Refusal::Call`]), as that
-/// service answered it when it was observed.
+/// Shared with the gate on a function's DEAD-LETTER target
+/// ([`super::dead_letter_target`]), so one error class is worded one way. The refusal of a
+/// read of a mapping's event SOURCE, and the refusal of a destination an asynchronous
+/// invocation's record is delivered to, are sentences of their own
+/// ([`function_role_refusal_message`]), as that service answered each of them when they were
+/// observed.
 pub(super) fn provided_role_refusal_message(action: &str, service: &str) -> String {
     format!("The provided execution role does not have permissions to call {action} on {service}")
 }
 
 /// How Lambda words the refusal of a role that may not make one call Lambda itself would make
-/// ON AN EVENT SOURCE MAPPING's behalf — a read of the source it polls, or the write that
-/// records a batch it gave up on: "The function execution role does not have permissions to
-/// call SendMessage on SQS".
+/// ON THE FUNCTION's behalf — a read of the source a mapping polls, the write that records a
+/// batch a mapping gave up on, or the write that delivers an asynchronous invocation's record
+/// to a destination: "The function execution role does not have permissions to call
+/// SendMessage on SQS" for a mapping's own refusals, and "… to call SendMessage on
+/// arn:aws:sqs:…" for an asynchronous-invocation destination.
 ///
-/// The ONE rendering of that sentence in this crate: [`EventSourceAccess::message`]'s
-/// `Refusal::Call` arm, which is how the service worded the refusal of a QUEUE source's reads
-/// when it was observed, and the destination gate
-/// ([`super::event_source_mapping_destination::unwritable_mapping_destination`]) both answer
-/// through here, so one error class has one spelling.
+/// The ONE rendering of that sentence in this crate. Three gates answer through it, so one
+/// error class has one spelling: [`EventSourceAccess::message`]'s `Refusal::Call` arm, which
+/// is how the service worded the refusal of a QUEUE source's reads when it was observed, a
+/// mapping's destination gate
+/// ([`super::event_source_mapping_destination::unwritable_mapping_destination`]) and an
+/// asynchronous-invocation configuration's
+/// ([`super::event_invoke_config::unwritable_destination`]).
+///
+/// `on` is WHAT the call would have been made on, and it is the only part beside the call
+/// itself that varies with the request: the name of the service for the two gates about an
+/// event source mapping, as that service worded them when they were observed, and the
+/// DESTINATION's own ARN for an asynchronous-invocation configuration, whose two slots an
+/// operator tells apart by exactly that value.
 ///
 /// It is NOT [`provided_role_refusal_message`], and the difference is recorded rather than
 /// chosen: the model describes no message for `InvalidParameterValueException`, the surfaces
-/// that stand a resource UP (a VPC attachment's network interfaces, an
-/// asynchronous-invocation destination) were observed opening "The provided execution role",
-/// and a mapping's own refusals open "The function execution role". Two error classes, two
-/// spellings, each of them fixed text a client compares exactly. Only the CALL and the service
-/// it would have been made to vary with the request; the destination's own ARN is not in the
-/// sentence.
-pub(super) fn function_role_refusal_message(action: &str, service: &str) -> String {
-    format!("The function execution role does not have permissions to call {action} on {service}")
+/// that stand a resource UP (a VPC attachment's network interfaces, a function's dead-letter
+/// target) were observed opening "The provided execution role", and the refusals above open
+/// "The function execution role". Two error classes, two spellings, each of them fixed text a
+/// client compares exactly.
+pub(super) fn function_role_refusal_message(action: &str, on: &str) -> String {
+    format!("The function execution role does not have permissions to call {action} on {on}")
 }
 
 /// Whether the identity-based documents in force on `role_arn` WITHHOLD the call `action`
@@ -491,22 +533,51 @@ impl RolePolicies {
     }
 }
 
+/// Every spelling of the READER of an event source a statement in that source's own policy
+/// may name to be about the reads a mapping's poller makes: the whole account the mapping's
+/// function belongs to, in each spelling that account is named by
+/// ([`::service_common::iam_authorization::account_principals`]) — beside the whole-element
+/// `"*"`, which the evaluation matches against any principal set, so a source that denies
+/// every principal denies this reader too.
+///
+/// The execution role's OWN ARN is not among them, and that is the whole of what this list
+/// states. A poller reads the source with the grants of that role — which is why the role's
+/// identity-based documents decide these reads — but the read is not one of the calls that
+/// role signs: those are the calls a RUNNING handler makes with the credential of its
+/// function's execution-role session ([`super::execution::execution_role_session`]), and a
+/// statement naming the role is about them. So a source fences its readers off by stating a
+/// `Deny` about its readers — every principal, or the whole account consuming it — and that
+/// deny binds a mapping's poller like any other consumer, while a `Deny` aimed at the
+/// execution role alone leaves the poller's reads to the documents in force on that role.
+fn reader_principals(role_arn: &str) -> Vec<String> {
+    iam::account_principals(role_arn)
+}
+
 /// Whether the read `action` on `resource` is WITHHELD from the role `role_arn`, by the
 /// documents in force on that role and the resource-based policy in force on the source
 /// together, read in IAM's own order.
 ///
 /// A read of a source is a call ON a resource of another service, so BOTH halves decide it:
 /// "the resource-based policy and the identity-based policy are evaluated together, and
-/// access is granted if either allows it", while an explicit `Deny` in either refuses
-/// whatever the other grants. The halves are compared against different spellings of the
-/// role for the reason [`::service_common::iam_authorization::account_principals`] states: a
-/// resource statement that DENIES the role's account denies each of its principals, while
-/// one that ALLOWS the account delegates to that account's own identity-based policies
+/// access is granted if either allows it", while an explicit `Deny` about the read refuses
+/// it whatever the other grants.
+///
+/// The halves are compared against different spellings of the role, and the DENY half
+/// against the ones that bind the READER of the source rather than the role resource (see
+/// [`reader_principals`]): a statement about every principal, or about the whole account the
+/// mapping's function runs in, binds every reader of that source and so binds this poller,
+/// while one that names the execution role alone is about the requests that role itself
+/// signs and leaves the poller's reads to the identity-based documents in force on it. The
+/// GRANT half is the role's own spelling, because a grant in the source's document naming the
+/// execution role is how a mapping onto a source of another account is wired at all —
+/// and because
+/// [`::service_common::iam_authorization::account_principals`] states the other half of it: a
+/// statement that ALLOWS an account delegates to that account's own identity-based policies
 /// rather than granting.
 ///
 /// `role` is `None` when nothing is known about the role at all ([`RolePolicies::read`]):
-/// such a role is refused nothing on evidence this emulator does not have, so only an
-/// explicit deny on the SOURCE withholds a read from it.
+/// such a role is refused nothing on evidence this emulator does not have, so only a deny
+/// the SOURCE states about its readers withholds a read from it.
 fn read_is_withheld(
     role: Option<&RolePolicies>,
     source_policy: Option<&iam::PreparedDocument>,
@@ -515,8 +586,7 @@ fn read_is_withheld(
     resource: &str,
 ) -> bool {
     let own = [role_arn.to_string()];
-    let mut named = own.to_vec();
-    named.extend(iam::account_principals(role_arn));
+    let reader = reader_principals(role_arn);
     let source_said = |principals: &[String]| {
         source_policy.map_or(Decision::NotStated, |document| {
             iam::resource_outcome_prepared(
@@ -526,7 +596,7 @@ fn read_is_withheld(
             .decision
         })
     };
-    if source_said(&named) == Decision::Denied {
+    if source_said(&reader) == Decision::Denied {
         return true;
     }
     let Some(role) = role else {
@@ -640,7 +710,106 @@ pub(super) fn unreadable_event_source_held(
 
 #[cfg(test)]
 mod tests {
-    use super::{access_of, EVENT_SOURCE_ACCESS};
+    use super::{access_of, iam, read_is_withheld, EVENT_SOURCE_ACCESS};
+
+    /// A one-statement resource-based document denying `action` on `resource` to the
+    /// `Principal` element `principal` — the shape a source's own policy fences a reader off
+    /// with.
+    fn source_deny(principal: &::serde_json::Value, action: &str, resource: &str) -> String {
+        ::serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": principal,
+                "Action": action,
+                "Resource": resource,
+            }],
+        })
+        .to_string()
+    }
+
+    /// RULE: a `Deny` in the SOURCE's own document withholds the reads a mapping's poller
+    /// makes when the source states it about its READERS — every principal, or the whole
+    /// account consuming the source — and not when it names the execution role itself, whose
+    /// own ARN is about the calls that role signs.
+    ///
+    /// Decided with nothing known about the role at all, so the source's document is the only
+    /// thing that can withhold a read and the rows read that decision alone.
+    ///
+    /// The rows differ along what the rule generalises over: WHO the statement names (every
+    /// principal in both spellings of the element, the account's root ARN, the account's bare
+    /// id, the execution role, another role of the account), the partition and account the
+    /// role belongs to, the path its name carries, and a role value that names no account at
+    /// all — where only the whole-element `"*"` can still bind.
+    #[test]
+    fn only_a_deny_about_the_reader_withholds_a_pollers_read() {
+        const RESOURCE: &str = "arn:aws:sqs:us-east-1:000000000000:order-intake";
+        const ACTION: &str = "sqs:ReceiveMessage";
+        // (case, the execution role, the `Principal` element the deny names, withheld)
+        let rows: [(&str, &str, ::serde_json::Value, bool); 8] = [
+            (
+                "every principal",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!("*"),
+                true,
+            ),
+            (
+                "every principal under the AWS key",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!({ "AWS": "*" }),
+                true,
+            ),
+            (
+                "the consuming account's root",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!({ "AWS": "arn:aws:iam::000000000000:root" }),
+                true,
+            ),
+            (
+                "the consuming account's id",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!({ "AWS": "000000000000" }),
+                true,
+            ),
+            (
+                "the execution role itself",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!({ "AWS": "arn:aws:iam::000000000000:role/order-consumer" }),
+                false,
+            ),
+            (
+                "the execution role itself, carrying a path, in another partition",
+                "arn:aws-us-gov:iam::210987654321:role/service-role/order-consumer",
+                ::serde_json::json!({
+                    "AWS": "arn:aws-us-gov:iam::210987654321:role/service-role/order-consumer",
+                }),
+                false,
+            ),
+            (
+                "another role of the consuming account",
+                "arn:aws:iam::000000000000:role/order-consumer",
+                ::serde_json::json!({ "AWS": "arn:aws:iam::000000000000:role/other" }),
+                false,
+            ),
+            (
+                // A value that names no account has no account spelling to be denied by, so
+                // the whole-element `"*"` is the one statement that still binds it.
+                "every principal, for a role value naming no account",
+                "order-consumer",
+                ::serde_json::json!("*"),
+                true,
+            ),
+        ];
+        for (case, role_arn, principal, withheld) in rows {
+            let document = iam::PreparedDocument::read(&source_deny(&principal, ACTION, RESOURCE));
+            let decided = read_is_withheld(None, Some(&document), role_arn, ACTION, RESOURCE);
+            assert_eq!(
+                decided, withheld,
+                "case {case:?}: expected the read to be withheld={withheld} from {role_arn:?}, \
+                 got {decided}"
+            );
+        }
+    }
 
     /// The action list of the sentence is AWS's prose list: comma separated, with `and`
     /// before the last, whatever the length of the catalog entry.
@@ -706,7 +875,7 @@ mod tests {
     #[test]
     fn the_refusal_is_worded_as_the_source_words_that_error_class() {
         // (the event source, the sentence AWS answers for it)
-        let rows: [(&str, &str); 3] = [
+        let rows: [(&str, &str); 4] = [
             (
                 "arn:aws:kinesis:us-east-1:000000000000:stream/order-events",
                 "Cannot access stream arn:aws:kinesis:us-east-1:000000000000:stream/order-events. \
@@ -726,6 +895,16 @@ mod tests {
                 "arn:aws:mq:us-east-1:000000000000:broker:order-broker:b-1111",
                 "Cannot access broker eventSourceArn. Please ensure the role can perform the \
                  DescribeBroker action on your broker in IAM.",
+            ),
+            (
+                // A cluster's sentence names the cluster the request carried and states the
+                // grant AWS advises as its own phrase: the recommended describe, or the pair
+                // that stands in for it.
+                "arn:aws:kafka:us-east-1:000000000000:cluster/order-stream/11111111-2222-3333-4444-555555555555-1",
+                "Cannot access cluster arn:aws:kafka:us-east-1:000000000000:cluster/order-stream/\
+                 11111111-2222-3333-4444-555555555555-1. Please ensure the role can perform the \
+                 DescribeClusterV2 (recommended) or DescribeCluster and GetBootstrapBrokers \
+                 actions on your cluster in IAM.",
             ),
         ];
         for (event_source, expected) in rows {

@@ -82,6 +82,120 @@ impl ComAmazonawsEc2Amazonec2State {
             .insert(vpc_endpoint_id, connection);
         Some(vpc_endpoint_connection_id)
     }
+
+    /// Take the connection of the endpoint `vpc_endpoint_id` out of the store, with the move
+    /// the clock still owed it, and answer the record that was removed.
+    ///
+    /// The exact reverse of [`Self::insert_vpc_endpoint_connection`]: the bytes the record
+    /// held go back to the budget on the terms they were taken on
+    /// ([`vpc_endpoint_connection_payload_bytes`]), and nothing is left owed on a connection
+    /// the store no longer holds. The ONE removal path, so the two deletes a connection can
+    /// go with — the endpoint it is OF, and the service it is TO — give back exactly what the
+    /// insert took.
+    pub fn remove_vpc_endpoint_connection(
+        &mut self,
+        vpc_endpoint_id: &str,
+    ) -> Option<VpcEndpointConnection> {
+        let connection = self.vpc_endpoint_connections.remove(vpc_endpoint_id)?;
+        self.release_stored_bytes(vpc_endpoint_connection_payload_bytes(&connection));
+        self.vpc_endpoint_connection_moves.remove(vpc_endpoint_id);
+        Some(connection)
+    }
+
+    /// Record that the owner of the endpoint service ACCEPTED the connection request of the
+    /// endpoint `vpc_endpoint_id`.
+    ///
+    /// "Accepts connection requests to your VPC endpoint service"
+    /// (`AcceptVpcEndpointConnections`): the acceptance is what brings the endpoint into
+    /// service, so the connection AND the endpoint it is of leave `pendingAcceptance` for the
+    /// non-terminal [`VPC_ENDPOINT_STATE_PENDING`] with the clock owing each
+    /// [`VPC_ENDPOINT_STATE_AVAILABLE`] — the span is never zero, so a caller that reads
+    /// either straight after the acceptance still sees the transient state.
+    ///
+    /// The ONE writer of an acceptance, so the state the consumer reads off its endpoint and
+    /// the state the owner reads off the connection cannot drift apart. An endpoint this
+    /// store holds no record of — one of another account, which only the connection is
+    /// stored for — moves nothing but its connection, and an id this store holds NEITHER a
+    /// connection nor an endpoint under moves nothing at all: a move is recorded only beside
+    /// the record it moves, so no caller can grow these maps with ids that name nothing.
+    pub fn accept_vpc_endpoint_connection(&mut self, vpc_endpoint_id: &str) {
+        if let Some(connection) = self.vpc_endpoint_connections.get_mut(vpc_endpoint_id) {
+            connection.vpc_endpoint_state = Some(VPC_ENDPOINT_STATE_PENDING.to_string());
+            self.vpc_endpoint_connection_moves.insert(
+                vpc_endpoint_id.to_string(),
+                PendingStateMove::starting_now(VPC_ENDPOINT_STATE_AVAILABLE),
+            );
+        }
+        if let Some(endpoint) = self.vpc_endpoints.get_mut(vpc_endpoint_id) {
+            endpoint.state = Some(VPC_ENDPOINT_STATE_PENDING.to_string());
+            self.vpc_endpoint_moves.insert(
+                vpc_endpoint_id.to_string(),
+                PendingStateMove::starting_now(VPC_ENDPOINT_STATE_AVAILABLE),
+            );
+        }
+    }
+
+    /// Record that the owner of the endpoint service REJECTED the connection request of the
+    /// endpoint `vpc_endpoint_id`.
+    ///
+    /// "Rejects VPC endpoint connection requests to your VPC endpoint service"
+    /// (`RejectVpcEndpointConnections`): the refusal is the owner's answer rather than a span
+    /// of the clock, so the connection and the endpoint it is of reach the TERMINAL
+    /// [`VPC_ENDPOINT_STATE_REJECTED`] at once and nothing is owed on either afterwards — a
+    /// rejected endpoint never comes into service, which is what a consumer polling it has to
+    /// be able to see.
+    ///
+    /// The mirror of [`Self::accept_vpc_endpoint_connection`], and the ONE writer of a
+    /// rejection for the same reason.
+    pub fn reject_vpc_endpoint_connection(&mut self, vpc_endpoint_id: &str) {
+        if let Some(connection) = self.vpc_endpoint_connections.get_mut(vpc_endpoint_id) {
+            connection.vpc_endpoint_state = Some(VPC_ENDPOINT_STATE_REJECTED.to_string());
+        }
+        self.vpc_endpoint_connection_moves.remove(vpc_endpoint_id);
+        if let Some(endpoint) = self.vpc_endpoints.get_mut(vpc_endpoint_id) {
+            endpoint.state = Some(VPC_ENDPOINT_STATE_REJECTED.to_string());
+        }
+        self.vpc_endpoint_moves.remove(vpc_endpoint_id);
+    }
+
+    /// Give the endpoint network interfaces `network_interface_ids` to the interface VPC
+    /// endpoint `endpoint_id` they serve.
+    ///
+    /// "When you create an interface endpoint, we create an endpoint network interface in
+    /// the subnet" (the PrivateLink User Guide's "Interface endpoints"): such an interface is
+    /// the ENDPOINT's, not the caller's, so it names the endpoint it serves
+    /// ([`vpc_endpoint_interface_description`]), is one "being managed by Amazon Web
+    /// Services" (`NetworkInterface$RequesterManaged`) and is HELD by that endpoint for as
+    /// long as the endpoint exists — which is what `in-use` means
+    /// ([`ComAmazonawsEc2Amazonec2State::network_interface_is_held`], the one definition of
+    /// held this crate has) and why only deleting the endpoint releases it.
+    ///
+    /// The ONE place that is recorded, so the create of an endpoint and a modify that adds a
+    /// subnet to one leave the same interface behind. An id this store holds no interface for
+    /// is skipped.
+    pub fn hold_endpoint_network_interfaces(
+        &mut self,
+        endpoint_id: &str,
+        network_interface_ids: &[String],
+    ) {
+        for network_interface_id in network_interface_ids {
+            if let Some(stored) = self.network_interfaces.get_mut(network_interface_id) {
+                stored.description = Some(vpc_endpoint_interface_description(endpoint_id));
+                stored.requester_managed = Some(true);
+                stored.status = Some(NETWORK_INTERFACE_STATUS_IN_USE.to_string());
+            }
+        }
+    }
+}
+
+/// The description EC2 gives the endpoint network interface serving the endpoint
+/// `endpoint_id`: `VPC Endpoint Interface <vpce-id>`, the sentence AWS was recorded reporting
+/// for one, with the endpoint's own id as its one variable part.
+///
+/// One spelling for every path that creates such an interface
+/// ([`ComAmazonawsEc2Amazonec2State::hold_endpoint_network_interfaces`]).
+pub fn vpc_endpoint_interface_description(endpoint_id: &str) -> String {
+    format!("VPC Endpoint Interface {endpoint_id}")
 }
 
 /// The bytes one stored VPC endpoint connection holds: the fixed overhead of the record
@@ -757,10 +871,11 @@ impl ComAmazonawsEc2Amazonec2State {
     /// answered with is at or below it.
     ///
     /// Which kinds read their ids this way is a fact about each kind, recorded with it:
-    /// [`Self::network_interface_attachment_id_is_well_formed`] does, on the recorded refusal
-    /// cited there, while a kind recorded answering `NotFound` for a hand-written long-form id
-    /// reads the wider [`prefixed_id_is_well_formed`] or [`issued_long_id_is_well_formed`]
-    /// instead.
+    /// [`Self::image_id_was_issued`] does, on the recorded refusal cited there, while a kind
+    /// recorded answering `NotFound` for a hand-written long-form id reads the wider
+    /// [`prefixed_id_is_well_formed`] or [`issued_long_id_is_well_formed`] instead — which is
+    /// what [`ComAmazonawsEc2Amazonec2State::network_interface_attachment_id_is_well_formed`]
+    /// reads, on the recording cited there.
     ///
     /// The counter is the store's ONE id counter, shared by every resource kind, so this says
     /// "a value the mint has reached" rather than "a value reached for THIS kind" — an id at
@@ -899,8 +1014,13 @@ pub fn transit_gateway_attachment_is_finished(attachment_state: Option<&str>) ->
 /// them, which an earlier call has already started and which a second call cannot start again.
 ///
 /// The ONE definition of it, for every delete of an attachment of any kind
-/// (`DeleteTransitGatewayVpcAttachment`, `DeleteTransitGatewayConnect`), so a state added to
-/// `TransitGatewayAttachmentState` cannot be admitted by one of them and refused by another.
+/// (`DeleteTransitGatewayVpcAttachment`, `DeleteTransitGatewayConnect`,
+/// `DeleteTransitGatewayPeeringAttachment`), so a state added to
+/// `TransitGatewayAttachmentState` cannot be admitted by one of them and refused by another. A
+/// delete whose work is already under way or done is a question of its own
+/// ([`transit_gateway_attachment_deletion_already_under_way`]) and is asked FIRST by the kind
+/// whose delete answers it idempotently, so this predicate stays the single definition of "there
+/// is something left to delete".
 pub fn transit_gateway_attachment_state_admits_deletion(attachment_state: Option<&str>) -> bool {
     !transit_gateway_attachment_is_finished(attachment_state)
         && !matches!(
@@ -911,6 +1031,30 @@ pub fn transit_gateway_attachment_state_admits_deletion(attachment_state: Option
                     | TRANSIT_GATEWAY_ATTACHMENT_STATE_FAILING
             )
         )
+}
+
+/// Whether the deletion of an attachment in `attachment_state` is already under way or already
+/// done — the two states a delete of its own puts an attachment into
+/// ([`TransitGatewayAttachmentRecord::begin_move`] from a delete), and no others: an attachment
+/// the lifecycle ended some other way (refused by the owner of the attached resource, or failed)
+/// was never deleted, so it is not one of these.
+///
+/// Beside [`transit_gateway_attachment_state_admits_deletion`] rather than inside it, because the
+/// two answer different questions: this one says the caller's deletion ALREADY HAPPENED, which is
+/// what lets a repeated delete be answered with the record instead of refused for the state. Which
+/// of the attachment kinds answers a repeat that way is a fact of the kind's own delete:
+/// `DeleteTransitGatewayPeeringAttachment` does, where the VPC attachment's and the Connect
+/// attachment's deletes refuse a repeat with the family's `IncorrectState`.
+pub fn transit_gateway_attachment_deletion_already_under_way(
+    attachment_state: Option<&str>,
+) -> bool {
+    matches!(
+        attachment_state,
+        Some(
+            TRANSIT_GATEWAY_ATTACHMENT_STATE_DELETING
+                | TRANSIT_GATEWAY_ATTACHMENT_STATE_DELETED
+        )
+    )
 }
 
 /// `pendingAcceptance` as the OTHER state enum spells it:
@@ -1332,19 +1476,108 @@ pub const MULTICAST_ASSOCIATION_STATE_ASSOCIATING: &str = "associating";
 pub const MULTICAST_ASSOCIATION_STATE_ASSOCIATED: &str = "associated";
 
 /// One transit gateway multicast domain and the resources associated with it.
+///
+/// Every member of the modelled `TransitGatewayMulticastDomain` is optional, and the facts a
+/// CREATE records for a domain — its ARN, the options it was created with, when it was
+/// created and the tags it carries — are held here exactly that way: a record a path wrote
+/// without one holds `None` for it and every reader reports it absent rather than inventing
+/// a value.
 #[derive(Debug, Clone)]
 pub struct TransitGatewayMulticastDomainRecord {
     /// The domain's own id, minted by the store.
     pub transit_gateway_multicast_domain_id: String,
     /// The transit gateway the domain belongs to.
     pub transit_gateway_id: String,
+    /// "The Amazon Resource Name (ARN) of the transit gateway multicast domain"
+    /// (`TransitGatewayMulticastDomain$TransitGatewayMulticastDomainArn`), derived by the
+    /// writer from the Region the create was signed for.
+    pub transit_gateway_multicast_domain_arn: Option<String>,
     /// The account that owns the domain.
     pub owner_id: String,
+    /// "The options for the transit gateway multicast domain"
+    /// (`TransitGatewayMulticastDomain$Options`), as the create resolved them.
+    pub options: Option<TransitGatewayMulticastDomainOptions>,
     /// The domain's state, a member of `TransitGatewayMulticastDomainState`.
     pub state: String,
+    /// "The time the transit gateway multicast domain was created"
+    /// (`TransitGatewayMulticastDomain$CreationTime`).
+    pub creation_time: Option<::aws_smithy_types::DateTime>,
+    /// "The tags for the transit gateway multicast domain"
+    /// (`TransitGatewayMulticastDomain$Tags`), as its create assigned them.
+    pub tags: Option<Vec<Tag>>,
     /// The subnet associations of the domain, one per (attachment, subnet).
     pub associations: Vec<MulticastDomainAssociationRecord>,
+    /// The move to [`TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_AVAILABLE`] the clock owes a
+    /// domain a create answered in the transient
+    /// [`TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_PENDING`] state.
+    pub pending: Option<PendingStateMove>,
 }
+
+/// A domain a create has started on: the `TransitGatewayMulticastDomainState` enum's
+/// `pending` member (`smithy_query(query="shape",shape="TransitGatewayMulticastDomainState")`,
+/// whose values are `pending | available | deleting | deleted`).
+pub const TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_PENDING: &str = "pending";
+
+/// A domain in service: that enum's `available` member.
+pub const TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_AVAILABLE: &str = "available";
+
+impl TransitGatewayMulticastDomainRecord {
+    /// The modelled `TransitGatewayMulticastDomain` a report of this record answers with.
+    ///
+    /// The ONE projection of a stored domain, on the contract of
+    /// [`MulticastDomainAssociationRecord::view`]: the create that mints a domain and every
+    /// later reader of it answer with this, so they cannot report one domain differently. A
+    /// member the record holds no fact for is reported ABSENT rather than invented.
+    pub fn view(&self) -> TransitGatewayMulticastDomain {
+        TransitGatewayMulticastDomain {
+            transit_gateway_multicast_domain_id: Some(
+                self.transit_gateway_multicast_domain_id.clone(),
+            ),
+            transit_gateway_id: Some(self.transit_gateway_id.clone()),
+            transit_gateway_multicast_domain_arn: self
+                .transit_gateway_multicast_domain_arn
+                .clone(),
+            owner_id: Some(self.owner_id.clone()),
+            options: self.options.clone(),
+            state: Some(self.state.clone()),
+            creation_time: self.creation_time,
+            tags: self.tags.clone(),
+        }
+    }
+}
+
+/// What `CreateTransitGatewayMulticastDomain` asks the store for: the facts the REQUEST
+/// carries about a new multicast domain, and nothing the service itself owns.
+///
+/// Everything else a stored domain holds — its id, its ARN, the owning account, the state it
+/// starts in and the move the clock owes it — is derived by
+/// [`ComAmazonawsEc2Amazonec2State::insert_created_transit_gateway_multicast_domain`], so a
+/// caller cannot choose any of it.
+#[derive(Debug, Clone)]
+pub struct TransitGatewayMulticastDomainSpec {
+    /// "The ID of the transit gateway"
+    /// (`CreateTransitGatewayMulticastDomainRequest$TransitGatewayId`) the domain is created
+    /// on, already resolved against the store by the handler.
+    pub transit_gateway_id: String,
+    /// The Region the request was signed for, which the domain's ARN names.
+    pub region: String,
+    /// When the domain was created, which it reports as its `CreationTime`.
+    pub created_at: SystemTime,
+    /// "The options for the transit gateway multicast domain"
+    /// (`CreateTransitGatewayMulticastDomainRequest$Options`), each member resolved to the
+    /// value the request asked for or to its default.
+    pub options: TransitGatewayMulticastDomainOptions,
+    /// "The tags for the transit gateway multicast domain"
+    /// (`CreateTransitGatewayMulticastDomainRequest$TagSpecifications`), read out of the
+    /// specifications by the one reader every create holds its tags to.
+    pub tags: Vec<Tag>,
+}
+
+/// The `ResourceType` a transit gateway multicast domain is named by, as the `ResourceType`
+/// enum spells it (`smithy_query(query="shape",shape="ResourceType")`): the type a
+/// `TagSpecification` of its create may name, and the resource part of its ARN.
+pub const RESOURCE_TYPE_TRANSIT_GATEWAY_MULTICAST_DOMAIN: &str =
+    "transit-gateway-multicast-domain";
 
 /// Refuse a request that named a transit gateway multicast domain id no domain of the
 /// account has: HTTP 400 [`INVALID_TRANSIT_GATEWAY_MULTICAST_DOMAIN_ID_NOT_FOUND`].
@@ -2092,9 +2325,25 @@ pub const TRANSIT_GATEWAY_ASSOCIATION_STATE_ASSOCIATING: &str = "associating";
 /// An association in force: that enum's `associated` member.
 pub const TRANSIT_GATEWAY_ASSOCIATION_STATE_ASSOCIATED: &str = "associated";
 
+/// An association being taken down: that same enum's `disassociating` member, the TRANSIENT
+/// state a disassociation puts an association into while the clock still owes it the move to
+/// [`TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATED`].
+pub const TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATING: &str = "disassociating";
+
+/// An association that has been taken down: that same enum's `disassociated` member, the
+/// TERMINAL state of a disassociation — reaching it is what takes the record out of the
+/// store, so nothing reports an association the account no longer holds.
+pub const TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATED: &str = "disassociated";
+
 /// A policy table in service: the `TransitGatewayPolicyTableState` enum's `available`
 /// member (that enum being `pending`, `available`, `deleting`, `deleted`).
 pub const TRANSIT_GATEWAY_POLICY_TABLE_STATE_AVAILABLE: &str = "available";
+
+/// A policy table a delete has been asked for: that same enum's `deleting` member, the
+/// TRANSIENT state a delete leaves one in while the clock still owes it the move to that
+/// enum's terminal `deleted` — which is the REMOVAL, for the reason
+/// [`ComAmazonawsEc2Amazonec2State::begin_transit_gateway_policy_table_deletion`] gives.
+pub const TRANSIT_GATEWAY_POLICY_TABLE_STATE_DELETING: &str = "deleting";
 
 /// One attachment's association with a transit gateway policy table: the modelled
 /// [`TransitGatewayPolicyTableAssociation`] every operation that reports one answers with,
@@ -2240,6 +2489,87 @@ impl ComAmazonawsEc2Amazonec2State {
             },
         );
         Some(policy_table_id)
+    }
+
+    /// Start deleting the transit gateway policy table `transit_gateway_policy_table_id`
+    /// names, and answer it as the store then holds it — `None` when the account holds no
+    /// such policy table.
+    ///
+    /// "Deletes the specified transit gateway policy table" is work AWS reports as under way:
+    /// the `TransitGatewayPolicyTableState` catalog carries `deleting` and `deleted`, so the
+    /// table is left in the TRANSIENT state with the clock owing it the REMOVAL one
+    /// [`TRANSITION_DELAY`] later ([`Self::transit_gateway_policy_table_delete_at`], applied
+    /// by [`Self::materialize_due_transitions`]) — the same arrangement, on the same clock,
+    /// as the one [`Self::begin_transit_gateway_deletion`] gives a deleted transit gateway.
+    /// So a caller that reads straight back still sees the delete under way, and a later one
+    /// finds the table gone, which is what `DescribeTransitGatewayPolicyTables` no longer
+    /// carrying it means.
+    pub fn begin_transit_gateway_policy_table_deletion(
+        &mut self,
+        transit_gateway_policy_table_id: &str,
+    ) -> Option<TransitGatewayPolicyTable> {
+        let table = self
+            .transit_gateway_policy_tables
+            .get_mut(transit_gateway_policy_table_id)?;
+        table.view.state = Some(TRANSIT_GATEWAY_POLICY_TABLE_STATE_DELETING.to_string());
+        let view = table.view.clone();
+        self.transit_gateway_policy_table_delete_at.insert(
+            transit_gateway_policy_table_id.to_string(),
+            Instant::now() + TRANSITION_DELAY,
+        );
+        Some(view)
+    }
+
+    /// Apply the removal the clock owes a deleted transit gateway policy table, as of `now`.
+    ///
+    /// A table a `DeleteTransitGatewayPolicyTable` left `deleting` was GONE at the instant
+    /// that call recorded for it, with the entries held in it, whether or not anybody called
+    /// again — so the removal is applied from [`Self::materialize_due_transitions`], its one
+    /// caller, before anything reads the store.
+    pub(super) fn materialize_due_transit_gateway_policy_table_deletions(&mut self, now: Instant) {
+        let due: Vec<String> = self
+            .transit_gateway_policy_table_delete_at
+            .iter()
+            .filter(|(_, due_at)| now >= **due_at)
+            .map(|(policy_table_id, _)| policy_table_id.clone())
+            .collect();
+        for policy_table_id in due {
+            self.remove_transit_gateway_policy_table(&policy_table_id);
+        }
+    }
+
+    /// Remove the transit gateway policy table `transit_gateway_policy_table_id` names, with
+    /// everything stored as a PART of it, and answer it as the store held it — `None` when
+    /// the account holds no such policy table.
+    ///
+    /// The entries live inside the table's record
+    /// ([`TransitGatewayPolicyTableRecord::entries`]), so they go with it: a table the store
+    /// does not hold holds no entries. Every removal gives back exactly the bytes its own
+    /// writer charged — [`tag_list_bytes`] over the table's tags and
+    /// [`crate::state::transit_gateway_policy_table_entry_payload_bytes`] over each entry, on
+    /// top of the fixed [`STORED_RECORD_OVERHEAD_BYTES`] every stored record costs — so the
+    /// charge and the release cannot drift apart. The removal the clock may still have owed
+    /// the table goes too, so nothing can be removed twice.
+    pub fn remove_transit_gateway_policy_table(
+        &mut self,
+        transit_gateway_policy_table_id: &str,
+    ) -> Option<TransitGatewayPolicyTable> {
+        let table = self
+            .transit_gateway_policy_tables
+            .remove(transit_gateway_policy_table_id)?;
+        self.transit_gateway_policy_table_delete_at
+            .remove(transit_gateway_policy_table_id);
+        self.release_stored_bytes(
+            STORED_RECORD_OVERHEAD_BYTES
+                + tag_list_bytes(table.view.tags.as_deref().unwrap_or_default()),
+        );
+        for entry in table.entries.values() {
+            self.release_stored_bytes(
+                STORED_RECORD_OVERHEAD_BYTES
+                    + transit_gateway_policy_table_entry_payload_bytes(entry),
+            );
+        }
+        Some(table.view)
     }
 }
 
@@ -2539,8 +2869,9 @@ pub fn invalid_vpc_endpoint_id_not_found<E>(vpc_endpoint_id: &str) -> Scaffolded
     )
 }
 
-/// `InvalidVpcEndpoint.NotFound`: the code the BULK delete of VPC endpoints reports an id it
-/// resolves no endpoint for with, PER ITEM in `Unsuccessful`.
+/// `InvalidVpcEndpoint.NotFound`: the code the BULK delete of VPC endpoints reports EVERY id
+/// it resolves no endpoint for with, PER ITEM in `Unsuccessful` — whatever is wrong with the
+/// value.
 ///
 /// NOT [`INVALID_VPC_ENDPOINT_ID_NOT_FOUND`], and the recorded wire corpus is why: the
 /// operations that resolve a `VpcEndpointId` as the SUBJECT of the call refuse an unknown one
@@ -2549,22 +2880,51 @@ pub fn invalid_vpc_endpoint_id_not_found<E>(vpc_endpoint_id: &str) -> Scaffolded
 /// answered, so the two are kept apart rather than folded into one — the same way
 /// [`crate::state::INVALID_VPN_CONNECTION_ID`] and
 /// [`crate::state::INVALID_VPN_CONNECTION_ID_NOT_FOUND`] are.
+///
+/// The bulk delete has NO per-item malformed class beside it: a value this service cannot read
+/// as an endpoint id resolves to no endpoint either, and a bulk call reports that per item
+/// rather than refusing the ids beside it. The recorded units of the wire fixture
+/// `ec2-vpce-traj-endpoint-lookup-mistakes` are the evidence — their `DeleteVpcEndpoints`
+/// steps name values this crate's endpoint-id reader rejects, and they match the recorded
+/// per-item `code` and `message` only when this one code is reported for them; while a
+/// malformed class stood here, both diverged. The sentence the entry carries is
+/// [`unresolvable_vpc_endpoint_message`]'s.
 pub const INVALID_VPC_ENDPOINT_NOT_FOUND: &str = "InvalidVpcEndpoint.NotFound";
 
-/// The sentence that per-item report carries: the fixed `user ` and ` does not own a resource
-/// `, the account the lookup was made in ([`::engine::emulator_account_id`], the one account
-/// this emulator serves) and the endpoint id from the REQUEST.
+/// The sentence that per-item report carries for ONE id the bulk delete resolved no endpoint
+/// for, worded by whether the value is an endpoint id EC2 could have ISSUED
+/// ([`issued_id_is_well_formed`] on [`VPC_ENDPOINT_ID_PREFIX`]):
 ///
-/// A bulk delete says nothing about WHY an id resolved to nothing — an id of another account's
-/// endpoint and an id of an endpoint that is already gone read alike from here — so one
-/// wording covers both, which is what the recorded refusal shows. The echo is bounded by
+/// * an id of the ISSUED form the account holds no endpoint for — an endpoint of the account
+///   that is already gone, or an id of the form nothing was created under — is reported
+///   ABSENT, in the sentence [`id_not_found_message`] builds around
+///   [`VPC_ENDPOINT_ID_KIND`]: "The Vpc Endpoint Id '…' does not exist";
+/// * a value OUTSIDE that form — the all-zero placeholder, a long form whose leading digit
+///   no issued id carries, and a value this service cannot read as an endpoint id at all —
+///   decodes to no endpoint of any account, so it is reported as one the caller does not OWN:
+///   the fixed `user ` and ` does not own a resource ` around the account the lookup was made
+///   in ([`::engine::emulator_account_id`], the one account this emulator serves) and the id
+///   from the REQUEST.
+///
+/// Both are the recorded wording of this one cause, which is why the two live together: the
+/// wire corpus records the absent sentence for an id of the issued form, and the ownership
+/// sentence for the values the wire fixture `ec2-vpce-traj-endpoint-lookup-mistakes` names
+/// outside it (see [`INVALID_VPC_ENDPOINT_NOT_FOUND`] for what those recorded steps fix),
+/// while the behavioral corpus records it for the placeholder and for a long form outside the
+/// issued one. A bulk delete says nothing more about WHY an id resolved to nothing — an id of
+/// another account's endpoint and an id of an endpoint that is already gone read alike from
+/// here — so one sentence covers each class rather than one per reason. The echo is bounded by
 /// [`echoed_resource_id`], as every refusal quoting a caller-chosen id is.
-pub fn vpc_endpoint_not_owned_message(vpc_endpoint_id: &str) -> String {
-    format!(
-        "user {owner} does not own a resource {endpoint}",
-        owner = ::engine::emulator_account_id(),
-        endpoint = echoed_resource_id(vpc_endpoint_id),
-    )
+pub fn unresolvable_vpc_endpoint_message(vpc_endpoint_id: &str) -> String {
+    let endpoint = echoed_resource_id(vpc_endpoint_id);
+    if issued_id_is_well_formed(VPC_ENDPOINT_ID_PREFIX, vpc_endpoint_id) {
+        id_not_found_message(VPC_ENDPOINT_ID_KIND, &endpoint)
+    } else {
+        format!(
+            "user {owner} does not own a resource {endpoint}",
+            owner = ::engine::emulator_account_id(),
+        )
+    }
 }
 
 /// `InvalidVpcEndpointServiceId.NotFound` (HTTP 400): the request named a VPC endpoint
@@ -2932,6 +3292,31 @@ pub const MAX_STORED_RECORDS_PER_STORE: usize = 4096;
 pub const STORED_RECORD_OVERHEAD_BYTES: usize = 512;
 
 impl ComAmazonawsEc2Amazonec2State {
+    /// Whether the transit gateway `transit_gateway_id` has a VPC attachment to `vpc_id` that
+    /// still carries traffic.
+    ///
+    /// "You must create a transit gateway attachment to a VPC before traffic from that VPC can
+    /// reach the transit gateway" (Amazon VPC Transit Gateways guide, "Transit gateway
+    /// attachments to a VPC"): the attachment IS the connection between the two, so this is
+    /// what anything that has to know whether a VPC reaches a gateway asks — a route pointing
+    /// at a gateway no attachment of this VPC reaches would forward nothing.
+    ///
+    /// An attachment the lifecycle has FINISHED with carries no traffic any more
+    /// ([`transit_gateway_attachment_is_finished`]), so it is not one, on exactly the terms
+    /// [`Self::transit_gateway_attachments_of`] reads an attachment the gateway still holds.
+    pub fn transit_gateway_is_attached_to_vpc(
+        &self,
+        transit_gateway_id: &str,
+        vpc_id: &str,
+    ) -> bool {
+        self.transit_gateway_attachments.values().any(|record| {
+            record.view.transit_gateway_id() == Some(transit_gateway_id)
+                && record.view.resource_type() == TRANSIT_GATEWAY_ATTACHMENT_RESOURCE_TYPE_VPC
+                && record.view.resource_id() == Some(vpc_id)
+                && !transit_gateway_attachment_is_finished(record.view.state())
+        })
+    }
+
     /// Whether another transit gateway attachment fits inside the store's ceiling
     /// ([`MAX_STORED_RECORDS_PER_STORE`]).
     ///

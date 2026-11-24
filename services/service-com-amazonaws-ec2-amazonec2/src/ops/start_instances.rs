@@ -149,11 +149,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::scaffolded::Scaffolded;
         use crate::state::{
-            deduplicate_ids, require_known_instance, require_service_state, InstanceStateName,
-            PendingTransition, MAX_RESOURCE_IDS, TRANSITION_DELAY,
+            deduplicate_ids, request_region, require_instance_record,
+            require_service_state, InstanceStateName, PendingTransition, MAX_RESOURCE_IDS,
+            TRANSITION_DELAY,
         };
 
-        let _ = ctx;
+        // EC2 is a REGIONAL service: the instances this call may start are the ones of the
+        // Region the request was signed for, so that Region is what each named id is
+        // resolved against below.
+        let region = request_region(ctx.parts());
 
         if input.instance_ids.is_empty() {
             return Err(Scaffolded::missing_parameter(
@@ -179,10 +183,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The whole batch is checked first: EC2 refuses the call rather than starting
         // some of the instances it names.
         for instance_id in &instance_ids {
-            require_known_instance(&store, instance_id)?;
-            let Some(instance) = store.instances.get(instance_id) else {
-                continue;
-            };
+            // An instance of ANOTHER Region is no instance this request can name: EC2 is
+            // reached through a regional endpoint, so the id names nothing here.
+            let instance = require_instance_record(&store, &region, instance_id)?;
             if !matches!(
                 instance.state,
                 InstanceStateName::Stopped
@@ -203,6 +206,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         let mut changes: Vec<InstanceStateChange> = Vec::new();
+        // The instances this call really MOVED, which are the ones whose moves it publishes:
+        // one already pending or running moved nowhere here and announces nothing.
+        let mut moved: Vec<String> = Vec::new();
         for instance_id in &instance_ids {
             let Some(instance) = store.instances.get_mut(instance_id) else {
                 continue;
@@ -223,12 +229,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // the stop no longer describes its state.
                 instance.state_transition_reason = None;
                 instance.state_reason = None;
+                moved.push(instance_id.clone());
             }
             changes.push(InstanceStateChange {
                 instance_id: Some(instance_id.clone()),
                 previous_state: Some(previous.view()),
                 current_state: Some(instance.state.view()),
             });
+        }
+
+        // The moves this call made, published for whatever watches instances: the `pending`
+        // each instance is in now and the `running` the clock owes it, each when that move
+        // falls due ([`crate::state::InstanceStateNotification`]). Rendered from the STORED
+        // instances and handed on below with the guard already given back: a lock of this
+        // store is never held while another service is called.
+        let announced =
+            store.instance_state_change_notifications(&moved, ::std::time::Instant::now());
+        drop(store);
+        for notification in announced {
+            notification.publish_when_due(state.clone(), ctx.callback().clone());
         }
 
         Ok(StartInstancesOutput {

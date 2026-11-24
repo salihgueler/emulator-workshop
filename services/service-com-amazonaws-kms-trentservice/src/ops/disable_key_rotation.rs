@@ -198,8 +198,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // Who the request speaks for, read BEFORE this service's store is locked: the
+        // stores that answer for a caller belong to other services.
+        let caller = crate::state::authorization::caller(&*self.engine, ctx);
+
         let region = crate::state::request_region(ctx);
         let mut state = state.lock();
+
+        // "Specify the key ID or key ARN of the KMS key"
+        // (`smithy_query(query="doc",shape="DisableKeyRotationRequest",member="KeyId")`):
+        // an alias is not one of the forms this member accepts, so it is refused for its
+        // KIND before anything is resolved
+        // (`crate::state::aliases_not_supported`).
+        if crate::state::names_an_alias(&input.key_id) {
+            return Err(DisableKeyRotationErrorModeled::InvalidArnException(
+                crate::state::aliases_not_supported(),
+            )
+            .into());
+        }
+
         let key = match state.resolve_mut(&region, &input.key_id) {
             crate::state::KeyRefMut::Found(key) => key,
             crate::state::KeyRefMut::UnauthorizedAccount => {
@@ -222,6 +239,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .into());
             }
         };
+
+        // Clearing a key's automatic rotation schedule CHANGES the key, so it is an
+        // administration of it, decided the same way `EnableKeyRotation` decides setting
+        // one (`crate::state::authorization::authorize_key_administration`): a key Amazon
+        // Web Services manages is administered by the service that owns it, so the
+        // account's call holds no permission for it and the schedule stays as it was.
+        crate::state::authorization::check_key_administration(&caller, key, Self::NAME)?;
 
         // The keys whose automatic rotation a caller may turn OFF are exactly those it
         // may turn on, so both operations read the same gate.

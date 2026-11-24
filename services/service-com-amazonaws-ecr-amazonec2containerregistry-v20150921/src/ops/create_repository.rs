@@ -2,9 +2,11 @@
 
 //! @op CreateRepository
 //! Creates a repository in this emulator's registry: the record is persisted in
-//! [`crate::state`] and every member of the returned `Repository` — its ARN, its URI,
-//! its creation instant and its settings — is computed once here and read back by
-//! every later operation. A second create of the same name is refused.
+//! [`crate::state`] and every member of the returned `Repository` — its ARN, its creation
+//! instant and its settings — is computed once here and read back by every later operation,
+//! beside the URI it is pushed and pulled at, which is the address this emulator answers the
+//! reading caller's registry requests at ([`crate::state::registry_address`]). A second
+//! create of the same name is refused.
 //!
 //! ## Shape of an operation
 //!
@@ -165,6 +167,51 @@ fn fault_error(fault: crate::state::Fault) -> CreateRepositoryErrorModeled {
     }
 }
 
+/// Whether this registry can hold a repository named `name` in `region` at all: no
+/// repository of that name there already, and room under the store's own cap.
+///
+/// Judged TWICE by this operation — once before the grant a KMS-encrypted repository needs is
+/// taken on the account's key, and once on the state the record is finally written against —
+/// so the two readings are one function and cannot word the same refusal differently.
+fn available(
+    store: &crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
+    region: &str,
+    name: &str,
+) -> Result<(), CreateRepositoryError> {
+    if store
+        .repositories
+        .contains_key(&crate::state::repository_key(region, name))
+    {
+        return Err(
+            CreateRepositoryErrorModeled::RepositoryAlreadyExistsException(
+                RepositoryAlreadyExistsException {
+                    message: Some(format!(
+                        "The repository with name '{name}' already exists in the registry \
+                         with id '{}'",
+                        crate::state::registry_id()
+                    )),
+                },
+            )
+            .into(),
+        );
+    }
+
+    // The store is bounded: past its cap a create is refused rather than adding another
+    // record. See [`crate::state::MAX_REPOSITORIES`].
+    if store.repositories.len() >= crate::state::MAX_REPOSITORIES {
+        return Err(
+            CreateRepositoryErrorModeled::LimitExceededException(LimitExceededException {
+                message: Some(format!(
+                    "this registry already holds the maximum of {} repositories",
+                    crate::state::MAX_REPOSITORIES
+                )),
+            })
+            .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The `CreateRepository` operation.
 ///
 /// Owns the shared engine (the constructor seam) and implements
@@ -208,9 +255,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // `registryId` names the registry to create the repository in; this emulator
-        // serves exactly one registry — its own account's.
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
+        // `registryId` names the registry to create the repository in, and a registry
+        // belongs to ONE account: naming another account's is an authorization question
+        // about that account's resources rather than a malformed parameter
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
 
         // "If this parameter is omitted, the default setting of MUTABLE will be used."
         // A value outside `ImageTagMutability` was already refused at the boundary.
@@ -235,14 +290,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             });
         // Only the KMS encryption types take a key: AES256 encrypts the repository with
         // an Amazon S3-managed key, so a `kmsKey` beside it cannot be honoured. The
-        // model cannot express the pairing, so it is checked here.
+        // model cannot express the pairing, so it is checked here, and stated in the
+        // clause every refused parameter of this service is stated in.
         if encryption.kms_key.is_some()
             && encryption.encryption_type == crate::state::S3_MANAGED_ENCRYPTION_TYPE
         {
-            return Err(fault_error(crate::state::Fault::InvalidParameter(
-                "encryptionConfiguration.kmsKey cannot be specified with the AES256 \
-                 encryption type"
-                    .to_string(),
+            return Err(fault_error(crate::state::encryption_key_not_for_type(
+                &encryption.encryption_type,
             ))
             .into());
         }
@@ -256,83 +310,126 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         crate::state::check_tag_count(&[], &tags).map_err(fault_error)?;
 
         let now = ::std::time::SystemTime::now();
-        // ECR is regional: the ARN and the repository's URI both name the Region the
-        // request was signed for, since a registry is one account's in one Region
-        // (`crate::state::repository_uri`).
+        // ECR is regional: the repository's ARN names the Region the request was signed
+        // for, since a registry is one account's in one Region, and the record is keyed by
+        // it (`crate::state::registry_address`).
         let region = crate::state::request_region(ctx.parts());
         let name = input.repository_name;
-        let mut store = state.lock();
 
-        if store.repositories.contains_key(&crate::state::repository_key(&region, &name)) {
-            return Err(
-                CreateRepositoryErrorModeled::RepositoryAlreadyExistsException(
-                    RepositoryAlreadyExistsException {
-                        message: Some(format!(
-                            "The repository with name '{name}' already exists in the \
-                             registry with id '{}'",
-                            crate::state::registry_id()
-                        )),
-                    },
-                )
-                .into(),
-            );
+        // Whether this registry can hold the repository at all is judged BEFORE the key is
+        // granted on, so a refused create takes no authorization on anybody's key.
+        available(&state.lock(), &region, &name)?;
+
+        // A repository whose encryption configuration names a key of the account's is
+        // encrypted under a key this service may use only with an authorization KMS itself
+        // holds, so creating it TAKES the grants on the key
+        // (`crate::state::key_grant`) — with no store lock held, since the call reaches
+        // another service's handler. A grant that could not be taken is not a repository
+        // that is encrypted anyway, so KMS's own answer about the key is relayed as the
+        // modelled `KmsException` and nothing is created.
+        let mut granted = Vec::new();
+        // WHICH key a KMS-encrypted repository is protected with is reported by the key's own
+        // ARN, resolved against KMS: the request names the key by "the alias, key ID, or full
+        // ARN", or names none at all, and none of those says which key protects the repository
+        // (`crate::state::encryption_key`).
+        let mut reported_key = encryption.kms_key.clone();
+        if let Some(kms_key) = crate::state::key_grant::granted_key(&encryption) {
+            match crate::state::key_grant::take(
+                ctx,
+                &region,
+                kms_key,
+                &crate::state::repository_arn(&region, &name),
+            )
+            .await
+            {
+                crate::state::key_grant::Taken::Grants(grants) => {
+                    // The grants were taken on the key KMS RESOLVED the request's reference
+                    // to, by that key's own ARN, so the repository reports the same key its
+                    // authorizations are held on.
+                    reported_key = grants
+                        .first()
+                        .map(|grant| grant.key_arn.clone())
+                        .or(reported_key);
+                    granted = grants;
+                }
+                crate::state::key_grant::Taken::Refused { kms_error, message } => {
+                    return Err(CreateRepositoryErrorModeled::KmsException(KmsException {
+                        message: Some(message),
+                        kms_error: Some(kms_error),
+                    })
+                    .into());
+                }
+                // KMS established nothing about the key, so nothing is refused: the
+                // repository is created and holds no grant (see that module's docs).
+                crate::state::key_grant::Taken::Unknown => {}
+            }
+        } else if crate::state::encryption_key::under_a_kms_key(&encryption) {
+            // A KMS encryption type naming no key of the account's: "if no key is specified,
+            // the default Amazon Web Services managed KMS key for Amazon ECR will be used", so
+            // the repository is protected by THAT key and reports it. It is the account's own
+            // managed key rather than a key of the caller's, so no authorization is taken on it
+            // (`crate::state::key_grant`).
+            reported_key = crate::state::encryption_key::aws_managed_key(ctx, &region).await;
         }
-
-        // The store is bounded: past its cap a create is refused rather than adding
-        // another record. See [`crate::state::MAX_REPOSITORIES`].
-        if store.repositories.len() >= crate::state::MAX_REPOSITORIES {
-            return Err(
-                CreateRepositoryErrorModeled::LimitExceededException(LimitExceededException {
-                    message: Some(format!(
-                        "this registry already holds the maximum of {} repositories",
-                        crate::state::MAX_REPOSITORIES
-                    )),
-                })
-                .into(),
-            );
-        }
-
-        let mut repo = crate::state::Repo {
-            arn: crate::state::repository_arn(&region, &name),
-            // The registry this repository belongs to is this account's IN THIS REGION:
-            // the Region is part of the repository's identity, so it is stored with it
-            // and keys it ([`crate::state::repository_key`]).
-            region: region.clone(),
-            registry_id: crate::state::registry_id().to_string(),
-            name: name.clone(),
-            created_at: now,
-            image_tag_mutability: mutability,
-            image_tag_mutability_exclusion_filters: exclusion_filters,
-            // "If this parameter is not specified, it will default to false and images
-            // will not be scanned unless a scan is manually started" — the modelled
-            // `@default(false)` on `ImageScanningConfiguration$scanOnPush`. A request
-            // that names no scanning configuration still creates a repository that
-            // reports one, with scanning off.
-            image_scanning_config: input.image_scanning_configuration.unwrap_or_default(),
-            encryption_config: encryption,
-            tags: Vec::new(),
-            // A new repository carries no repository policy until
-            // `SetRepositoryPolicy` applies one.
-            policy_text: None,
-            images: ::std::collections::BTreeMap::new(),
-            tag_index: ::std::collections::BTreeMap::new(),
-            // A new repository holds no blobs: a layer is in a repository once an
-            // upload against it is completed.
-            layer_blobs: ::std::collections::BTreeMap::new(),
-            // A new repository carries no lifecycle policy, and no preview of one.
-            lifecycle_policy: None,
-            lifecycle_preview: None,
+        // The configuration the repository carries from here on names the key the resolution
+        // settled on, so every later reader of the record — `DescribeRepositories` included —
+        // reports the same key the create did.
+        let encryption = EncryptionConfiguration {
+            encryption_type: encryption.encryption_type,
+            kms_key: reported_key,
         };
 
-        // The create's tags go in through the same merge `TagResource` uses, so one key
-        // carries one value here too: a request naming a key twice stores the last value
-        // for it rather than two entries for one key.
-        repo.merge_tags(tags);
+        // Judged again under the SAME guard the record is written with: the grants above were
+        // taken with no store lock held, so another call may have taken the name in the
+        // meantime, and nothing may come between the judgement and the write.
+        let written = {
+            let mut store = state.lock();
+            match available(&store, &region, &name) {
+                Err(refusal) => Err(refusal),
+                Ok(()) => {
+                    let mut repo = crate::state::Repo::created(&region, &name, now);
+                    repo.image_tag_mutability = mutability;
+                    repo.image_tag_mutability_exclusion_filters = exclusion_filters;
+                    // "If this parameter is not specified, it will default to false and images
+                    // will not be scanned unless a scan is manually started" — the modelled
+                    // `@default(false)` on `ImageScanningConfiguration$scanOnPush`. A request
+                    // that names no scanning configuration still creates a repository that
+                    // reports one, with scanning off.
+                    repo.image_scanning_config =
+                        input.image_scanning_configuration.unwrap_or_default();
+                    repo.encryption_config = encryption;
+                    // The authorizations KMS holds for this repository's contents, so the
+                    // delete that removes the record is what retires them.
+                    repo.key_grants = granted.clone();
 
-        let repository = repo.to_repository(&crate::state::announced_registry_endpoint(ctx));
-        store
-            .repositories
-            .insert(crate::state::repository_key(&region, &name), repo);
+                    // The create's tags go in through the same merge `TagResource` uses, so
+                    // one key carries one value here too: a request naming a key twice stores
+                    // the last value for it rather than two entries for one key.
+                    repo.merge_tags(tags);
+
+                    // Reported at the address this emulator answers THIS caller's registry
+                    // requests at (`crate::state::registry_address`), which is the authority
+                    // the repository's `repositoryUri` is published on.
+                    let repository =
+                        repo.to_repository(&crate::state::announced_registry_endpoint(ctx));
+                    store
+                        .repositories
+                        .insert(crate::state::repository_key(&region, &name), repo);
+                    Ok(repository)
+                }
+            }
+        };
+
+        // A create that does not go through leaves no authorization behind on anybody's key,
+        // so the grants it took are retired — with the lock released — before its refusal is
+        // answered.
+        let repository = match written {
+            Ok(repository) => repository,
+            Err(refusal) => {
+                crate::state::key_grant::retire(ctx, &region, &granted).await;
+                return Err(refusal);
+            }
+        };
 
         Ok(CreateRepositoryOutput {
             repository: Some(repository),

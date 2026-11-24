@@ -18,7 +18,9 @@
 //! whose point-in-time recovery is off has no point in time to restore to
 //! (`PointInTimeRecoveryUnavailableException`), and a request outside the window those
 //! settings derive ([`crate::state::PointInTimeRecovery::restorable_window`]) is the
-//! `InvalidRestoreTimeException` the model declares. The restored data is the source
+//! `InvalidRestoreTimeException` the model declares, which STATES that window: the instant
+//! asked for, both bounds and the table they belong to ([`invalid_restore_time`]). The
+//! restored data is the source
 //! table's own items: this store keeps a table's current contents rather than a history
 //! of them, so the state it can restore is the one at the newest restorable point.
 //!
@@ -264,12 +266,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(bad_request)?;
 
+        // WHO this request speaks for, resolved before this service's store is locked: the
+        // restore reads the SOURCE table, so it is authorized against that table's own
+        // policy and the caller's documents ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
 
         let source = store
             .table(&region, &source_name)
-            .map_err(|error| lift(&source_name, error))?;
+            .map_err(|error| lift(addressed_source(&input, &source_name), error))?;
+        // A caller the policies in force do not let restore this table is refused before
+        // anything is written, so no restored table is left behind.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            source,
+            "dynamodb:RestoreTableToPointInTime",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
         // "Point in time recovery has not yet been enabled for this source table"
         // (`PointInTimeRecoveryUnavailableException`): a table whose recovery is off has
         // no restorable window at all, so there is no point in time to restore to.
@@ -278,8 +294,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(recovery_unavailable(&source_name));
         };
         // The point in time this restore reads the source table at: the one the request
-        // names, or the newest restorable one where it asks for the latest.
-        let point = restore_point(&input, earliest, latest)?;
+        // names, or the newest restorable one where it asks for the latest. A point
+        // outside the window is refused naming that window and the table it belongs to,
+        // so the two bounds and the source name travel with the request's own instant.
+        let point = restore_point(&input, earliest, latest, &source_name)?;
 
         let (billing_mode, provisioned_throughput) =
             restored_capacity(&input, source).map_err(bad_request)?;
@@ -316,6 +334,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`$VectorIndexOverride`), and an override that names any is refused above, so
         // the restored table carries the source's as they stand.
         let vector_indexes = restored_vector_indexes(source, &region, &target, now);
+        // A restore CREATES a table, so the capacity it reinstates is held to the per-table
+        // throughput quota a create is held to
+        // ([`crate::state::check_table_capacity_quota`]).
+        if let Some(refusal) = crate::state::check_table_capacity_quota(
+            &region,
+            provisioned_throughput.iter().chain(
+                global_secondary_indexes
+                    .iter()
+                    .filter_map(|index| index.provisioned_throughput.as_ref()),
+            ),
+        ) {
+            return Err(limit_exceeded(refusal));
+        }
         let key_schema = source.key_schema.clone();
         let attribute_definitions = source.attribute_definitions.clone();
         let table_class = source.table_class.clone();
@@ -590,12 +621,14 @@ fn sse_unresolved(fault: crate::state::SseFault) -> RestoreTableToPointInTimeErr
 /// table with the name TableName does not currently exist within the subscriber's account
 /// or the subscriber is operating in the wrong Amazon Web Services Region" — which is the
 /// miss this operation models, rather than the control plane's `ResourceNotFoundException`,
-/// which it does not.
-fn lift(source: &str, error: crate::state::RequestError) -> RestoreTableToPointInTimeError {
+/// which it does not. The message echoes the value the request ADDRESSED the source by,
+/// exactly as it was sent ([`addressed_source`]), rather than anything this service read
+/// out of it.
+fn lift(addressed: &str, error: crate::state::RequestError) -> RestoreTableToPointInTimeError {
     match error {
         crate::state::RequestError::NotFound(_) => {
             RestoreTableToPointInTimeErrorModeled::TableNotFoundException(TableNotFoundException {
-                message: Some(crate::state::table_not_found_message(source)),
+                message: Some(crate::state::table_not_found_message(addressed)),
             })
             .into()
         }
@@ -603,6 +636,21 @@ fn lift(source: &str, error: crate::state::RequestError) -> RestoreTableToPointI
             crate::scaffolded::Scaffolded::validation(message)
         }
     }
+}
+
+/// The value this request ADDRESSED its source table by, as a refusal echoes it: the ARN
+/// where the request addressed the table by ARN ("The DynamoDB table that will be restored.
+/// This value is an Amazon Resource Name (ARN)" — `$SourceTableArn`), and otherwise the
+/// table the NAME member resolved to ("Name of the source table that is being restored" —
+/// `$SourceTableName`, which carries either documented form of the table).
+///
+/// An ARN-addressed request therefore reads its own ARN back, exactly as the other
+/// ARN-addressed operation of this surface does
+/// (`crate::ops::export_table_to_point_in_time`), and a name-addressed one reads the table
+/// the name resolved to, exactly as the `TableName`-addressed operations do
+/// (`crate::ops::create_backup`).
+fn addressed_source<'r>(input: &'r RestoreTableToPointInTimeInput, resolved: &'r str) -> &'r str {
+    input.source_table_arn.as_deref().unwrap_or(resolved)
 }
 
 /// The source table this restore reads, from the two members that can name it: "The
@@ -650,19 +698,20 @@ fn resolved_source(
 /// the latest possible time" (`$UseLatestRestorableTime`). The two selectors name
 /// different instants, so a request that sets both names no single point, and one that
 /// sets neither names none at all. A named instant must lie inside the restorable window,
-/// which is what `InvalidRestoreTimeException` states: "RestoreDateTime must be between
-/// EarliestRestorableDateTime and LatestRestorableDateTime".
+/// and one that does not is the refusal that names that window
+/// ([`invalid_restore_time`]).
 fn restore_point(
     input: &RestoreTableToPointInTimeInput,
     earliest: ::std::time::SystemTime,
     latest: ::std::time::SystemTime,
+    table: &str,
 ) -> Result<::std::time::SystemTime, RestoreTableToPointInTimeError> {
     let use_latest = input.use_latest_restorable_time.unwrap_or(false);
     match (use_latest, input.restore_date_time.as_ref()) {
         (true, None) => Ok(latest),
         (false, Some(requested)) => {
-            let point = ::std::time::SystemTime::try_from(*requested)
-                .map_err(|_| invalid_restore_time())?;
+            let outside = || invalid_restore_time(*requested, earliest, latest, table);
+            let point = ::std::time::SystemTime::try_from(*requested).map_err(|_| outside())?;
             // The window's bounds are reported at the precision a timestamp carries on
             // the wire, and the point is read back at that same precision
             // ([`crate::state::at_nearest_timestamp_precision`]), so a client that sends
@@ -670,14 +719,20 @@ fn restore_point(
             // landing a fraction outside it.
             let point = crate::state::at_nearest_timestamp_precision(point);
             if point < earliest || point > latest {
-                return Err(invalid_restore_time());
+                return Err(outside());
             }
             Ok(point)
         }
-        (true, Some(_)) => Err(crate::scaffolded::Scaffolded::validation(
-            "One or more parameter values were invalid: RestoreDateTime cannot be specified \
-             when UseLatestRestorableTime is true",
-        )),
+        // The two selectors name DIFFERENT instants, so a request that sets both names no
+        // single point: the refusal states which pair contradicts itself and which of the
+        // two the caller has to keep, under the sentence this surface states a request it
+        // cannot act on with ([`crate::state::INVALID_REQUEST_PREFIX`]).
+        (true, Some(_)) => Err(crate::scaffolded::Scaffolded::validation(format!(
+            "{}Both RestoreDateTime and UseLatestRestorableTime cannot be set for \
+             point-in-time restore request. Please specify either RestoreDateTime time or \
+             UseLatestRestorableTime",
+            crate::state::INVALID_REQUEST_PREFIX
+        ))),
         (false, None) => Err(crate::scaffolded::Scaffolded::validation(
             "One or more parameter values were invalid: either RestoreDateTime or \
              UseLatestRestorableTime must be specified",
@@ -685,25 +740,48 @@ fn restore_point(
     }
 }
 
-/// The modelled refusal of a point in time outside the source table's restorable window,
-/// worded as the model states the error: "An invalid restore time was specified.
-/// RestoreDateTime must be between EarliestRestorableDateTime and
-/// LatestRestorableDateTime" (`InvalidRestoreTimeException`), with the two member names
-/// standing for the window as the recorded refusal of this operation writes them.
+/// The modelled refusal of a point in time outside the source table's restorable window.
 ///
-/// The window's own bounds are NOT echoed: they move with the clock, and
-/// `DescribeContinuousBackups` is where a caller reads them.
-fn invalid_restore_time() -> RestoreTableToPointInTimeError {
+/// The sentence states WHICH window the instant missed: the instant the request named, the
+/// two bounds the source table's own continuous-backups settings derive
+/// ([`crate::state::PointInTimeRecovery::restorable_window`]) and the table they belong to,
+/// each interpolated into the fixed frame DynamoDB refuses such a restore with. The members
+/// it names are the ones `InvalidRestoreTimeException` is documented against —
+/// "RestoreDateTime must be between EarliestRestorableDateTime and
+/// LatestRestorableDateTime" — so a caller reads the window it has to correct the request
+/// to out of the refusal itself rather than from a second call.
+fn invalid_restore_time(
+    requested: ::aws_smithy_types::DateTime,
+    earliest: ::std::time::SystemTime,
+    latest: ::std::time::SystemTime,
+    table: &str,
+) -> RestoreTableToPointInTimeError {
     RestoreTableToPointInTimeErrorModeled::InvalidRestoreTimeException(
         InvalidRestoreTimeException {
-            message: Some(
-                "An invalid restore time was specified. RestoreDateTime must be between \
-                 EarliestRestorableDateTime and LatestRestorableDateTime"
-                    .to_string(),
-            ),
+            message: Some(format!(
+                "RestoreDateTime '{}' must be within EarliestRestorableDateTime '{}' and \
+                 LatestRestorableDateTime '{}' for table '{table}'",
+                refusal_instant(requested),
+                refusal_instant(::aws_smithy_types::DateTime::from(earliest)),
+                refusal_instant(::aws_smithy_types::DateTime::from(latest)),
+            )),
         },
     )
     .into()
+}
+
+/// One instant as this refusal names it: the date-time form (`2020-09-13T12:26:40Z`), at
+/// WHOLE-SECOND resolution, which is the precision DynamoDB states a restore window's
+/// bounds and the instant that missed them at — finer digits would state a precision the
+/// sentence does not carry, and a client comparing what it sent with what it reads back
+/// would see two different renderings of one instant.
+///
+/// An instant too far out to render in that form at all is named by the epoch second it
+/// carries, so a refusal always names the value the request sent.
+fn refusal_instant(instant: ::aws_smithy_types::DateTime) -> String {
+    ::aws_smithy_types::DateTime::from_secs(instant.secs())
+        .fmt(::aws_smithy_types::date_time::Format::DateTime)
+        .unwrap_or_else(|_| instant.secs().to_string())
 }
 
 /// The first input member present that no stored table carries yet, if any.
@@ -748,28 +826,22 @@ fn unsupported_member(input: &RestoreTableToPointInTimeInput) -> Option<&'static
 fn clamped_overrides(
     input: &RestoreTableToPointInTimeInput,
 ) -> Result<(), crate::state::RequestError> {
-    let indexes = input
-        .global_secondary_index_override
-        .as_ref()
-        .map_or(0, Vec::len);
-    if indexes > crate::state::MAX_GLOBAL_SECONDARY_INDEXES {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid GlobalSecondaryIndexOverride: a table may carry at most {} global \
-             secondary indexes, got {indexes}",
-            crate::state::MAX_GLOBAL_SECONDARY_INDEXES
-        )));
-    }
-    let local_indexes = input
-        .local_secondary_index_override
-        .as_ref()
-        .map_or(0, Vec::len);
-    if local_indexes > crate::state::MAX_LOCAL_SECONDARY_INDEXES {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid LocalSecondaryIndexOverride: a table may carry at most {} local \
-             secondary indexes, got {local_indexes}",
-            crate::state::MAX_LOCAL_SECONDARY_INDEXES
-        )));
-    }
+    crate::state::check_index_count(
+        GLOBAL_SECONDARY_INDEX_OVERRIDE_MEMBER,
+        input
+            .global_secondary_index_override
+            .as_ref()
+            .map_or(0, Vec::len),
+        crate::state::MAX_GLOBAL_SECONDARY_INDEXES,
+    )?;
+    crate::state::check_index_count(
+        LOCAL_SECONDARY_INDEX_OVERRIDE_MEMBER,
+        input
+            .local_secondary_index_override
+            .as_ref()
+            .map_or(0, Vec::len),
+        crate::state::MAX_LOCAL_SECONDARY_INDEXES,
+    )?;
     for index in input.global_secondary_index_override.iter().flatten() {
         if index.warm_throughput.is_some() {
             return Err(crate::state::RequestError::Validation(format!(
@@ -781,6 +853,11 @@ fn clamped_overrides(
     }
     Ok(())
 }
+
+/// The two members this operation's index overrides arrive in, as the model spells them on
+/// the wire — which is how the refusal of a list past the per-table limit names it.
+const GLOBAL_SECONDARY_INDEX_OVERRIDE_MEMBER: &str = "GlobalSecondaryIndexOverride";
+const LOCAL_SECONDARY_INDEX_OVERRIDE_MEMBER: &str = "LocalSecondaryIndexOverride";
 
 /// The capacity mode and provisioned throughput the restored table starts life with.
 ///
@@ -880,9 +957,7 @@ fn restored_indexes(
     let mut indexes: Vec<crate::state::GlobalSecondaryIndex> = Vec::new();
     for (name, restated) in selected {
         if indexes.iter().any(|stored| stored.name == name) {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid GlobalSecondaryIndexOverride: duplicate index name {name}"
-            )));
+            return Err(crate::state::duplicate_index_name(&name));
         }
         let Some(existing) = source
             .global_secondary_indexes
@@ -923,6 +998,9 @@ fn restored_indexes(
             ),
             reported_counters: crate::state::MeteredCounters::new(now),
             contributor_insights: crate::state::ContributorInsights::default(),
+            // Restored WITH the table, so it reports no `Backfilling`, exactly as an
+            // index created with a table does ([`crate::state::IndexBackfill`]).
+            backfill: crate::state::IndexBackfill::WithTable,
         });
     }
     Ok(indexes)
@@ -950,6 +1028,9 @@ fn restored_vector_indexes(
             transient_status: crate::state::IndexStatus::Creating,
             active_at: now + crate::state::STATUS_TRANSITION,
             reported_counters: crate::state::MeteredCounters::new(now),
+            // Restored WITH the table, whatever the SOURCE index was reporting, so it
+            // reports no `Backfilling` ([`crate::state::IndexBackfill`]).
+            backfill: crate::state::IndexBackfill::WithTable,
             ..index.clone()
         })
         .collect()
@@ -981,9 +1062,7 @@ fn restored_local_indexes(
     let mut indexes: Vec<crate::state::LocalSecondaryIndex> = Vec::new();
     for name in selected {
         if indexes.iter().any(|stored| stored.name == name) {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid LocalSecondaryIndexOverride: duplicate index name {name}"
-            )));
+            return Err(crate::state::duplicate_index_name(&name));
         }
         let Some(existing) = source
             .local_secondary_indexes

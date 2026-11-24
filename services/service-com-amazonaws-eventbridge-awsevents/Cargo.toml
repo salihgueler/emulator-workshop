@@ -77,6 +77,11 @@ aws-sdk-cloudwatchlogs = { version = "1", default-features = false }
 # over the same in-process callback: the stream then buffers the record and
 # delivers it to its own destination.
 aws-sdk-firehose = { version = "1", default-features = false }
+# An Amazon ECS cluster target is delivered to by RUNNING the task its
+# `EcsParameters` describe in that cluster (`RunTask`), over the same in-process
+# callback; the revision that run hands its roles over from is read back through
+# `DescribeTaskDefinition`.
+aws-sdk-ecs = { version = "1", default-features = false }
 # `FailedInvocations`, the metric EventBridge counts an undeliverable event on,
 # is appended to the CloudWatch store in the SAME shared engine (the `AWS/Events`
 # namespace). CloudWatch refuses a `PutMetricData` into a reserved `AWS/`
@@ -103,6 +108,19 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 # target's role carries, `glue:notifyEvent`, belongs to no operation of the Glue
 # model — so the delivery writes the very store `GetWorkflowRuns` reads, exactly
 # as this service's own metrics are written into CloudWatch's.
+# A rule target that is an AWS AppSync GraphQL API field is delivered to by
+# EXECUTING the target's `AppSyncParameters.GraphQLOperation` against that API's
+# own GraphQL endpoint (`ops::put_events::app_sync`). That endpoint is a socket
+# the AppSync service serves per API rather than a route of this emulator's front
+# door, so the operation is handed to it in process, the way a Glue workflow
+# target's event is handed to Glue's own store.
+# A global endpoint's failover policy WATCHES an Amazon Route 53 health check,
+# which is Route 53's resource: `CreateEndpoint`/`UpdateEndpoint` resolve it
+# through that service's own `GetHealthCheck` over the in-process callback
+# (`state::endpoint_health_check`) instead of keeping a second opinion about
+# which health checks exist. Only the generated client is needed — the emulator
+# supplies the transport.
+aws-sdk-route53 = { version = "1", default-features = false }
 # `uuid`: a state-machine target's execution is named `<event id>_<uuid>`, whose
 # suffix is a fresh v4 UUID per invocation (`ops::put_events`).
 uuid = { version = "1", features = ["v4"] }
@@ -117,6 +135,12 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
 service-com-amazonaws-kms-trentservice = { workspace = true }
 service-com-amazonaws-glue-awsglue = { workspace = true }
+
+# WASM SPIKE: not in either browser build. AppSync serves its data planes on listeners of
+# its own and links ACM, Cognito, WAF and (through ACM) Route 53 and EC2; neither build
+# mounts it.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

@@ -352,6 +352,51 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // IAM decides this call before the service looks at what it asks for: the action is
+        // this operation's own name under this service's prefix, and the resource is the
+        // function this create is ABOUT TO create, which is the resource such a call names
+        // (`crate::state::caller_authorization`). The request also publishes the condition keys
+        // the values ABOUT it carry: the configuration its own `CodeSigningConfigArn` member
+        // asks for, and the key's ABSENCE when it asks for none, since the member is optional
+        // and that absence is a fact about the request (see
+        // [`crate::state::code_signing_conditions`]); and the network placement its own
+        // `VpcConfig` asks for — the groups and subnets it names, and the VPC those subnets
+        // belong to (see [`crate::state::vpc_conditions`]). So a grant narrowed to an approved
+        // configuration, or to approved security groups, subnets or VPC, covers only the
+        // creates that ask for them. A caller the documents in force
+        // do not allow is refused 403 `AccessDeniedException` here, so nothing is created.
+        // Taken before this service's store is locked, which is the lock order the gate
+        // documents, and before the name is resolved, which is the order AWS decides in: the
+        // IAM layer sits in front of the service's own reading of the request, so a caller the
+        // documents do not allow learns nothing about what this account holds and nothing
+        // about whether the name it sent is one this service would have accepted. A value that
+        // addresses no function of this endpoint therefore has no ARN to be judged on and is
+        // decided against the any-resource wildcard, exactly as IAM writes the resource of
+        // such a request (`crate::state::invoke_authorization::ANY_RESOURCE`).
+        let mut request_conditions =
+            crate::state::code_signing_config_conditions(input.code_signing_config_arn.as_deref());
+        request_conditions.extend(crate::state::vpc_config_conditions(
+            &*self.engine,
+            input.vpc_config.as_ref(),
+        ));
+        let published_keys: Vec<&str> = crate::state::CODE_SIGNING_CONFIG_CONDITION_KEYS
+            .iter()
+            .chain(crate::state::VPC_CONFIG_CONDITION_KEYS)
+            .copied()
+            .collect();
+        crate::state::authorize_caller_with_conditions(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::invoke_authorization::addressed_resource(
+                &crate::state::request_region(ctx),
+                &input.function_name,
+                None,
+            ),
+            &request_conditions,
+            &published_keys,
+        )?;
+
         let reference = crate::state::parse_function_reference(&input.function_name)
             .ok_or_else(|| invalid_parameter(format!(
                 "1 validation error detected: Value '{}' at 'functionName' failed to satisfy \
@@ -426,6 +471,36 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::log_level_format_refusal(input.logging_config.as_ref())
         {
             return Err(invalid_parameter(message.to_string()));
+        }
+
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the members carrying this model's
+        // "an ARN, or nothing at all" expression are judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before anything is
+        // created.
+        if let Some(message) = crate::state::arn_or_empty_refusal(&[
+            (&["KMSKeyArn"], input.kms_key_arn.as_deref()),
+            (
+                &["DeadLetterConfig", "TargetArn"],
+                input
+                    .dead_letter_config
+                    .as_ref()
+                    .and_then(|config| config.target_arn.as_deref()),
+            ),
+            (
+                &["DurableConfig", "KMSKeyArn"],
+                input
+                    .durable_config
+                    .as_ref()
+                    .and_then(|config| config.kms_key_arn.as_deref()),
+            ),
+            (
+                &["Code", "SourceKMSKeyArn"],
+                input.code.source_kms_key_arn.as_deref(),
+            ),
+        ]) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
         let mut code = package_code(&package_type, &input)?;
@@ -522,6 +597,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // WHO signed the package this create deploys, read out of the signature the package
+        // itself carries and verified against the signing service that made it (see
+        // [`crate::state::verified_package_signature`]). Read HERE, before the store is
+        // reached, for both reasons the Amazon S3 read above is: it is a call back into the
+        // engine, across which no store guard may be held, and reading the archive is work
+        // this emulator does off the thread serving the request. It is what the code-signing
+        // configuration's allowed publishers are checked against below, and what the stored
+        // configuration reports as `SigningProfileVersionArn` and `SigningJobArn`.
+        let package_signature =
+            crate::state::verified_package_signature(&*self.engine, code.zip_bytes.as_deref())
+                .await;
+
+        // "The ARN of the Key Management Service (KMS) customer managed key that's used to
+        // encrypt your function's .zip deployment package" (`Code$SourceKMSKeyArn`): Lambda
+        // DECRYPTS that package under the key when it deploys the function, so the key has to
+        // be one the key service resolves at this moment. A key it holds no record of is
+        // refused here, before anything is stored, and the refusal relays the key service's
+        // own answer — the exception class it stated and the sentence it stated about the key —
+        // inside Lambda's own sentence for the key it could not find (see
+        // [`crate::state::absent_source_key_refusal`], including the answers that establish
+        // nothing about the key and refuse nothing). Asked over the emulator's own in-process
+        // seam with no store guard held, exactly as the role below is.
+        if let Some(message) = crate::state::absent_source_key_refusal(
+            ctx.callback(),
+            &region,
+            code.source_kms_key_arn.as_deref(),
+        )
+        .await
+        {
+            return Err(invalid_parameter(message));
+        }
+
         // "To create a function, you need a deployment package and an execution role."
         // The function RUNS AS the role the request names, so that role is resolved
         // before anything is written: a role this emulator's own IAM HOLDS whose trust
@@ -544,6 +651,56 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(
                 crate::state::ROLE_NOT_ASSUMABLE_MESSAGE.to_string(),
             ));
+        }
+
+        // "The ARN of the Key Management Service (KMS) customer managed key that's used to
+        // encrypt your function's environment variables" (`KMSKeyArn`): storing them under
+        // that key ENCRYPTS them, so the key has to be one the key service resolves at this
+        // moment. A key it holds no record of is refused here, before anything is stored, and
+        // the refusal relays the key service's own answer — the same one reading of that
+        // answer every operation that configures or uses an environment key shares (see
+        // [`crate::state::absent_environment_key_refusal`], including the answers that
+        // establish nothing about the key and refuse nothing). Asked over the emulator's own
+        // in-process seam with no store guard held, exactly as the role above is.
+        if let Some(message) = crate::state::absent_environment_key_refusal(
+            ctx.callback(),
+            &region,
+            input.kms_key_arn.as_deref(),
+        )
+        .await
+        {
+            return Err(invalid_parameter(message));
+        }
+
+        // "Environment variables that are accessible from function code during execution",
+        // under the same quota every operation that accepts a set of them applies. Read ONCE
+        // here, so the encryption below and the record built further down hold the same set;
+        // the refusal a set that rule rejects gets is still answered where it was, with every
+        // other refusal, so the order a client sees is unchanged.
+        let requested_environment = crate::state::environment_variables(input.environment.as_ref());
+
+        // The key the variables are stored under has to be able to PERFORM that encryption,
+        // not merely exist: Lambda encrypts them as the function is created, so a key the key
+        // service holds that cannot encrypt under the default symmetric algorithm is an
+        // encryption that fails and a function that is never created (see
+        // [`crate::state::unencryptable_environment_refusal`]). A set the environment rule
+        // itself rejects has no encryption to perform here: it is left to the refusal it
+        // already gets below.
+        if let Ok(variables) = &requested_environment {
+            if let Some(message) = crate::state::unencryptable_environment_refusal(
+                ctx.callback(),
+                &region,
+                input.kms_key_arn.as_deref(),
+                variables,
+            )
+            .await
+            {
+                return Err(CreateFunctionErrorModeled::ServiceException(ServiceException {
+                    r#type: None,
+                    message: Some(message.to_string()),
+                })
+                .into());
+            }
         }
 
         // "To connect a function to a VPC, Lambda creates an elastic network interface for
@@ -597,7 +754,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(message));
         }
 
-        let mut store = state.lock();
+        // Read-only while every refusal below is decided: the record is stored under the
+        // guard taken again after the interfaces are placed.
+        let store = state.lock();
 
         if store.functions.contains_key(&reference.name) {
             return Err(CreateFunctionErrorModeled::ResourceConflictException(
@@ -670,11 +829,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // cannot attribute to one of its allowed publishers BLOCKED, with no
                     // function created, and the same deployment lands under the `Warn`
                     // policy — the one reading of the policy every deployment operation
-                    // shares ([`crate::state::untrusted_deployment_refusal`]). There is no
-                    // function yet, so the refusal names the one the request asked for.
+                    // shares ([`crate::state::untrusted_deployment_refusal`]), made against
+                    // the publisher the package's own signature was verified as coming from
+                    // above. There is no function yet, so the refusal names the one the
+                    // request asked for.
                     if let Some(message) = crate::state::untrusted_deployment_refusal(
                         config,
-                        crate::state::DeployedArtifact::Package(&code),
+                        crate::state::DeployedArtifact::Package(
+                            &code,
+                            package_signature.as_ref(),
+                        ),
                         &input.function_name,
                     ) {
                         return Err(
@@ -705,11 +869,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             },
         };
 
-        // "Environment variables that are accessible from function code during execution",
-        // under the same quota every operation that accepts a set of them applies. Resolved
-        // HERE, with every other refusal, so that nothing below it can turn the request away.
-        let environment = crate::state::environment_variables(input.environment.as_ref())
-            .map_err(invalid_parameter)?;
+        // The environment variables read above, answered HERE with every other refusal, so
+        // that nothing below it can turn the request away.
+        let environment = requested_environment.map_err(invalid_parameter)?;
 
         // "To connect a function to a VPC, Lambda creates an elastic network interface for
         // each subnet in your function's VPC configuration": the attachment IS those
@@ -720,12 +882,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // not resolved against that inventory (see [`crate::state::vpc_interfaces`]). Done
         // after EVERY refusal above, so a request that is turned away stands nothing up: no
         // path from here to the stored function answers anything but success.
+        //
+        // The store guard is RELEASED across the call, as it is across every other call this
+        // handler makes into the engine: standing an interface up writes ANOTHER service's
+        // state, and no guard of this service's store may be held while a second one is
+        // taken. Nothing of this function is stored yet, so there is nothing for the gap to
+        // expose; the guard is taken again below, to store the record.
+        drop(store);
         let attachment = crate::state::place_function_interfaces(
             &*self.engine,
             &region,
             &reference.name,
             input.vpc_config.as_ref(),
         );
+        let mut store = state.lock();
 
         let config = crate::state::FunctionConfig {
             name: reference.name.clone(),
@@ -778,6 +948,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 input.durable_config.as_ref(),
             ),
             tenancy_config: input.tenancy_config.clone(),
+            signing_profile_version_arn: package_signature
+                .as_ref()
+                .map(|signature| signature.profile_version_arn.clone()),
+            signing_job_arn: package_signature
+                .as_ref()
+                .and_then(|signature| signature.signing_job_arn.clone()),
         };
 
         let mut record = crate::state::FunctionRecord {
@@ -785,6 +961,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             region,
             config,
             code,
+            // Nothing is being deployed to a function that is still being created, so the
+            // package it serves is the one it was created with.
+            serving_code: None,
             // "When you create a function, Lambda provisions an instance of the
             // function and its supporting resources. [...] During this time, you can't
             // invoke or modify the function." The move to `Active` is owed by the clock
@@ -860,8 +1039,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let Some(version_number) = record.publish_next_version(config, now) else {
                 // Nothing is stored, so the interfaces the attachment stood up above belong
                 // to no function and are given back: a refused create leaves no interface
-                // holding a place in a subnet (see [`crate::state::vpc_interfaces`]).
+                // holding a place in a subnet (see [`crate::state::vpc_interfaces`]). The
+                // guard is released first, for the reason the placement released it.
                 let placed = ::std::mem::take(&mut record.vpc_network_interface_ids);
+                drop(store);
                 crate::state::release_function_interfaces(&*self.engine, &placed);
                 return Err(CreateFunctionErrorModeled::ServiceException(ServiceException {
                     r#type: None,
@@ -877,6 +1058,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         let stored_name = reference.name.clone();
+        // The conflict and the ceiling were decided before the guard was released for the
+        // interface placement, so both are asserted again HERE, where the record is stored:
+        // a name another call took in the gap is the conflict this operation answers rather
+        // than a function silently replaced, and the interfaces this call stood up are given
+        // back, exactly as they are on the publish failure above.
+        let taken = store.functions.contains_key(&stored_name);
+        let full = store.functions.len() >= crate::state::MAX_FUNCTIONS;
+        if taken || full {
+            let placed = ::std::mem::take(&mut record.vpc_network_interface_ids);
+            drop(store);
+            crate::state::release_function_interfaces(&*self.engine, &placed);
+            if taken {
+                return Err(CreateFunctionErrorModeled::ResourceConflictException(
+                    ResourceConflictException {
+                        r#type: None,
+                        message: Some(format!("Function already exist: {stored_name}")),
+                    },
+                )
+                .into());
+            }
+            return Err(CreateFunctionErrorModeled::CodeStorageExceededException(
+                CodeStorageExceededException {
+                    r#type: None,
+                    message: Some(format!(
+                        "Code storage limit exceeded: this account already holds the maximum \
+                         of {} functions.",
+                        crate::state::MAX_FUNCTIONS
+                    )),
+                },
+            )
+            .into());
+        }
         store.functions.insert(stored_name.clone(), record);
 
         // Answered by reading the record back out of the store, so GetFunction reports
@@ -946,6 +1159,18 @@ fn package_code(
         if input.handler.is_some() {
             return Err(invalid_parameter(
                 crate::state::unsupported_package_member_message("Handler", package_type),
+            ));
+        }
+        // "You can use code signing if your deployment package is a .zip file archive":
+        // the signature code signing verifies is borne by a .zip package, while an image
+        // is a reference into a registry, so asking for both at once names a control
+        // Lambda cannot apply to this function. It is refused on the PARAMETERS alone —
+        // before the image reference is followed, which is why it is stated here with the
+        // other package-type rules rather than beside the configuration lookup (see
+        // [`crate::state::CODE_SIGNING_UNSUPPORTED_FOR_IMAGE_MESSAGE`]).
+        if input.code_signing_config_arn.is_some() {
+            return Err(invalid_parameter(
+                crate::state::CODE_SIGNING_UNSUPPORTED_FOR_IMAGE_MESSAGE.to_string(),
             ));
         }
         // "A list of function layers to add to the function's EXECUTION ENVIRONMENT":

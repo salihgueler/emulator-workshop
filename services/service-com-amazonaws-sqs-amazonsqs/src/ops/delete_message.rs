@@ -187,6 +187,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // The members this call REQUIRES, in the order the model declares them
+        // (`DeleteMessageRequest`): a request carrying no value for one of them named no
+        // queue, or no message, to delete, so it is refused as the absent parameter it is —
+        // before the handle is looked up, so the commonest programming error is reported as
+        // the missing parameter it is rather than as a handle that is present and unusable.
+        if let Some(absent) = sqs::absent_required_parameter(&[
+            ("QueueUrl", &input.queue_url),
+            ("ReceiptHandle", &input.receipt_handle),
+        ]) {
+            return Err(crate::scaffolded::Scaffolded::missing_parameter(absent));
+        }
+
         let store = sqs::service_state(&*self.engine).ok_or_else(|| {
             DeleteMessageErrorModeled::UnsupportedOperation(sqs::store_unavailable())
         })?;
@@ -200,10 +212,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // borrowed for writing: it is a property of the OTHER queues of this store.
         let origin = state.receipt_handle_origin(&region, &input.queue_url, &input.receipt_handle);
         let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-            return Err(DeleteMessageErrorModeled::QueueDoesNotExist(
-                sqs::queue_does_not_exist(),
-            )
-            .into());
+            return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                .into_error(
+                    DeleteMessageErrorModeled::InvalidAddress,
+                    DeleteMessageErrorModeled::QueueDoesNotExist,
+                )
+                .into());
         };
         queue.materialise_due(now);
 
@@ -249,7 +263,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ))
             }
             Err(_) => {
-                return Err(match sqs::unresolvable_receipt_handle(origin) {
+                return Err(match sqs::unresolvable_receipt_handle(origin, ctx.parts()) {
                     // The handle names a queue incarnation this store no longer holds, so
                     // the queue it addresses does not exist — whatever queue now carries
                     // that name.

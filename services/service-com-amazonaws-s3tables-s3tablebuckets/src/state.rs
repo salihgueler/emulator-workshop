@@ -27,6 +27,12 @@ pub use service_managed::*;
 mod maintenance_jobs;
 pub use maintenance_jobs::*;
 
+/// The state replication of a table reports for each of its destinations:
+/// which configuration replicates the table, and what the clock and the
+/// destination make of it.
+mod replication_status;
+pub use replication_status::*;
+
 /// Whether the calling principal's own identity-based IAM policies allow the
 /// action a request asks for. Named rather than glob-imported, so a handler
 /// reads `crate::state::authorization::refusal(..)` and the gate is visible at
@@ -303,18 +309,30 @@ pub fn effective_table_encryption(
     effective_bucket_encryption(table.or(table_bucket))
 }
 
+/// The identifier of the single metrics configuration a table bucket can have.
+///
+/// A table bucket has exactly ONE metrics configuration and it covers the whole
+/// bucket, so the service names it with this FIXED identifier rather than with
+/// a per-bucket or per-call value: it carries nothing from the request and
+/// nothing from state, and it is therefore the same text for every bucket, on
+/// every read, and across any number of put/delete cycles.
+pub const WHOLE_BUCKET_METRICS_CONFIGURATION_ID: &str = "EntireBucket";
+
 /// The stored form of a table bucket's metrics configuration.
 ///
 /// `PutTableBucketMetricsConfiguration` carries no settings — its whole input is
-/// the table bucket's ARN — so what a put persists is that the bucket HAS a
-/// metrics configuration, under the id the service minted for it, and that id is
-/// what a read reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetricsConfiguration {
-    /// The configuration's unique identifier, minted by this service: it
-    /// carries nothing from the request, so a caller can neither choose it nor
-    /// read a bucket's name out of it.
-    pub id: String,
+/// the table bucket's ARN — so what a put persists is only that the bucket HAS
+/// the whole-bucket metrics configuration. There is nothing per-call to hold:
+/// the id a read reports is a property of that one configuration
+/// ([`WHOLE_BUCKET_METRICS_CONFIGURATION_ID`]), not of the call that set it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricsConfiguration;
+
+impl MetricsConfiguration {
+    /// The identifier a read reports for this configuration.
+    pub fn id(&self) -> &'static str {
+        WHOLE_BUCKET_METRICS_CONFIGURATION_ID
+    }
 }
 
 /// `TableRecordExpirationStatus` — whether the records of a table expire.
@@ -885,9 +903,12 @@ pub fn effective_bucket_maintenance(
         .collect()
 }
 
-/// The stored form of the `TableBucketReplicationConfiguration` structure: the
-/// role S3 Tables replicates with, the rules that say where to, and the token
-/// that names this state of the configuration.
+/// The stored form of a replication configuration — the one record behind both
+/// `TableBucketReplicationConfiguration` and `TableReplicationConfiguration`,
+/// which the model declares with the same two members (a role and rules naming
+/// destination table buckets), one scoped to a whole table bucket and one to a
+/// single table: the role S3 Tables replicates with, the rules that say where
+/// to, and the token that names this state of the configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicationConfiguration {
     /// The ARN of the IAM role S3 Tables assumes to replicate tables.
@@ -900,6 +921,12 @@ pub struct ReplicationConfiguration {
     /// older token can tell its view is stale — the same rule a table's
     /// `versionToken` follows.
     pub version_token: String,
+    /// When the write that stored this configuration was served. Replication
+    /// of a table to a destination cannot have completed before the
+    /// configuration that replicates it was set, which is why the instant is
+    /// persisted here and the status a read reports is derived from it
+    /// ([`ComAmazonawsS3tablesS3tablebucketsState::table_replication_status`]).
+    pub configured_at: SystemTime,
 }
 
 /// One rule of a replication configuration: the destination table buckets the
@@ -1038,6 +1065,13 @@ pub struct Table {
     /// on it. Only the tables Amazon Web Services manages take one at all, so
     /// on every other table this stays `None` for the life of the record.
     pub record_expiration: Option<RecordExpiration>,
+    /// The table's OWN replication configuration, `None` until a put sets one on
+    /// it: a table is replicated by a configuration of its own only once one is
+    /// set, which is why a read or a delete of a table that has none is refused
+    /// rather than answered with a default. It is independent of the
+    /// configuration the bucket holding the table carries
+    /// ([`TableBucket::replication`]), so setting one leaves the other alone.
+    pub replication: Option<ReplicationConfiguration>,
     /// The maintenance configurations a put has set on this table, keyed by the
     /// task each settles. A task with no entry runs under the service's own
     /// defaults, which [`effective_table_maintenance`] is where it is reported
@@ -1070,6 +1104,18 @@ pub struct TableLocation {
     pub name: String,
 }
 
+/// How many bytes of entropy a table's `versionToken` carries: ten, written two
+/// lowercase hexadecimal characters per byte, so every token is twenty
+/// characters wide.
+///
+/// The model constrains a `VersionToken` only by length (`@length(1, 2048)`), so
+/// the FORM is recorded behaviour: the token this service hands back is a single
+/// unbroken run of lowercase hexadecimal characters of exactly that width —
+/// neither an identifier's hyphenated-UUID spelling nor a decimal number, whose
+/// spelling would be as wide as the value it happened to draw. Stated once here,
+/// so every operation that mints a version token mints one class of value.
+const TOKEN_STAMP_BYTES: usize = 10;
+
 /// Per-service state for com-amazonaws-s3tables-s3tablebuckets. A handler reaches it through [`service_state`].
 ///
 /// `table_buckets` is keyed by the bucket's ARN — which carries its region and
@@ -1088,19 +1134,21 @@ pub struct ComAmazonawsS3tablesS3tablebucketsState {
 }
 
 impl ComAmazonawsS3tablesS3tablebucketsState {
-    /// A fresh server-generated id, in the canonical hyphenated UUID form every
-    /// identifier this service mints carries (`tableBucketId`, `namespaceId`, the
-    /// id segment of a `tableARN`, a `versionToken`, a table's metadata file id).
+    /// The 16 bytes of entropy behind ONE minted value, whichever form it is
+    /// then laid out in ([`Self::mint_id`], [`Self::mint_opaque_token`]).
     ///
-    /// The 16 bytes behind it are a digest of the instant it is minted, this
-    /// store's mint counter and `domain` (which kind of id it is), so the id is
-    /// opaque: it carries nothing from the request, two mints never collide (the
-    /// counter separates them inside one clock tick), and two emulator runs do
-    /// not repeat each other's ids. Those bytes are then handed to the `uuid`
-    /// crate, which owns both remaining rules — the version and variant nibbles a
-    /// random-bytes UUID carries, and the canonical lowercase hyphenated
-    /// rendering — so neither is restated here to drift from the library's.
-    fn mint_id(&mut self, domain: &str) -> String {
+    /// They are a digest of the instant the value is minted, this store's mint
+    /// counter and `domain` (which kind of value it is), so what is minted
+    /// carries nothing from the request, two mints never collide (the counter
+    /// separates them inside one clock tick), and two emulator runs do not repeat
+    /// each other's values.
+    ///
+    /// The derivation is DELIBERATELY deterministic — a clock reading and a
+    /// counter, not a random source — because an emulator's minted values are
+    /// test material: none of them is a secret, nothing is authorized by holding
+    /// one, and a value a test can reason about is worth more here than an
+    /// unguessable one.
+    fn mint_entropy(&mut self, domain: &str) -> [u8; 16] {
         use ::sha2::{Digest, Sha256};
         self.minted_ids = self.minted_ids.wrapping_add(1);
         let since_epoch = SystemTime::now()
@@ -1112,10 +1160,42 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
         );
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&digest[..16]);
-        ::uuid::Builder::from_random_bytes(bytes)
+        bytes
+    }
+
+    /// A fresh server-generated id, in the canonical hyphenated UUID form every
+    /// identifier this service mints carries (`tableBucketId`, `namespaceId`, the
+    /// id segment of a `tableARN`, a table's metadata file id).
+    ///
+    /// The bytes [`Self::mint_entropy`] hands over are given to the `uuid` crate,
+    /// which owns both remaining rules — the version and variant nibbles a
+    /// random-bytes UUID carries, and the canonical lowercase hyphenated
+    /// rendering — so neither is restated here to drift from the library's.
+    fn mint_id(&mut self, domain: &str) -> String {
+        ::uuid::Builder::from_random_bytes(self.mint_entropy(domain))
             .into_uuid()
             .hyphenated()
             .to_string()
+    }
+
+    /// A fresh opaque TOKEN, laid out in the form this service's version tokens
+    /// take: the first [`TOKEN_STAMP_BYTES`] bytes [`Self::mint_entropy`] hands
+    /// over, written as lowercase hexadecimal characters, so the token carries no
+    /// structure a CLIENT could read anything out of (it is derived the
+    /// deterministic way [`Self::mint_entropy`] describes, so it is not an
+    /// unguessable value and nothing is authorized by holding one).
+    ///
+    /// Every token is the SAME width, because the width is part of the form a
+    /// client sees: the bytes are rendered two characters each, including a
+    /// leading zero, rather than as a number whose spelling shrinks with its
+    /// value.
+    ///
+    /// A token is NOT an identifier: nothing addresses a resource by one, a
+    /// caller only hands back the value it was given, and the service mints it in
+    /// a form of its own — which is why this is not [`Self::mint_id`].
+    fn mint_opaque_token(&mut self, domain: &str) -> String {
+        let entropy = self.mint_entropy(domain);
+        ::hex::encode(&entropy[..TOKEN_STAMP_BYTES])
     }
 
     /// A fresh `tableBucketId`, retried against the store so an id is never
@@ -1157,31 +1237,34 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
         }
     }
 
-    /// A fresh id for a metrics configuration, retried against the store so an
-    /// id is never reused while another configuration carries it.
-    pub fn mint_metrics_configuration_id(&mut self) -> String {
-        loop {
-            let candidate = self.mint_id("metrics-configuration");
-            if !self.table_buckets.values().any(|bucket| {
-                bucket
-                    .metrics
-                    .as_ref()
-                    .is_some_and(|metrics| metrics.id == candidate)
-            }) {
-                return candidate;
-            }
-        }
-    }
-
-    /// A fresh `versionToken` for a table that is being created or changed.
+    /// A fresh `versionToken` for a table whose metadata document this service
+    /// is writing: the table's create, and a catalog commit of a new metadata
+    /// file for it.
+    ///
+    /// A table's version token is the precondition handle `CreateTable` hands
+    /// back and `GetTable` echoes, which `DeleteTable`, `RenameTable` and
+    /// `UpdateTableMetadataLocation` compare a caller's view against — an opaque
+    /// token, not an identifier of the table, so it is minted in this service's
+    /// token form ([`Self::mint_opaque_token`]) rather than in the id form
+    /// [`Self::mint_id`] lays out.
+    ///
+    /// It is NOT minted by a write that only records a pointer or a coordinate
+    /// the caller supplies (a rename, a metadata-location update): such a write
+    /// takes the caller's token as its precondition and leaves it in place, so
+    /// the view a caller holds stays current.
     pub fn mint_version_token(&mut self) -> String {
-        self.mint_id("table-version")
+        self.mint_opaque_token("table-version")
     }
 
-    /// A fresh `versionToken` for a table bucket's replication configuration,
-    /// minted on every write of one.
+    /// A fresh `versionToken` for a replication configuration — a table
+    /// bucket's or a single table's — minted on every write of one.
+    ///
+    /// The same opaque token form a TABLE's own version token takes
+    /// ([`Self::mint_version_token`]), which is the form the recorded responses of
+    /// this service's version tokens carry, minted in its own domain so no two
+    /// tokens of one store collide.
     pub fn mint_replication_version_token(&mut self) -> String {
-        self.mint_id("table-bucket-replication-version")
+        self.mint_opaque_token("table-bucket-replication-version")
     }
 
     /// A fresh id for a table's metadata file, which names the file under the
@@ -1300,22 +1383,24 @@ pub fn decode_continuation_token(token: &str) -> Option<String> {
 /// outside the enum is refused at the boundary, so reaching here with an unknown
 /// one would mean the model changed under us; it is refused rather than silently
 /// picking an algorithm.
+///
+/// Each refusal is stated with the one FIXED sentence this service words that
+/// member's class with — [`INVALID_SSE_ALGORITHM_MESSAGE`] for the algorithm,
+/// [`INVALID_KMS_KEY_ARN_MESSAGE`] for the key — the same sentences the
+/// boundary's own constraint refusals carry ([`crate::service`]), so one member
+/// is refused one way however the value failed: a `kmsKeyArn` the configuration
+/// cannot encrypt under (absent where the algorithm takes one, present where it
+/// takes none, or outside the modelled form) names no key ARN of the one form
+/// this service takes, and the sentence that says so takes nothing from the
+/// request.
 pub fn stored_encryption(
     sse_algorithm: &str,
     kms_key_arn: Option<String>,
 ) -> Result<BucketEncryption, String> {
-    let algorithm = SseAlgorithm::from_wire(sse_algorithm).ok_or_else(|| {
-        format!("The server-side encryption algorithm {sse_algorithm} is not supported.")
-    })?;
+    let algorithm = SseAlgorithm::from_wire(sse_algorithm)
+        .ok_or_else(|| INVALID_SSE_ALGORITHM_MESSAGE.to_string())?;
     match (algorithm.takes_kms_key(), &kms_key_arn) {
-        (true, None) => Err(format!(
-            "kmsKeyArn is required when sseAlgorithm is {}.",
-            algorithm.as_wire()
-        )),
-        (false, Some(_)) => Err(format!(
-            "kmsKeyArn is not valid when sseAlgorithm is {}.",
-            algorithm.as_wire()
-        )),
+        (true, None) | (false, Some(_)) => Err(INVALID_KMS_KEY_ARN_MESSAGE.to_string()),
         _ => Ok(BucketEncryption {
             sse_algorithm: algorithm,
             kms_key_arn,
@@ -1486,16 +1571,16 @@ pub const BUCKET_POLICY_NOT_FOUND_MESSAGE: &str = "The specified bucket policy d
 /// How this service states a resource-based policy document it will not attach:
 /// text that is not a resource policy at all (not JSON, no statement, a
 /// statement naming no principal, action or effect). FIXED text, as
-/// [`INVALID_TABLE_BUCKET_NAME_MESSAGE`]: it names the CLASS of the failure and
+/// [`INVALID_TABLE_BUCKET_NAME_MESSAGE`]: it names the CLASS of the failure, says
+/// nothing about which clause of the policy grammar the document broke, and
 /// quotes nothing of the document back.
 ///
-/// This service's OWN phrase, in the form its other invalid-input sentences
-/// take: no recorded response of this emulator's corpus exercises a malformed
-/// policy on the bucket-policy put, so there is no AWS wording to reproduce for
-/// the class, and the shared policy grammar
+/// The wording is the one the recorded refusal of a malformed policy document
+/// states, not this service's own phrasing — down to the absent full stop — and
+/// the shared policy grammar
 /// (`service_common::iam_policy::PolicyDefect`) deliberately leaves the sentence
 /// to the service that refuses the document.
-pub const INVALID_RESOURCE_POLICY_MESSAGE: &str = "The specified resource policy is not valid.";
+pub const INVALID_RESOURCE_POLICY_MESSAGE: &str = "The specified policy is malformed";
 
 /// How this service states a `GetTable` request that addresses a table by
 /// neither of the two whole forms the operation offers — the table's own ARN
@@ -1540,6 +1625,17 @@ pub const ENCRYPTION_CONFIGURATION_NOT_FOUND_MESSAGE: &str =
 /// model. FIXED text, as [`BUCKET_NOT_FOUND_MESSAGE`] does for a table bucket.
 pub const NAMESPACE_NOT_FOUND_MESSAGE: &str = "The specified namespace does not exist.";
 
+/// How this service states the namespace a move would put a resource INTO when
+/// the addressed table bucket does not hold it: the same `NotFoundException`
+/// (HTTP 404) as [`NAMESPACE_NOT_FOUND_MESSAGE`], stated as its own fixed
+/// sentence because the error carries no code that tells the two apart — the
+/// namespace the resource lives in is gone, or the namespace it is being moved
+/// into was never created — and the sentence is the only discriminator a client
+/// can match on. FIXED text, as [`NAMESPACE_NOT_FOUND_MESSAGE`]: it names the
+/// class of the failure and takes nothing from the request.
+pub const DESTINATION_NAMESPACE_NOT_FOUND_MESSAGE: &str =
+    "The specified destination namespace does not exist.";
+
 /// How this service states a table the store does not hold: the
 /// `NotFoundException` (HTTP 404) the table operations model. FIXED text, as
 /// [`BUCKET_NOT_FOUND_MESSAGE`] does for a table bucket.
@@ -1574,6 +1670,15 @@ pub const NOTHING_TO_RENAME_MESSAGE: &str =
 /// configuration it addresses currently carries: the conflict with a previous
 /// write the model's `ConflictException` (HTTP 409) names. FIXED text — the
 /// token is neither echoed nor named.
+///
+/// This is the sentence of the operations that WRITE a replication
+/// configuration under a precondition — `PutTableReplication` and
+/// `PutTableBucketReplication` — and of `DeleteTableBucketReplication`, whose
+/// token names a bucket's configuration and no table. An operation whose
+/// refusal is stated against the TABLE it addresses carries
+/// [`TABLE_VERSION_TOKEN_MISMATCH_MESSAGE`] instead; the two sentences are each
+/// the one their own operations are recorded stating, so neither stands in for
+/// the other.
 pub const VERSION_TOKEN_MISMATCH_MESSAGE: &str =
     "The specified version token does not match the configuration.";
 
@@ -1582,6 +1687,11 @@ pub const VERSION_TOKEN_MISMATCH_MESSAGE: &str =
 /// [`VERSION_TOKEN_MISMATCH_MESSAGE`]: the conflict with a previous write the
 /// model's `ConflictException` (HTTP 409) names. FIXED text — the token is
 /// neither echoed nor named, and neither is the table.
+///
+/// This is the sentence of every operation whose version-token refusal is
+/// stated against the table the request addresses: `DeleteTable`,
+/// `RenameTable`, `UpdateTableMetadataLocation` and the delete of a table's own
+/// replication record, `DeleteTableReplication`.
 pub const TABLE_VERSION_TOKEN_MISMATCH_MESSAGE: &str =
     "Provided version token does not match the table version token.";
 
@@ -1617,6 +1727,13 @@ pub const INVALID_SSE_ALGORITHM_MESSAGE: &str = "The specified SSE algorithm is 
 /// patterns. FIXED text: the form it quotes is the key ARN's SHAPE, with a
 /// placeholder for each of its variable parts, so the sentence is the same
 /// whatever key the request named and nothing of that key appears in it.
+///
+/// It words every way a configuration can name no usable key: a value outside
+/// the modelled length or pattern, and a configuration whose algorithm and key
+/// disagree — `aws:kms` with no key ARN at all, or a key ARN under an algorithm
+/// that takes none ([`stored_encryption`]). In each the request names no key ARN
+/// of the one form this service encrypts under, which is what the sentence
+/// states.
 pub const INVALID_KMS_KEY_ARN_MESSAGE: &str =
     "The specified KMS key ARN is invalid. Only key ARN format \
      'arn:<partition>:kms:<region>:<account-id>:key/<key-id>' is supported.";

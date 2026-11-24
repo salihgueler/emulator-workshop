@@ -129,7 +129,9 @@ pub struct WorkflowRunEntry {
     /// with it.
     pub error_message: Option<String>,
     /// `WorkflowRunStatistics$TotalActions`: "Total number of Actions in the workflow run",
-    /// which are the actions the trigger that began the run initiates.
+    /// which are the actions the trigger that began the run initiates, plus the actions of
+    /// every gate that has since FIRED inside this run ([`Self::record_trigger_firing`]) —
+    /// each of those is an action of this run too.
     pub total_actions: i32,
     /// The job runs this run's actions began, in the order they were initiated.
     ///
@@ -137,6 +139,16 @@ pub struct WorkflowRunEntry {
     /// reports about it, is read out of the job definition the run belongs to, so a read of
     /// this workflow run reports what the clock has since made of each of its actions.
     pub action_job_runs: Vec<ActionJobRun>,
+    /// The names of the triggers that have already FIRED inside this run.
+    ///
+    /// A run begins at ONE trigger and then passes through the gates of its workflow as the
+    /// states their predicates name are reached
+    /// ([`ComAmazonawsGlueAwsglueState::fire_satisfied_conditional_triggers`]); a predicate
+    /// stays satisfied once it has been, so without this record every later read of the run
+    /// would initiate the same gate's actions again. It is bookkeeping about the run's
+    /// progress through its workflow and no part of what a read reports, and it is bounded by
+    /// the triggers one workflow holds.
+    pub fired_triggers: BTreeSet<String>,
 }
 
 impl WorkflowRunEntry {
@@ -195,7 +207,30 @@ impl WorkflowRunEntry {
             // The actions are initiated by the call that began this run, which records what
             // they began ([`ComAmazonawsGlueAwsglueState::record_workflow_run_job_runs`]).
             action_job_runs: Vec::new(),
+            // A run has passed through no gate of its workflow yet: it has only just begun at
+            // its entry point.
+            fired_triggers: BTreeSet::new(),
         }
+    }
+
+    /// Whether the trigger `trigger_name` has already fired inside this run.
+    pub fn has_fired_trigger(&self, trigger_name: &str) -> bool {
+        self.fired_triggers.contains(trigger_name)
+    }
+
+    /// Record that the trigger `trigger_name` has FIRED inside this run, initiating `actions`
+    /// actions of it.
+    ///
+    /// "Total number of Actions in the workflow run" grows by what the firing initiates,
+    /// because those actions are actions of this run — they run inside it, their job runs are
+    /// counted in its statistics and reported under the `JOB` nodes of its graph, and it comes
+    /// to rest only once they have. A trigger that has already fired in this run records
+    /// nothing further and counts nothing twice.
+    pub fn record_trigger_firing(&mut self, trigger_name: &str, actions: i32) {
+        if !self.fired_triggers.insert(trigger_name.to_string()) {
+            return;
+        }
+        self.total_actions = self.total_actions.saturating_add(actions);
     }
 
     /// Whether this run has finished, by [`TERMINAL_WORKFLOW_RUN_STATUSES`].
@@ -274,9 +309,6 @@ impl WorkflowRunEntry {
 /// store.
 #[derive(Debug, Default)]
 pub(super) struct WorkflowGraphBuilder {
-    /// The workflow whose graph is being built, which is part of what identifies each of
-    /// its nodes ([`workflow_node_id`]).
-    pub(super) workflow_name: String,
     /// "A list of the the Glue components belong to the workflow represented as nodes."
     pub(super) nodes: Vec<Node>,
     /// "A list of all the directed connections between the nodes belonging to the
@@ -289,18 +321,8 @@ pub(super) struct WorkflowGraphBuilder {
 }
 
 impl WorkflowGraphBuilder {
-    /// A graph of the workflow `workflow_name`, with nothing placed yet.
-    pub(super) fn for_workflow(workflow_name: &str) -> Self {
-        Self {
-            workflow_name: workflow_name.to_string(),
-            ..Self::default()
-        }
-    }
-}
-
-impl WorkflowGraphBuilder {
-    /// Place the node for the component `name` of type `node_type` unless it is already
-    /// placed, and answer its `UniqueId` either way.
+    /// Place the node for the component `name` of type `node_type` under the `UniqueId` the
+    /// workflow assigned it ([`new_workflow_graph_node_id`]), unless it is already placed.
     ///
     /// `trigger` is the stored trigger a TRIGGER node stands for, and `None` for the job and
     /// crawler nodes: "details of the Trigger when the node represents a Trigger"
@@ -316,17 +338,17 @@ impl WorkflowGraphBuilder {
     /// job node".
     pub(super) fn node(
         &mut self,
+        unique_id: &str,
         node_type: &str,
         name: &str,
         trigger: Option<&TriggerEntry>,
         job_runs: &[JobRun],
-    ) -> String {
-        let unique_id = workflow_node_id(&self.workflow_name, node_type, name);
-        if self.placed_nodes.insert(unique_id.clone()) {
+    ) {
+        if self.placed_nodes.insert(unique_id.to_string()) {
             self.nodes.push(Node {
                 r#type: Some(node_type.to_string()),
                 name: Some(name.to_string()),
-                unique_id: Some(unique_id.clone()),
+                unique_id: Some(unique_id.to_string()),
                 trigger_details: trigger.map(|trigger| TriggerNodeDetails {
                     trigger: Some(trigger.to_trigger()),
                 }),
@@ -345,7 +367,6 @@ impl WorkflowGraphBuilder {
                     .then_some(CrawlerNodeDetails { crawls: None }),
             });
         }
-        unique_id
     }
 
     /// Place the connection from the node `source_id` to the node `destination_id` unless
@@ -389,34 +410,21 @@ pub(super) fn named_components<'a>(
 /// `Node$UniqueId`: "the unique Id assigned to the node within the workflow."
 ///
 /// An OPAQUE id: a client correlates nodes with the graph's edges by it and reads nothing
-/// out of it, so it carries neither the kind of the component nor its name. It is DERIVED
-/// from what identifies the node — the workflow it belongs to and the type and name of the
-/// component it stands for — rather than minted per call, which is what makes every read of
-/// an unchanged graph report the same id for a node while two nodes never share one: a job
-/// and a trigger of the same name are two nodes, and the same component in two workflows is
-/// two nodes as well.
+/// out of it, so it carries neither the kind of the component nor its name. It is MINTED
+/// when the node enters the workflow's graph and stored with the workflow
+/// ([`WorkflowEntry::graph_node_ids`]), so every read of an unchanged graph reports the same
+/// id for a node, two nodes never share one — a job and a trigger of the same name are two
+/// nodes, and the same component in two workflows is two nodes as well — and nothing of the
+/// names the graph is made of can be read out of it or collide through it.
 ///
-/// Spelled as 32 lowercase hexadecimal characters — 128 bits, the width every opaque id this
-/// crate hands out has ([`mint_hex_id`]) — which is inside `NameString`'s "len 1..255"
-/// however long the component's name is. The bits are the leading half of a SHA-256 of the
-/// three parts, each length-prefixed so no pair of triples can be spelled the same way. Not a
-/// credential and not a digest anything is authenticated by.
-pub(super) fn workflow_node_id(workflow_name: &str, node_type: &str, name: &str) -> String {
-    use ::sha2::Digest;
-
-    let keyed = format!(
-        "{}:{workflow_name}:{}:{node_type}:{}:{name}",
-        workflow_name.len(),
-        node_type.len(),
-        name.len()
-    );
-    let digest = ::sha2::Sha256::digest(keyed.as_bytes());
-    ::hex::encode(&digest[..NODE_ID_BYTES])
+/// A GENERATED identifier of this service's own form ([`super::new_generated_identifier`]),
+/// which is inside `NameString`'s "len 1..255".
+///
+/// This names a RESOURCE, not a credential: a credential would come from the credential
+/// store, never from here.
+pub fn new_workflow_graph_node_id() -> String {
+    super::new_generated_identifier()
 }
-
-/// How many bytes of the digest a node id carries: sixteen, i.e. 128 bits rendered as 32
-/// lowercase hexadecimal characters.
-const NODE_ID_BYTES: usize = 16;
 
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
 ///
@@ -495,18 +503,39 @@ pub(super) static MINTED_DATA_QUALITY_RULE_RECOMMENDATION_RUN_IDS: AtomicU64 = A
 /// A fresh `RunId`: the id the service assigns a data quality rule recommendation run when
 /// it starts.
 ///
-/// 32 lowercase hexadecimal characters, i.e. 128 bits, which is inside `HashString`'s
-/// `length 1..255`. The bits come from [`mint_hex_id`], so two runs started in the same
-/// nanosecond cannot be given the same id. It is stored on the run, so every later read of
-/// that run reports the same id.
+/// [`DATA_QUALITY_RUN_ID_PREFIX`] followed by 32 lowercase hexadecimal characters, i.e. 128
+/// bits, which is inside `HashString`'s `length 1..255`. The bits come from [`mint_hex_id`],
+/// so two runs started in the same nanosecond cannot be given the same id. It is stored on
+/// the run, so every later read of that run reports the same id.
 ///
 /// This names a RESOURCE, not a credential: a credential would come from the credential
 /// store, never from here.
 pub fn new_data_quality_rule_recommendation_run_id() -> String {
-    mint_hex_id(
-        &MINTED_DATA_QUALITY_RULE_RECOMMENDATION_RUN_IDS,
-        DATA_QUALITY_RUN_ID_WORDS,
+    format!(
+        "{DATA_QUALITY_RUN_ID_PREFIX}{}",
+        mint_hex_id(
+            &MINTED_DATA_QUALITY_RULE_RECOMMENDATION_RUN_IDS,
+            DATA_QUALITY_RUN_ID_WORDS,
+        )
     )
+}
+
+/// What every data quality rule recommendation run id begins with.
+///
+/// RECORDED grammar: the service states the requirement itself
+/// ([`crate::state::messages::invalid_data_quality_run_id`]), so the ids this store MINTS
+/// carry it and an id that does not is refused before any lookup — one prefix, read by both
+/// halves, so a minted id can never be one the reads reject.
+pub const DATA_QUALITY_RUN_ID_PREFIX: &str = "dqrun-";
+
+/// Whether `run_id` has the grammar a data quality rule recommendation run id has
+/// ([`DATA_QUALITY_RUN_ID_PREFIX`]).
+///
+/// The one question the reads ask before they look anything up: an id outside the grammar
+/// names no run that could ever exist, so it is a malformed request rather than a miss.
+#[must_use]
+pub fn is_data_quality_run_id(run_id: &str) -> bool {
+    run_id.starts_with(DATA_QUALITY_RUN_ID_PREFIX)
 }
 
 /// How many 64-bit words a data quality run id carries: two, i.e. 128 bits rendered as 32
@@ -860,9 +889,15 @@ pub(super) static MINTED_DATA_QUALITY_RULESET_EVALUATION_RUN_IDS: AtomicU64 = At
 /// starts.
 ///
 /// 32 lowercase hexadecimal characters, i.e. 128 bits, which is inside `HashString`'s
-/// `length 1..255`, exactly as [`new_data_quality_rule_recommendation_run_id`] mints a
-/// recommendation run's. It is stored on the run, so every later read of that run reports
-/// the same id.
+/// `length 1..255`, drawn from the same [`mint_hex_id`] source a recommendation run's id is
+/// ([`new_data_quality_rule_recommendation_run_id`]). It carries no
+/// [`DATA_QUALITY_RUN_ID_PREFIX`]: the grammar is stated by the operations that address a
+/// RECOMMENDATION run, which are the ones a recording shows stating it, so nothing refuses
+/// an evaluation run id for the want of it. An evaluation-run recording that shows the same
+/// grammar is what would move this id onto that prefix and put the check on the operations
+/// that read one.
+///
+/// It is stored on the run, so every later read of that run reports the same id.
 ///
 /// This names a RESOURCE, not a credential: a credential would come from the credential
 /// store, never from here.
@@ -1104,6 +1139,39 @@ impl DataQualityRulesetEvaluationRunEntry {
             status: Some(self.status.clone()),
             started_on: Some(to_date_time(self.started_on)),
             data_source: Some(self.data_source.clone()),
+        }
+    }
+
+    /// Rebuild the modelled `DataQualityRulesetEvaluationRun` from what is stored: every
+    /// member a read of one run reports, projected in ONE place so the single-run read and
+    /// the batch read report the same run at the same instant.
+    pub fn to_evaluation_run(&self) -> DataQualityRulesetEvaluationRun {
+        DataQualityRulesetEvaluationRun {
+            run_id: Some(self.id.clone()),
+            data_source: Some(self.data_source.clone()),
+            additional_data_sources: self.additional_data_sources.clone(),
+            role: Some(self.role.clone()),
+            number_of_workers: Some(self.number_of_workers),
+            timeout: Some(self.timeout),
+            additional_run_options: self.additional_run_options.clone(),
+            status: Some(self.status.clone()),
+            error_string: self.error_string.clone(),
+            started_on: Some(to_date_time(self.started_on)),
+            last_modified_on: Some(to_date_time(self.last_modified_on)),
+            completed_on: self.completed_on.map(to_date_time),
+            execution_time: self.execution_time_seconds(),
+            ruleset_names: Some(self.ruleset_names.clone()),
+            result_ids: self.reported_result_ids(),
+        }
+    }
+
+    /// `ResultIds` as a read reports them: `length 1..10`, so a run that has minted none
+    /// reports the member as ABSENT rather than as an empty list the model does not admit.
+    pub fn reported_result_ids(&self) -> Option<Vec<String>> {
+        if self.result_ids.is_empty() {
+            None
+        } else {
+            Some(self.result_ids.clone())
         }
     }
 
@@ -1439,9 +1507,16 @@ pub(super) fn is_dqdl_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// How many 64-bit words a data quality ruleset's identifier carries: two, i.e. 128 bits
-/// rendered as 32 lowercase hexadecimal characters, the width every opaque id this crate
-/// mints has ([`mint_hex_id`]).
+/// What every data quality RULESET identifier begins with.
+///
+/// RECORDED grammar, and the same grammar the service states for the ids of its other data
+/// quality records ([`DATA_QUALITY_RUN_ID_PREFIX`]): the kind of record, then the token that
+/// identifies the one record it was minted for.
+pub const DATA_QUALITY_RULESET_ID_PREFIX: &str = "dqruleset-";
+
+/// How many 64-bit words a data quality ruleset identifier's token carries: two, i.e. 128
+/// bits rendered as 32 lowercase hexadecimal characters — the width the tokens of this
+/// service's data quality ids are written in ([`DATA_QUALITY_RUN_ID_WORDS`]).
 pub(super) const DATA_QUALITY_RULESET_IDENTIFIER_WORDS: usize = 2;
 
 /// How many data quality ruleset identifiers this process has minted. A nonce source for
@@ -1452,18 +1527,26 @@ pub(super) static MINTED_DATA_QUALITY_RULESET_IDENTIFIERS: AtomicU64 = AtomicU64
 /// A fresh ruleset identifier: the id the service assigns a data quality ruleset when it is
 /// created, and reports beside the ruleset afterwards.
 ///
-/// 32 lowercase hexadecimal characters, i.e. 128 bits, which is inside `HashString`'s
-/// `length 1..255` — the string every id this service hands a data quality resource is
-/// spelled as. It is minted once, at create, and stored on the [`DataQualityRulesetEntry`],
-/// so every later answer about that ruleset reports the same identifier and two rulesets
-/// never share one.
+/// [`DATA_QUALITY_RULESET_ID_PREFIX`] followed by 32 lowercase hexadecimal characters, i.e.
+/// 128 bits — the form this service's data quality records are identified by, a recommendation
+/// run's own id included ([`new_data_quality_rule_recommendation_run_id`]) — which is inside
+/// `HashString`'s `length 1..255`, the string every id this service hands a data quality
+/// resource is spelled as. The bits come from [`mint_hex_id`], so two creates in the same
+/// nanosecond cannot be given the same identifier.
+///
+/// It is minted once, at create, and stored on the [`DataQualityRulesetEntry`], so every
+/// later answer about that ruleset reports the same identifier and nothing of the request the
+/// create carried can be read out of it.
 ///
 /// This names a RESOURCE, not a credential: a credential would come from the credential
 /// store, never from here.
 pub fn new_data_quality_ruleset_identifier() -> String {
-    mint_hex_id(
-        &MINTED_DATA_QUALITY_RULESET_IDENTIFIERS,
-        DATA_QUALITY_RULESET_IDENTIFIER_WORDS,
+    format!(
+        "{DATA_QUALITY_RULESET_ID_PREFIX}{}",
+        mint_hex_id(
+            &MINTED_DATA_QUALITY_RULESET_IDENTIFIERS,
+            DATA_QUALITY_RULESET_IDENTIFIER_WORDS,
+        )
     )
 }
 
@@ -1511,10 +1594,9 @@ pub struct DataQualityRulesetEntry {
     pub client_token: Option<String>,
     /// The create's `Tags`, which no reader of a ruleset models.
     ///
-    /// Kept so the create does not discard what the client sent, but NOT yet reachable
-    /// through the tagging operations, exactly as a custom entity type's are
-    /// ([`CustomEntityTypeEntry::tags`]): [`TaggedResourceKind`] carries no data quality
-    /// ruleset variant, because the model states no ARN resource-type segment for this kind.
+    /// This is the record the TAGGING operations resolve a ruleset's ARN to, exactly as for
+    /// a custom entity type ([`CustomEntityTypeEntry::tags`]):
+    /// [`TaggedResourceKind::DataQualityRuleset`] names it.
     pub tags: HashMap<String, String>,
 }
 

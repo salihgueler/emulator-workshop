@@ -52,6 +52,12 @@
 //! scope alone ([`account_denial`]): IAM's implicit deny still refuses a principal that
 //! nothing grants the action to.
 //!
+//! A call this service makes to ANOTHER service's resource FOR the caller — the object write
+//! a table export performs, the object read a table import performs — is made with the
+//! CALLER's permissions, so it is decided by the same rule over that service's own action and
+//! ARN, against the caller's identity-based documents and the resource policy that resource
+//! carries ([`performed_for_caller_denial`]).
+//!
 //! A statement that names the ACCOUNT rather than the caller (the account's root ARN, or
 //! the bare account id that stands for it) delegates to the account rather than granting:
 //! "you must also attach an identity-based policy" to the principal. So the account
@@ -102,6 +108,16 @@
 //!   and the one a key-addressed read implies: the attributes it listed
 //!   (`SPECIFIC_ATTRIBUTES`) or every attribute of the item (`ALL_ATTRIBUTES`). A call that
 //!   selects nothing — every write — carries no value for the key.
+//! * the operation this call's action is performed INSIDE — [`EnclosingOperation`]: the
+//!   multi-item operation one of whose entries asked for the action, which is what a
+//!   statement that admits an action only as part of a transaction tests. A call that
+//!   performs an action of its OWN carries no value for the key, which it answers for, so a
+//!   grant conditioned on an enclosing operation does not reach it.
+//! * whether a PartiQL statement reads its whole source rather than addressing a partition
+//!   of it by key — the key only a statement answers for ([`RequestKeys::of_statement`]),
+//!   which is what a policy admitting keyed reads while forbidding scans tests. Every other
+//!   call carries no value for it and does not answer for it, so a clause over it leaves
+//!   such a call undecided rather than reading it as a scan.
 //! * the session tags the calling principal carries, which is where a policy written with
 //!   `${aws:PrincipalTag/<key>}` takes the text it stands for. They are known for a
 //!   session this emulator's STS registry minted and for nobody else, so only such a
@@ -118,6 +134,19 @@
 //! tree's one evaluation of policy documents rather than here. A fine-grained statement
 //! over the partitions a call addresses therefore decides that call: it applies to the
 //! partitions its condition selects and to no others.
+//!
+//! ## WHICH resource the request addresses
+//!
+//! A call that names a SECONDARY INDEX of the table acts on that index, whose IAM resource is
+//! its own ARN ([`addressed_resource`]: the table's ARN followed by `/index/<index-name>`),
+//! and a call that names none acts on the table's own ARN. So the documents in force on the
+//! caller and the scope its credential was minted with are read for the resource the request
+//! really addressed, and the refusal names it — a grant written about the table does not cover
+//! an index of it, and one written about an index does not cover the table.
+//!
+//! The TABLE's own document is read for the table's ARN whichever source the call names: a
+//! resource-based policy is attached to the table, so its statements name the table, and what
+//! it says covers the table together with the indexes that project it.
 
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
 use ::service_common::iam_authorization::{self as iam, Decision};
@@ -134,6 +163,17 @@ const LEADING_KEYS_CONDITION_KEY: &str = "dynamodb:LeadingKeys";
 /// tag `tenant`.
 const PRINCIPAL_TAG_CONDITION_KEY_FAMILY: &str = "aws:PrincipalTag/";
 
+/// The global condition key naming the CLASS of the credential the request was signed with —
+/// the workspace's one spelling of it
+/// ([`::service_common::temporary_credential_classes::PRINCIPAL_TYPE_CONDITION_KEY`]).
+///
+/// It is a fact about the CREDENTIAL rather than about the identity whose documents are in
+/// force: the same IAM user is behind a long-term key (`User`), a session of a role it
+/// assumed (`AssumedRole`) and a federated-user session (`FederatedUser`), and a statement
+/// conditioned on this key selects exactly one of those.
+const PRINCIPAL_TYPE_CONDITION_KEY: &str =
+    ::service_common::temporary_credential_classes::PRINCIPAL_TYPE_CONDITION_KEY;
+
 /// The condition key whose values are the attributes a data-plane call names: one entry per
 /// top-level attribute name the call's projection or its item carries, which is what a
 /// fine-grained statement scopes a caller to some of an item's attributes with.
@@ -142,6 +182,62 @@ const ATTRIBUTES_CONDITION_KEY: &str = "dynamodb:Attributes";
 /// The condition key whose value is WHICH attributes a read asks for, as the `Select` member
 /// of a read names them ([`Selection`]).
 const SELECT_CONDITION_KEY: &str = "dynamodb:Select";
+
+/// The condition key whose value is the operation an action is performed INSIDE, named by
+/// [`EnclosingOperation`] — what a statement admitting an action only as one entry of a
+/// transaction, or only outside one, tests.
+const ENCLOSING_OPERATION_CONDITION_KEY: &str = "dynamodb:EnclosingOperation";
+
+/// The condition key whose value says whether a PartiQL statement reads its WHOLE source
+/// rather than addressing a partition of it by key — a boolean key, so its value is one of
+/// the two literals the `Bool` operator compares against.
+///
+/// It is a fact about the STATEMENT, so only a statement answers for it: a policy that
+/// admits keyed reads while forbidding scans is written over this key, and the statement's
+/// own `WHERE` clause is what decides the value ([`RequestKeys::of_statement`]).
+const FULL_TABLE_SCAN_CONDITION_KEY: &str = "dynamodb:FullTableScan";
+
+/// The text the boolean condition key above carries for a statement that scans its whole
+/// source, and the one it carries for a statement addressed by key.
+const FULL_TABLE_SCAN_TRUE: &str = "true";
+const FULL_TABLE_SCAN_FALSE: &str = "false";
+
+/// An operation that performs the actions ITS OWN ENTRIES ask for, as the condition key
+/// reporting it holds that operation's name.
+///
+/// Such an operation has no IAM action of its own: each entry of it is authorized as the
+/// action that entry performs — a statement of a PartiQL transaction or batch as that
+/// statement's own PartiQL action, an item of a transactional read or write as the
+/// single-item action it is the transactional form of — so the only thing that tells those
+/// calls apart from the single-entry operation performing the same action is this key. A
+/// call that performs an action of its own (every single-item operation, `BatchGetItem` and
+/// `BatchWriteItem`, each of which is authorized as ITSELF) encloses nothing and carries no
+/// value for the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnclosingOperation {
+    /// A PartiQL statement run as one statement of a transaction.
+    ExecuteTransaction,
+    /// A PartiQL statement run as one statement of a batch.
+    BatchExecuteStatement,
+    /// An item read as one item of a transactional read.
+    TransactGetItems,
+    /// An item written, or checked, as one item of a transactional write.
+    TransactWriteItems,
+}
+
+impl EnclosingOperation {
+    /// The operation's name, which is the text the condition key holds for a call it
+    /// encloses.
+    #[must_use]
+    fn name(self) -> &'static str {
+        match self {
+            Self::ExecuteTransaction => "ExecuteTransaction",
+            Self::BatchExecuteStatement => "BatchExecuteStatement",
+            Self::TransactGetItems => "TransactGetItems",
+            Self::TransactWriteItems => "TransactWriteItems",
+        }
+    }
+}
 
 /// The principal a request speaks for, and everything the decision is made from.
 ///
@@ -179,6 +275,11 @@ pub struct Caller {
     /// carry be decided rather than left undecided. A long-term credential's tags live in
     /// IAM and are not read here, so such a caller declares nothing about them.
     pub tags_known: bool,
+    /// The CLASS of the credential the request was signed with, as STS reports it for that
+    /// credential (`sts_store::Caller::principal_type`): the value
+    /// [`PRINCIPAL_TYPE_CONDITION_KEY`] answers with. `None` for a request this gate
+    /// resolved no credential for, which carries no value for the key at all.
+    pub principal_type: Option<&'static str>,
     /// The condition keys the web identity this credential was minted by exchanging
     /// publishes, as STS recorded them on the session: the values a
     /// `<provider>:<claim>` clause, and a policy variable naming one, hold for a request
@@ -242,6 +343,9 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
                 caller.tags.clone(),
                 caller.session_policies.clone(),
                 caller.federated_claims.clone(),
+                // WHICH CLASS of credential signed this request, read through STS's one
+                // answer for it (`sts_store::Caller::principal_type`).
+                Some(caller.principal_type()),
             )
         }),
         // No STS store on this engine: the credential names no session, so it speaks for
@@ -256,6 +360,9 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
             Vec::new(),
             sts_store::SessionPolicies::default(),
             Vec::new(),
+            // No session registry to have minted a temporary credential: the key presented is
+            // a long-term one, which is the class a credential of no session is.
+            Some(::service_common::temporary_credential_classes::PRINCIPAL_TYPE_USER),
         )),
     };
     // An expired session credential speaks for nobody: it carries no documents and no
@@ -270,6 +377,7 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
         tags,
         session_policies,
         federated_claims,
+        principal_type,
     )) = resolved
     else {
         return Caller {
@@ -285,6 +393,7 @@ pub fn request_caller<Eng: Send + Sync + 'static>(
         tags,
         tags_known,
         federated_claims,
+        principal_type,
         ..Caller::default()
     };
     // An assumed-role session is also named by the ARN of the role it is a session of,
@@ -418,6 +527,12 @@ impl AddressedKeys {
                 }
                 None => Self::whole_table(),
             },
+            // A check reads the ONE item its inner `SELECT` addresses, so the partition
+            // that clause pins is the partition it is about.
+            PartiqlStatement::Exists(select) => match &select.filter {
+                Some(filter) => pinned(filter),
+                None => Self::whole_table(),
+            },
             PartiqlStatement::Update(update) => pinned(&update.filter),
             PartiqlStatement::Delete(delete) => pinned(&delete.filter),
         }
@@ -464,6 +579,14 @@ pub struct RequestKeys {
     /// and a read addressed by key implies one, so a call with neither really carries no
     /// value for it.
     select: Option<&'static str>,
+    /// The operation this call's action is performed inside, or `None` for a call that
+    /// performs an action of its own. Every data-plane call answers for this key: it either
+    /// is one entry of such an operation or it is not ([`EnclosingOperation`]).
+    enclosing: Option<EnclosingOperation>,
+    /// Whether this call reads its whole source rather than addressing a partition of it by
+    /// key, or `None` for a call that is no PartiQL statement and so carries no value for
+    /// the key at all ([`FULL_TABLE_SCAN_CONDITION_KEY`]).
+    full_table_scan: Option<bool>,
 }
 
 impl RequestKeys {
@@ -476,6 +599,58 @@ impl RequestKeys {
             addressed,
             attributes: None,
             select: None,
+            enclosing: None,
+            full_table_scan: None,
+        }
+    }
+
+    /// The keys ONE PartiQL statement answers for: the partition(s) it addresses, and
+    /// whether it reads its whole source rather than addressing one of them by key.
+    ///
+    /// The statement's `WHERE` clause is what decides the second: a clause that pins the
+    /// partition key of the source the statement reads — the index's own, where the `FROM`
+    /// target names one — addresses that partition, and a clause that pins none leaves the
+    /// plan reading every entry of the source, which is the scan the key reports. A write
+    /// statement addresses the item it changes, so it scans nothing.
+    ///
+    /// The attributes a statement names are NOT enumerated here (its clauses and its `SET`
+    /// actions name them), so a clause over them stays undecided rather than being read as
+    /// naming none, exactly as for [`Self::addressing`].
+    #[must_use]
+    pub fn of_statement(table: &Table, statement: &PartiqlStatement) -> Self {
+        Self {
+            addressed: AddressedKeys::of_statement(table, statement),
+            attributes: None,
+            select: None,
+            enclosing: None,
+            full_table_scan: Some(statement_scans_whole_source(table, statement)),
+        }
+    }
+
+    /// The same keys, answered for a call performed as ONE ENTRY of `enclosing` rather than
+    /// as an operation of its own: the condition key reporting the enclosing operation then
+    /// holds that operation's name ([`EnclosingOperation`]).
+    #[must_use]
+    pub fn within(mut self, enclosing: EnclosingOperation) -> Self {
+        self.enclosing = Some(enclosing);
+        self
+    }
+
+    /// A CONTROL-PLANE call on the table: it addresses no partition, names no attribute of
+    /// an item and asks for no selection, and it performs an action of its own rather than
+    /// one an enclosing operation asked for, so it carries NO value for any of the
+    /// data-plane keys and answers that it carries none — IAM's empty set. A statement
+    /// conditioned on one of those keys therefore does not apply to such a call, whichever
+    /// effect it states, which is what AWS decides for a request whose context carries no
+    /// value for the key a clause names.
+    #[must_use]
+    pub fn control_plane() -> Self {
+        Self {
+            addressed: AddressedKeys::whole_table(),
+            attributes: Some(Vec::new()),
+            select: None,
+            enclosing: None,
+            full_table_scan: None,
         }
     }
 
@@ -492,6 +667,8 @@ impl RequestKeys {
                 Some(_) => SPECIFIC_ATTRIBUTES_SELECT,
                 None => ALL_ATTRIBUTES_SELECT,
             }),
+            enclosing: None,
+            full_table_scan: None,
         }
     }
 
@@ -510,6 +687,8 @@ impl RequestKeys {
             addressed,
             attributes: named_attributes(paths),
             select: Some(select),
+            enclosing: None,
+            full_table_scan: None,
         }
     }
 
@@ -535,6 +714,8 @@ impl RequestKeys {
                     .flat_map(|map| map.keys().map(String::as_str)),
             ),
             select: None,
+            enclosing: None,
+            full_table_scan: None,
         }
     }
 }
@@ -609,6 +790,22 @@ fn condition_context(caller: &Caller, keys: &RequestKeys) -> Vec<(String, String
     if let Some(select) = keys.select {
         context.push((SELECT_CONDITION_KEY.to_string(), select.to_string()));
     }
+    if let Some(enclosing) = keys.enclosing {
+        context.push((
+            ENCLOSING_OPERATION_CONDITION_KEY.to_string(),
+            enclosing.name().to_string(),
+        ));
+    }
+    if let Some(scan) = keys.full_table_scan {
+        context.push((
+            FULL_TABLE_SCAN_CONDITION_KEY.to_string(),
+            if scan {
+                FULL_TABLE_SCAN_TRUE.to_string()
+            } else {
+                FULL_TABLE_SCAN_FALSE.to_string()
+            },
+        ));
+    }
     context.extend(principal_context(caller));
     context
 }
@@ -632,6 +829,15 @@ fn principal_context(caller: &Caller) -> Vec<(String, String)> {
         })
         .collect();
     context.extend(caller.federated_claims.iter().cloned());
+    // The CLASS of credential the request was signed with, which is what a statement
+    // conditioned on `aws:PrincipalType` selects on — rendered by the workspace's one
+    // rendering of that key, and nothing at all for a request this gate resolved no
+    // credential for.
+    context.extend(
+        ::service_common::temporary_credential_classes::principal_type_conditions(
+            caller.principal_type,
+        ),
+    );
     context
 }
 
@@ -642,6 +848,9 @@ fn principal_published_keys(caller: &Caller) -> Vec<&str> {
     if caller.tags_known {
         published.push(PRINCIPAL_TAG_CONDITION_KEY_FAMILY);
     }
+    if caller.principal_type.is_some() {
+        published.push(PRINCIPAL_TYPE_CONDITION_KEY);
+    }
     published.extend(sts_store::federated_claim_keys(&caller.federated_claims));
     published
 }
@@ -651,7 +860,9 @@ fn principal_published_keys(caller: &Caller) -> Vec<&str> {
 /// than that this emulator cannot answer for them.
 ///
 /// A data-plane call answers for the selection it asks for however few values it carries
-/// for it, for every partition it addresses unless they cannot be read at all
+/// for it, and for the operation its action is performed inside whether or not it is
+/// performed inside one ([`EnclosingOperation`]), for every partition it addresses unless
+/// they cannot be read at all
 /// ([`AddressedKeys::unknown`]), and for the attributes it names only where the whole set it
 /// names is enumerated ([`RequestKeys`]) — a call that names attributes this cannot
 /// enumerate publishes nothing for that key, so a clause over it stays undecided instead of
@@ -660,13 +871,20 @@ fn principal_published_keys(caller: &Caller) -> Vec<&str> {
 /// what lets a clause over a tag key the principal does not carry be decided. A federated
 /// credential answers for each key its own exchange published, so those are published one
 /// by one ([`sts_store::federated_claim_keys`]).
+///
+/// A PartiQL statement answers for whether it scans its whole source as well, because its
+/// own `WHERE` clause settles that either way; no other call carries a value for that key,
+/// so none of them publishes it.
 fn published_condition_keys<'a>(caller: &'a Caller, keys: &RequestKeys) -> Vec<&'a str> {
-    let mut published = vec![SELECT_CONDITION_KEY];
+    let mut published = vec![SELECT_CONDITION_KEY, ENCLOSING_OPERATION_CONDITION_KEY];
     if keys.attributes.is_some() {
         published.push(ATTRIBUTES_CONDITION_KEY);
     }
     if keys.addressed.values.is_some() {
         published.push(LEADING_KEYS_CONDITION_KEY);
+    }
+    if keys.full_table_scan.is_some() {
+        published.push(FULL_TABLE_SCAN_CONDITION_KEY);
     }
     published.extend(principal_published_keys(caller));
     published
@@ -715,18 +933,30 @@ const ACCOUNT_TABLES_WILDCARD: &str = "*";
 /// `None` when they do.
 ///
 /// `action` is the IAM action the operation performs (`dynamodb:ListTables`) and `resource`
-/// what it acts on ([`account_resource`]). The rule is the module docs' rule with the two
-/// halves such a call has: no table is addressed, so no resource-based policy is in force and
-/// the decision rests on the caller's identity-based documents and the scope its credential
-/// was minted with. An explicit `Deny` in either refuses; otherwise the call needs an `Allow`
-/// in the identity-based documents, and with none it is refused — IAM's implicit deny,
-/// naming the document that withheld the grant — and the operation reports nothing.
+/// what it acts on ([`account_resource`]). The decision itself is
+/// [`identity_only_denial`]'s, which is the case this is one of.
+pub fn account_denial(caller: &Caller, action: &str, resource: &str) -> Option<String> {
+    identity_only_denial(caller, action, resource)
+}
+
+/// The `AccessDeniedException` message a request earns when the policies in force on the
+/// CALLER do not permit `action` on `resource`, or `None` when they do — the decision for a
+/// call whose addressed resource carries no policy of its own to grant or deny it: the
+/// account's table namespace ([`account_resource`]), a table that does not exist yet, or a
+/// backup, export or import job of one.
+///
+/// The rule is the module docs' rule with the two halves such a call has: no resource-based
+/// policy is in force, so the decision rests on the caller's identity-based documents and the
+/// scope its credential was minted with. An explicit `Deny` in either refuses; otherwise the
+/// call needs an `Allow` in the identity-based documents, and with none it is refused — IAM's
+/// implicit deny, naming the document that withheld the grant — and the operation has no
+/// effect.
 ///
 /// The condition keys such a call answers for are the CALLER's own
 /// ([`principal_context`]): it addresses no partition, names no attribute and asks for no
 /// selection, so it publishes no value for the keys a data-plane call answers for and a
 /// clause over one of those stays undecided rather than holding over an empty set.
-pub fn account_denial(caller: &Caller, action: &str, resource: &str) -> Option<String> {
+pub fn identity_only_denial(caller: &Caller, action: &str, resource: &str) -> Option<String> {
     let context = principal_context(caller);
     let published = principal_published_keys(caller);
     let granting = iam::Request::new(action, resource, &caller.principals)
@@ -736,6 +966,92 @@ pub fn account_denial(caller: &Caller, action: &str, resource: &str) -> Option<S
     // credential's scope alone: such a call addresses no resource whose own policy could
     // grant or deny it, so nothing is handed in for that half.
     identity_denial(caller, action, resource, &granting, || false)
+}
+
+/// Why the policies in force refuse the caller a call this service makes to ANOTHER
+/// service's resource FOR it — the object write a table export performs, the object read a
+/// table import performs — or `None` when they permit it.
+///
+/// Such a call is made with the CALLER's permissions rather than with this service's own, so
+/// it is decided by exactly the two documents the other service would decide it by: the
+/// identity-based documents in force on the caller, and the resource-based `policy` the
+/// addressed resource carries (`None` for one carrying none). The rule is the module docs'
+/// rule, over the two halves such a call has: an explicit `Deny` in either refuses it
+/// whatever any grant says, and otherwise it needs an `Allow` — in the caller's own
+/// documents, or in the resource's policy naming the caller — with the credential's own
+/// scope capping whatever they grant ([`identity_denial`], the one decision ladder of this
+/// service).
+///
+/// `action` is the IAM action of the OTHER service (`s3:PutObject`) and `resource` that
+/// service's own ARN for what the call addresses, since that is what a statement about it is
+/// written over. The condition keys are the CALLER's own ([`principal_context`]): this
+/// service's data-plane keys are about a call on a table and say nothing about a call on
+/// another service's resource.
+pub fn performed_for_caller_denial(
+    caller: &Caller,
+    policy: Option<&str>,
+    action: &str,
+    resource: &str,
+) -> Option<String> {
+    let context = principal_context(caller);
+    let published = principal_published_keys(caller);
+    // An explicit deny in the resource's own policy wins over every grant, including the
+    // account's own credential. It is decided against every spelling the caller may be
+    // named by, its account's included.
+    if let Some(policy) = policy {
+        let denied = caller.denied_spellings();
+        let denying = iam::Request::new(action, resource, &denied)
+            .with_context(&context)
+            .with_published_keys(&published);
+        if iam::resource_decision(policy, &denying) == Decision::Denied {
+            return Some(not_authorized(
+                &caller.arn,
+                action,
+                resource,
+                iam::RESOURCE_POLICY_EXPLICIT_DENY,
+            ));
+        }
+    }
+    let granting = iam::Request::new(action, resource, &caller.principals)
+        .with_context(&context)
+        .with_published_keys(&published);
+    identity_denial(caller, action, resource, &granting, || {
+        // The one grant a RESOURCE's own policy can make: an `Allow` that names this
+        // principal directly, which is a permission of its own. Read only where the
+        // identity-based documents did not already grant the call.
+        policy.is_some_and(|policy| {
+            iam::resource_decision(policy, &granting) == Decision::Allowed
+        })
+    })
+}
+
+/// The `AccessDeniedException` message a CONTROL-PLANE call on one table earns when the
+/// policies in force do not permit it, or `None` when they do.
+///
+/// A call that reads or changes the TABLE itself — its description, its settings, its tags,
+/// a backup or an export of it — is authorized exactly as a call that reads or writes its
+/// items is: against the table's own resource-based policy and the documents in force on
+/// the caller, for the IAM action the operation performs (`dynamodb:DescribeTable`) on the
+/// table's ARN. What it does NOT carry is a data-plane call's own context: it addresses no
+/// partition, names no attribute and asks for no selection, so it answers for each of those
+/// keys with no value at all ([`RequestKeys::control_plane`]) and a statement conditioned on
+/// one of them does not apply to it.
+///
+/// What one decision costs is what it READS: the documents the caller was resolved with
+/// ([`request_caller`], read before this service's store was locked) and the one document
+/// the table carries, each already held to the size the operation that accepted it admits
+/// (`service_common::iam_authorization::MAX_POLICY_BYTES`). Nothing here is parsed from the
+/// request being served, nothing grows with it, and the evaluation itself answers a decision
+/// for every input — the shared evaluator reports an undecidable clause as undecided rather
+/// than failing — so the work under the caller's store guard does not grow with what the
+/// caller sent.
+pub fn control_denial(
+    caller: &Caller,
+    table: &Table,
+    action: &str,
+    now: SystemTime,
+) -> Option<String> {
+    denial_keys(caller, table, action, now, &RequestKeys::control_plane())
 }
 
 /// The `AccessDeniedException` message a data-plane request that names no attribute of its
@@ -775,7 +1091,43 @@ pub fn denial_keys(
     now: SystemTime,
     keys: &RequestKeys,
 ) -> Option<String> {
-    let refusal = |reason: &str| Some(not_authorized(&caller.arn, action, &table.arn, reason));
+    denial_indexed(caller, table, None, action, now, keys)
+}
+
+/// The IAM resource a request on `table` addresses: the ARN of the secondary `index` it
+/// names, or the table's own ARN when it names none.
+///
+/// An index is a resource of its own in this service's IAM namespace — `super::index_arn`
+/// mints the ARN every description of one reports — so a request that reads THROUGH an index
+/// acts on that ARN, and a grant written about the table does not cover it (nor the other way
+/// round). This is the one derivation of it, so the decision and the sentence a refusal is
+/// worded with name the same resource.
+#[must_use]
+pub fn addressed_resource(table: &Table, index: Option<&str>) -> String {
+    match index {
+        Some(index) => super::index_arn(&table.region, &table.name, index),
+        None => table.arn.clone(),
+    }
+}
+
+/// The `AccessDeniedException` message a data-plane request that reads THROUGH a secondary
+/// index earns when the policies in force do not permit it, or `None` when they do.
+///
+/// `index` is the index the request names, when it names one: the request then acts on that
+/// index's own ARN ([`addressed_resource`]), which is what the caller's documents and its
+/// credential's scope are read for and what the refusal names. The TABLE's own document is
+/// read for the table's ARN whichever source the request names (see the module docs).
+///
+/// Every other part of the decision is [`denial_keys`]'s, which is this with no index named.
+pub fn denial_indexed(
+    caller: &Caller,
+    table: &Table,
+    index: Option<&str>,
+    action: &str,
+    now: SystemTime,
+    keys: &RequestKeys,
+) -> Option<String> {
+    let resource = addressed_resource(table, index);
     // "PutResourcePolicy is an asynchronous operation" and "the policy application is
     // eventually consistent" (the `PutResourcePolicy` doc): what decides this request is
     // the revision in force at this instant, which inside the span of the newest write is
@@ -800,10 +1152,18 @@ pub fn denial_keys(
             .with_context(&context)
             .with_published_keys(&published);
         if policy.decision(&denying) == Decision::Denied {
-            return refusal("with an explicit deny in a resource-based policy");
+            return Some(not_authorized(
+                &caller.arn,
+                action,
+                &resource,
+                "with an explicit deny in a resource-based policy",
+            ));
         }
     }
-    let granting = iam::Request::new(action, &table.arn, &caller.principals)
+    // The caller's own documents and the scope its credential was minted with are read for
+    // the resource the request ADDRESSED, which for an index-qualified call is that index's
+    // own ARN.
+    let granting = iam::Request::new(action, &resource, &caller.principals)
         .with_context(&context)
         .with_published_keys(&published);
 
@@ -813,7 +1173,7 @@ pub fn denial_keys(
     // permission of its own ("the resource-based policy and the identity-based policy are
     // evaluated together, and access is granted if either allows it"). Read only where the
     // identity-based documents did not already grant the call.
-    identity_denial(caller, action, &table.arn, &granting, || {
+    identity_denial(caller, action, &resource, &granting, || {
         policy.is_some_and(|policy| {
             // Read by the same holding the deny above was: the document's principals name
             // the identities their unique ids belong to.

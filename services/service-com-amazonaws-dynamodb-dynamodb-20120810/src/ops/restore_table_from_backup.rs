@@ -238,6 +238,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(lift)?;
 
+        // WHO this request speaks for, and whether the policies in force let it restore a
+        // table of this name: the target table does not exist yet, so no resource-based
+        // policy is in force and the decision rests on the caller's own documents, against
+        // the ARN the restored table would carry ([`crate::state::authorization`]). Taken
+        // before the store is locked, so a refused restore reads and writes nothing.
+        let caller = crate::state::request_caller(&*self.engine, ctx);
+        if let Some(denial) = crate::state::authorization::identity_only_denial(
+            &caller,
+            "dynamodb:RestoreTableFromBackup",
+            &crate::state::table_arn(&region, &target),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
+
         let mut store = state.lock();
         store.apply_due_transitions(now);
 
@@ -317,6 +331,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // A restore CREATES a table, so it is held to the same quotas a create is, plus
         // the one restores have of their own.
+        if let Some(refusal) = crate::state::check_table_capacity_quota(
+            &region,
+            provisioned_throughput.iter().chain(
+                global_secondary_indexes
+                    .iter()
+                    .filter_map(|index| index.provisioned_throughput.as_ref()),
+            ),
+        ) {
+            return Err(limit_exceeded(refusal));
+        }
         if store.table_count_in(&region) >= crate::state::MAX_TABLES {
             return Err(limit_exceeded(format!(
                 "Subscriber limit exceeded: this account already holds the maximum of {} \
@@ -591,30 +615,29 @@ fn unsupported_member(input: &RestoreTableFromBackupInput) -> Option<&'static st
 fn clamped_overrides(
     input: &RestoreTableFromBackupInput,
 ) -> Result<(), crate::state::RequestError> {
-    let indexes = input
-        .global_secondary_index_override
-        .as_ref()
-        .map_or(0, Vec::len);
-    if indexes > crate::state::MAX_GLOBAL_SECONDARY_INDEXES {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid GlobalSecondaryIndexOverride: a table may carry at most {} global \
-             secondary indexes, got {indexes}",
-            crate::state::MAX_GLOBAL_SECONDARY_INDEXES
-        )));
-    }
-    let local_indexes = input
-        .local_secondary_index_override
-        .as_ref()
-        .map_or(0, Vec::len);
-    if local_indexes > crate::state::MAX_LOCAL_SECONDARY_INDEXES {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid LocalSecondaryIndexOverride: a table may carry at most {} local \
-             secondary indexes, got {local_indexes}",
-            crate::state::MAX_LOCAL_SECONDARY_INDEXES
-        )));
-    }
+    crate::state::check_index_count(
+        GLOBAL_SECONDARY_INDEX_OVERRIDE_MEMBER,
+        input
+            .global_secondary_index_override
+            .as_ref()
+            .map_or(0, Vec::len),
+        crate::state::MAX_GLOBAL_SECONDARY_INDEXES,
+    )?;
+    crate::state::check_index_count(
+        LOCAL_SECONDARY_INDEX_OVERRIDE_MEMBER,
+        input
+            .local_secondary_index_override
+            .as_ref()
+            .map_or(0, Vec::len),
+        crate::state::MAX_LOCAL_SECONDARY_INDEXES,
+    )?;
     Ok(())
 }
+
+/// The two members this operation's index overrides arrive in, as the model spells them on
+/// the wire — which is how the refusal of a list past the per-table limit names it.
+const GLOBAL_SECONDARY_INDEX_OVERRIDE_MEMBER: &str = "GlobalSecondaryIndexOverride";
+const LOCAL_SECONDARY_INDEX_OVERRIDE_MEMBER: &str = "LocalSecondaryIndexOverride";
 
 /// The capacity mode and provisioned throughput the restored table starts life with.
 ///
@@ -721,9 +744,7 @@ fn restored_indexes(
     let mut indexes: Vec<crate::state::GlobalSecondaryIndex> = Vec::new();
     for (name, restated) in selected {
         if indexes.iter().any(|stored| stored.name == name) {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid GlobalSecondaryIndexOverride: duplicate index name {name}"
-            )));
+            return Err(crate::state::duplicate_index_name(&name));
         }
         let Some(recorded) = source
             .global_secondary_indexes
@@ -765,6 +786,10 @@ fn restored_indexes(
             ),
             reported_counters: crate::state::MeteredCounters::new(now),
             contributor_insights: crate::state::ContributorInsights::default(),
+            // Restored WITH the table, so there is no pre-existing table data to read
+            // and the member is absent, exactly as it is for an index created with a
+            // table ([`crate::state::IndexBackfill`]).
+            backfill: crate::state::IndexBackfill::WithTable,
         });
     }
     Ok(indexes)
@@ -800,6 +825,9 @@ fn restored_vector_indexes(
                 transient_status: crate::state::IndexStatus::Creating,
                 active_at: now + crate::state::STATUS_TRANSITION,
                 reported_counters: crate::state::MeteredCounters::new(now),
+                // Restored WITH the table, like every index a restore brings into being,
+                // so it reports no `Backfilling` ([`crate::state::IndexBackfill`]).
+                backfill: crate::state::IndexBackfill::WithTable,
             }
         })
         .collect()
@@ -832,9 +860,7 @@ fn restored_local_indexes(
     let mut indexes: Vec<crate::state::LocalSecondaryIndex> = Vec::new();
     for name in selected {
         if indexes.iter().any(|stored| stored.name == name) {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid LocalSecondaryIndexOverride: duplicate index name {name}"
-            )));
+            return Err(crate::state::duplicate_index_name(&name));
         }
         let Some(recorded) = source
             .local_secondary_indexes

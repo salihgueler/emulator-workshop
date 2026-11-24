@@ -201,6 +201,36 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         const MAX_RECORDS_CAP: i32 = 100;
 
         let names: &[String] = input.alarm_names.as_deref().unwrap_or_default();
+
+        // "If you specify ChildrenOfAlarmName, you cannot specify any other parameters in
+        // the request except for MaxRecords and NextToken" — likewise ParentsOfAlarmName.
+        let relationship = input
+            .children_of_alarm_name
+            .as_deref()
+            .map(|_| "ChildrenOfAlarmName")
+            .or_else(|| {
+                input
+                    .parents_of_alarm_name
+                    .as_deref()
+                    .map(|_| "ParentsOfAlarmName")
+            });
+        // A relationship request's exclusivity speaks about EVERY other parameter, so it is
+        // judged before the rule that relates two of those parameters to each other below: a
+        // request carrying a relationship member is one no selector may stand in, whichever
+        // selectors it combined.
+        if let Some(member) = relationship {
+            let others = excluded_selectors(&input, names)
+                .into_iter()
+                .any(|(_, carried)| carried)
+                || (input.children_of_alarm_name.is_some()
+                    && input.parents_of_alarm_name.is_some());
+            if others {
+                return Err(crate::scaffolded::Scaffolded::validation(
+                    relationship_exclusivity_refusal(member, &input, names),
+                ));
+            }
+        }
+
         if !names.is_empty() && input.alarm_name_prefix.is_some() {
             // "If this parameter is specified, you cannot specify AlarmNames."
             // (DescribeAlarmsInput$AlarmNamePrefix)
@@ -209,12 +239,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // A `NextToken` this listing cannot read names no page of this enumeration, and this
-        // listing answers that with the page such a request asks for: the FIRST one. A value
-        // carrying no cursor is treated exactly as a request that offered no token at all
-        // ([`crate::state::resumable_page`]), which is what lets a caller resume a listing
-        // from a token that travelled through a store or a log without a hard refusal.
-        let start_at = crate::state::resumable_page(input.next_token.as_deref());
+        // Which POSITION of this enumeration the request's `NextToken` names, by the one rule
+        // every listing of this service that SERVES such a token shares
+        // ([`crate::state::ResumedAt`]). This read refuses no token: a value this service
+        // cannot locate in this enumeration marks a walk it cannot resume, so the page served
+        // is the EXHAUSTED one — the three lists present and empty with no token, the answer
+        // this listing is recorded giving a token it cannot resume from, rather than a restart
+        // that would hand back alarms the walk already delivered.
+        let start_at = crate::state::ResumedAt::of(input.next_token.as_deref());
 
         // One page size for every path below, so paging behaves the same whichever filter
         // was used.
@@ -239,32 +271,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         crate::state::alarm_actions::drive_alarm_clock(&self.engine, ctx);
         let store = state.lock();
 
-        // "If you specify ChildrenOfAlarmName, you cannot specify any other parameters in
-        // the request except for MaxRecords and NextToken" — likewise ParentsOfAlarmName.
-        let relationship = input
-            .children_of_alarm_name
-            .as_deref()
-            .map(|_| "ChildrenOfAlarmName")
-            .or_else(|| {
-                input
-                    .parents_of_alarm_name
-                    .as_deref()
-                    .map(|_| "ParentsOfAlarmName")
-            });
-        if let Some(member) = relationship {
-            let others = !names.is_empty()
-                || input.alarm_name_prefix.is_some()
-                || input.alarm_types.is_some()
-                || input.state_value.is_some()
-                || input.action_prefix.is_some()
-                || (input.children_of_alarm_name.is_some()
-                    && input.parents_of_alarm_name.is_some());
-            if others {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "{member} cannot be combined with any parameter other than MaxRecords and \
-                     NextToken"
-                )));
-            }
+        // The relationship paths themselves: the exclusivity above has already refused a
+        // relationship request carrying anything else.
+        if relationship.is_some() {
             // Both members describe composite-alarm relationships, which are carried by a
             // composite alarm's `AlarmRule`: its children are the alarms the rule
             // references, and an alarm's parents are the composite alarms whose rule
@@ -276,20 +285,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     input.parents_of_alarm_name.as_deref().unwrap_or_default(),
                 ),
             };
-            // The alarm NAME is the identity and therefore the paging order and the cursor
-            // on this path too.
+            // The alarm NAME is the identity and therefore the paging order and the cursor on
+            // this path too, cut and resumed by the one rule every page of this service's alarm
+            // listings follows ([`crate::state::ResumedAt::page_of`]).
             related.sort();
-            let from = match start_at.as_deref() {
-                None => 0,
-                Some(cursor) => related.partition_point(|name| name.as_str() < cursor),
-            };
-            let page = related.get(from..).unwrap_or_default();
-            let next_token = page
-                .get(limit)
-                .map(|name| crate::state::encode_page_token(name));
+            let crate::state::ListingPage { items, next_token } =
+                start_at.page_of(&related, limit, |name| name.as_str());
             let mut metric_alarms: Vec<ReportedMetricAlarm> = Vec::new();
             let mut composite_alarms: Vec<CompositeAlarm> = Vec::new();
-            for name in page.iter().take(limit) {
+            for name in items {
                 // "Only the Alarm Name, ARN, StateValue (OK/ALARM/INSUFFICIENT_DATA), and
                 // StateUpdatedTimestamp information are returned by this operation when you
                 // use [ChildrenOfAlarmName]"; for `ParentsOfAlarmName`, "Only the Alarm Name
@@ -425,19 +429,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // metric and composite alarms still advances exactly once.
         matching.sort_by(|left, right| left.0.cmp(right.0));
 
-        let from = match start_at.as_deref() {
-            None => 0,
-            Some(cursor) => matching.partition_point(|(name, _)| name.as_str() < cursor),
-        };
-        let page = matching.get(from..).unwrap_or_default();
-        let next_token = page
-            .get(limit)
-            .map(|(name, _)| crate::state::encode_page_token(name));
+        // The page the request asked for, cut out of the whole selection and resumed from the
+        // position the inbound token names ([`crate::state::ResumedAt::page_of`]): a token is
+        // owed only while an alarm is left over beyond it, and a walk already carried past the
+        // selection is served the three lists present and EMPTY with no token.
+        let crate::state::ListingPage { items, next_token } =
+            start_at.page_of(&matching, limit, |(name, _)| name.as_str());
 
         let mut metric_alarms: Vec<ReportedMetricAlarm> = Vec::new();
         let mut composite_alarms: Vec<CompositeAlarm> = Vec::new();
         let mut log_alarms: Vec<LogAlarm> = Vec::new();
-        for (_, alarm) in page.iter().take(limit) {
+        for (_, alarm) in items {
             match alarm {
                 // Through the one projection every reader of a metric alarm reports it
                 // through, so this read and `DescribeAlarmsForMetric` cannot answer with
@@ -455,6 +457,57 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             next_token,
         })
     }
+}
+
+/// Each SELECTOR a relationship request may not carry, as the wire spells it and in the order
+/// a refusal lists them, paired with whether THIS request carried it.
+///
+/// "If you specify `ChildrenOfAlarmName`, you cannot specify any other parameters in the
+/// request except for `MaxRecords` and `NextToken`. If you do so, you receive a validation
+/// error." (`smithy_query(query="doc",shape="DescribeAlarmsInput",member="ChildrenOfAlarmName")`,
+/// and the same sentence on `ParentsOfAlarmName`) — so every input member of this read other
+/// than the two paging members and the two relationship members themselves is excluded, which
+/// is exactly the list below ([`smithy_query(query="operation",operation="DescribeAlarms")`]).
+///
+/// The decision and the WORDING are read off this one list, so the refusal can never name a
+/// parameter the check does not look at, or look at one it does not name.
+fn excluded_selectors(
+    input: &DescribeAlarmsInput,
+    names: &[String],
+) -> [(&'static str, bool); EXCLUDED_SELECTOR_COUNT] {
+    [
+        ("ActionPrefix", input.action_prefix.is_some()),
+        ("AlarmNamePrefix", input.alarm_name_prefix.is_some()),
+        ("AlarmNames", !names.is_empty()),
+        ("AlarmTypes", input.alarm_types.is_some()),
+        ("StateValue", input.state_value.is_some()),
+    ]
+}
+
+/// How many selectors a relationship request excludes ([`excluded_selectors`]).
+const EXCLUDED_SELECTOR_COUNT: usize = 5;
+
+/// How CloudWatch refuses a relationship request that carries a selector too: the relationship
+/// member the request actually used, and the WHOLE list of selectors such a request excludes.
+///
+/// The list is fixed and alphabetical — it is the set the rule excludes, not the subset this
+/// request happened to carry, so a caller is told every parameter it has to drop rather than
+/// only the first one that collided; the only part built from the request is which of the two
+/// relationship members it used. Nothing of any selector's VALUE is echoed: what has to change
+/// is that the parameter is there at all.
+fn relationship_exclusivity_refusal(
+    member: &str,
+    input: &DescribeAlarmsInput,
+    names: &[String],
+) -> String {
+    let excluded: Vec<&str> = excluded_selectors(input, names)
+        .into_iter()
+        .map(|(selector, _)| selector)
+        .collect();
+    format!(
+        "{member} requests cannot be used with the following parameters: {}",
+        excluded.join(", ")
+    )
 }
 
 /// One alarm this operation may report, whichever store holds it.

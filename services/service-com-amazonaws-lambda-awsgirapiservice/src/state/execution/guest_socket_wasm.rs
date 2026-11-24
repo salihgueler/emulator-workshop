@@ -23,6 +23,7 @@ impl Sockets {
     pub fn answered(
         &self,
         _dialing: Option<&DialablePlanes>,
+        _inside: Option<&super::vpc_network::VpcAttachment>,
         _runtime: &Handle,
         _verb: &str,
         _document: &str,
@@ -176,6 +177,13 @@ def _stream_connect(sock, address):
     )
     sock._handle = answered["handle"]
     sock._peer = (answered["peerHost"], answered["peerPort"])
+    # The address the connection LEAVES from, as the host's own route lookup answered it: the
+    # private address of the interface the function's VPC attachment holds, or this machine's
+    # own interface for a plane served in this process. A destination there is no source for
+    # leaves the socket bound to nothing.
+    source = answered.get("sourceHost")
+    if source:
+        sock._source = (source, int(answered.get("sourcePort") or 0))
     return None
 
 
@@ -235,6 +243,7 @@ def _stream_close(sock):
     handle = sock._handle
     sock._handle = None
     sock._peer = None
+    sock._source = None
     if handle is None:
         return None
     try:

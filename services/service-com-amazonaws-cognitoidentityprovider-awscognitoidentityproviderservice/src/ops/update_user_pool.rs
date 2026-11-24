@@ -5,7 +5,11 @@
 //! operation's input models is written as sent, and a member the request leaves out
 //! goes back to the service default rather than keeping the value the pool held —
 //! "If you don't provide a value for an attribute, Amazon Cognito sets it to its
-//! default value" (this operation's own documentation, below). The pool's
+//! default value" (this operation's own documentation, below). Three members are
+//! not configuration the service holds a default for and so are KEPT by a request
+//! that does not mention them: the pool's name, its tags, and its feature plan,
+//! which is what the pool is billed and gated on and whose change the model gives
+//! a refusal of its own. The pool's
 //! `LastModifiedDate` advances, and a later `DescribeUserPool` renders the STORED
 //! pool. `src/state.rs` owns the pool record and the configuration defaults; this
 //! file owns this request's own refusals.
@@ -316,7 +320,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // not, which `state.rs` owns so a create and an update agree on what
         // "unset" means.
         let policies = crate::state::effective_policies(input.policies);
-        let user_pool_tier = crate::state::effective_user_pool_tier(input.user_pool_tier);
+        let lambda_config = crate::state::effective_lambda_config(input.lambda_config);
         let auto_verified_attributes = input.auto_verified_attributes.unwrap_or_default();
         let mfa_configuration = crate::state::effective_mfa_configuration(input.mfa_configuration);
         let account_recovery_setting =
@@ -338,24 +342,115 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if crate::state::sms_configuration_missing_for_auto_verification(
             &auto_verified_attributes,
             input.sms_configuration.as_ref(),
+            Some(&lambda_config),
         ) {
             return Err(invalid_parameter(
                 crate::state::SMS_CONFIGURATION_REQUIRED_MESSAGE.to_string(),
             ));
         }
-        // A pool sends SMS by assuming the role its `SmsConfiguration` names, so a
-        // role that does not let Amazon Cognito assume it is refused rather than
-        // stored as a delivery path that could never send
-        // ([`crate::state::sms_caller_role_is_unassumable`]). Awaited with no state
-        // guard held, before the pool is read.
-        if crate::state::sms_caller_role_is_unassumable(
+        // A pool that routes its messages to a custom sender trigger hands the
+        // code to that function encrypted under the key the same `LambdaConfig`
+        // names, so an update that would leave the pool with such a trigger and
+        // no key is refused rather than leaving a trigger that could never be
+        // handed a code ([`crate::state::custom_sender_without_kms_key`], the
+        // same question `CreateUserPool` asks of the same values; the whole
+        // `LambdaConfig` is a member this update replaces).
+        if crate::state::custom_sender_without_kms_key(&lambda_config) {
+            return Err(invalid_parameter(
+                crate::state::CUSTOM_SENDER_KMS_KEY_REQUIRED_MESSAGE.to_string(),
+            ));
+        }
+        // MFA is turned on when a pool is CREATED or through `SetUserPoolMfaConfig`,
+        // which is also where the factor an MFA challenge is presented over is
+        // configured — this operation models no factor at all — so an update that
+        // would move a pool from MFA `OFF` to `ON` or `OPTIONAL` is refused. That is
+        // a question about the TRANSITION alone, so it is asked before the
+        // configuration the MFA MODE would rest on is judged: a request that cannot
+        // turn MFA on at all is told so rather than being told to supply the delivery
+        // path of a mode it may not reach.
+        //
+        // It is asked AFTER the three refusals above, and only before the one below,
+        // because of what each of them is about: those three are refusals of the
+        // REQUEST ALONE — they hold whatever pool the request addresses, and so are
+        // answered without the store being read at all — while this one is about the
+        // pool the request addresses and the one below is about the configuration this
+        // mode needs. So the order is: what is wrong with the request, then whether
+        // this pool may make the move, then what the moved-to mode rests on.
+        //
+        // The pool's stored mode and feature plan are read in a scope of their
+        // own, so no guard is held
+        // across the awaits below; a request that repeats the mode the pool already
+        // holds, or turns MFA off, changes nothing about whether the pool can
+        // challenge and is served, and a `user_pool_id` this account holds no pool
+        // under constrains nothing here — it is answered as the missing pool it is
+        // where the pool is looked up.
+        let stored_pool = state
+            .lock()
+            .pool(&input.user_pool_id)
+            .map(|pool| (pool.mfa_configuration.clone(), pool.user_pool_tier.clone()));
+        let stored_mfa_configuration = stored_pool.as_ref().map(|(mode, _)| mode.as_str());
+        // The feature plan this update leaves the pool on, which is what the
+        // plan gate below judges the configuration against: the plan the
+        // request NAMES, or the plan the pool already holds when it names none
+        // ([`crate::state::effective_user_pool_tier_for_update`]).
+        let user_pool_tier = crate::state::effective_user_pool_tier_for_update(
+            input.user_pool_tier,
+            stored_pool.as_ref().map(|(_, plan)| plan.as_str()),
+        );
+        if stored_mfa_configuration == Some(crate::state::MFA_OFF)
+            && mfa_configuration != crate::state::MFA_OFF
+        {
+            return Err(invalid_parameter(
+                MFA_NOT_TURNED_ON_BY_UPDATE_MESSAGE.to_string(),
+            ));
+        }
+        // A pool left requiring or offering MFA takes the whole delivery path of
+        // the factor this surface configures — an SMS caller to send through and
+        // the phone number auto-verified — so an update that would leave it with
+        // the mode on and no such path is refused rather than leaving a pool that
+        // demands a second factor it could never deliver
+        // ([`crate::state::mfa_without_sms_delivery`], the same question
+        // `CreateUserPool` asks of the same values; every member it judges is one
+        // this update replaces).
+        if crate::state::mfa_without_sms_delivery(
+            &mfa_configuration,
+            input.sms_configuration.as_ref(),
+            &auto_verified_attributes,
+            Some(&lambda_config),
+        ) {
+            return Err(invalid_parameter(
+                crate::state::MFA_SMS_CONFIGURATION_REQUIRED_MESSAGE.to_string(),
+            ));
+        }
+        // A pool sends SMS by assuming the role its `SmsConfiguration` names and
+        // publishing as it, so a role that does not let Amazon Cognito assume it,
+        // or whose permissions do not let it publish, is refused rather than
+        // stored as a delivery path that could never send — each with its own
+        // error ([`crate::state::sms_caller_role_verdict`]). The assume is made
+        // FOR this pool, so it is probed against this pool's own ARN: the pool's
+        // stored one, and the one its id names where this account holds no such
+        // pool (which the lookup below reports). Awaited with no state guard held,
+        // before the pool is read.
+        let region = crate::state::request_region(ctx.parts());
+        let user_pool_arn = state.lock().pool(&input.user_pool_id).map_or_else(
+            || crate::state::user_pool_arn(&region, &input.user_pool_id),
+            |pool| pool.arn.clone(),
+        );
+        match crate::state::sms_caller_role_verdict(
             ctx,
-            &crate::state::request_region(ctx.parts()),
+            &region,
+            &user_pool_arn,
             input.sms_configuration.as_ref(),
         )
         .await
         {
-            return Err(invalid_sms_role_trust_relationship());
+            crate::state::SmsCallerRole::Usable => {}
+            crate::state::SmsCallerRole::Unassumable => {
+                return Err(invalid_sms_role_trust_relationship())
+            }
+            crate::state::SmsCallerRole::WithholdsPublish => {
+                return Err(invalid_sms_role_access_policy())
+            }
         }
         let mut guard = state.lock();
         let pool = guard
@@ -371,28 +466,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &user_pool_tier,
             Some(&policies),
             input.user_pool_add_ons.as_ref(),
+            Some(&lambda_config),
         ) {
             return Err(feature_unavailable_in_tier(message));
         }
 
-        // MFA is turned on when a pool is CREATED or through
-        // `SetUserPoolMfaConfig`, which is also where the factor an MFA challenge
-        // is presented over is configured — this operation models no factor at
-        // all — so an update that would move a pool from MFA `OFF` to `ON` or
-        // `OPTIONAL` is refused. A request that repeats the mode the pool already
-        // holds, or turns MFA off, changes nothing about whether the pool can
-        // challenge and is served. Judged before the first member is written, so a
-        // refused update leaves the pool exactly as it was.
-        if pool.mfa_configuration == crate::state::MFA_OFF
-            && mfa_configuration != crate::state::MFA_OFF
-        {
-            return Err(invalid_parameter(MFA_NOT_TURNED_ON_BY_UPDATE_MESSAGE.to_string()));
-        }
-
         // `PoolName` is "the updated name of your user pool" and a pool must carry a
         // name — there is no default to fall back to — so an absent `PoolName` leaves
-        // the stored name alone. Every OTHER member below is REPLACED: the request's
-        // value when it carries one, the service default when it does not.
+        // the stored name alone, as an absent `UserPoolTier` and absent `UserPoolTags`
+        // leave the pool's plan and tags alone. Every OTHER member below is REPLACED:
+        // the request's value when it carries one, the service default when it does not.
         if let Some(pool_name) = input.pool_name {
             pool.name = pool_name;
         }
@@ -402,6 +485,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         pool.policies = policies;
         pool.admin_create_user_config =
             crate::state::effective_admin_create_user_config(input.admin_create_user_config);
+        // The plan the gate above judged this configuration against, which is
+        // the plan the request named or the one the pool already held
+        // ([`crate::state::effective_user_pool_tier_for_update`]): a request
+        // that names no plan asks for no plan change.
         pool.user_pool_tier = user_pool_tier;
         pool.mfa_configuration = mfa_configuration;
         pool.deletion_protection =
@@ -416,7 +503,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // service materialises for every pool, which go back to the defaults
         // `state.rs` owns, exactly as a create with no such member stores them.
         pool.auto_verified_attributes = auto_verified_attributes;
-        pool.lambda_config = crate::state::effective_lambda_config(input.lambda_config);
+        pool.lambda_config = lambda_config;
         pool.device_configuration = input.device_configuration;
         pool.email_configuration =
             crate::state::effective_email_configuration(input.email_configuration);
@@ -497,6 +584,19 @@ fn invalid_sms_role_trust_relationship() -> UpdateUserPoolError {
     UpdateUserPoolErrorModeled::InvalidSmsRoleTrustRelationshipException(
         InvalidSmsRoleTrustRelationshipException {
             message: Some(crate::state::SMS_ROLE_TRUST_RELATIONSHIP_MESSAGE.to_string()),
+        },
+    )
+    .into()
+}
+
+/// This operation's `InvalidSmsRoleAccessPolicyException` for an
+/// `SmsConfiguration` naming a role Amazon Cognito can assume but whose
+/// permissions do not let it publish the message
+/// ([`crate::state::SMS_ROLE_ACCESS_POLICY_MESSAGE`]).
+fn invalid_sms_role_access_policy() -> UpdateUserPoolError {
+    UpdateUserPoolErrorModeled::InvalidSmsRoleAccessPolicyException(
+        InvalidSmsRoleAccessPolicyException {
+            message: Some(crate::state::SMS_ROLE_ACCESS_POLICY_MESSAGE.to_string()),
         },
     )
     .into()

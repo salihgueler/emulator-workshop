@@ -36,7 +36,13 @@
 //!   metric namespace the service accepts is served past the constraint walk — as it is for the
 //!   other three metric operations a namespace is submitted to — and
 //!   `PutMetricStream` through [`RefusingAValueFirst`], so the two members CloudWatch judges
-//!   as parameter VALUES are judged before the model's own shape checks.
+//!   as parameter VALUES are judged before the model's own shape checks, and every operation
+//!   whose model declares none of this service's parameter faults and whose input carries a
+//!   bounded COLLECTION through [`StatingTheSubmittedCollection`], so a collection over its
+//!   modelled maximum is refused in the request-validation class, quoting the collection the
+//!   request carried. Every read whose response can carry a FLOATING-POINT member is served
+//!   through [`RenderingFloatsForTheWire`] as well, so such a member leaves this service in the
+//!   form the protocol of the request writes one in ([`decimal_floats`]).
 //!   The key itself is read through the protocol THIS REQUEST is served in, so a call in any
 //!   of the three protocols this service's model declares is served by the same wrappers.
 //! - `override_refusal` — how this service words a request the framework refused
@@ -67,14 +73,18 @@ use smithy_server_runtime::{
 use std::sync::Arc;
 
 pub mod authorization;
+pub mod decimal_floats;
 pub mod query_compatible_errors;
 pub mod request_protocol;
+pub mod submitted_collection_refusal;
 
 use authorization::AuthorizedByIam;
+use decimal_floats::RenderingFloatsForTheWire;
 use query_compatible_errors::{
     QueryCompatibleErrors, MISSING_PARAMETER, PARAMETER_VALUE, VALIDATION,
 };
 use request_protocol::{ReportingTheRequestId, TheProtocolOfTheRequest};
+use submitted_collection_refusal::StatingTheSubmittedCollection;
 
 /// This service's model-derived half as it is SERVED: the generated entry, serving each
 /// request in the protocol that request itself names, under the error envelope an `awsQuery`
@@ -122,7 +132,10 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// service enforces ([`JudgingTheValuesThisServiceEnforces`]), the metric-stream writer
     /// whose own parameter-value rules are judged ahead of the boundary walk
     /// ([`RefusingAValueFirst`]), and the widget renderer whose per-call PAYLOAD limit is judged
-    /// on the body the client sent ([`RefusingAnOversizedPayload`]). Each is built from the SAME
+    /// on the body the client sent ([`RefusingAnOversizedPayload`]), and the operations whose
+    /// model declares none of this service's parameter faults and whose input carries a bounded
+    /// COLLECTION, which state the collection a refused request carried
+    /// ([`StatingTheSubmittedCollection`]). Each is built from the SAME
     /// shared engine as the generated table's and keyed by the routing key the protocol resolves,
     /// so the operation served is the modelled one, and each is METERED ([`Metering`]) like every
     /// other operation of this service and answers a failure under the class this
@@ -135,6 +148,49 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// inside [`QueryCompatibleErrors`], for the same reason: naming the class of a failure is
     /// owed by every answer, whichever layer built it.
     metered: TheWayEveryOperationIsServed<Eng, TheModelledOperation>,
+}
+
+/// Wire one `crate::ops::<module>::<Operation>` per line into `$table`, each served the way
+/// every operation of this service is ([`served`]) and each wrapped in
+/// [`StatingTheSubmittedCollection`], keyed by its operation shape name — the routing key
+/// `ServerHttpProtocol::routing_key` resolves and the generated table is keyed by.
+///
+/// A macro rather than a loop because each operation is its own TYPE: the wrapper reads the
+/// request through the wrapped operation's own input schema, which only a type can name.
+macro_rules! stating_the_submitted_collection {
+    ($table:expr, $engine:expr, $($module:ident :: $operation:ident),+ $(,)?) => {
+        $(
+            $table.add_operation(
+                stringify!($operation),
+                served(
+                    &$engine,
+                    StatingTheSubmittedCollection::new(
+                        crate::ops::$module::$operation::new(Arc::clone(&$engine)),
+                    ),
+                ),
+            );
+        )+
+    };
+}
+
+/// The same, for an operation whose response can ALSO carry a FLOATING-POINT member: the
+/// renderer that writes one in the form the protocol of the request asks for
+/// ([`decimal_floats`]) sits inside the collection wording, because it decides only how the
+/// answer to a served request is written.
+macro_rules! stating_the_submitted_collection_and_rendering_floats {
+    ($table:expr, $engine:expr, $($module:ident :: $operation:ident),+ $(,)?) => {
+        $(
+            $table.add_operation(
+                stringify!($operation),
+                served(
+                    &$engine,
+                    StatingTheSubmittedCollection::new(RenderingFloatsForTheWire::new(
+                        crate::ops::$module::$operation::new(Arc::clone(&$engine)),
+                    )),
+                ),
+            );
+        )+
+    };
 }
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
@@ -169,9 +225,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             served(
                 &engine,
                 JudgingTheValuesThisServiceEnforces::new(
-                    crate::ops::get_metric_statistics::GetMetricStatistics::new(Arc::clone(
-                        &engine,
-                    )),
+                    RenderingFloatsForTheWire::new(
+                        crate::ops::get_metric_statistics::GetMetricStatistics::new(Arc::clone(
+                            &engine,
+                        )),
+                    ),
                     parameter_fault_for,
                 ),
             ),
@@ -188,7 +246,9 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             served(
                 &engine,
                 JudgingTheValuesThisServiceEnforces::new(
-                    crate::ops::get_metric_data::GetMetricData::new(Arc::clone(&engine)),
+                    RenderingFloatsForTheWire::new(
+                        crate::ops::get_metric_data::GetMetricData::new(Arc::clone(&engine)),
+                    ),
                     the_request_validation_fault,
                 ),
             ),
@@ -214,6 +274,31 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 RefusingAValueFirst::new(
                     crate::ops::put_metric_stream::PutMetricStream::new(Arc::clone(&engine)),
                     crate::ops::put_metric_stream::parameter_value_refusal,
+                ),
+            ),
+        );
+        // The two metric-stream SWITCHES word a `Names` entry outside the bounds the list's
+        // element shape declares the way AWS words one — at the list member, quoting the list
+        // and naming the element shape's whole set — which the framework's own walk cannot do,
+        // so the refusal is taken on the way IN ([`RefusingAValueFirst`]) from the one judgement
+        // both of them share (`crate::state::metric_stream_names`).
+        overridden.add_operation(
+            "StartMetricStreams",
+            served(
+                &engine,
+                RefusingAValueFirst::new(
+                    crate::ops::start_metric_streams::StartMetricStreams::new(Arc::clone(&engine)),
+                    crate::ops::start_metric_streams::names_constraint_refusal,
+                ),
+            ),
+        );
+        overridden.add_operation(
+            "StopMetricStreams",
+            served(
+                &engine,
+                RefusingAValueFirst::new(
+                    crate::ops::stop_metric_streams::StopMetricStreams::new(Arc::clone(&engine)),
+                    crate::ops::stop_metric_streams::names_constraint_refusal,
                 ),
             ),
         );
@@ -280,9 +365,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             served(
                 &engine,
                 JudgingTheValuesThisServiceEnforces::new(
-                    crate::ops::get_insight_rule_report::GetInsightRuleReport::new(Arc::clone(
-                        &engine,
-                    )),
+                    RenderingFloatsForTheWire::new(
+                        crate::ops::get_insight_rule_report::GetInsightRuleReport::new(Arc::clone(
+                            &engine,
+                        )),
+                    ),
                     report_member_fault,
                 ),
             ),
@@ -327,10 +414,44 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 ),
             ),
         );
+        // Every operation whose model declares NONE of this service's parameter faults and
+        // whose input carries a collection with a modelled maximum: such an operation refuses a
+        // collection over that maximum in the request-validation class, quoting the collection
+        // the request carried ([`submitted_collection_refusal`], which holds that rule). The
+        // operations left out of this list are the ones it cannot reach — either their model
+        // declares a parameter fault, so a collection over its cap is one of THOSE
+        // ([`collection_cap_refusal`], which the seam behind this list words), or their input
+        // declares no bounded collection at all, so there is no collection to refuse.
+        stating_the_submitted_collection!(
+            overridden,
+            engine,
+            delete_alarms::DeleteAlarms,
+            disable_alarm_actions::DisableAlarmActions,
+            enable_alarm_actions::EnableAlarmActions,
+            put_alarm_mute_rule::PutAlarmMuteRule,
+            put_composite_alarm::PutCompositeAlarm,
+            put_log_alarm::PutLogAlarm,
+            put_metric_alarm::PutMetricAlarm,
+            start_o_tel_enrichment::StartOTelEnrichment,
+            update_o_tel_enrichment::UpdateOTelEnrichment,
+            create_resource_metrics_configuration::CreateResourceMetricsConfiguration,
+            update_resource_metrics_configuration::UpdateResourceMetricsConfiguration,
+        );
+        // The two of that set whose RESPONSE reports an alarm, and so can carry a
+        // floating-point member — a reported alarm's `Threshold` — are served through the
+        // renderer that writes one in the form the request's own protocol asks for as well
+        // ([`decimal_floats`]).
+        stating_the_submitted_collection_and_rendering_floats!(
+            overridden,
+            engine,
+            describe_alarms::DescribeAlarms,
+            describe_alarms_for_metric::DescribeAlarmsForMetric,
+        );
         Self {
             metered: the_way_every_operation_is_served(Arc::clone(&engine), TheModelledOperation),
-            entry: service_common::query_error_envelope::RequestIdEnvelopeDefinition::new(
+            entry: service_common::query_error_envelope::RequestIdEnvelopeDefinition::reporting(
                 TheProtocolOfTheRequest::new(crate::ServiceDefinition::new(engine)),
+                request_protocol::naming_the_request,
             ),
             overridden,
         }
@@ -341,8 +462,8 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
 /// calling principal's own IAM policies before anything is read or written
 /// ([`authorization`]), counted into the usage telemetry this service publishes about its own
 /// API ([`Metering`]), naming the class of whatever failure it answers in full
-/// ([`QueryCompatibleErrors`]), and naming the request it answered in the `awsQuery` error
-/// envelope ([`ReportingTheRequestId`]).
+/// ([`QueryCompatibleErrors`]), and naming the request it answered — in the `awsQuery` error
+/// envelope and in the header every protocol reports it in ([`ReportingTheRequestId`]).
 ///
 /// All four are owed by every answer, whichever layer built it, so the chain is stated here
 /// once rather than at each of the operations whose answer this file owns a part of. The
@@ -606,31 +727,30 @@ fn coded_member_fault(violations: &[aws_smithy_schema_server::Violation]) -> Opt
 /// The refusal policy of the Contributor Insights REPORT read: a page size below the published
 /// minimum of the member that asks for one, exactly as the rule operations state it
 /// ([`non_positive_page_size_refusal`]), and a required member the request did not supply at
-/// all, worded as the SERVICE-WIDE missing-parameter sentence
-/// ([`crate::state::INPUT_MISSING_REQUIRED_PARAMETER`]) rather than in the rule operations'
-/// coded per-member form.
+/// all, in the coded form those operations state a refusal about one member in, closed by the
+/// clause that names the request the parameter has to be present in
+/// ([`crate::state::missing_report_parameter_message`]).
 ///
-/// Which sentence a missing member earns is a property of the OPERATION: the coded form names
-/// the member, which is what the operations that act on rules BY NAME state, while this read
-/// answers the one sentence CloudWatch states for a request short of a parameter — the same
-/// sentence the detector writers' recorded refusal carries.
+/// Which sentence a missing member earns is a property of the OPERATION: the rule operations name
+/// the member alone, while this read names the member and the contributor query behind it, which
+/// is what its own recorded refusal carries.
 fn report_member_fault(violations: &[aws_smithy_schema_server::Violation]) -> Option<Refused> {
     violations
         .iter()
         .find_map(non_positive_page_size_refusal)
         .or_else(|| {
-            violations
-                .iter()
-                .find_map(|violation| {
-                    matches!(
-                        violation.kind,
-                        aws_smithy_schema_server::ViolationKind::MissingRequiredMember
-                    )
-                    .then(|| Refused {
-                        code: MISSING_PARAMETER.shape_name.to_string(),
-                        message: crate::state::INPUT_MISSING_REQUIRED_PARAMETER.to_string(),
-                    })
+            violations.iter().find_map(|violation| {
+                matches!(
+                    violation.kind,
+                    aws_smithy_schema_server::ViolationKind::MissingRequiredMember
+                )
+                .then(|| Refused {
+                    code: MISSING_PARAMETER.shape_name.to_string(),
+                    message: crate::state::missing_report_parameter_message(
+                        &crate::state::query_parameter_path(&violation.path),
+                    ),
                 })
+            })
         })
 }
 
@@ -802,9 +922,13 @@ fn is_scalar_enum_violation(violation: &aws_smithy_schema_server::Violation) -> 
 ///
 /// Keyed on the CLASS of violation alone — a maximum length broken by a value the walk rendered
 /// as a collection's SIZE, which is a rendering no caller can send for a scalar member — so it
-/// holds for every collection of every operation whose refusals this service words, at any
-/// depth: the statistics a metric read asks for and the dimension set it names are the recorded
-/// cases.
+/// holds for every collection, at any depth, of every operation that REACHES it: the statistics
+/// a metric read asks for and the dimension set it names are the recorded cases. WHICH
+/// operations those are is the point, because the class of a boundary refusal is a property of
+/// the OPERATION: an operation whose model declares this service's parameter faults reaches
+/// here, where one that declares none states the collection it was sent under the
+/// request-validation class instead ([`submitted_collection_refusal`], which holds that half of
+/// the rule).
 fn collection_cap_refusal(violation: &aws_smithy_schema_server::Violation) -> Option<Refused> {
     let aws_smithy_schema_server::ViolationKind::MaxLength(declared) = violation.kind else {
         return None;

@@ -468,9 +468,12 @@ pub enum AnnotationWrite {
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// The object already carries [`MAX_ANNOTATIONS_PER_OBJECT`] annotations and this call
-    /// names a new one; nothing was written.
-    LimitReached,
+    /// The object already carries as many annotations as it may and this call names a new
+    /// one; nothing was written. `would_hold` is the annotation count the write WOULD have
+    /// produced (what the object version carries plus the one this call names) and `limit`
+    /// the ceiling in force ([`MAX_ANNOTATIONS_PER_OBJECT`]), so the caller reports the two
+    /// counts the refusal states without re-deriving either.
+    LimitReached { would_hold: usize, limit: usize },
     /// Keeping the annotation would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
     /// retained bytes; nothing was written.
     ByteBudgetReached { would_hold: usize },
@@ -790,6 +793,18 @@ pub const MAX_TAGS_PER_OBJECT: usize = 10;
 /// already refused at the boundary, before any handler runs.
 pub const MAX_TAG_KEY_CHARS: usize = 128;
 
+/// The sentence S3 refuses a tag key outside [`MAX_TAG_KEY_CHARS`] and its floor of one
+/// character with, stating the published bounds rather than echoing the key.
+///
+/// ONE sentence for a key of no characters however the document spells it — the element left
+/// empty, which the model's own `length {min 1}` refuses at the request boundary
+/// (`crate::service::published_refusal`), and the element left out, which the owning
+/// container's own validator refuses — so the two layers cannot word the same refusal two
+/// ways.
+pub fn tag_key_bounds_message() -> String {
+    format!("A Tag's Key must be a length between 1 and {MAX_TAG_KEY_CHARS}.")
+}
+
 /// The longest tag value a tag set may carry, in Unicode characters.
 ///
 /// Same source as [`MAX_TAG_KEY_CHARS`]. `Tag$Value` targets the unconstrained `Value`
@@ -808,6 +823,32 @@ pub fn first_repeated_tag_key(tags: &[crate::ops::types::Tag]) -> Option<&str> {
     tags.iter()
         .find(|tag| !seen.insert(tag.key.as_str()))
         .map(|tag| tag.key.as_str())
+}
+
+/// How many TOP-LEVEL predicates a configuration `Filter` names, when it names more than
+/// the one such a container is — or `None` when it names at most one.
+///
+/// `named` is one entry per predicate the container declares, each saying whether the
+/// document named that one.
+///
+/// A `Filter` is a CHOICE: "a `Filter` must specify exactly one `Prefix`, `Tag`, or an `And`
+/// child element" (`ReplicationRuleFilter`), "a `Filter` can have exactly one of `Prefix`,
+/// `Tag`, `ObjectSizeGreaterThan`, `ObjectSizeLessThan`, or `And` specified"
+/// (`LifecycleRuleFilter`) — several predicates travel INSIDE the `And` container, which is
+/// what "if you specify both a `Prefix` and a `Tag` filter, wrap these filters in an `And`
+/// tag" (`ReplicationRuleFilter$And`) states. A container naming two of them directly is
+/// therefore not a filter of the shape the schema publishes, whatever family of
+/// configuration it arrived in.
+///
+/// ONE reading for every filter container of this service — the families whose filter is a
+/// STRUCTURE, so a document naming two predicates parses to a container carrying both; a
+/// family whose filter is a union (`AnalyticsFilter`, `MetricsFilter`) is a choice the codec
+/// itself cannot bind two members of, and is judged where that document is read
+/// ([`analytics_document_rejection`]). Each family keeps its own refusal shape; the count is
+/// handed back so one that names it can.
+pub fn filter_names_several_predicates(named: &[bool]) -> Option<usize> {
+    let count = named.iter().filter(|named| **named).count();
+    (count > 1).then_some(count)
 }
 
 /// The punctuation a tag key or value may carry, beside Unicode letters, digits and
@@ -877,30 +918,62 @@ pub fn tag_set_bytes(tags: &[ResourceTag]) -> usize {
 pub struct TagSetLimits {
     /// The most tags this resource's tag set may carry.
     pub max_tags: usize,
-    /// What the resource is called in a refusal ("bucket", "object").
-    pub resource: &'static str,
+    /// The `<Message>` this resource's tagging path states for a set carrying more tags than
+    /// [`Self::max_tags`].
+    ///
+    /// Part of the limits rather than derived from the resource's noun because the two
+    /// tagging paths word that one refusal differently and neither sentence is a template
+    /// the other fills: a BUCKET tag set past its maximum is refused about the tag COUNT
+    /// ([`TOO_MANY_BUCKET_TAGS_MESSAGE`]), an OBJECT tag set about the TAGS
+    /// ([`TOO_MANY_OBJECT_TAGS_MESSAGE`]).
+    pub too_many_tags_message: &'static str,
     /// The `<Message>` this resource's tagging path states for a key in the namespace AWS
     /// keeps for its own tags — see [`RESERVED_TAG_KEY_PREFIX`].
     ///
-    /// Part of the limits rather than of the cause because the two tagging paths word that
-    /// one refusal differently and neither sentence is interchangeable with the other: a
-    /// BUCKET tag set is refused as a write of a system tag
+    /// Part of the limits for the reason [`Self::too_many_tags_message`] is: a BUCKET tag
+    /// set is refused as a write of a system tag
     /// ([`SYSTEM_TAGS_NOT_BY_REQUESTER_MESSAGE`]), an OBJECT tag set as a key carrying the
     /// reserved prefix ([`RESERVED_TAG_KEY_PREFIX_MESSAGE`]).
     pub reserved_key_prefix_message: &'static str,
 }
 
+/// The `<Message>` S3 sends for a BUCKET tag set carrying more than [`MAX_TAGS_PER_BUCKET`]
+/// tags.
+///
+/// Fixed text stating the published maximum the set was judged against: the count the
+/// request carried is no part of the sentence. The bound it spells is pinned to
+/// [`MAX_TAGS_PER_BUCKET`] by the assertion below, so the published limit and the sentence
+/// that states it cannot drift apart.
+pub const TOO_MANY_BUCKET_TAGS_MESSAGE: &str = "Bucket tag count cannot be greater than 50";
+
+// The sentence states the published maximum, so it is only correct for that maximum.
+const _: () = assert!(
+    MAX_TAGS_PER_BUCKET == 50,
+    "the bucket tag-count sentence spells the published maximum"
+);
+
+/// The `<Message>` S3 sends for an OBJECT tag set carrying more than
+/// [`MAX_TAGS_PER_OBJECT`] tags — the other wording of that one refusal, stated about the
+/// TAGS rather than about their count, and fixed text in the same way.
+pub const TOO_MANY_OBJECT_TAGS_MESSAGE: &str = "Object tags cannot be greater than 10";
+
+// The same pinning as above, for the object tag set's own published maximum.
+const _: () = assert!(
+    MAX_TAGS_PER_OBJECT == 10,
+    "the object tag-count sentence spells the published maximum"
+);
+
 /// The limits a BUCKET's tag set is judged against ([`MAX_TAGS_PER_BUCKET`]).
 pub const BUCKET_TAG_SET_LIMITS: TagSetLimits = TagSetLimits {
     max_tags: MAX_TAGS_PER_BUCKET,
-    resource: "bucket",
+    too_many_tags_message: TOO_MANY_BUCKET_TAGS_MESSAGE,
     reserved_key_prefix_message: SYSTEM_TAGS_NOT_BY_REQUESTER_MESSAGE,
 };
 
 /// The limits an OBJECT's tag set is judged against ([`MAX_TAGS_PER_OBJECT`]).
 pub const OBJECT_TAG_SET_LIMITS: TagSetLimits = TagSetLimits {
     max_tags: MAX_TAGS_PER_OBJECT,
-    resource: "object",
+    too_many_tags_message: TOO_MANY_OBJECT_TAGS_MESSAGE,
     reserved_key_prefix_message: RESERVED_TAG_KEY_PREFIX_MESSAGE,
 };
 
@@ -963,21 +1036,16 @@ pub struct TagSetRejection {
 impl std::fmt::Display for TagSetRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let TagSetLimits {
-            max_tags,
-            resource,
+            too_many_tags_message,
             reserved_key_prefix_message,
+            ..
         } = self.limits;
         match &self.cause {
-            // The resource's noun capitalised, and the published maximum the set was
-            // judged against: both come from the limits, never from the request — the
-            // count the set carried is not in the sentence.
+            // The sentence this resource's tagging path states for a set past its published
+            // maximum: fixed text naming the bound the set was judged against, never the
+            // count the request carried.
             TagSetRejectionCause::TooManyTags { .. } => {
-                let mut characters = resource.chars();
-                let noun: String = match characters.next() {
-                    Some(first) => first.to_uppercase().chain(characters).collect(),
-                    None => String::new(),
-                };
-                write!(f, "{noun} tags cannot be greater than {max_tags}")
+                write!(f, "{too_many_tags_message}")
             }
             TagSetRejectionCause::EmptyKey | TagSetRejectionCause::KeyTooLong { .. } => {
                 write!(f, "{INVALID_TAG_KEY_MESSAGE}")
@@ -2265,6 +2333,53 @@ impl NotificationDestination {
     }
 }
 
+/// The suffix the name of a FIFO queue or a FIFO topic ends with: "the name of a FIFO queue
+/// must end with the `.fifo` suffix" (`CreateQueue`, Amazon SQS API reference) and "the name of
+/// a FIFO topic must end with the `.fifo` suffix" (`CreateTopic`, Amazon SNS API reference),
+/// which is what makes the KIND of either readable out of the ARN that addresses it.
+pub const FIFO_QUEUE_SUFFIX: &str = ".fifo";
+
+/// Whether `arn` addresses a FIFO queue or a FIFO topic — the resource NAME is the last
+/// segment of an SQS queue's or an SNS topic's ARN
+/// (`arn:<partition>:sqs:<region>:<account>:<name>`), so the suffix is read off that segment
+/// rather than off the whole string: a queue named `orders.fifo.q` is not a FIFO queue, and
+/// neither is a standard queue in an account whose other resources are.
+pub fn names_a_fifo_resource(arn: &str) -> bool {
+    arn.rsplit(':')
+        .next()
+        .is_some_and(|resource| resource.ends_with(FIFO_QUEUE_SUFFIX))
+}
+
+/// The member a FIFO destination of `destination`'s kind arrives on, or `None` for a kind that
+/// has no FIFO form at all — a Lambda function, whose name the `.fifo` suffix says nothing
+/// about.
+fn fifo_capable_member(destination: NotificationDestination) -> Option<&'static str> {
+    match destination {
+        NotificationDestination::Queue | NotificationDestination::Topic => {
+            Some(destination.arn_member())
+        }
+        NotificationDestination::LambdaFunction => None,
+    }
+}
+
+/// The `<Message>` S3 refuses a notification configuration naming a FIFO destination of
+/// `destination`'s kind with ([`NotificationConfigurationRejection::FifoDestination`]).
+///
+/// FIXED text per destination kind, with nothing of the request in it — the ARN travels in the
+/// `<ArgumentValue>` beside the member, the way every other refusal of one destination
+/// reference carries it. It states the restriction itself rather than that validation failed,
+/// which is what makes the fix (use a standard queue or topic) readable from the refusal.
+pub fn fifo_destination_unsupported_message(destination: NotificationDestination) -> &'static str {
+    match destination {
+        NotificationDestination::Topic => "FIFO SNS topics are not supported.",
+        NotificationDestination::Queue => "FIFO SQS queues are not supported.",
+        // A Lambda function has no FIFO form at all, so nothing reaches this arm
+        // ([`fifo_capable_member`] answers `None` for one) — stated per variant rather than
+        // through a catch-all, so a destination kind added later has to be worded deliberately.
+        NotificationDestination::LambdaFunction => "FIFO destinations are not supported.",
+    }
+}
+
 /// The per-destination detail S3 carries for a destination that EXISTS and whose resource
 /// policy does not let Amazon S3 publish this bucket's notifications to it.
 ///
@@ -2420,15 +2535,22 @@ pub struct NotificationTarget {
 }
 
 impl NotificationTarget {
-    /// The value this configuration filters keys by for one rule KIND (`prefix` /
+    /// The value this configuration MATCHES keys by for one rule KIND (`prefix` /
     /// `suffix`), empty when it carries no rule of that kind — which restricts nothing, so
     /// it is the value a configuration with no `Filter` filters by too.
-    fn filtered_by(&self, kind: &str) -> &str {
+    ///
+    /// URL-decoded, the one reading of a rule value a key is compared with
+    /// ([`notifications::matched_filter_value`]): two rules that restrict to the same keys
+    /// restrict to the same keys however either was spelled, which is what the overlap of
+    /// two configurations is read off ([`filters_overlap`]).
+    fn filtered_by(&self, kind: &str) -> std::borrow::Cow<'_, str> {
         self.filter_rules
             .iter()
             .flatten()
             .find(|rule| rule.kind() == Some(kind))
-            .map_or("", NotificationFilterRule::filtered_value)
+            .map_or(std::borrow::Cow::Borrowed(""), |rule| {
+                notifications::matched_filter_value(rule)
+            })
     }
 }
 
@@ -2501,9 +2623,9 @@ impl BucketNotificationConfiguration {
 
 /// Why a `NotificationConfiguration` cannot be applied to a bucket.
 ///
-/// Every one of these is a request S3 refuses with `InvalidArgument` (HTTP 400) rather
-/// than recording, so a refused put leaves the bucket's current configuration exactly as
-/// it was.
+/// Every one of these is a request S3 refuses with HTTP 400 rather than recording, so a
+/// refused put leaves the bucket's current configuration exactly as it was. WHICH code the
+/// 400 carries follows from what is wrong with the container ([`Self::code`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationConfigurationRejection {
     /// An event outside [`EVENT_VALUES`]. The sentence S3 sends for this is FIXED text, so
@@ -2580,11 +2702,27 @@ pub enum NotificationConfigurationRejection {
         /// The value that does not satisfy it, as the request spelled it.
         arn: String,
     },
-    /// More configurations than [`MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`].
-    TooManyConfigurations {
-        /// How many the request carried.
-        count: usize,
+    /// A destination reference naming a FIFO resource: a queue or a topic whose name ends in
+    /// [`FIFO_QUEUE_SUFFIX`] is a first-in-first-out one, and Amazon S3 publishes event
+    /// notifications to neither — so the destination names a resource of a KIND S3 cannot
+    /// publish to, which S3 says in a sentence of its own
+    /// ([`fifo_destination_unsupported_message`]) rather than in the generic
+    /// destination-validation text: the fix is to use a standard queue or topic, which no
+    /// "validation failed" sentence tells the caller.
+    FifoDestination {
+        /// The member the ARN arrived on (`Queue` or `Topic`).
+        member: &'static str,
+        /// Which destination kind it names, which is what the sentence states.
+        destination: NotificationDestination,
+        /// The FIFO resource's ARN, as the request spelled it.
+        arn: String,
     },
+    /// More configurations than [`MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`].
+    ///
+    /// Carries nothing of the request: the cap is fixed and non-adjustable, so the sentence
+    /// S3 answers this with states that cap and nothing else — how many the request carried
+    /// is no part of it.
+    TooManyConfigurations,
 }
 
 impl std::fmt::Display for NotificationConfigurationRejection {
@@ -2612,16 +2750,48 @@ impl std::fmt::Display for NotificationConfigurationRejection {
             Self::DestinationArnPattern { pattern, .. } => {
                 write!(f, "{UNSATISFIED_ARN_CONSTRAINT_MESSAGE}{pattern}")
             }
-            Self::TooManyConfigurations { count } => write!(
+            Self::FifoDestination { destination, .. } => {
+                f.write_str(fifo_destination_unsupported_message(*destination))
+            }
+            Self::TooManyConfigurations => write!(
                 f,
-                "A notification configuration may carry at most \
-                 {MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET} configurations, got {count}"
+                "Too many configurations submitted. The maximum number of configurations \
+                 is {MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET}"
             ),
         }
     }
 }
 
 impl NotificationConfigurationRejection {
+    /// The wire error code S3 answers this refusal with.
+    ///
+    /// Two codes from S3's published "Error responses" list, both HTTP 400, told apart the
+    /// way [`WebsiteConfigurationRejection::code`] tells them apart: a VALUE the container
+    /// carries that the member it arrived on cannot accept — an unpublished event, a filter
+    /// rule name that is no `FilterRuleName`, a destination reference that is no ARN of its
+    /// service, two configurations that cannot hold beside each other — is
+    /// [`INVALID_ARGUMENT_CODE`], and the refusal names that field in its `<ArgumentName>` /
+    /// `<ArgumentValue>` pair ([`Self::argument`]). A container whose every value is
+    /// acceptable and which still asks for more than the service carries out — more
+    /// configurations than the fixed, non-adjustable per-bucket cap
+    /// [`MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`] — is [`INVALID_REQUEST_CODE`]: nothing
+    /// is wrong with any one configuration in it, so no argument is named either.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::TooManyConfigurations => INVALID_REQUEST_CODE,
+            _ => INVALID_ARGUMENT_CODE,
+        }
+    }
+
+    /// The HTTP status this refusal is rendered with: 400 for both codes ([`Self::code`]),
+    /// read from that code's own constant rather than repeated here.
+    pub fn status(&self) -> u16 {
+        match self.code() {
+            INVALID_REQUEST_CODE => INVALID_REQUEST_STATUS,
+            _ => INVALID_ARGUMENT_STATUS,
+        }
+    }
+
     /// The request field this refusal is ABOUT, as S3 names it in the `<ArgumentName>` of
     /// its `InvalidArgument` document, beside the value that field carried — or `None` for a
     /// refusal whose document names no argument.
@@ -2660,6 +2830,7 @@ impl NotificationConfigurationRejection {
             Self::DestinationArnPattern { member, arn, .. } => {
                 Some((member, Some(arn.as_str())))
             }
+            Self::FifoDestination { member, arn, .. } => Some((member, Some(arn.as_str()))),
             Self::DuplicateFilterRuleKind { .. } => Some((FILTER_RULE_ARGUMENT, None)),
             Self::DuplicateConfigurationId { id } => {
                 Some((CONFIGURATION_ID_ARGUMENT, Some(id.as_str())))
@@ -2942,7 +3113,7 @@ pub fn validate_notification_configuration(
 ) -> Result<(), NotificationConfigurationRejection> {
     let count = configuration.configuration_count();
     if count > MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET {
-        return Err(NotificationConfigurationRejection::TooManyConfigurations { count });
+        return Err(NotificationConfigurationRejection::TooManyConfigurations);
     }
 
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
@@ -2966,6 +3137,22 @@ pub fn validate_notification_configuration(
                 return Err(NotificationConfigurationRejection::DestinationArnPattern {
                     member,
                     pattern,
+                    arn: target.arn.clone(),
+                });
+            }
+        }
+
+        // And a destination that is a FIFO queue or a FIFO topic, which S3 publishes to at
+        // all: the ARN is one of the right service and of the right form, and the KIND of
+        // resource it names is one no notification can be delivered to, which is a different
+        // thing from a destination that could not be validated — so it is reported here, with
+        // its own sentence, before the destinations are resolved against the services that own
+        // them.
+        if names_a_fifo_resource(&target.arn) {
+            if let Some(member) = fifo_capable_member(destination) {
+                return Err(NotificationConfigurationRejection::FifoDestination {
+                    member,
+                    destination,
                     arn: target.arn.clone(),
                 });
             }
@@ -3217,13 +3404,17 @@ pub const EVENT_VALUES_FIT_ONE_MASK: usize = u64::BITS as usize;
 /// configuration carrying no rule of that kind restricts nothing, which overlaps every
 /// value. Two configurations whose prefixes are disjoint, or whose suffixes are, can
 /// therefore never both match one key and are both kept, however their events compare.
+///
+/// Read off the values the keys are MATCHED by ([`NotificationTarget::filtered_by`]), not off
+/// the text each rule was spelled with: two rules that restrict to the same keys leave the
+/// document just as unable to say which rule an object matches, whichever spelling each used.
 fn filters_overlap(one: &NotificationTarget, other: &NotificationTarget) -> bool {
     prefixes_overlap(
-        one.filtered_by(FILTER_RULE_PREFIX),
-        other.filtered_by(FILTER_RULE_PREFIX),
+        &one.filtered_by(FILTER_RULE_PREFIX),
+        &other.filtered_by(FILTER_RULE_PREFIX),
     ) && suffixes_overlap(
-        one.filtered_by(FILTER_RULE_SUFFIX),
-        other.filtered_by(FILTER_RULE_SUFFIX),
+        &one.filtered_by(FILTER_RULE_SUFFIX),
+        &other.filtered_by(FILTER_RULE_SUFFIX),
     )
 }
 
@@ -3302,303 +3493,6 @@ pub fn default_encryption_rule() -> BucketEncryptionRule {
 /// made over. Re-exported from the model-generated value list, like [`EVENT_VALUES`], so
 /// there is ONE source of truth for the set.
 pub use crate::ops::types::PROTOCOL_VALUES;
-
-/// How many `CORSRule`s one bucket's cors configuration may carry.
-///
-/// The published limit, from `CORSConfiguration$CORSRules`'s own documentation: "A set of
-/// origins and methods (cross-origin access that you want to allow). You can add up to 100
-/// rules to the configuration." The model bounds the list at neither end
-/// (`smithy_query(query="shape",shape="CORSRules")`), so this check is what enforces it —
-/// and it also bounds what one bucket's record parks in this process's memory. A put past
-/// it is refused rather than recorded.
-pub const MAX_CORS_RULES: usize = 100;
-
-/// The longest `CORSRule$ID` a stored rule may carry, in characters.
-///
-/// That member's own documentation: "Unique identifier for the rule. The value cannot be
-/// longer than 255 characters." `ID` is a plain string with no `@length` in the model
-/// (`smithy_query(query="shape",shape="ID")`), so nothing refuses a longer id before this
-/// check does.
-pub const MAX_CORS_RULE_ID_CHARS: usize = 255;
-
-/// The HTTP methods a `CORSRule$AllowedMethods` entry may name.
-///
-/// That member's own documentation: "An HTTP method that you allow the origin to execute.
-/// Valid values are `GET`, `PUT`, `HEAD`, `POST`, and `DELETE`." `AllowedMethod` is a plain
-/// string in the model (`smithy_query(query="shape",shape="AllowedMethods")`), not an enum,
-/// so this catalog is what refuses a method S3 does not support — including one that names
-/// a supported method in another case, since the published values are upper case.
-pub const CORS_ALLOWED_METHODS: [&str; 5] = ["GET", "PUT", "HEAD", "POST", "DELETE"];
-
-/// The most bytes a bucket's cors configuration document may carry.
-///
-/// `PutBucketCors`'s own documentation: "The cors subresource is an XML document in which
-/// you configure rules that identify origins and the HTTP methods that can be executed on
-/// your bucket. The document is limited to 64 KB in size." Measured over the stored rules by
-/// [`cors_configuration_bytes`], which is also what keeps one bucket's record from parking
-/// an arbitrarily large configuration in this process's memory.
-pub const MAX_CORS_CONFIGURATION_BYTES: usize = 64 * 1024;
-
-/// One `CORSRule` of a bucket's cors configuration: "Specifies a cross-origin access rule
-/// for an Amazon S3 bucket."
-///
-/// Every member is optional exactly where the model makes it so
-/// (`smithy_query(query="shape",shape="CORSRule")`): `AllowedMethods` and `AllowedOrigins`
-/// are REQUIRED, the other three are not. The two optional lists are plain `Vec`s rather
-/// than `Option`s for the reason [`BucketWebsite::routing_rules`] is: both are
-/// `xmlFlattened`, so the XML boundary parses a document naming no `AllowedHeader` to the
-/// same absent list as one naming none at all, and there is nothing for a `None` to mean
-/// that an empty list does not.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BucketCorsRule {
-    /// `CORSRule$ID`, or `None` when the rule names none.
-    pub id: Option<String>,
-    /// `CORSRule$AllowedHeaders`: "Headers that are specified in the
-    /// `Access-Control-Request-Headers` header", in the order the document named them.
-    pub allowed_headers: Vec<String>,
-    /// `CORSRule$AllowedMethods`, a REQUIRED member: each one of
-    /// [`CORS_ALLOWED_METHODS`], in the order the document named them.
-    pub allowed_methods: Vec<String>,
-    /// `CORSRule$AllowedOrigins`, a REQUIRED member: "One or more origins you want
-    /// customers to be able to access the bucket from", in the order the document named
-    /// them.
-    pub allowed_origins: Vec<String>,
-    /// `CORSRule$ExposeHeaders`: "One or more headers in the response that you want
-    /// customers to be able to access from their applications", in document order.
-    pub expose_headers: Vec<String>,
-    /// `CORSRule$MaxAgeSeconds`: "The time in seconds that your browser is to cache the
-    /// preflight response for the specified resource", or `None` when the rule names none.
-    pub max_age_seconds: Option<i32>,
-}
-
-/// The size of the smallest `CORSConfiguration` document that carries `rules`, in bytes.
-///
-/// A LOWER bound on the document the request carried — the markup of each element plus the
-/// text inside it, with no attributes, namespace or whitespace — so a configuration this
-/// reports more than [`MAX_CORS_CONFIGURATION_BYTES`] for could not have arrived in a
-/// document within the published 64 KB. Element names are the `xmlName`s the model puts on
-/// the members (`smithy_query(query="shape",shape="CORSRule")`), which is also how
-/// `GetBucketCors` spells them on the way out.
-pub fn cors_configuration_bytes(rules: &[BucketCorsRule]) -> usize {
-    /// The bytes `<name>text</name>` takes.
-    fn element(name: &str, text: &str) -> usize {
-        name.len() * 2 + "<></>".len() + text.len()
-    }
-    /// The bytes every entry of a flattened list named `name` takes.
-    fn elements(name: &str, texts: &[String]) -> usize {
-        texts.iter().map(|text| element(name, text)).sum()
-    }
-
-    let mut bytes = element("CORSConfiguration", "");
-    for rule in rules {
-        bytes += element("CORSRule", "");
-        if let Some(id) = &rule.id {
-            bytes += element("ID", id);
-        }
-        bytes += elements("AllowedHeader", &rule.allowed_headers);
-        bytes += elements("AllowedMethod", &rule.allowed_methods);
-        bytes += elements("AllowedOrigin", &rule.allowed_origins);
-        bytes += elements("ExposeHeader", &rule.expose_headers);
-        if let Some(max_age_seconds) = rule.max_age_seconds {
-            bytes += element("MaxAgeSeconds", &max_age_seconds.to_string());
-        }
-    }
-    bytes
-}
-
-/// Why a cors configuration is not one S3 would apply to a bucket.
-///
-/// Each variant names the member that is wrong and the published constraint it breaks, so
-/// the refusal's message states the rule the caller has to satisfy rather than one request's
-/// wording. [`Self::code`] is the wire error code each one goes out with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CorsConfigurationRejection {
-    /// A `CORSConfiguration` naming no `CORSRule` at all: `CORSConfiguration$CORSRules` is
-    /// a REQUIRED member, so a document naming none does not validate against the schema
-    /// S3 publishes.
-    NoRules,
-    /// More rules than [`MAX_CORS_RULES`].
-    TooManyRules {
-        /// How many the document carried.
-        count: usize,
-    },
-    /// A rule naming no `AllowedMethod`: `CORSRule$AllowedMethods` is a REQUIRED member.
-    NoAllowedMethods {
-        /// Which rule carries it, counted from 1 as the document orders them.
-        rule: usize,
-    },
-    /// A rule naming no `AllowedOrigin`: `CORSRule$AllowedOrigins` is a REQUIRED member.
-    NoAllowedOrigins {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-    },
-    /// An `AllowedMethod` outside [`CORS_ALLOWED_METHODS`].
-    UnsupportedMethod {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// The value that is not a published method.
-        method: String,
-    },
-    /// An `ID` longer than [`MAX_CORS_RULE_ID_CHARS`] characters.
-    IdTooLong {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// How many characters it carried.
-        length: usize,
-    },
-    /// A `MaxAgeSeconds` below zero, which is no cache time: the member is "the time in
-    /// seconds that your browser is to cache the preflight response".
-    NegativeMaxAgeSeconds {
-        /// Which rule carries it, counted from 1.
-        rule: usize,
-        /// The value that is not a time in seconds.
-        seconds: i32,
-    },
-    /// A configuration whose document could not fit in
-    /// [`MAX_CORS_CONFIGURATION_BYTES`]. See [`cors_configuration_bytes`].
-    DocumentTooLarge {
-        /// The size of the smallest document carrying these rules.
-        bytes: usize,
-    },
-}
-
-impl CorsConfigurationRejection {
-    /// The wire error code S3 answers this refusal with.
-    ///
-    /// Two codes from S3's published "Error responses" list, both HTTP 400: a document that
-    /// does not satisfy the schema the API publishes is [`MALFORMED_XML_CODE`] ("The XML
-    /// provided does not match the schema"), and a document that satisfies the schema but
-    /// carries a value or a count the API does not accept — an HTTP method outside the
-    /// published set above all — is [`INVALID_REQUEST_CODE`].
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::NoRules | Self::NoAllowedMethods { .. } | Self::NoAllowedOrigins { .. } => {
-                MALFORMED_XML_CODE
-            }
-            Self::TooManyRules { .. }
-            | Self::UnsupportedMethod { .. }
-            | Self::IdTooLong { .. }
-            | Self::NegativeMaxAgeSeconds { .. }
-            | Self::DocumentTooLarge { .. } => INVALID_REQUEST_CODE,
-        }
-    }
-}
-
-impl std::fmt::Display for CorsConfigurationRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoRules => write!(
-                f,
-                "CORSConfiguration.CORSRules names no CORSRule; a cors configuration \
-                 carries at least one rule"
-            ),
-            Self::TooManyRules { count } => write!(
-                f,
-                "CORSConfiguration.CORSRules carries {count} rules, more than the \
-                 {MAX_CORS_RULES} rules one cors configuration may hold"
-            ),
-            Self::NoAllowedMethods { rule } => write!(
-                f,
-                "CORSRule {rule}: AllowedMethods names no AllowedMethod; a cors rule \
-                 allows at least one method"
-            ),
-            Self::NoAllowedOrigins { rule } => write!(
-                f,
-                "CORSRule {rule}: AllowedOrigins names no AllowedOrigin; a cors rule \
-                 allows at least one origin"
-            ),
-            Self::UnsupportedMethod { rule, method } => write!(
-                f,
-                "CORSRule {rule}: AllowedMethod must be one of {}, got {method:?}",
-                CORS_ALLOWED_METHODS.join(", ")
-            ),
-            Self::IdTooLong { rule, length } => write!(
-                f,
-                "CORSRule {rule}: ID is {length} characters long, more than the \
-                 {MAX_CORS_RULE_ID_CHARS} characters a rule identifier may carry"
-            ),
-            Self::NegativeMaxAgeSeconds { rule, seconds } => write!(
-                f,
-                "CORSRule {rule}: MaxAgeSeconds is a time in seconds to cache the \
-                 preflight response and cannot be negative, got {seconds}"
-            ),
-            Self::DocumentTooLarge { bytes } => write!(
-                f,
-                "the cors configuration takes {bytes} bytes, more than the \
-                 {MAX_CORS_CONFIGURATION_BYTES} bytes a cors document may carry"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CorsConfigurationRejection {}
-
-/// Whether `rules` may be stored as a bucket's cors configuration, reporting the first
-/// published rule they break.
-///
-/// Checked BEFORE anything is written, so a refused put leaves the bucket's current cors
-/// configuration exactly as it was — the order every other bucket subresource put keeps.
-/// The counts are judged before the per-rule values so an oversized document is refused for
-/// what it is rather than for whichever rule happens to come first.
-///
-/// Two of the rules here (both required lists being non-empty) are ALSO what the modelled
-/// `@required` traits express, and the boundary validator refuses a payload missing either
-/// member before any handler runs. They are still checked here because this function, not
-/// the wire, is what guards the STORE: a configuration no reader could report back is never
-/// recorded, whoever writes it.
-pub fn validate_cors_configuration(
-    rules: &[BucketCorsRule],
-) -> Result<(), CorsConfigurationRejection> {
-    if rules.is_empty() {
-        return Err(CorsConfigurationRejection::NoRules);
-    }
-    if rules.len() > MAX_CORS_RULES {
-        return Err(CorsConfigurationRejection::TooManyRules { count: rules.len() });
-    }
-    let bytes = cors_configuration_bytes(rules);
-    if bytes > MAX_CORS_CONFIGURATION_BYTES {
-        return Err(CorsConfigurationRejection::DocumentTooLarge { bytes });
-    }
-
-    for (index, rule) in rules.iter().enumerate() {
-        // Counted the way the document orders the rules, so the message names the rule a
-        // caller can find.
-        let position = index + 1;
-        if rule.allowed_methods.is_empty() {
-            return Err(CorsConfigurationRejection::NoAllowedMethods { rule: position });
-        }
-        if rule.allowed_origins.is_empty() {
-            return Err(CorsConfigurationRejection::NoAllowedOrigins { rule: position });
-        }
-        for method in &rule.allowed_methods {
-            if !CORS_ALLOWED_METHODS.contains(&method.as_str()) {
-                return Err(CorsConfigurationRejection::UnsupportedMethod {
-                    rule: position,
-                    method: method.clone(),
-                });
-            }
-        }
-        if let Some(id) = rule.id.as_deref() {
-            let length = id.chars().count();
-            if length > MAX_CORS_RULE_ID_CHARS {
-                return Err(CorsConfigurationRejection::IdTooLong {
-                    rule: position,
-                    length,
-                });
-            }
-        }
-        if let Some(seconds) = rule.max_age_seconds {
-            if seconds < 0 {
-                return Err(CorsConfigurationRejection::NegativeMaxAgeSeconds {
-                    rule: position,
-                    seconds,
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
 
 /// The lifecycle expiration in force on one stored object: when the rule that applies to
 /// it expires it, and which rule that is.
@@ -4633,6 +4527,9 @@ mod configuration_tokens;
 mod inline_tagging;
 // What a bucket's stored lifecycle configuration is, and which ones S3 admits.
 mod lifecycle;
+// The schema a lifecycle configuration document has to validate against before any of it is
+// read.
+mod lifecycle_document;
 // Where a metadata configuration's tables are really created: the S3 Tables store that owns
 // them.
 pub mod metadata_table_provisioning;
@@ -4649,6 +4546,9 @@ mod refusals;
 mod renames;
 // One session `CreateSession` vended, and what it is scoped to.
 mod sessions;
+// The address the request being served was made from, and the condition key a clause about
+// the requester's network is decided against.
+pub mod source_address;
 // The bucket map itself, and the operations the store performs on it.
 mod store;
 // The customer-provided key an SSE-C write supplies, and what a read of such an object must
@@ -4669,6 +4569,7 @@ pub use document_schema::*;
 pub use configuration_tokens::*;
 pub use inline_tagging::*;
 pub use lifecycle::*;
+pub use lifecycle_document::*;
 pub use metadata_table_provisioning::{
     managing_service_principal, ManagedTableBucket, MetadataTableIdentity,
 };
@@ -4682,6 +4583,7 @@ pub use sse_customer::{
     customer_key_encryption, read_refusal, requested_customer_key, CustomerKey,
     CustomerKeyRejection, SSE_CUSTOMER_ALGORITHM,
 };
+pub use source_address::*;
 pub use store::*;
 pub use tag_key_origin::*;
 pub use uploads::*;
@@ -4689,3 +4591,5 @@ pub use website::*;
 
 #[cfg(test)]
 mod tests;
+mod cors;
+pub use cors::*;

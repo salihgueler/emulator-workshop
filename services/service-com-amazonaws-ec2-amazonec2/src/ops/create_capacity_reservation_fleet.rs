@@ -150,6 +150,11 @@ impl From<CreateCapacityReservationFleetErrorModeled> for CreateCapacityReservat
     }
 }
 
+/// The parameter this create reports missing, as the service's own clause names it: the
+/// request's `InstanceMatchCriteria` with the lower-case initial every parameter clause of EC2
+/// spells a member with ([`crate::state::parameter_path`]).
+pub const MISSING_INSTANCE_MATCH_CRITERIA: &str = "instanceMatchCriteria";
+
 /// The `CreateCapacityReservationFleet` operation.
 ///
 /// Owns the shared engine (the constructor seam) and implements
@@ -203,6 +208,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the Fleet's ARN names.
         let region = request_region(ctx.parts());
 
+        // `DryRun` "checks whether you have the required permissions for the action, WITHOUT
+        // ACTUALLY MAKING THE REQUEST, and provides an error response. If you have the
+        // required permissions, the error response is `DryRunOperation`" (`$DryRun`): the flag
+        // asks about the CALLER, and the request it is set on is not made at all — so the
+        // verdict is answered here, ahead of every check this create makes on the parameters
+        // of the Fleet it would create, and nothing of the store is read or written. The
+        // `UnauthorizedOperation` half of that answer is the authorization gate's, ahead of
+        // this handler (`crate::service`), and a request that carries the flag is never
+        // answered with a success body — not even the one an already-used `ClientToken` would
+        // replay.
+        if input.dry_run == Some(true) {
+            return Err(Scaffolded::dry_run_operation());
+        }
+
+        // A parameter the request did not CARRY is reported missing before the VALUE of any
+        // other parameter is judged: the first thing the service has to say about a request
+        // is what the request left out, so one that is wrong in both ways is told which
+        // parameter to add rather than which value to correct. `InstanceMatchCriteria` is
+        // modelled as a plain enum member, but this Fleet is created with the instance
+        // matching criteria every Capacity Reservation in it inherits
+        // (`$InstanceMatchCriteria`), so the service takes it as a parameter of the create
+        // rather than defaulting it.
+        if input.instance_match_criteria.is_none() {
+            return Err(Scaffolded::missing_parameter(format!(
+                "The following parameter is missing: {MISSING_INSTANCE_MATCH_CRITERIA}"
+            )));
+        }
+
         // "Currently, only the `prioritized` allocation strategy is supported […] Valid
         // values: `prioritized`" (`$AllocationStrategy`) — a plain `String` in the model, so
         // this handler is the only place that catalog can be enforced. A request that names
@@ -224,11 +257,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // and the modelled `FleetCapacityReservationTenancy` (`$Tenancy`). The catalogs are
         // the GENERATED ones, so this crate holds no second copy of either, and a request
         // that names neither inherits the single value each publishes.
-        let instance_match_criteria = catalog_word(
-            input.instance_match_criteria.as_deref(),
-            FLEET_INSTANCE_MATCH_CRITERIA_VALUES,
-            "instanceMatchCriteria",
-        )?;
+        //
+        // The criteria has a sentence of its OWN for a value the catalog does not hold
+        // (`crate::state::fleet_instance_match_criteria_refusal_message`, which is also what
+        // the boundary answers when it refuses the value before this handler runs), so that
+        // member is resolved against the catalog here rather than through the general clause.
+        let instance_match_criteria = match input.instance_match_criteria.as_deref() {
+            Some(requested) if !FLEET_INSTANCE_MATCH_CRITERIA_VALUES.contains(&requested) => {
+                return Err(Scaffolded::invalid_parameter_value(
+                    crate::state::fleet_instance_match_criteria_refusal_message(requested),
+                ));
+            }
+            requested => catalog_word(
+                requested,
+                FLEET_INSTANCE_MATCH_CRITERIA_VALUES,
+                crate::state::FLEET_INSTANCE_MATCH_CRITERIA_MEMBER,
+            )?,
+        };
         let tenancy = catalog_word(
             input.tenancy.as_deref(),
             FLEET_CAPACITY_RESERVATION_TENANCY_VALUES,
@@ -417,15 +462,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a replayed create reports the state a describe in the same instant reports: each
         // move was due at this instant whether or not anybody called.
         store.materialize_due_transitions();
-
-        // DryRun sits AFTER every parameter has been validated and BEFORE anything is read
-        // back or written: the flag asks whether the request WOULD have succeeded, so one
-        // that would have been refused is refused with that reason instead — and a dry run
-        // is never answered with a success body, not even the one an already-used
-        // `ClientToken` would replay.
-        if input.dry_run == Some(true) {
-            return Err(Scaffolded::dry_run_operation());
-        }
 
         // Idempotency: "Unique, case-sensitive identifier that you provide to ensure the
         // idempotency of the request" (`$ClientToken`) — one token names the Fleet it

@@ -306,6 +306,15 @@ pub const ANALYSIS_STATUS_RUNNING: &str = "running";
 /// [`ANALYSIS_UNSUPPORTED_STATUS_MESSAGE`] and the module docs.
 pub const ANALYSIS_STATUS_FAILED: &str = "failed";
 
+/// An analysis that produced its result: the `AnalysisStatus` enum's `succeeded` member
+/// (`smithy_query(query="shape",shape="AnalysisStatus")`).
+///
+/// The terminal status a PATH analysis this emulator traced reaches: the verdict is read off
+/// the stored security groups, network ACLs and routes
+/// ([`ComAmazonawsEc2Amazonec2State::trace_stored_network_insights_path`]), so the analysis has
+/// a result to report rather than a reason it has none.
+pub const ANALYSIS_STATUS_SUCCEEDED: &str = "succeeded";
+
 /// "The status message" (`NetworkInsightsAccessScopeAnalysis$StatusMessage`) of an analysis
 /// this emulator could not run.
 ///
@@ -826,6 +835,167 @@ pub const RESOURCE_TYPE_NETWORK_INSIGHTS_PATH: &str = "network-insights-path";
 /// member), which is also what the analysis's own ARN names.
 pub const RESOURCE_TYPE_NETWORK_INSIGHTS_ANALYSIS: &str = "network-insights-analysis";
 
+/// The resource types one END of a Reachability Analyzer path may name, each beside the id
+/// prefix EC2 issues that type's ids under, in the order the service's own refusal lists
+/// them.
+///
+/// A path is analyzed BETWEEN resources, and only some kinds of resource can be one of its
+/// ends; the service names that catalog in the refusal it answers a value of any other kind
+/// with, which is where this list comes from. Each entry's type is the `ResourceType` member
+/// an ARN of that resource names, and each prefix is the one the rest of this crate mints and
+/// reads that type's ids under — so the catalog cannot name a type whose ids the crate spells
+/// differently, and it decides BOTH whether an end may name a value
+/// ([`network_insights_endpoint_type`]) and the ARN a stored path reports for that end
+/// ([`network_insights_endpoint_arn`]).
+pub const NETWORK_INSIGHTS_ENDPOINT_TYPES: [(&str, &str); 9] = [
+    (RESOURCE_TYPE_INSTANCE, INSTANCE_ID_PREFIX),
+    (RESOURCE_TYPE_NETWORK_INTERFACE, NETWORK_INTERFACE_ID_PREFIX),
+    (
+        INTERNET_GATEWAY_TAGGABLE_RESOURCE,
+        INTERNET_GATEWAY_ID_PREFIX,
+    ),
+    (RESOURCE_TYPE_VPN_GATEWAY, VPN_GATEWAY_ID_PREFIX),
+    (RESOURCE_TYPE_VPC_ENDPOINT, VPC_ENDPOINT_ID_PREFIX),
+    (
+        RESOURCE_TYPE_VPC_ENDPOINT_SERVICE,
+        VPC_ENDPOINT_SERVICE_ID_PREFIX,
+    ),
+    (
+        RESOURCE_TYPE_VPC_PEERING_CONNECTION,
+        VPC_PEERING_CONNECTION_ID_PREFIX,
+    ),
+    (RESOURCE_TYPE_TRANSIT_GATEWAY, TRANSIT_GATEWAY_ID_PREFIX),
+    (
+        RESOURCE_TYPE_TRANSIT_GATEWAY_ATTACHMENT,
+        TRANSIT_GATEWAY_ATTACHMENT_ID_PREFIX,
+    ),
+];
+
+/// The type of the resource one end of a path names, or `None` when it names no resource of
+/// the [`NETWORK_INSIGHTS_ENDPOINT_TYPES`] catalog.
+///
+/// "The ID or ARN of the source. If the resource is in another account, you must specify an
+/// ARN" (`CreateNetworkInsightsPathRequest$Source`, and the same sentence for `Destination`),
+/// so a value carrying the `arn:` scheme is read for the type its resource part names and
+/// anything else as a resource id, whose type is the kind whose prefix it reads under
+/// ([`prefixed_id_is_well_formed`], the two forms EC2 has issued ids in). A value in neither
+/// form names nothing at all, whatever resources the account holds, which is why this needs
+/// no store.
+pub fn network_insights_endpoint_type(value: &str) -> Option<&'static str> {
+    if let Some((resource_type, named)) = endpoint_arn_resource(value) {
+        if named.is_empty() {
+            return None;
+        }
+        return NETWORK_INSIGHTS_ENDPOINT_TYPES
+            .iter()
+            .find(|(supported, _)| *supported == resource_type)
+            .map(|(supported, _)| *supported);
+    }
+    NETWORK_INSIGHTS_ENDPOINT_TYPES
+        .iter()
+        .find(|(_, prefix)| prefixed_id_is_well_formed(prefix, value))
+        .map(|(supported, _)| *supported)
+}
+
+/// "The Amazon Resource Name (ARN) of the source" / "of the destination"
+/// (`NetworkInsightsPath$SourceArn` / `$DestinationArn`): the ARN of the resource one end of
+/// a path names, or `None` when the value names no resource of the
+/// [`NETWORK_INSIGHTS_ENDPOINT_TYPES`] catalog and there is therefore no resource to name an
+/// ARN of.
+///
+/// An end given as an ARN already IS that ARN — "if the resource is in another account, you
+/// must specify an ARN", so the account and Region it names are the resource's own and
+/// nothing here may overwrite them. An end given as a bare id names a resource of THIS
+/// account in the Region the request was signed for, so its ARN is this emulator's canonical
+/// one for the type the id reads under, in the `<type>/<id>` form EC2 spells a resource ARN
+/// of that type in.
+///
+/// The ONE place a path's endpoint ARNs are derived, reached from
+/// [`ComAmazonawsEc2Amazonec2State::insert_network_insights_path`], so every path the account
+/// holds reports them and no two writers can build them differently.
+pub fn network_insights_endpoint_arn(value: &str, region: &str) -> Option<String> {
+    let resource_type = network_insights_endpoint_type(value)?;
+    if endpoint_arn_resource(value).is_some() {
+        return Some(value.to_string());
+    }
+    Some(::engine::emulator_arn(
+        "ec2",
+        region,
+        &format!("{resource_type}/{value}"),
+    ))
+}
+
+/// The resource type and the resource an ARN's resource part names, read through the crate's
+/// one ARN reader ([`arn_resource`]) — so the end this screens and the end the trace of that
+/// path resolves later cannot disagree about which resource a value names. `None` for a value
+/// that is no ARN at all, which therefore names its resource as a bare id instead.
+fn endpoint_arn_resource(value: &str) -> Option<(&str, &str)> {
+    arn_resource(value)
+}
+
+/// Refuse an end of a Reachability Analyzer path whose value names no resource THIS account
+/// holds: the resource kind's own `Invalid<Kind>.NotFound`, built from the id the request
+/// named.
+///
+/// "The ID or ARN of the source. If the resource is in another account, you must specify an
+/// ARN" (`CreateNetworkInsightsPathRequest$Source`): a BARE id names a resource of this
+/// account, so it has to resolve against this store — a path is analyzed BETWEEN resources,
+/// and an end naming a resource that was never issued is an end there is nothing to analyze
+/// from. A value given as an ARN names its own account and Region, which this emulator does
+/// not hold the resources of, so it is left to the operation's type screening
+/// ([`network_insights_endpoint_type`]) alone.
+///
+/// The ONE place a path's ends are resolved, reached from
+/// `crate::ops::create_network_insights_path`, so each kind the catalog
+/// ([`NETWORK_INSIGHTS_ENDPOINT_TYPES`]) admits is resolved in the store that OWNS that kind
+/// and refused with that kind's own code. The caller screens the type FIRST, so a value of no
+/// supported kind never reaches this.
+pub fn require_network_insights_endpoint<E>(
+    store: &ComAmazonawsEc2Amazonec2State,
+    value: &str,
+) -> Result<(), Scaffolded<E>> {
+    if is_arn(value) {
+        return Ok(());
+    }
+    let Some(resource_type) = network_insights_endpoint_type(value) else {
+        return Ok(());
+    };
+    match resource_type {
+        RESOURCE_TYPE_INSTANCE if !store.instances.contains_key(value) => {
+            Err(Scaffolded::invalid_instance_id_not_found(value))
+        }
+        RESOURCE_TYPE_NETWORK_INTERFACE if !store.network_interfaces.contains_key(value) => {
+            Err(invalid_network_interface_id_not_found(value))
+        }
+        INTERNET_GATEWAY_TAGGABLE_RESOURCE if !store.internet_gateways.contains_key(value) => {
+            Err(invalid_internet_gateway_id_not_found(value))
+        }
+        RESOURCE_TYPE_VPN_GATEWAY if !store.vpn_gateways.contains_key(value) => {
+            Err(invalid_vpn_gateway_id_not_found(value))
+        }
+        RESOURCE_TYPE_VPC_ENDPOINT if !store.vpc_endpoints.contains_key(value) => {
+            Err(invalid_vpc_endpoint_id_not_found(value))
+        }
+        RESOURCE_TYPE_VPC_ENDPOINT_SERVICE if !store.vpc_endpoint_services.contains_key(value) => {
+            Err(invalid_vpc_endpoint_service_id_not_found(value))
+        }
+        RESOURCE_TYPE_VPC_PEERING_CONNECTION
+            if !store.vpc_peering_connections.contains_key(value) =>
+        {
+            Err(invalid_vpc_peering_connection_id_not_found(value))
+        }
+        RESOURCE_TYPE_TRANSIT_GATEWAY if !store.holds_transit_gateway_in_service(value) => {
+            Err(invalid_transit_gateway_id_not_found(value))
+        }
+        RESOURCE_TYPE_TRANSIT_GATEWAY_ATTACHMENT
+            if !store.transit_gateway_attachments.contains_key(value) =>
+        {
+            Err(invalid_transit_gateway_attachment_id_not_found(value))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// "The status message, if the status is `failed`"
 /// (`NetworkInsightsAnalysis$StatusMessage`) of an analysis this emulator could not run.
 ///
@@ -945,7 +1115,10 @@ pub struct NetworkInsightsAnalysisSpec {
 /// The ONE definition of that charge, so a writer cannot ask one number and charge another.
 /// A filter is a nested structure this module reads no member of, so it is charged by the
 /// length of its rendered form — never less than the bytes of the strings it holds — the way
-/// [`network_insights_access_scope_payload_bytes`] charges a scope's paths.
+/// [`network_insights_access_scope_payload_bytes`] charges a scope's paths. The ARN each end
+/// of the path reports ([`network_insights_endpoint_arn`]) is NOT a second charge: it is the
+/// value that end was named by, which this formula already counts, plus the Region, account
+/// and type parts [`STORED_RECORD_OVERHEAD_BYTES`] stands for.
 pub fn network_insights_path_payload_bytes(spec: &NetworkInsightsPathSpec) -> usize {
     let text = |value: &Option<String>| value.as_deref().unwrap_or_default().len();
     tag_list_bytes(&spec.tags)
@@ -1001,38 +1174,99 @@ pub fn network_insights_analysis_payload_bytes(spec: &NetworkInsightsAnalysisSpe
 
 /// Refuse a path id a request named that the account holds no path under: HTTP 400
 /// [`INVALID_NETWORK_INSIGHTS_PATH_ID_NOT_FOUND`].
+///
+/// AWS words this refusal as the id the REQUEST named and nothing else — `<id> does not
+/// exist`, naming neither the resource kind nor the member that carried the id, the way the
+/// transit gateway family's refusals name their resource bare
+/// ([`invalid_transit_gateway_id_not_found`]). The ONE place it is worded, so every
+/// operation that resolves a `NetworkInsightsPathId` it holds no path for answers the same
+/// sentence — the not-found half of the pair
+/// [`network_insights_path_id_not_resolved`] chooses between. The id is the one the REQUEST
+/// sent, bounded by [`echoed_resource_id`] the way every refusal of this crate that echoes a
+/// caller-chosen id is.
 pub fn invalid_network_insights_path_id_not_found<E>(path_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_NETWORK_INSIGHTS_PATH_ID_NOT_FOUND,
         400,
-        format!("The network insights path ID '{path_id}' does not exist"),
+        format!("{} does not exist", echoed_resource_id(path_id)),
     )
 }
 
-/// Refuse a path id the operation ACTING on the one path it names cannot resolve: HTTP 400
+/// Refuse a value that is no path id EC2 could have ISSUED: HTTP 400
 /// `InvalidParameterValue`, naming the member that carried it and the value.
 ///
-/// Which of the two refusals EC2 answers for an id it cannot resolve is a fact of the
-/// OPERATION rather than of the id — the split
-/// [`invalid_network_insights_access_scope_id_value`] records for the Network Access Scope
-/// surface: the describes and the start answer this resource's own
-/// [`INVALID_NETWORK_INSIGHTS_PATH_ID_NOT_FOUND`], while the operation that acts on the one
-/// path it is given states that the `NetworkInsightsPathId` it was given is not a valid one
-/// — one answer for every id it cannot resolve, whatever its form. This is the ONE place
-/// that second wording lives, so the operation and the suite that asserts it cannot drift
-/// apart.
+/// The parameter-shape half of the pair [`network_insights_path_id_not_resolved`] chooses
+/// between — a value the request got wrong rather than a path that is not there. This is the
+/// ONE place that wording lives, so the operations and the suites that assert it cannot drift
+/// apart. The id is the one the REQUEST sent, bounded by [`echoed_resource_id`] the way every
+/// refusal of this crate that echoes a caller-chosen id is.
 pub fn invalid_network_insights_path_id_value<E>(path_id: &str) -> Scaffolded<E> {
-    invalid_parameter_value(format!("NetworkInsightsPathId ({path_id}) is not valid"))
+    invalid_parameter_value(format!(
+        "NetworkInsightsPathId ({}) is not valid",
+        echoed_resource_id(path_id)
+    ))
+}
+
+/// Refuse a `NetworkInsightsPathId` that resolved to no path of the account, with whichever
+/// of this surface's two refusals the VALUE calls for.
+///
+/// WHICH one EC2 answers is a fact of the id rather than of what the operation does with it:
+/// a value EC2 could never have issued a path id as — one outside the two published widths,
+/// one whose long form does not lead with `0`, or the all-zero placeholder, which is what
+/// [`issued_id_is_well_formed`] reads — is the parameter being wrong
+/// ([`invalid_network_insights_path_id_value`]), while an id in a form EC2 does issue names a
+/// path that is simply not there ([`invalid_network_insights_path_id_not_found`]). The
+/// recorded refusals of the operations that resolve ONE path id carry both halves: the
+/// placeholder id is answered with the parameter sentence and an id in the issued form with
+/// the resource's own not-found code, so neither reading can be a fact of the operation.
+///
+/// The ONE place that choice is made, so the start of an analysis and the delete of a path
+/// cannot answer the same value two ways. The DESCRIBES, which select paths by a LIST of ids
+/// at the request boundary, keep this resource's not-found code for every value that resolves
+/// to no path, whatever its form — the same contrast the instance surface keeps between its
+/// boundary and the operations that resolve one instance.
+pub fn network_insights_path_id_not_resolved<E>(path_id: &str) -> Scaffolded<E> {
+    if issued_id_is_well_formed(NETWORK_INSIGHTS_PATH_ID_PREFIX, path_id) {
+        invalid_network_insights_path_id_not_found(path_id)
+    } else {
+        invalid_network_insights_path_id_value(path_id)
+    }
 }
 
 /// Refuse an analysis id a request named that the account holds no analysis under: HTTP 400
 /// [`INVALID_NETWORK_INSIGHTS_ANALYSIS_ID_NOT_FOUND`].
+///
+/// The message is the id the REQUEST carried followed by the fixed text " does not exist",
+/// the one template this surface's reads word a value they cannot resolve with — the same one
+/// [`invalid_network_insights_path_id_not_found`] answers for the path and
+/// [`invalid_network_insights_access_scope_analysis_id_not_found`] for the access scope's
+/// analysis — so the reads of this surface cannot word one condition two ways. The id is
+/// bounded by [`echoed_resource_id`] the way every refusal of this crate that echoes a
+/// caller-chosen id is.
 pub fn invalid_network_insights_analysis_id_not_found<E>(analysis_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_NETWORK_INSIGHTS_ANALYSIS_ID_NOT_FOUND,
         400,
-        format!("The network insights analysis ID '{analysis_id}' does not exist"),
+        format!("{} does not exist", echoed_resource_id(analysis_id)),
     )
+}
+
+/// Refuse a path-analysis id the operation ACTING on the one analysis it names cannot
+/// resolve: HTTP 400 `InvalidParameterValue`, naming the member that carried it and the value.
+///
+/// Which of the two refusals EC2 answers for an id it cannot resolve is a fact of the
+/// OPERATION rather than of the id — the split
+/// [`invalid_network_insights_access_scope_analysis_id_value`] records for the access scope's
+/// analysis and [`invalid_network_insights_path_id_value`] for this surface's path: the
+/// describe answers this resource's own [`INVALID_NETWORK_INSIGHTS_ANALYSIS_ID_NOT_FOUND`],
+/// while the delete, which acts on the one analysis it is given, states that the
+/// `NetworkInsightsAnalysisId` it was given is not a valid one — one answer for every id it
+/// cannot resolve, whatever its form. This is the ONE place that second wording lives, so the
+/// operation and the suite that asserts it cannot drift apart.
+pub fn invalid_network_insights_analysis_id_value<E>(analysis_id: &str) -> Scaffolded<E> {
+    invalid_parameter_value(format!(
+        "NetworkInsightsAnalysisId ({analysis_id}) is not valid"
+    ))
 }
 
 impl ComAmazonawsEc2Amazonec2State {
@@ -1081,13 +1315,22 @@ impl ComAmazonawsEc2Amazonec2State {
             )),
             // "The time stamp when the path was created" (`CreatedDate`).
             created_date: Some(system_time_to_date_time(SystemTime::now())),
+            // "The Amazon Resource Name (ARN) of the source" / "of the destination": the ARN
+            // of the resource that end NAMES, resolved here from the value itself — an end
+            // given as an ARN is that ARN, and an end given as an id names a resource of this
+            // account in the Region the request was signed for. An end naming no resource a
+            // path can be analyzed between has no ARN to report, so nothing is invented for
+            // it.
+            source_arn: spec
+                .source
+                .as_deref()
+                .and_then(|named| network_insights_endpoint_arn(named, &spec.region)),
+            destination_arn: spec
+                .destination
+                .as_deref()
+                .and_then(|named| network_insights_endpoint_arn(named, &spec.region)),
             source: spec.source,
             destination: spec.destination,
-            // "The Amazon Resource Name (ARN) of the source" / "of the destination": the ARN
-            // of a resource this emulator was not given one for is not invented here — a
-            // writer that resolved one passes it as the `Source`/`Destination` it stores.
-            source_arn: None,
-            destination_arn: None,
             source_ip: spec.source_ip,
             destination_ip: spec.destination_ip,
             protocol: spec.protocol,
@@ -1119,9 +1362,11 @@ impl ComAmazonawsEc2Amazonec2State {
     /// The one way a path analysis is stored, so the id it carries, the ARN it reports, the
     /// status it starts in, the move the clock owes it, the token that names it and the
     /// bytes it charges cannot be built two ways. An analysis is answered in the
-    /// non-terminal `running` status, so the clock owes it its terminal
-    /// [`ANALYSIS_STATUS_FAILED`] one [`TRANSITION_DELAY`] later (the module docs say why
-    /// that is the terminal status this emulator can honestly reach).
+    /// non-terminal `running` status, so the clock owes it its terminal status one
+    /// [`TRANSITION_DELAY`] later: [`ANALYSIS_STATUS_SUCCEEDED`] for a path this emulator
+    /// traces — the verdict is read off the stored network when the end falls due
+    /// ([`Self::trace_stored_network_insights_path`]) — and [`ANALYSIS_STATUS_FAILED`] for one
+    /// it does not, which ends carrying the reason it has no result.
     ///
     /// What comes back is the stored view itself, so a start answers exactly what a later
     /// `DescribeNetworkInsightsAnalyses` will report.
@@ -1134,6 +1379,7 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         let analysis_id = self.next_id(NETWORK_INSIGHTS_ANALYSIS_ID_PREFIX);
         self.add_stored_bytes(network_insights_analysis_payload_bytes(&spec));
+        let path_id = spec.network_insights_path_id;
         let view = NetworkInsightsAnalysis {
             network_insights_analysis_id: Some(analysis_id.clone()),
             network_insights_analysis_arn: Some(::engine::emulator_arn(
@@ -1141,7 +1387,7 @@ impl ComAmazonawsEc2Amazonec2State {
                 &spec.region,
                 &format!("{RESOURCE_TYPE_NETWORK_INSIGHTS_ANALYSIS}/{analysis_id}"),
             )),
-            network_insights_path_id: Some(spec.network_insights_path_id),
+            network_insights_path_id: Some(path_id.clone()),
             // A list the request named nothing in is reported as absent rather than as an
             // empty set: there is no account and no ARN to report.
             additional_accounts: (!spec.additional_accounts.is_empty())
@@ -1157,8 +1403,8 @@ impl ComAmazonawsEc2Amazonec2State {
             warning_message: None,
             // Whether the destination is reachable, the components of the path, the
             // explanations, the hints and the accounts they would suggest are all results of
-            // a trace: none of them is claimed by this call, and the clock-owed end leaves
-            // them absent too, because nothing traced the path.
+            // the trace, which is read when the analysis ENDS: an analysis still running has
+            // no result yet, so each is absent here.
             network_path_found: None,
             forward_path_components: None,
             return_path_components: None,
@@ -1168,16 +1414,78 @@ impl ComAmazonawsEc2Amazonec2State {
             tags: Some(spec.tags),
         };
         let stored = view.clone();
+        // Which terminal status this analysis is owed: whether its PATH is one this emulator
+        // traces at all. The verdict itself is read when the end falls due, off the network as
+        // it stands then.
+        let owed = if self
+            .trace_stored_network_insights_path(path_id.as_str())
+            .is_some()
+        {
+            ANALYSIS_STATUS_SUCCEEDED
+        } else {
+            ANALYSIS_STATUS_FAILED
+        };
         self.network_insights_analyses.insert(
             analysis_id.clone(),
             NetworkInsightsAnalysisRecord {
                 view,
-                pending: Some(AnalysisTransition::starting_now(ANALYSIS_STATUS_FAILED)),
+                pending: Some(AnalysisTransition::starting_now(owed)),
             },
         );
         self.network_insights_analysis_client_tokens
             .insert(spec.client_token, analysis_id);
         Some(stored)
+    }
+
+    /// Take the path analysis `analysis_id` names OUT of the store, with the client token that
+    /// named it, and answer the analysis as it was last reported — or `None` when the account
+    /// holds no analysis of that id, nothing having been removed.
+    ///
+    /// The ONE way a path analysis leaves the store, on the contract of
+    /// [`Self::remove_network_insights_access_scope_analysis`], so a deletion is observable
+    /// through every path that resolves an analysis id: `AnalysisStatus`
+    /// (`smithy_query(query="shape",shape="AnalysisStatus")`) has no member for a deleted
+    /// analysis, so there is no terminal state for one to be reported in and the id simply
+    /// stops resolving — including the clock-owed move the record was still carrying, which
+    /// goes with it.
+    ///
+    /// The token that named this analysis stops naming it, so a later start carrying that
+    /// token begins a new analysis rather than reporting one nothing holds, and the bytes the
+    /// record held go back to the store's budget on exactly the terms the insert took them on
+    /// ([`network_insights_analysis_payload_bytes`]).
+    pub fn remove_network_insights_analysis(
+        &mut self,
+        analysis_id: &str,
+    ) -> Option<NetworkInsightsAnalysis> {
+        let record = self.network_insights_analyses.remove(analysis_id)?;
+        let client_token = self
+            .network_insights_analysis_client_tokens
+            .iter()
+            .find(|(_, named)| named.as_str() == analysis_id)
+            .map(|(token, _)| token.clone());
+        if let Some(token) = client_token.as_deref() {
+            self.network_insights_analysis_client_tokens.remove(token);
+        }
+        // The spec as the insert was given it: a list the request named nothing in is stored
+        // as absent, so an absent list is the empty one it was charged as.
+        self.release_stored_bytes(network_insights_analysis_payload_bytes(
+            &NetworkInsightsAnalysisSpec {
+                network_insights_path_id: record
+                    .view
+                    .network_insights_path_id
+                    .clone()
+                    .unwrap_or_default(),
+                additional_accounts: record.view.additional_accounts.clone().unwrap_or_default(),
+                filter_in_arns: record.view.filter_in_arns.clone().unwrap_or_default(),
+                filter_out_arns: record.view.filter_out_arns.clone().unwrap_or_default(),
+                // Neither the Region nor the path id is charged by the formula: it counts the
+                // caller-chosen members the record retains.
+                region: String::new(),
+                tags: record.view.tags.clone().unwrap_or_default(),
+                client_token: client_token.unwrap_or_default(),
+            },
+        ));
+        Some(record.view)
     }
 }
 
@@ -1703,6 +2011,46 @@ pub fn placement_strategy(requested: &str) -> Option<&'static str> {
         .find(|strategy| *strategy == requested)
 }
 
+/// Refuse a `PartitionNumber` that names no partition of the group the instance is in.
+///
+/// "The number of the partition that the instance is in. Valid only if the placement group
+/// strategy is set to `partition`" (`Placement$PartitionNumber`), and a partition group has
+/// exactly as many partitions as it was created with
+/// ([`ComAmazonawsEc2Amazonec2State::placement_group_partition_count`]) — so a number outside
+/// them, and any number at all for an instance that is in no partition group, names a
+/// partition that does not exist and is refused with the wording EC2's parameter layer gives
+/// an invalid value, before anything is written.
+///
+/// `group_name` is the group the instance is in ONCE THE CALL IS SERVED — the one a launch
+/// places it in, or the one a modification moves it into (or leaves it in) — so the partition
+/// is read against the group it is a partition of. The ONE reading of that rule, shared by the
+/// launch that places an instance in a partition and the modification that moves one, so the
+/// two cannot admit different numbers for the same group.
+pub fn require_partition_of_group<E>(
+    store: &ComAmazonawsEc2Amazonec2State,
+    group_name: Option<&str>,
+    partition_number: i32,
+) -> Result<(), Scaffolded<E>> {
+    let partitions = group_name
+        .and_then(|group_name| store.placement_group_partition_count(group_name))
+        .ok_or_else(|| {
+            invalid_parameter_value(format!(
+                "partitionNumber is valid only for an instance in a placement group \
+                 whose strategy is '{PLACEMENT_STRATEGY_PARTITION}'"
+            ))
+        })?;
+    // The ceiling the resource itself publishes, applied to the group's own count so the
+    // admitted range can never be wider than any partition group could have.
+    let partitions = partitions.min(MAX_PLACEMENT_GROUP_PARTITION_COUNT);
+    if !(MIN_PLACEMENT_GROUP_PARTITION_COUNT..=partitions).contains(&partition_number) {
+        return Err(invalid_parameter_value(format!(
+            "Value ({partition_number}) for parameter partitionNumber is invalid. \
+             Expecting {MIN_PLACEMENT_GROUP_PARTITION_COUNT}-{partitions}."
+        )));
+    }
+    Ok(())
+}
+
 /// The modelled `SpreadLevel` member `requested` names, or `None` when it names none.
 ///
 /// The catalog is the generated [`crate::ops::types::SPREAD_LEVEL_VALUES`], for the reason
@@ -1737,6 +2085,21 @@ impl ComAmazonawsEc2Amazonec2State {
             .iter()
             .find(|(_, group)| group.group_name.as_deref() == Some(group_name))
             .map(|(group_id, _)| group_id.clone())
+    }
+
+    /// The number of partitions the placement group named `group_name` has, or `None` when the
+    /// account holds no such group or that group is not a partition group.
+    ///
+    /// "Valid only if the placement group strategy is set to `partition`"
+    /// (`Placement$PartitionNumber`), and a group has exactly as many partitions as it was
+    /// created with ([`DEFAULT_PLACEMENT_GROUP_PARTITION_COUNT`] when the create named none),
+    /// so this is what a requested partition number has to be one of.
+    pub fn placement_group_partition_count(&self, group_name: &str) -> Option<i32> {
+        let group_id = self.placement_group_id_for_name(group_name)?;
+        self.placement_groups
+            .get(&group_id)
+            .filter(|group| group.strategy.as_deref() == Some(PLACEMENT_STRATEGY_PARTITION))
+            .and_then(|group| group.partition_count)
     }
 
     /// Store a placement group and answer it as it was stored — or `None` when the store is

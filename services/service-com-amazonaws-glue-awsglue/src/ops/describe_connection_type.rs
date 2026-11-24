@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! @op DescribeConnectionType
-//! SCAFFOLDED, NOT IMPLEMENTED: this operation answers HTTP 501 `NotImplemented` and
-//! asserts NOTHING about `DescribeConnectionType`'s real behaviour. Implement it here — this is
-//! the ONLY file to touch for this operation.
+//! IMPLEMENTED: answers the full set of options of ONE connection type — a connector the
+//! service itself ships, or a CUSTOM one this account registered.
 //!
-//! A 501 from this operation means "nobody has written it yet", never "the emulator is
-//! broken". Replace the `Err(..)` in [`DescribeConnectionType::handle`] with real behaviour and
-//! delete the SCAFFOLDED marker line above; that line is the machine-readable record of
-//! which operations are still stubs (`grep -rl '^//! SCAFFOLDED, NOT IMPLEMENTED:' */src/ops/`),
-//! so leaving it on an implemented operation under-reports progress.
+//! The connector kinds this service serves are the values of the modelled `ConnectionType`
+//! enum, which is the key space of `ConnectionInput$ConnectionType`, so a type a connection
+//! can be created with is a type this read describes. What each one is configured with is
+//! the CATALOG ENTRY recorded for that type in [`crate::state::describe_connection_type`]:
+//! the entry's own data (the data source it reaches, which its description names, and the
+//! authentication types a connection of it takes, which its capabilities and authentication
+//! configuration report) together with the descriptors the way it reaches that source
+//! carries — the create's connection properties, the Spark script's connection options, one
+//! configuration per compute environment, and the placement every connection may state,
+//! required only where the connection is nothing but that placement.
+//!
+//! A CUSTOM connection type is described from the account-level record a
+//! `RegisterConnectionType` wrote instead ([`crate::state::RegisteredConnectionTypeEntry`]),
+//! which is also the only kind of type that carries a `RestConfiguration` — "HTTP request
+//! and response configuration ... for REST based data source", which a type has only when it
+//! was REGISTERED with one.
+//!
+//! A name that is neither is refused with the modelled `InvalidInputException`. Whichever
+//! kind answers, this read reports what was registered or what the service ships and writes
+//! nothing.
+//!
+//! Members this handler reports nothing for: the three per-compute-environment property maps
+//! (`AthenaConnectionProperties`, `PythonConnectionProperties`, `SparkConnectionProperties`)
+//! hold the properties that differ per environment, where a shipped connector's catalogue
+//! entry and a registration alike state one set of properties common to them all and report
+//! each environment's own options in `ComputeEnvironmentConfigurations`.
 //!
 //! ## Shape of an operation
 //!
@@ -169,20 +189,54 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     async fn handle(
         &self,
         input: Self::Input,
-        ctx: &smithy_server_runtime::OperationContext<'_>,
+        _ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // The engine is reachable from `&self` (constructor-injected); `ctx` carries
-        // request metadata. Both are bound here so an implementer has them in scope.
-        let _ = (&input, ctx, &self.engine);
-        // Implement `DescribeConnectionType` here, then delete the SCAFFOLDED marker at the top of
-        // this file. Return modeled failures as
-        // `Err(DescribeConnectionTypeErrorModeled::Variant(..).into())` — the `From` impl above lifts it.
-        //
-        // To refuse a bad request this operation models no error for, return
-        // `Err(crate::scaffolded::Scaffolded::validation("..."))` — a 400
-        // `ValidationException`. Do NOT answer 501 for it: 501 means "not written yet",
-        // not "bad request". Modeled constraints are already refused BEFORE this
-        // handler runs, so reaching here means the input satisfies every one of them.
-        Err(crate::scaffolded::Scaffolded::not_implemented("DescribeConnectionType"))
+        // The connector kinds the SERVICE ships are described the same for every caller, so
+        // for those there is no record of this account to read. A CUSTOM connection type is
+        // the other kind — the account-level record a `RegisterConnectionType` wrote — and is
+        // described from that record, which is read here. Reading either changes nothing.
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(DescribeConnectionTypeErrorModeled::InternalServiceException(
+                InternalServiceException {
+                    message: Some("the Glue connection type store is unavailable".into()),
+                },
+            )
+            .into());
+        };
+        let details = crate::state::describe_connection_type(&input.connection_type).or_else(|| {
+            state
+                .lock()
+                .registered_connection_type(&input.connection_type)
+                .map(crate::state::RegisteredConnectionTypeEntry::details)
+        });
+        let Some(details) = details else {
+            return Err(DescribeConnectionTypeErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(
+                        crate::state::messages::CONNECTION_TYPE_NOT_AVAILABLE.to_string(),
+                    ),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        };
+
+        Ok(DescribeConnectionTypeOutput {
+            connection_type: Some(details.connection_type),
+            description: details.description,
+            capabilities: Some(details.capabilities),
+            connection_properties: Some(details.connection_properties),
+            connection_options: Some(details.connection_options),
+            authentication_configuration: details.authentication_configuration,
+            compute_environment_configurations: Some(details.compute_environment_configurations),
+            physical_connection_requirements: Some(details.physical_connection_requirements),
+            // See the module docs: the per-compute-environment property maps carry what a
+            // connection type holds beyond these descriptors, and the REST configuration is
+            // the one a registration stated.
+            athena_connection_properties: None,
+            python_connection_properties: None,
+            spark_connection_properties: None,
+            rest_configuration: details.rest_configuration,
+        })
     }
 }

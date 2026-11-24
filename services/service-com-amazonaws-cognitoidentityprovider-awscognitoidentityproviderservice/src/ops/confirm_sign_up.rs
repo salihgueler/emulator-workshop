@@ -388,7 +388,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         if let Some(dispatch) = dispatch {
-            crate::state::lambda_triggers::invoke(ctx, &dispatch)
+            crate::state::lambda_triggers::invoke_following(ctx, &dispatch)
                 .await
                 .map_err(trigger_failed)?;
         }
@@ -423,6 +423,17 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> ConfirmSig
             ConfirmSignUpErrorModeled::UnexpectedLambdaException(UnexpectedLambdaException {
                 message: Some(message),
             })
+            .into()
+        }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            ConfirmSignUpErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
             .into()
         }
     }

@@ -37,7 +37,13 @@
 //! [`crate::state::unsupported_mapping_destination`]); and the write that record takes has to
 //! be one the EXECUTION ROLE of the function the mapping invokes after this update may make,
 //! since that is the identity it is written under (see
-//! [`crate::state::unwritable_mapping_destination`]).
+//! [`crate::state::unwritable_mapping_destination`]). A `kafka://<topic>` destination, the one
+//! kind of that enumeration that is no ARN, takes PROVISIONED MODE — the mode in force after
+//! the update — and may not name a topic the mapping consumes, and is refused with that same
+//! modelled 400 otherwise (see [`crate::state::unsupported_kafka_topic_destination`]). A
+//! `SchemaRegistryConfig` it states takes that same mode, since the records are validated
+//! against the registry by those same pollers (see
+//! [`crate::state::schema_registry_config_refusal`]).
 //!
 //! So are the two settings a request about WHAT the mapping polls states: `FilterCriteria`
 //! carrying text that is not a filter pattern decide nothing, so they are refused with that
@@ -48,25 +54,51 @@
 //! after this update, so a mapping on a queue is never left with a batch it has no window to
 //! gather (see [`crate::state::queue_batch_window_refusal`]).
 //!
-//! The operation answers 202 Accepted, so the change is NOT in effect when the call
-//! returns: the mapping moves into `Updating` — one of the states
-//! `EventSourceMappingConfiguration$State` enumerates — and the move to the state its
-//! `Enabled` setting asks for is owed by the CLOCK (see
-//! [`crate::state::EventSourceMappingRecord::begin_update`]). Nothing sleeps for it.
+//! A setting whose own documentation gives an EMPTY value a meaning is read that way rather
+//! than stored as it arrived: "To delete the filter criteria, specify an empty FilterCriteria
+//! object" and "(Amazon SQS only) The scaling configuration for the event source. To remove
+//! the configuration, pass an empty value" (`ScalingConfig`) — so a `FilterCriteria` carrying
+//! no filter and a `ScalingConfig` limiting nothing each REMOVE what the mapping carried, and
+//! every reader of it then reports the member not at all (see
+//! [`crate::state::criteria_carry_no_filter`] and
+//! [`crate::state::scaling_config_sets_no_limit`]).
 //!
-//! That window is what makes a mapping UNAVAILABLE to a second write:
+//! The operation answers 202 Accepted, so the change is NOT in effect when the call
+//! returns: the mapping moves into the transitional state of the change it accepted — one
+//! of the states `EventSourceMappingConfiguration$State` enumerates — and the move to the
+//! state its `Enabled` setting asks for is owed by the CLOCK (see
+//! [`crate::state::EventSourceMappingRecord::begin_update`]). Nothing sleeps for it.
+//! WHICH of them it is follows from what the update changes, because this is the call that
+//! can "pause invocation and resume later": an update that turns polling off reports
+//! `Disabling` until the pause is in force, one that turns it back on reports `Enabling`,
+//! and one that leaves polling exactly as it found it changed the CONFIGURATION and reports
+//! `Updating` — so a client that paused a consumer and is waiting for the pause to take hold
+//! reads the pause's own window rather than a state that names an unrelated change.
+//!
+//! The window a mapping is UNAVAILABLE to an update in is the one its own CREATE opens:
 //! `ResourceInUseException` is "The operation conflicts with the resource's availability.
 //! For example, you tried to update an event source mapping in the CREATING state, or you
-//! tried to delete an event source mapping currently UPDATING" — so an update that
-//! arrives while the mapping is still settling (whether from its create or from an
-//! earlier update), or while its deletion is still owed, is refused with that modelled
-//! error rather than applied on top. Two concurrent updates of one mapping therefore have
-//! exactly one winner, and the loser is told to retry.
+//! tried to delete an event source mapping currently UPDATING" — so an update that arrives
+//! while the mapping is still being stood up is refused with that modelled error (see
+//! [`crate::state::EventSourceMappingRecord::is_creating`]), while the window an accepted
+//! change is being applied in is the one a DELETE is refused inside. A mapping that has
+//! settled out of its create therefore takes every further update, one after another and
+//! without waiting for the one before it to settle, and the last change accepted is the one
+//! that stands — which is what makes a setting reconfigurable and clearable at all. A value
+//! a member states is decided against its own constraints whatever the mapping is doing.
+//!
+//! A mapping whose DELETION has already been accepted is a different case: it is not an
+//! unavailable mapping but one on its way out, with nothing left to change, so an update of
+//! it answers the modelled not-found (HTTP 404) that an unheld `UUID` gets — the windows the
+//! sentence above names are the ones a mapping is still THERE for. A READ of it still
+//! reports the `Deleting` state the teardown is in, because "it enters a Deleting state and
+//! might not be completely deleted for several seconds" (`DeleteEventSourceMapping`).
 //!
 //! An update is also what RESUMES polling, or re-targets it onto another queue, so it arms
-//! the poll loop exactly as the create does ([`crate::state::drive_sqs_pollers`]); the loop
-//! polls only the mappings that report `Enabled` at the instant of each poll, so a mapping
-//! this call paused stops being polled when the clock settles it into `Disabled`.
+//! the mapping's own poller exactly as the create does
+//! ([`crate::state::drive_sqs_pollers`]); a poller reads only while its mapping reports
+//! `Enabled` at the instant of each pass, so a mapping this call paused stops being polled
+//! when the clock settles it into `Disabled`, and its poller stands down.
 //!
 //! ## Shape of an operation
 //!
@@ -404,6 +436,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(service_error("Lambda state is not reachable on this engine"));
         };
 
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the member carrying this model's "an
+        // ARN, or nothing at all" expression is judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before the record is
+        // read or touched.
+        if let Some(message) =
+            crate::state::arn_or_empty_refusal(&[(&["KMSKeyArn"], input.kms_key_arn.as_deref())])
+        {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
         let now = ::std::time::SystemTime::now();
         let region = crate::state::request_region(ctx);
         let mut store = state.lock();
@@ -422,10 +466,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     crate::state::RESOURCE_NOT_FOUND_MESSAGE.to_string(),
                 ));
             };
-            // "The operation conflicts with the resource's availability": a mapping that
-            // is still settling, or whose removal is still owed, is not available to take
-            // another change. See the module docs.
-            if record.is_deleting() || record.is_settling() {
+            // A mapping whose deletion this account has ALREADY accepted is on its way out:
+            // there is nothing left to change, so the UUID answers the same modelled
+            // not-found an unheld one does, even while a READ still reports the `Deleting`
+            // state the teardown is in. See the module docs.
+            if record.is_deleting() {
+                return Err(not_found(
+                    crate::state::RESOURCE_NOT_FOUND_MESSAGE.to_string(),
+                ));
+            }
+            // "The operation conflicts with the resource's availability": the window a
+            // mapping is not available to be UPDATED in is the one its own create opens.
+            // See the module docs.
+            if record.is_creating() {
                 // The refusal is a FIXED sentence: it states that the mapping is in use,
                 // and names neither the mapping nor the state it is settling through.
                 return Err(resource_in_use(
@@ -466,6 +519,47 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if let Some(message) =
             crate::state::unsupported_mapping_destination(input.destination_config.as_ref())
         {
+            return Err(invalid_parameter(message));
+        }
+
+        // And a Kafka-topic destination it states is held to the same rules as a create's: it
+        // is a topic of the mapping's own cluster, produced to by the mapping's own pollers,
+        // so it takes PROVISIONED MODE and may not be a topic the mapping consumes (see
+        // [`crate::state::unsupported_kafka_topic_destination`]). Both are judged against the
+        // mapping AFTER this update: the mode this request states, or the one the mapping
+        // already holds when it states none, and the topics, which no update changes.
+        if let Some(message) = crate::state::unsupported_kafka_topic_destination(
+            input.destination_config.as_ref(),
+            input.provisioned_poller_config.as_ref().or_else(|| {
+                store
+                    .event_source_mappings
+                    .get(&input.uuid)
+                    .and_then(|record| record.provisioned_poller_config.as_ref())
+            }),
+            store
+                .event_source_mappings
+                .get(&input.uuid)
+                .and_then(|record| record.topics.as_deref()),
+        ) {
+            return Err(invalid_parameter(message));
+        }
+
+        // A `SchemaRegistryConfig` this update states is held to exactly what the create's is:
+        // the records are validated against it by the mapping's own pollers, so it takes the
+        // pollers PROVISIONED MODE provides (see
+        // [`crate::state::schema_registry_config_refusal`]) — the mode in force AFTER this
+        // update, which is what this request states or what the mapping already holds. One
+        // stated outside that mode changes nothing.
+        if let Some(message) = crate::state::schema_registry_config_refusal(
+            input.self_managed_kafka_event_source_config.as_ref(),
+            input.amazon_managed_kafka_event_source_config.as_ref(),
+            input.provisioned_poller_config.as_ref().or_else(|| {
+                store
+                    .event_source_mappings
+                    .get(&input.uuid)
+                    .and_then(|record| record.provisioned_poller_config.as_ref())
+            }),
+        ) {
             return Err(invalid_parameter(message));
         }
 
@@ -612,6 +706,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         };
 
+        // Whether this mapping was POLLING when the update arrived, read before any member
+        // is replaced: which transitional state the accepted change reports follows from
+        // whether the change turns polling on, off, or leaves it where it was (see
+        // [`crate::state::EventSourceMappingRecord::begin_update`]).
+        let polled_before = record.enabled;
+
         if let Some((function_name, function_arn, function_qualifier)) = retarget {
             record.function_name = function_name;
             record.function_arn = function_arn;
@@ -643,8 +743,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if input.logging_config.is_some() {
             record.logging_config = input.logging_config.clone();
         }
-        if input.scaling_config.is_some() {
-            record.scaling_config = input.scaling_config.clone();
+        if let Some(scaling_config) = input.scaling_config.clone() {
+            // A scaling configuration the request states replaces the stored one — and one
+            // that limits nothing is what REMOVES it ("To remove the configuration, pass an
+            // empty value"), so the mapping is left with no scaling configuration rather
+            // than with a structure that limits nothing, and every reader of it reports the
+            // member not at all.
+            record.scaling_config = Some(scaling_config)
+                .filter(|stated| !crate::state::scaling_config_sets_no_limit(stated));
         }
         if input.maximum_batching_window_in_seconds.is_some() {
             record.maximum_batching_window_in_seconds = input.maximum_batching_window_in_seconds;
@@ -688,9 +794,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             record.provisioned_poller_config = input.provisioned_poller_config.clone();
         }
 
-        // The change is accepted rather than applied: the mapping is `Updating` until the
-        // clock makes the move out of it due. See the module docs.
-        record.begin_update(now);
+        // The change is accepted rather than applied: the mapping is in the transitional
+        // state of the change it accepted — `Enabling` for a resume, `Disabling` for a
+        // pause, `Updating` for a change that leaves polling where it was — until the clock
+        // makes the move out of it due. See the module docs.
+        record.begin_update(now, polled_before);
 
         // Answered by reading the stored record back, so `GetEventSourceMapping` reports
         // exactly what this call persisted.
@@ -698,12 +806,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // An update may be what ENABLES a mapping, or what re-targets it onto another queue
         // or function, so it arms the pollers exactly as the create does — the queue loop,
-        // and this mapping's own reader of a Kinesis data stream's shards, each of which
-        // decides for itself whether it has anything to do (a mapping that already had a
-        // reader keeps the one it has: the claim keeps a second from starting). The store's
-        // lock is released first, because each poller takes it itself.
+        // the reader of a broker's queue, and this mapping's own reader of a Kinesis data
+        // stream's shards, each of which decides for itself whether it has anything to do (a
+        // mapping that already had a reader keeps the one it has: the claim keeps a second
+        // from starting). The store's lock is released first, because each poller takes it
+        // itself.
         drop(store);
         crate::state::drive_sqs_pollers(ctx, &self.engine);
+        crate::state::drive_mq_pollers(ctx, &self.engine);
         crate::state::event_source_poller::drive_mapping(ctx, &self.engine, &input.uuid);
 
         Ok(reported)

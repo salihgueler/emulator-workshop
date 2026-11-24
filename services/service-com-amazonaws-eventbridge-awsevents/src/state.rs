@@ -28,7 +28,8 @@
 //! handover is counted on the
 //! rule's own `Invocations` and `SuccessfulInvocationAttempts`, or on its
 //! `FailedInvocations`, in the CloudWatch store
-//! ([`count_invocation`], [`count_failed_invocation`]) — both reached through the
+//! ([`count_invocation`], [`count_failed_invocation`]), beside the attempts that
+//! handover made ([`count_invocation_attempts`]) — all reached through the
 //! same shared engine this service's store lives in, so there is one copy of each
 //! fact.
 //!
@@ -115,6 +116,14 @@ pub const RULE_STATE_ENABLED: &str = "ENABLED";
 /// (`PutRule$State`).
 pub const RULE_STATE_DISABLED: &str = "DISABLED";
 
+/// The `RuleState` of a rule EventBridge matches EVERY published event against,
+/// the management events CloudTrail delivers included: "The rule is enabled for
+/// all events, including Amazon Web Services management events delivered through
+/// CloudTrail" (`PutRule$State`). What that admits beyond [`RULE_STATE_ENABLED`]
+/// is read in [`cloudtrail_management_events`].
+pub const RULE_STATE_ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS: &str =
+    "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS";
+
 /// The `RuleState` a rule takes when `PutRule` omits `State`: "Rules are
 /// enabled by default, or based on value of the state" (`PutRule`).
 pub const DEFAULT_RULE_STATE: &str = RULE_STATE_ENABLED;
@@ -147,6 +156,21 @@ pub const NO_SUCH_POLICY_STATEMENT: &str = "Statement with the provided id does 
 /// ([`parameter_violation`]), which is a different class of refusal even where it
 /// travels on the same modelled error.
 pub const QUOTA_EXCEEDED: &str = "The requested resource exceeds the maximum number allowed.";
+
+/// What EventBridge reports for a write that would leave a resource carrying more
+/// TAGS than the per-resource ceiling admits.
+///
+/// A tag ceiling bounds the tags ON a resource rather than how many resources an
+/// account holds, and EventBridge words it as its own refusal class: a sentence
+/// about the number of TAGS allowed per resource, distinct from the count-quota
+/// sentence above ([`QUOTA_EXCEEDED`]) that a request for one resource too many
+/// answers with. Like that one it is entirely FIXED text — it names neither the
+/// resource that was tagged, nor how many tags the request carried, nor the
+/// ceiling itself — so a consumer branching on it reads the same sentence
+/// whichever resource of this service a tag write was refused on, and can still
+/// tell "too many tags on this resource" from "too many of this resource".
+pub const TAG_QUOTA_EXCEEDED: &str =
+    "The request exceeds the maximum number of tags allowed per resource.";
 
 /// Largest page a list operation returns, and the page size it uses when the
 /// request names no `Limit`.
@@ -381,6 +405,16 @@ impl RuleRecord {
     /// self-triggers on its schedule and is never matched by a published event.
     pub fn matches_published_events(&self) -> bool {
         self.state != RULE_STATE_DISABLED && self.event_pattern.is_some()
+    }
+
+    /// Whether this rule matches the READ-ONLY management events CloudTrail
+    /// delivers: only a rule enabled for ALL of an account's CloudTrail
+    /// management events does
+    /// ([`RULE_STATE_ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS`]), which is
+    /// what [`cloudtrail_management_events`] decides a match against such an
+    /// event by.
+    pub fn matches_cloudtrail_read_only_events(&self) -> bool {
+        self.state == RULE_STATE_ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
     }
 
     /// The position of the target `id` names, for upsert and removal.
@@ -871,12 +905,19 @@ pub const SERVICE_PRINCIPAL: &str = "events.amazonaws.com";
 /// assume-role step, before any target API call was attempted.
 pub const FAILED_TO_ASSUME_ROLE: &str = "FAILED_TO_ASSUME_ROLE";
 
-/// The condition EventBridge reports for an event whose target invocation was
-/// refused for want of a permission: every document in force over that invocation
-/// was read and none of them authorizes it. That is the role's policies where the
+/// The condition EventBridge reports for an event whose target invocation that
+/// target's service answered with an AUTHORIZATION refusal: the resource is there
+/// and it would not let the call be made. That is the role's policies where the
 /// target names a role, and the TARGET's own resource policy where it names none —
-/// a queue, a topic, a function or a log group this service may not call — because
-/// what both say is that the resource is there and the call was not allowed on it.
+/// a queue, a topic, a function or a log group this service may not call — plus the
+/// key an encrypted target's payload is encrypted under.
+///
+/// Which class a refusal lands in follows the ANSWER the target's service gave
+/// ([`queue_access_refusal`] for a queue whose own document withheld the send), and
+/// a service that ANSWERED a refusal of the call answered about a target that IS
+/// there: the refusal of a document in force over an existing target is this class
+/// whichever service that target lives in, while [`NO_RESOURCE`] is the class of a
+/// target the delivery could not address at all.
 pub const NO_PERMISSIONS: &str = "NO_PERMISSIONS";
 
 /// The condition EventBridge reports for a delivery that failed for a reason its
@@ -893,10 +934,27 @@ pub const UNKNOWN_CONDITION: &str = "UNKNOWN";
 /// dead letter's `ERROR_MESSAGE` carries beside this condition.
 pub const INVALID_PARAMETER: &str = "INVALID_PARAMETER";
 
+/// The condition EventBridge reports for a delivery whose target API call was
+/// ANSWERED without taking the event: the call carries the event as one entry of
+/// a batch, and the answer reports that entry among the ones the target did not
+/// hold rather than refusing the call itself — a failure of this event inside a
+/// request that otherwise succeeded. It is the retryable class: the target may
+/// hold the same entry on a later attempt, so the delivery is retried under the
+/// target's `RetryPolicy` and the dead letter accounts for those retries
+/// ([`retry_bounds`]).
+pub const EVENTS_IN_BATCH_REQUEST_REJECTED: &str = "EVENTS_IN_BATCH_REQUEST_REJECTED";
+
 /// The condition EventBridge reports for a delivery whose own input was not one a
 /// target may be handed: what it had to send is not a JSON document, so no call
 /// was made with it.
 pub const INVALID_JSON: &str = "INVALID_JSON";
+
+/// The condition EventBridge reports for a delivery to a target that is an HTTP
+/// ENDPOINT — an API Gateway REST API stage — which the request did not get a
+/// successful answer from: the endpoint answered a status outside the 2xx range, or
+/// nothing answered it at all. What there is to go on is that answer, which the
+/// dead letter's `ERROR_MESSAGE` carries beside this condition.
+pub const CONNECTION_FAILURE: &str = "CONNECTION_FAILURE";
 
 /// What that delivery reports beside the condition: AWS's own sentence for an
 /// input a target may not be handed, which carries nothing of the request —
@@ -2059,15 +2117,6 @@ pub const DEFAULT_REPLICATION_STATE: &str = REPLICATION_STATE_ENABLED;
 /// once here, for both writers of an endpoint's replication configuration.
 pub const REPLICATION_NEEDS_A_ROLE: &str = "When replication is enabled, role cannot be empty.";
 
-/// The domain a global endpoint's URL is published under.
-///
-/// "The URL subdomain of the endpoint. For example, if the URL for Endpoint is
-/// `https://abcde.veo.endpoints.event.amazonaws.com`, then the EndpointId is
-/// `abcde.veo`" (`Endpoint$EndpointId`): the URL is the endpoint's own id
-/// followed by this domain, which is why [`endpoint_url`] builds one from the
-/// other instead of storing both independently.
-pub const ENDPOINT_URL_DOMAIN: &str = "endpoints.event.amazonaws.com";
-
 /// `arn:aws:events:<region>:<account>:endpoint/<name>`.
 ///
 /// `EndpointArn`'s modelled pattern is
@@ -2082,14 +2131,13 @@ pub fn endpoint_arn(region: &str, name: &str) -> String {
 /// mint ([`ComAmazonawsEventbridgeAwseventsState::next_unique_id`]).
 ///
 /// `EndpointId` is modelled `pattern ^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$` and
-/// documented with the example `abcde.veo` — two dot-separated segments — while
-/// the URL built from it ([`endpoint_url`]) is modelled
-/// `^(https://)?[\.\-a-z0-9]+$`, so both segments are lowercase. The id is the
-/// subdomain EventBridge publishes the endpoint at, so it is minted per
-/// endpoint and never derived from the endpoint's name: two endpoints of one run
-/// cannot share a subdomain.
+/// documented with the example `abcde.veo` — two dot-separated segments, both
+/// lowercase. The id is the subdomain EventBridge publishes the endpoint at, so
+/// it is minted per endpoint and never derived from the endpoint's name: two
+/// endpoints of one run cannot share a subdomain. WHERE this emulator publishes
+/// an endpoint is its own question ([`endpoint_addressing`]).
 ///
-/// The URL is how events reach the endpoint, so a subdomain two endpoints shared
+/// The subdomain is how events reach the endpoint, so one two endpoints shared
 /// would make both unroutable. The id is therefore built from BOTH ends of the
 /// minted value: the first segment from its leading field, which the creation
 /// instant supplies, so ids of separate runs differ; the second from its
@@ -2126,12 +2174,6 @@ pub fn endpoint_id(unique: &str) -> String {
     let trimmed = counter.trim_start_matches('0');
     let suffix = format!("{trimmed:0>COUNTER_WIDTH$}");
     format!("{subdomain}.{suffix}")
-}
-
-/// The URL a global endpoint is reached at: its own [`endpoint_id`] under
-/// [`ENDPOINT_URL_DOMAIN`].
-pub fn endpoint_url(endpoint_id: &str) -> String {
-    format!("https://{endpoint_id}.{ENDPOINT_URL_DOMAIN}")
 }
 
 /// What any operation addressing a name that names no global endpoint reports:
@@ -2302,17 +2344,17 @@ impl EndpointRecord {
         }
     }
 
-    /// "The URL of the endpoint" (`DescribeEndpoint$EndpointUrl`), built from
-    /// the stored subdomain so the URL and the `EndpointId` cannot disagree.
-    pub fn url(&self) -> String {
-        endpoint_url(&self.endpoint_id)
-    }
-
     /// Every member a listing reports for this endpoint
     /// ([`crate::ops::types::Endpoint`]), read back from the same stored record
     /// the single-endpoint read reports, so a listing and a read cannot
     /// disagree.
-    pub fn to_summary(&self) -> EndpointSummary {
+    ///
+    /// `endpoint_url` is the address this emulator publishes its global
+    /// endpoints at ([`endpoint_addressing::announced_endpoint_url`]), passed in
+    /// by the handler rather than held on the record: where this process answers
+    /// is a property of the process and not of the create that stored the
+    /// endpoint.
+    pub fn to_summary(&self, endpoint_url: &str) -> EndpointSummary {
         EndpointSummary {
             name: Some(self.name.clone()),
             description: self.description.clone(),
@@ -2322,7 +2364,7 @@ impl EndpointRecord {
             event_buses: Some(self.event_buses.clone()),
             role_arn: self.role_arn.clone(),
             endpoint_id: Some(self.endpoint_id.clone()),
-            endpoint_url: Some(self.url()),
+            endpoint_url: Some(endpoint_url.to_string()),
             state: Some(self.state.clone()),
             state_reason: self.state_reason.clone(),
             creation_time: Some(to_wire_timestamp(self.created)),
@@ -2331,8 +2373,10 @@ impl EndpointRecord {
     }
 
     /// Every member `UpdateEndpoint` reports, read back from the stored record,
-    /// so the write's answer and a later read cannot disagree.
-    pub fn to_update_output(&self) -> UpdateEndpointOutput {
+    /// so the write's answer and a later read cannot disagree. `endpoint_url` is
+    /// the address this emulator publishes its global endpoints at, as
+    /// [`Self::to_summary`] takes it.
+    pub fn to_update_output(&self, endpoint_url: &str) -> UpdateEndpointOutput {
         UpdateEndpointOutput {
             name: Some(self.name.clone()),
             arn: Some(self.arn.clone()),
@@ -2341,14 +2385,16 @@ impl EndpointRecord {
             event_buses: Some(self.event_buses.clone()),
             role_arn: self.role_arn.clone(),
             endpoint_id: Some(self.endpoint_id.clone()),
-            endpoint_url: Some(self.url()),
+            endpoint_url: Some(endpoint_url.to_string()),
             state: Some(self.state.clone()),
         }
     }
 
     /// Every member `DescribeEndpoint` reports, read back from the stored
     /// record, so a read and what the create did cannot disagree.
-    pub fn to_describe_output(&self) -> DescribeEndpointOutput {
+    /// `endpoint_url` is the address this emulator publishes its global
+    /// endpoints at, as [`Self::to_summary`] takes it.
+    pub fn to_describe_output(&self, endpoint_url: &str) -> DescribeEndpointOutput {
         DescribeEndpointOutput {
             name: Some(self.name.clone()),
             description: self.description.clone(),
@@ -2358,7 +2404,7 @@ impl EndpointRecord {
             event_buses: Some(self.event_buses.clone()),
             role_arn: self.role_arn.clone(),
             endpoint_id: Some(self.endpoint_id.clone()),
-            endpoint_url: Some(self.url()),
+            endpoint_url: Some(endpoint_url.to_string()),
             state: Some(self.state.clone()),
             state_reason: self.state_reason.clone(),
             creation_time: Some(to_wire_timestamp(self.created)),
@@ -2440,6 +2486,10 @@ pub struct ComAmazonawsEventbridgeAwseventsState {
     /// which is what paces a destination to its own
     /// `InvocationRateLimitPerSecond` ([`api_destination_pacing`]).
     pub api_destination_pacing: api_destination_pacing::InvocationPacing,
+    /// How many AppSync handovers this emulator is making at once, the backstop
+    /// that keeps a cycle of deliveries finite however it is awaited
+    /// ([`graphql_handovers`]).
+    pub graphql_handovers: graphql_handovers::GraphqlHandovers,
 }
 
 /// The store comes up holding no bus RECORD at all: the account's `default` bus
@@ -2470,6 +2520,7 @@ impl Default for ComAmazonawsEventbridgeAwseventsState {
             event_seq: 0,
             schedules: schedule::Schedules::default(),
             api_destination_pacing: api_destination_pacing::InvocationPacing::default(),
+            graphql_handovers: graphql_handovers::GraphqlHandovers::default(),
         }
     }
 }
@@ -2636,6 +2687,39 @@ pub fn glue_state<Eng: Send + Sync + 'static>(
     engine: &Eng,
 ) -> Option<::engine::ServiceState<GlueState>> {
     ::service_com_amazonaws_glue_awsglue::state::service_state(engine)
+}
+
+/// The AppSync store, for the same reason the Glue one above is reached: a rule
+/// target that is a field of an AppSync GraphQL API is delivered to by EXECUTING
+/// the target's own GraphQL operation on that API, and the API's `GRAPHQL`
+/// endpoint is a socket that service serves per API rather than a route of this
+/// emulator's front door — so there is no address to make a request at, and the
+/// operation is handed to the very code that endpoint serves
+/// (`crate::ops::put_events::app_sync`), reading and writing the records that
+/// service's own operations do.
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+pub type AppSyncState =
+    ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState;
+/// WASM SPIKE: the browser builds link no AppSync crate (it serves its data planes on
+/// listeners of its own, and links ACM, Cognito, WAF, Route 53 and EC2), so there is never an
+/// AppSync store to deliver to.
+#[cfg(target_family = "wasm")]
+pub enum AppSyncState {}
+
+/// The AppSync store in the SAME shared engine, which is where a GraphQL API, its
+/// resolvers and the endpoints it is served on live. `None` means the engine
+/// carries no such store — a deployment with no AppSync to deliver to, which is
+/// evidence of nothing.
+pub fn appsync_state<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+) -> Option<::engine::ServiceState<AppSyncState>> {
+    #[cfg(target_family = "wasm")] // WASM SPIKE
+    {
+        let _ = engine;
+        None
+    }
+    #[cfg(not(target_family = "wasm"))]
+    ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::state::service_state(engine)
 }
 
 /// Count ONE undeliverable event on the rule's `FailedInvocations` metric.
@@ -2941,10 +3025,11 @@ pub fn delivery_refusal(
     if let Some(refusal) = role_assumption::assume_role_refusal(Some(role_arn), rule_arn, iam) {
         return Some(refusal);
     }
-    let documents = role_documents(role_arn, iam)?;
     let (action, resource) = (attempt.action, attempt.resource);
-    let request = ::service_common::iam_authorization::Request::new(action, resource, &[]);
-    let decision = ::service_common::iam_authorization::identity_decision(&documents, &request);
+    // What the documents in force on the role state about this call, read through
+    // the ONE reading of that question — the same one the GRANT half of it uses
+    // ([`role_grant::role_identity_decision`]).
+    let decision = role_grant::role_identity_decision(role_arn, attempt, iam)?;
     if decision == ::service_common::iam_authorization::Decision::Allowed {
         return None;
     }
@@ -3061,51 +3146,37 @@ fn target_invocation_condition_context(rule_arn: &str) -> Vec<(String, String)> 
     ]
 }
 
-/// Whether the TARGET whose own resource policy is `policy` admits the invocation
-/// `attempt` describes.
+/// What the TARGET's document `policy` states about the invocation `attempt`
+/// describes, in IAM's own three answers.
 ///
 /// "For Lambda functions, Amazon SNS topics and Amazon SQS queues, EventBridge
 /// relies on resource-based policies": such a target is invoked as this
-/// service's own principal ([`SERVICE_PRINCIPAL`]) rather than as the target
-/// owner or as a role, and a service principal holds no identity-based policies
-/// — so the TARGET's document is the only one in force and it alone decides the
-/// invocation. In IAM's own order: an explicit `Deny` about the invocation
-/// refuses it whatever any grant says, and otherwise the invocation needs an
-/// `Allow` about it — a target carrying no policy at all, or one whose
-/// statements are about something else, has granted nothing, which is IAM's
-/// implicit deny. That is the opposite reading from a bus's own policy
-/// ([`publication_refusal`]), where the publisher is an identity whose own
-/// documents may grant the call; here there is no second document to grant it.
+/// service's own principal ([`SERVICE_PRINCIPAL`]) when it names no role, and a
+/// service principal holds no identity-based policies — so the TARGET's document
+/// is then the only one in force and it alone decides the invocation. In IAM's
+/// own order: an explicit `Deny` about the invocation refuses it whatever any
+/// grant says, and otherwise the invocation needs an `Allow` about it — a target
+/// carrying no policy at all, or one whose statements are about something else,
+/// has granted nothing, which is IAM's implicit deny. A target that DOES name a
+/// role is reached as that role, whose own permissions are then a second document
+/// that may grant the call while an explicit deny here still refuses it, which is
+/// why the three answers are reported rather than collapsed to a grant
+/// (`crate::ops::put_events`'s `admitted_by_target_or_role`). SEVERAL documents
+/// are in force over some targets — a log group's own resource policy and the
+/// account's are both over a write into that group
+/// ([`log_group_target::documents_decision`]) — and the order spans the whole
+/// set, which one document's verdict cannot say either.
 ///
 /// The decision carries the keys such a grant is scoped by
 /// ([`target_invocation_condition_context`]), so a statement conditioned on the
 /// invoking rule is decided for the rule being invoked and no other: a grant
 /// scoped to one rule's ARN authorizes that rule's deliveries alone.
 ///
-/// WHICH of the two refusals it was is deliberately not answered: the target's
-/// service does not tell EventBridge either, and what EventBridge reports for a
-/// delivery it could not make is the answer that service gave it (see
-/// [`queue_access_refusal`]).
-pub fn target_policy_admits(
-    policy: Option<&str>,
-    attempt: &DeliveryAttempt<'_>,
-    rule_arn: &str,
-) -> bool {
-    policy.is_some_and(|document| {
-        target_policy_decision(document, attempt, rule_arn)
-            == ::service_common::iam_authorization::Decision::Allowed
-    })
-}
-
-/// What the TARGET's document `policy` states about the invocation `attempt`
-/// describes, in IAM's own three answers.
-///
-/// The decision [`target_policy_admits`] reads, answered rather than collapsed to
-/// a grant for the target over which SEVERAL documents are in force — a log
-/// group's own resource policy and the account's are both over a write into that
-/// group ([`log_group_target::documents_admit`]) — because IAM's order spans the
-/// whole set: an explicit `Deny` in ANY document refuses the invocation whatever
-/// another grants, which one document's verdict cannot say.
+/// WHICH of the two refusals it was is deliberately not reported to the caller of
+/// a delivery: the target's service does not tell EventBridge either, and what
+/// EventBridge reports for a delivery it could not make is the answer that
+/// service gave it, which is one authorization refusal however the document
+/// withheld the call (see [`queue_access_refusal`]).
 pub fn target_policy_decision(
     policy: &str,
     attempt: &DeliveryAttempt<'_>,
@@ -3120,28 +3191,21 @@ pub fn target_policy_decision(
     ::service_common::iam_authorization::resource_decision(policy, &request)
 }
 
-/// The condition EventBridge reports for a delivery whose target was not there
-/// for it to hand the event to.
+/// The condition EventBridge reports for a delivery whose target did not take the
+/// event because it could not be addressed: the target is not THERE.
 ///
-/// Distinct from [`NO_PERMISSIONS`], which is about the identity the call was
-/// made as: this one is about the RESOURCE, and it is what a target service
-/// answering "no such resource" earns. The two are the service's OWN
-/// classification of a failed delivery and never the target service's error code,
-/// which the dead letter reports in its `ERROR_MESSAGE` beside the condition.
+/// Distinct from [`NO_PERMISSIONS`], which is about the call a target that IS
+/// there refused: this one is about the RESOURCE, and it is what a target service
+/// answering "no such resource" earns — the answer the delivery read from that
+/// service's own API, rather than a verdict this service reaches about a target it
+/// never addressed. So it covers the failures that answer is given for and no
+/// others: a send the queue's OWN document withheld is a send that queue answered,
+/// so it is the authorization class ([`queue_access_refusal`]). The two conditions
+/// are this service's OWN classification of a failed delivery and never the target
+/// service's error code, which the dead letter reports in its `ERROR_MESSAGE`
+/// beside the condition: one answer fills both, so the class and the sentence
+/// beside it can never name two different failures.
 pub const NO_RESOURCE: &str = "NO_RESOURCE";
-
-/// The fixed text Amazon SQS answers a caller that may not address the queue it
-/// named, as that service words an authorization failure: the principal, the
-/// action and the queue, and the document that withheld the grant. Read from the
-/// SHARED sentence (`::service_common::iam_authorization`), so the refusal a
-/// delivery reports and the one Amazon SQS answers a client with cannot drift
-/// apart.
-///
-/// The action is named the way that service names it in a refusal — case-folded
-/// (`service-com-amazonaws-sqs-amazonsqs`'s `state::authorization`) — and the
-/// answer carries the AWS-common `AccessDenied` with HTTP 403, because Amazon
-/// SQS's model declares no shape for an authorization failure.
-const SQS_SEND_MESSAGE_ACTION_NAME: &str = "sqs:sendmessage";
 
 /// The service name Amazon SQS's own error metadata carries. `pub(crate)`
 /// because every refusal this service reports of a call on a queue carries that
@@ -3149,47 +3213,74 @@ const SQS_SEND_MESSAGE_ACTION_NAME: &str = "sqs:sendmessage";
 /// `crate::ops::put_events` — so the name is written once.
 pub(crate) const SQS_SERVICE_NAME: &str = "AmazonSQS";
 
-/// The error code and status that answer carries.
+/// The error code and the status Amazon SQS answers a caller whose send the
+/// documents in force over the queue do not permit.
+///
+/// NOT from that service's model: `SendMessage` declares no authorization failure
+/// at all (`smithy_query(query="operation", operation="SendMessage",
+/// model_path="services/service-com-amazonaws-sqs-amazonsqs/smithy-model/com-amazonaws-sqs-amazonsqs.json")`),
+/// because an authorization refusal is answered AHEAD of the operation, under the
+/// code and the status AWS answers every unauthorized call with — the same reason
+/// a function target's refusal is in no model either
+/// (`crate::ops::put_events`'s Lambda branch). That is what a caller of the send
+/// reads, and so what a delivery this service could not make reports.
 const SQS_ACCESS_DENIED_CODE: &str = "AccessDenied";
 const SQS_ACCESS_DENIED_STATUS: u16 = 403;
 
-/// The condition and the sentence EventBridge reports for a queue target it could
-/// not hand an event to, because the queue granted this service nothing.
+/// The answer a delivery READS from Amazon SQS when the queue target's own
+/// `Policy` grants this service nothing: that service's authorization refusal,
+/// inside the metadata block an AWS error carries.
 ///
 /// The queue's own policy is what governs the delivery
-/// ([`target_policy_admits`]), and what the delivery SEES when that document
-/// grants nothing is Amazon SQS's own refusal of the `sqs:SendMessage` — the
-/// authorization sentence naming the principal the call was made as, the action
-/// and the queue, followed by the metadata block an AWS error carries.
+/// ([`target_policy_decision`]) — the only document in force over a queue target
+/// that names no role, and the one whose explicit deny refuses the send even for
+/// a target that names one — and what the delivery SEES when it grants nothing is
+/// the refusal that service answers a sender it has not authorized: the sentence
+/// naming the principal the call was made as, the action it asked for and the
+/// queue it asked for, under [`SQS_ACCESS_DENIED_CODE`].
 ///
-/// The condition is [`NO_PERMISSIONS`], the one every refusal a target's own
-/// documents decide carries: the queue IS there — it was found and its attributes
-/// were read — and what stopped the delivery is the missing `sqs:SendMessage`
-/// grant for this service's principal, which is a refusal of the identity the call
-/// was made as. [`NO_RESOURCE`] stays reserved for the other class, a target that
-/// is not there to take the event, so the two classes a consumer of a dead-letter
-/// queue triages on are not collapsed into one: a letter saying the target is gone
-/// never names a queue one `SetQueueAttributes` away from receiving. The sentence
-/// beside the condition is where the authorization failure is reported in full.
+/// The CONDITION reported beside it is whatever this service's own classifier
+/// makes of that code (`crate::ops::put_events`), as it is for every other
+/// delivery, so the class a dead letter carries and the answer beside it cannot
+/// disagree: a code refusing the CALL on a target that answered it is
+/// [`NO_PERMISSIONS`] — the class every other target kind's own-document refusal
+/// earns, a topic's, a function's, a log group's and the key an encrypted queue's
+/// messages are encrypted under — while [`NO_RESOURCE`] stays the class of a
+/// target that is not there, which that service answers under its own not-found
+/// code.
+///
+/// `queue_arn` and `action` are the resource and the fully qualified action of the
+/// REFUSED call, as the delivery attempted them: an authorization refusal names
+/// what was asked for, and nothing else of the delivery reaches the sentence.
 ///
 /// The request id is MINTED here and nowhere else: it identifies the one refused
 /// call, so it is drawn fresh rather than derived from the event or the target,
 /// which is what makes two refused deliveries distinguishable in a dead-letter
 /// queue. It comes from the tree's one mint of an AWS request id
-/// (`::service_common::query_error_envelope::new_request_id`), so this service
-/// cannot report one in a form no other service reports.
-pub fn queue_access_refusal(queue_arn: &str) -> (String, String) {
+/// (`::service_common::query_error_envelope::new_request_id`), the sentence from
+/// the tree's one wording of a refusal no resource policy allowed
+/// (`::service_common::iam_authorization::not_authorized_by_resource_policy`), and
+/// the block around it from the tree's one rendering of a caught service exception
+/// (`::service_common::relayed_refusal::caught_exception_message`), so this service
+/// reports none of the three in a form no other service reports.
+pub fn queue_access_refusal(queue_arn: &str, action: &str) -> (&'static str, String) {
     let request_id = ::service_common::query_error_envelope::new_request_id();
     (
-        NO_PERMISSIONS.to_string(),
-        format!(
-            "{} (Service: {SQS_SERVICE_NAME}; Status Code: {SQS_ACCESS_DENIED_STATUS}; Error \
-             Code: {SQS_ACCESS_DENIED_CODE}; Request ID: {request_id}; Proxy: null)",
-            ::service_common::iam_authorization::not_authorized_by_resource_policy(
+        SQS_ACCESS_DENIED_CODE,
+        ::service_common::relayed_refusal::caught_exception_message(
+            "",
+            "",
+            &::service_common::iam_authorization::not_authorized_by_resource_policy(
                 SERVICE_PRINCIPAL,
-                SQS_SEND_MESSAGE_ACTION_NAME,
+                action,
                 queue_arn,
-            )
+            ),
+            ::service_common::relayed_refusal::CaughtCall {
+                service: SQS_SERVICE_NAME,
+                status: SQS_ACCESS_DENIED_STATUS,
+                code: SQS_ACCESS_DENIED_CODE,
+                request_id: &request_id,
+            },
         ),
     )
 }
@@ -3366,9 +3457,11 @@ pub mod authorization;
 /// against the caller's identity-based policies with the TARGET rule's tags
 /// published as `aws:ResourceTag/<key>` and the request keys the CALL itself
 /// carries beside them — the ARN of each target a target-attaching call attaches,
-/// as `events:TargetArn`
+/// as `events:TargetArn`, and the event-content keys the event pattern a
+/// rule-writing call submits establishes
 /// ([`rule_authorization::rule_call_denial`],
-/// [`rule_authorization::target_attachment_denial`]).
+/// [`rule_authorization::target_attachment_denial`],
+/// [`rule_authorization::pattern_rule_denial`]).
 pub mod rule_authorization;
 
 /// Every spelling of the identity a publication is made as that a resource
@@ -3722,21 +3815,24 @@ pub fn bound_tag_count(count: usize) -> Result<(), String> {
 
 /// What a refusal states for a tag write past [`MAX_TAGS_PER_RESOURCE`].
 ///
-/// A per-resource tag ceiling is a COUNT quota of this service like the targets
-/// a rule holds or the rules a bus holds, so the refusal carries the one
-/// sentence this service states for a count quota ([`QUOTA_EXCEEDED`]) rather
-/// than prose of this emulator's own: it names neither the resource the request
-/// was about nor the number that bounds it, so it reads the same whichever
-/// resource was tagged and whichever write crossed the quota. What differs from
-/// the other quotas is only the channel it travels on, because the tag writes
-/// model no quota error and refuse on the bad-request channel instead.
+/// A per-resource tag ceiling is a refusal class of its own: it bounds the tags
+/// one resource carries rather than how many resources the account holds, and
+/// EventBridge words it with the tag sentence ([`TAG_QUOTA_EXCEEDED`]) instead of
+/// the one it states for a count quota ([`QUOTA_EXCEEDED`]) — so a consumer can
+/// tell a tag write refused on this quota from a create refused on a
+/// resource-count quota. The sentence is fixed: it names neither the resource the
+/// request was about nor the number that bounds it, so it reads the same
+/// whichever resource was tagged and whichever write crossed the quota. Stated
+/// once, so every tag write of this service (`TagResource`, and the `Tags` a
+/// `CreateEventBus` or `PutRule` request carries) refuses in the same words —
+/// on the bad-request channel, because the tag writes model no quota error.
 ///
 /// The quota is charged on the set a write would LEAVE — "You can use the
 /// TagResource action with a resource that already has tags ... the new tag
 /// value that you specify replaces the previous value for that tag"
 /// (`TagResource`), so re-setting a stored key leaves the set the size it was.
 fn too_many_tags() -> String {
-    QUOTA_EXCEEDED.to_string()
+    TAG_QUOTA_EXCEEDED.to_string()
 }
 
 /// Remove from `stored` every tag whose key `keys` names, leaving the order of
@@ -4188,12 +4284,14 @@ pub fn target_arn_violation(target: &Target) -> Option<String> {
 /// What a refusal states for an ARN-valued member holding text that is not an
 /// ARN: the value that was rejected and the form that was expected.
 ///
-/// Stated once, so every member of this service that has to hold an ARN is
-/// refused in the same words — the ones [`target_arn_violation`] answers for a
-/// target's own members and [`request_validation::dead_letter_arn_violation`]
-/// for a dead-letter destination that names no service at all.
+/// The sentence is the EventBridge family's and is stated once for the whole
+/// family in [`::service_common::arn::not_an_arn_refusal`], so every member of
+/// this service that has to hold an ARN is refused in the same words — the ones
+/// [`target_arn_violation`] answers for a target's own members and
+/// [`request_validation::dead_letter_arn_violation`] for a dead-letter
+/// destination that names no service at all.
 pub fn invalid_arn_violation(value: &str) -> String {
-    format!("Parameter {value} is not valid. Reason: Provided Arn is not in correct format.")
+    ::service_common::arn::not_an_arn_refusal(value)
 }
 
 /// Why one published event entry names no event, or `None` when it names one.
@@ -4518,12 +4616,11 @@ pub fn parse_delivered_event(text: &str) -> Option<::serde_json::Value> {
 /// an unmodelled constraint itself can reach, so a refusal found at the
 /// boundary and one found in a handler read identically.
 ///
-/// NOTE: the subject half, the requirement half and [`unanchored`] are the same
-/// for every service and belong in `services/common/src/validation.rs` — whose
-/// module docs record that migration as a change of its own. They are inlined
-/// here, as they are in the ~24 other service crates that state them
-/// (`grep -rln 'fn unanchored' services/*/src`), and are to be MOVED there
-/// rather than copied again.
+/// NOTE: the subject half and the requirement half are the same for every
+/// service and belong in `services/common/src/validation.rs` — whose module docs
+/// record that migration as a change of its own. They are inlined here, as they
+/// are in the ~24 other service crates that state them, and are to be MOVED
+/// there rather than copied again.
 pub fn constraint_clause(member_path: &str, value: Option<&str>, requirement: &str) -> String {
     let subject = match value {
         Some(shown) => format!("Value '{shown}'"),
@@ -4532,15 +4629,14 @@ pub fn constraint_clause(member_path: &str, value: Option<&str>, requirement: &s
     format!("{subject} at '{member_path}' failed to satisfy constraint: {requirement}")
 }
 
-/// The requirement clause for a `@pattern` violation: the expression the value
-/// had to satisfy, rendered WITHOUT the anchors the model spells it with (see
-/// [`unanchored`]).
-pub fn pattern_requirement(pattern: &str) -> String {
-    format!(
-        "Member must satisfy regular expression pattern: {}",
-        unanchored(pattern)
-    )
-}
+/// Which expression a `@pattern` violation's requirement clause quotes: the one
+/// this service PUBLISHES for the member's shape, which for most of this model's
+/// shapes is the modelled expression without the whole-value `^`/`$` pair the
+/// model writes around it and for the shapes that module names is the model's own
+/// text, that pair included. [`pattern_requirement`] is reached from here, beside
+/// the other refusal wording above.
+mod published_pattern;
+pub use published_pattern::pattern_requirement;
 
 /// The `ValidationException` message over one or more clauses: how many
 /// constraints were violated, then the clauses themselves.
@@ -4552,30 +4648,6 @@ pub fn validation_envelope(clauses: &[String]) -> String {
             many.len(),
             many.join("; ")
         ),
-    }
-}
-
-/// A `@pattern` expression without the anchors a model may spell it with: the
-/// requirement reported is the expression a value must satisfy, not the
-/// anchoring the model uses to make the match total.
-///
-/// Only the expression's OUTER anchors go: an anchor inside the expression (one
-/// per branch of an alternation, say) is part of its own structure, and
-/// dropping it would change which strings the reported expression describes. A
-/// `$` escaped by a backslash is a literal dollar sign rather than the end
-/// anchor, so it stays.
-pub fn unanchored(pattern: &str) -> &str {
-    let body = pattern.strip_prefix('^').unwrap_or(pattern);
-    match body.strip_suffix('$') {
-        Some(trimmed) => {
-            let backslashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
-            if backslashes % 2 == 0 {
-                trimmed
-            } else {
-                body
-            }
-        }
-        None => body,
     }
 }
 
@@ -4632,14 +4704,24 @@ pub fn encode_page_token(after: &str) -> String {
     ::hex::encode(::serde_json::json!({ "a": after }).to_string())
 }
 
-/// What every list operation refuses a `NextToken` it cannot resume from with.
+/// What a list operation refuses a `NextToken` it cannot resume from with.
 ///
-/// The service states the parameter that was rejected and nothing else — no
-/// reason clause and no echo of the token — so a token this service never
-/// minted and a well-formed one whose position is gone are refused in exactly
-/// these words. Written once, so the twelve paginated listings cannot word it
-/// differently.
+/// The service names the parameter it rejected and nothing else: no part of the
+/// token, the listing or the position the token named is in it, so a token this
+/// service never minted and a well-formed one whose position is gone are refused
+/// in exactly these words. Written once, so the paginated listings that answer
+/// this sentence cannot word it differently.
 pub const INVALID_NEXT_TOKEN: &str = "Parameter NextToken is not valid.";
+
+/// What `ListConnections` refuses a `NextToken` it cannot resume from with.
+///
+/// The connection listing states a reason clause beside the rejected parameter —
+/// the request is malformed, which is all a token it cannot resume from says.
+/// It is the ONE listing of this service observed to carry the clause; every
+/// other listing answers [`INVALID_NEXT_TOKEN`] alone, which is why the two
+/// forms are kept apart here instead of one sentence being used for all of them.
+pub const CONNECTION_INVALID_NEXT_TOKEN: &str =
+    "Parameter NextToken is not valid. Reason: The request is malformed.";
 
 /// Decode a list page token. `None` when it is not one this service minted,
 /// which the caller turns into a refusal rather than an empty page.
@@ -4817,6 +4899,11 @@ pub mod input_transform;
 /// depth is a different field.
 pub mod event_pattern;
 
+/// Which published events a rule's STATE decides a match on, beside its pattern:
+/// the management API calls CloudTrail delivers onto the account's default event
+/// bus, whose READS only a rule enabled for all of them is matched against.
+pub mod cloudtrail_management_events;
+
 /// What an invocation of an API destination CARRIES: the credentials the
 /// connection holds and the parameters the connection and the target each
 /// contribute to the request.
@@ -4856,6 +4943,11 @@ pub mod oauth;
 /// whose own API call never gets made.
 pub mod role_assumption;
 
+/// Whether that role's own permissions GRANT the target's API call, which is the
+/// identity half of the one-account decision over a target whose own
+/// resource-based policy would otherwise be the whole of it.
+pub mod role_grant;
+
 /// The two bounds a target's `RetryPolicy` puts on a RETRIED delivery — its
 /// attempt allowance and the event's age — and which of them ended one, which is
 /// what the dead letter reports beside the attempt count.
@@ -4875,14 +4967,45 @@ pub mod target_account;
 /// `iam:PassRole` pass every operation that takes a role ARN makes.
 pub mod pass_role;
 
+/// What the policies in force on a rule target's role have to say before an
+/// Amazon ECS task target of that rule is run: the `ecs:RunTask` it performs on
+/// the task definition, in the cluster it places into, and the `iam:PassRole` of
+/// each role it hands Amazon ECS.
+pub mod ecs_target;
+
 /// The customer managed key an EVENT BUS is configured with, and whether that
 /// key's own policy lets this service use it — asked by every writer of a bus's
 /// `KmsKeyIdentifier`.
 pub mod bus_encryption;
 
+/// The customer managed key an ARCHIVE is configured with, and whether that key's
+/// own policy lets this service use it — asked by every writer of an archive's
+/// `KmsKeyIdentifier`.
+pub mod archive_encryption;
+
 /// The order this service lists an enumerated type's admissible values in when a HANDLER
 /// refuses a value outside that type, beside the other refusal wording above.
 pub mod enum_value_set;
 
+/// WHERE this emulator publishes a global endpoint — the one address every read of an
+/// endpoint reports as its `EndpointUrl`.
+pub mod endpoint_addressing;
+
+/// The Amazon Route 53 health check a global endpoint's failover policy watches, and the
+/// refusal a policy naming one that does not exist earns.
+pub mod endpoint_health_check;
+
 mod replays;
 pub use replays::*;
+
+/// The BACKSTOP on the AppSync handovers of one emulator — how many it makes at once —
+/// which keeps a cycle of deliveries finite however it is awaited: a rule's target executes
+/// an operation whose resolver publishes onto a bus again.
+pub mod graphql_handovers;
+
+/// The attempts a rule's target invocation MADE, and the counter they are
+/// published on — the attempt-series total beside
+/// [`SUCCESSFUL_INVOCATION_ATTEMPTS_METRIC`], which is the part of it the target
+/// accepted.
+mod invocation_attempts;
+pub use invocation_attempts::*;

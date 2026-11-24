@@ -289,13 +289,6 @@
 #[allow(unused_imports)]
 use super::types::*;
 
-/// The most data one page of a `Query` response carries, which is the store's own
-/// page budget: "A single Query operation can retrieve a maximum of 1 MB of data"
-/// (`Query$Limit` and "Paginating table query results"). A page that stops there
-/// reports a `LastEvaluatedKey`, so the caller pages on, and one request cannot
-/// amplify into a response the size of a partition.
-use crate::state::MAX_PAGE_BYTES;
-
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
 // expansion fails with `cannot find macro 'smithy' in this scope` and the
@@ -372,7 +365,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table this read addresses, resolved in the Region the request reached. A
+        // DATA-plane operation states a refusal about a FIELD of the ARN as the
+        // table-name member's own constraint, the ARN echoed over the `tableName` path
+        // ([`crate::state::resolve_table_name_in_clause`] holds both forms).
+        let name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         // A request states each of its asks ONCE: the expression language supersedes the
         // legacy members that NARROW this read — its projection, its filter, the operator
@@ -515,14 +513,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
         store.apply_due_transitions(now);
         let table = store.active_table(&region, &name, now).map_err(lift)?;
+        // The one rule about the paths this query names that the table settles: a key
+        // attribute is declared as a scalar, so a path that reaches inside one addresses
+        // no location this table can hold ([`crate::state::check_scalar_key_paths`]).
+        // Asked of the PROJECTION here, where the table's key schema is in hand; the
+        // filter's own paths are held to it below, after the rule about which attributes
+        // THAT member may speak of at all.
+        crate::state::check_scalar_key_paths(table, selection.projected_paths()).map_err(lift)?;
         // A table the policies in force do not let this caller read answers the denial,
         // not its items — decided against the partition the key condition selects and the
         // attributes this query asks for. The partition attribute is the TABLE's, which is
         // the only one a query here can select on: a request naming an `IndexName` is
-        // refused as unserved above, so no index's own leading key reaches this point.
-        if let Some(denial) = crate::state::authorization::denial_keys(
+        // refused as unserved above, so no index's own leading key reaches this point. A
+        // query THROUGH an index acts on that index's own ARN, which is what the decision
+        // and the refusal name ([`crate::state::authorization::addressed_resource`]).
+        if let Some(denial) = crate::state::authorization::denial_indexed(
             &caller,
             table,
+            input.index_name.as_deref(),
             "dynamodb:Query",
             now,
             &crate::state::authorization::RequestKeys::selected(
@@ -552,6 +560,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // all ([`crate::state::resolve_index`]).
         let index = crate::state::resolve_index(
             table,
+            OPERATION,
             input.index_name.as_deref(),
             consistent_read,
             &selection,
@@ -587,6 +596,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 filter.stated_member()
             )));
         }
+        // What is left of the filter's paths is then held to the key schema this query
+        // ADDRESSES: the table's own and, where the request named one, the index's — which
+        // the rule above has already refused every path of, whole or dereferenced, so a path
+        // reaching inside a key attribute of an INDEX this query does not read through
+        // addresses an ordinary attribute of the walk and is served
+        // ([`crate::state::check_scalar_filter_key_paths`]).
+        crate::state::check_scalar_filter_key_paths(
+            table,
+            input.index_name.as_deref(),
+            filter.document_paths(),
+        )
+        .map_err(lift)?;
         // "If you query or scan a global secondary index, you can only request
         // attributes that are projected into the index. Global secondary index queries
         // cannot fetch attributes from the parent table" (`Query$Select`): a query of a
@@ -677,9 +698,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if let Some(start) = input.exclusive_start_key.as_ref() {
             // Read back through the schema this query walks, so a token that is not a
             // key of that schema is the invalid resume token it is
-            // ([`crate::state::resume_from`]).
-            let resumed = crate::state::resume_from(table, index.as_ref(), Some(start))
-                .map_err(lift)?;
+            // ([`crate::state::resume_from`]). An EMPTY element of it is refused naming
+            // the key attribute alone, which is the wording this reader states for that
+            // rule whichever schema it pages
+            // ([`crate::state::EmptyStartKeyElement::NamesTheKey`]).
+            let resumed = crate::state::resume_from(
+                table,
+                index.as_ref(),
+                Some(start),
+                crate::state::EmptyStartKeyElement::NamesTheKey,
+            )
+            .map_err(lift)?;
             // A page resumes at a key the condition SELECTS — "The primary key of the
             // first item that this operation will evaluate" (`Query$ExclusiveStartKey`)
             // — whichever schema the query walks; a key outside what the condition
@@ -687,6 +716,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // it falls outside ([`KeyCondition::starts_within`]).
             if let Some(message) = condition.starts_within(table, start).map_err(lift)? {
                 return Err(crate::scaffolded::Scaffolded::validation(message));
+            }
+            // A condition that pins the WHOLE key of the TABLE names one item — "the
+            // primary key uniquely identifies each item in the table" — so this query
+            // evaluates at most one item and reports no page to resume: the member states a
+            // resume point there is none of ([`START_KEY_ON_ONE_KEY_QUERY_MESSAGE`]). It is
+            // asked of a base-table query alone, because a SECONDARY INDEX's key is not
+            // unique: many items may carry one `gpk`/`gsk` pair, so a fully pinned
+            // condition over an index still walks a page of entries and resumes from the
+            // token this handler itself reported. Asked after the boundary sentences above,
+            // which are about a token the condition does NOT select — a token outside what
+            // this query reads is refused by the half of the condition it falls outside
+            // whatever that condition then selects — so what reaches here is the one key the
+            // condition does select, with nothing past it to resume at.
+            if index.is_none() && condition.selects_one_key() {
+                return Err(crate::scaffolded::Scaffolded::validation(
+                    START_KEY_ON_ONE_KEY_QUERY_MESSAGE,
+                ));
             }
             // "Use this value to start a new operation, EXCLUDING this value in the
             // new request" (`Query$LastEvaluatedKey`): resume strictly after the key
@@ -707,10 +753,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map_or(available, |limit| usize::try_from(limit).unwrap_or(0));
         let mut page: Vec<crate::state::Read<'_>> = Vec::new();
         let mut page_size: i64 = 0;
+        // What the SOURCE this query read holds for the rows the page took: the items
+        // themselves on a base-table read, and the entries the index holds for them on an
+        // index read — which is what reading that index costs, whatever the read went on
+        // to fetch from the table.
+        let mut index_bytes: i64 = 0;
+        // What this read spends on the TABLE rather than on the index it read: the
+        // base-table fetches it made, charged per item.
+        let mut fetched_units: f64 = 0.0;
         for (_, item) in rows.iter().take(limit) {
             // The first item always fits, the way DynamoDB always returns at least
-            // one item it found.
-            if !page.is_empty() && page_size >= MAX_PAGE_BYTES {
+            // one item it found; after that the page stops once what it holds has
+            // CROSSED the budget ([`crate::state::page_budget_spent`]).
+            if !page.is_empty() && crate::state::page_budget_spent(page_size) {
                 break;
             }
             let read = crate::state::Read::new(
@@ -719,7 +774,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &table.key_schema,
                 fetches_from_table,
             );
-            page_size = page_size.saturating_add(crate::state::item_size(read.seen()));
+            let size = crate::state::item_size(read.seen());
+            page_size = page_size.saturating_add(size);
+            // What the read spends ON THE TABLE: an index read that had to fetch the
+            // attributes its index does not project read the table's own copy of this
+            // item, which is charged per item
+            // ([`crate::state::fetch_capacity_units`]); what it spends on the INDEX is
+            // what the index holds for the item, which is all the index itself was read
+            // for.
+            //
+            // Both are weighed as this table METERS an item
+            // ([`crate::state::Table::metered_item_size`]) — a vector at the four bytes
+            // per dimension it is held as — while the page's own budget above stays the
+            // bytes the response carries.
+            if fetches_from_table {
+                fetched_units += crate::state::fetch_capacity_units(
+                    table.metered_item_size(read.seen()),
+                    consistent_read,
+                );
+            }
+            index_bytes = index_bytes.saturating_add(table.metered_item_size(read.projected()));
             page.push(read);
         }
         let truncated = available > page.len();
@@ -727,9 +801,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // An index read reports the index's key beside the table's, because that pair
         // is what addresses one entry of an index
         // ([`crate::state::evaluated_key`]), and it reports one whenever the page
-        // stopped short of the end of what it walked — rows left to evaluate, or the
-        // caller's `Limit` reached ([`crate::state::reports_stop_key`]).
-        let last_evaluated_key = crate::state::reports_stop_key(input.limit, page.len(), truncated)
+        // stopped short of the end of what it walked — rows left to evaluate, the
+        // caller's `Limit` reached ([`crate::state::reports_stop_key`]), or the page's
+        // own 1 MB budget spent ([`crate::state::page_budget_spent`]), whether or not a
+        // row remains: "if LastEvaluatedKey is not empty, it does not necessarily mean
+        // that there is more data in the result set" (`Query$LastEvaluatedKey`).
+        let stopped = truncated || crate::state::page_budget_spent(page_size);
+        let last_evaluated_key = crate::state::reports_stop_key(input.limit, page.len(), stopped)
             .then(|| page.last())
             .flatten()
             .map(|read| crate::state::evaluated_key(table, index.as_ref(), read.item()));
@@ -750,14 +828,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // not carry still narrows the read.
         let items = crate::state::reported_items(&selection, &matched);
 
-        let units = crate::state::read_capacity_units(page_size, consistent_read);
+        let units = crate::state::read_capacity_units(index_bytes, consistent_read);
         // Billed to the index this query read when it named one, which is where the
-        // units were spent.
+        // units were spent, with the base-table fetches it made on the table's own arm.
         let consumed_capacity = crate::state::consumed_read_capacity(
             input.return_consumed_capacity.as_deref(),
             &name,
             index.as_ref(),
             units,
+            fetched_units,
         );
         // WHICH throughput series these units are counted into is the line of
         // `ConsumedCapacity` this response bills them to
@@ -777,7 +856,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if let Err(throttle) = store
             .active_table_mut(&region, &name, now)
             .map_err(lift)?
-            .admit_read_from(billed_index.as_deref(), units, now)
+            .admit_read_from(billed_index.as_deref(), units + fetched_units, now)
         {
             // The key activity of a read refused for exceeding the table's throughput: the
             // partition the condition pinned was THROTTLED.
@@ -814,7 +893,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.index_name.as_deref(),
             &[(
                 vec![condition.partition.key_text()],
-                crate::state::contributor_insights::Access::Consumed(units),
+                crate::state::contributor_insights::Access::Consumed(units + fetched_units),
             )],
             now,
         );
@@ -912,6 +991,23 @@ const START_KEY_OUTSIDE_QUERY_BOUNDARIES_MESSAGE: &str =
 /// the refusal. Fixed text again, naming neither the token nor the comparison.
 const START_KEY_OUTSIDE_RANGE_PREDICATE_MESSAGE: &str =
     "The provided starting key does not match the range key predicate";
+
+/// How a `Query` that pins the whole PRIMARY key of the table it reads, and still carries
+/// an `ExclusiveStartKey`, is refused.
+///
+/// "The primary key of the first item that this operation will evaluate"
+/// (`Query$ExclusiveStartKey`) resumes a walk: "the primary key uniquely identifies each
+/// item in the table", so a condition pinning the whole primary key names ONE item — the
+/// query evaluates at most that one and reports no `LastEvaluatedKey`. There is no page for
+/// a token to resume, and the member is invalid rather than a boundary the one key does or
+/// does not fall inside. AWS's sentence is fixed and names the member, and it is neither of
+/// the boundary sentences above nor the invalid-token sentence a token that is no key of the
+/// schema earns ([`crate::state::START_KEY_INVALID_MESSAGE`]).
+///
+/// A SECONDARY INDEX's key is not unique, so the same condition over an index selects a page
+/// of entries rather than one: this sentence is the base table's
+/// ([`KeyCondition::selects_one_key`] answers only what the condition pins).
+const START_KEY_ON_ONE_KEY_QUERY_MESSAGE: &str = "The provided exclusive start key is invalid";
 
 /// A comparison one key condition makes against one attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1459,6 +1555,46 @@ impl KeyCondition {
         Ok(Some(START_KEY_OUTSIDE_RANGE_PREDICATE_MESSAGE))
     }
 
+    /// Whether this condition pins EVERY key attribute of the schema it reads to ONE
+    /// value, which — for a schema whose keys are UNIQUE — names one key of it and so at
+    /// most one item.
+    ///
+    /// The partition value is always an equality, so what decides it is whether every
+    /// RANGE key attribute the schema declares is pinned too — by one of the leading
+    /// equalities, or by the comparison on the last attribute the condition constrains
+    /// where that comparison is `=`. A schema the condition leaves a range key attribute
+    /// free in selects a RANGE of keys, which is what a page walks.
+    ///
+    /// UNIQUENESS is the caller's to establish, which is why this answers only what the
+    /// CONDITION pins: a table's own primary key identifies one item ("the primary key
+    /// uniquely identifies each item in the table"), while a secondary index's key is not
+    /// unique — many items may carry the same `gpk`/`gsk` pair — so a fully pinned
+    /// condition over an index still selects a page of entries
+    /// ([`START_KEY_ON_ONE_KEY_QUERY_MESSAGE`] is stated for the base table alone).
+    ///
+    /// A schema declaring NO range key is left out: the first guard below is what leaves it
+    /// out, since the `all` beneath it is vacuously satisfied there. Such a condition pins
+    /// one key too, and AWS's answer to a resume token beside it is not recorded, so the
+    /// sentence is stated for the schema whose SORT key the condition pins — the shape the
+    /// recording covers — and a hash-only schema keeps the behaviour it had.
+    fn selects_one_key(&self) -> bool {
+        if !self
+            .sort
+            .as_ref()
+            .is_some_and(|sort| sort.operator == Operator::Equal)
+        {
+            return false;
+        }
+        self.key_names.iter().all(|name| {
+            *name == self.partition_name
+                || self.equalities.iter().any(|(pinned, _)| pinned == name)
+                || self
+                    .sort
+                    .as_ref()
+                    .is_some_and(|sort| sort.name == *name && sort.operator == Operator::Equal)
+        })
+    }
+
     /// Whether `attribute` is a key attribute of the schema this query reads, which is
     /// what a `FilterExpression` may not name — whether or not the condition constrains
     /// it.
@@ -1967,6 +2103,27 @@ fn invalid_key_condition_operator() -> crate::state::RequestError {
     )
 }
 
+/// The refusal for a comparison that names an ATTRIBUTE on both sides.
+///
+/// A key condition compares one key attribute against a VALUE: "you must provide the name of
+/// the partition key attribute and a single value for that attribute ... Optionally, you can
+/// provide a sort key attribute and use a comparison operator to refine the search results"
+/// (`Query$KeyConditionExpression`, which spells each of its forms over an attribute name and
+/// a value). So a comparison whose operand position carries another attribute name states a
+/// condition BETWEEN two attributes, which the member expresses no form of — and that text IS
+/// readable, so AWS names that defect rather than reporting the position a parse stopped at.
+///
+/// AWS's sentence is FIXED and names neither attribute, so a client matching it recognises
+/// the defect whichever names the condition wrote; it restates the member inside the clause,
+/// which is how this service's refusal of it is worded.
+fn multiple_attribute_names_in_one_condition() -> crate::state::RequestError {
+    crate::state::RequestError::Validation(
+        "Invalid KeyConditionExpression: Invalid condition in KeyConditionExpression: \
+         Multiple attribute names used in one condition"
+            .to_string(),
+    )
+}
+
 /// Parse a `KeyConditionExpression` into its comparisons.
 ///
 /// The grammar is DynamoDB's own (`Query$KeyConditionExpression`): one or more
@@ -2038,10 +2195,33 @@ fn parse_key_condition_expression(
     // at all, so the parse defect is what such a request earns. The rule itself is the
     // one every expression member of this service states
     // ([`crate::state::check_reserved_attribute_name`]).
+    //
+    // After the parentheses, like the condition and filter grammar beside it
+    // ([`crate::state::ParsedCondition::parse`]): parentheses that group what is already
+    // grouped are the mistake whatever the names inside them are. Parentheses GROUP in
+    // this member's grammar too — "each optionally parenthesised" is how its comparisons
+    // are joined — so the rule is the one every grammar of this service that groups with
+    // parentheses states ([`crate::state::states_redundant_parentheses`]).
+    if crate::state::states_redundant_parentheses(&grouping_of(&tokens)) {
+        return Err(crate::state::redundant_parentheses(KEY_CONDITION_MEMBER));
+    }
     if let Some(word) = &parser.reserved {
         crate::state::check_reserved_attribute_name(KEY_CONDITION_MEMBER, word)?;
     }
     Ok(comparisons)
+}
+
+/// This grammar's tokens as the redundant-parenthesis rule reads them: what opens a group,
+/// what closes one, and everything else ([`crate::state::GroupToken`]).
+fn grouping_of(tokens: &[Token]) -> Vec<crate::state::GroupToken> {
+    tokens
+        .iter()
+        .map(|token| match token {
+            Token::Open => crate::state::GroupToken::Open,
+            Token::Close => crate::state::GroupToken::Close,
+            _ => crate::state::GroupToken::Other,
+        })
+        .collect()
 }
 
 /// Hold every `BETWEEN` of a key condition to the order its two bounds have to be in.
@@ -2254,12 +2434,21 @@ impl Parser<'_> {
     /// placeholder stands for nor what TYPE it may be is judged here: both are defects of an
     /// OPERAND, answered in the order the expression wrote the operands
     /// ([`first_operand_defect`]).
+    ///
+    /// Two tokens in this position are not a parse stop. An attribute NAME reads as a
+    /// condition between two attributes, which is the defect the member names
+    /// ([`multiple_attribute_names_in_one_condition`]); and this grammar's own
+    /// `begins_with` reads as an operand that is itself an OPERATION, which is the member's
+    /// other named defect ([`nested_operation_key_condition`] — a function written as a NAME
+    /// applied to arguments never reaches here, because the lexer answers it there).
     fn value(&mut self) -> Result<Operand, crate::state::RequestError> {
         match self.peek().cloned() {
             Some(Token::Value(placeholder)) => {
                 self.at += 1;
                 Ok(self.placeholder_value(&placeholder))
             }
+            Some(Token::Name(_)) => Err(multiple_attribute_names_in_one_condition()),
+            Some(Token::BeginsWith) => Err(nested_operation_key_condition()),
             _ => Err(self.syntax()),
         }
     }

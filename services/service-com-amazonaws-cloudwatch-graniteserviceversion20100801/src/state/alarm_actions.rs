@@ -40,15 +40,16 @@
 //! was already due, and what is due NEXT is exactly what the client is no longer here to ask
 //! for.
 //!
-//! Four action kinds are executed from here, because each is an operation of another service
+//! Five action kinds are executed from here, because each is an operation of another service
 //! this emulator serves: an SNS topic ARN, which receives the notification, an EC2 INSTANCE
 //! action ([`ec2_instance_actions`]), which is the EC2 operation it names performed on the
 //! instance the alarm watches, a LAMBDA FUNCTION ([`lambda_actions`]), which is invoked with
-//! the transition, and a SYSTEMS MANAGER OPSITEM ([`ssm_ops_item_actions`]), for which
-//! OpsCenter opens a work item about the transition. Every other action kind an alarm may carry
-//! (an Auto Scaling policy) needs its own invocation path, which is not implemented in this
-//! emulator: such an action is logged and NOTHING is invented for it — no history item claiming
-//! it ran.
+//! the transition, a SYSTEMS MANAGER OPSITEM ([`ssm_ops_item_actions`]), for which
+//! OpsCenter opens a work item about the transition, and a SCALING POLICY
+//! ([`scaling_policy_actions`]), which is handed the transition for the scaling service that
+//! owns it to apply. Every other action kind an alarm may carry needs its own invocation path,
+//! which is not implemented in this emulator: such an action is logged and NOTHING is invented
+//! for it — no history item claiming it ran.
 //!
 //! A transition also publishes an EVENT that is no action of the alarm's at all: CloudWatch
 //! puts every change of an alarm's state onto the account's default event bus
@@ -83,6 +84,10 @@ pub mod state_change_events;
 /// The Systems Manager OpsItem actions an alarm action list may carry, and the work item
 /// executing one opens.
 pub mod ssm_ops_item_actions;
+
+/// The SCALING POLICY actions an alarm action list may carry, and the hand-over executing one
+/// makes to the scaling service that owns the policy.
+pub mod scaling_policy_actions;
 
 /// Whether the SNS topic an alarm action names takes the notification at all: the documents in
 /// force on that topic, and what they say about this service's publish.
@@ -150,6 +155,14 @@ pub struct AlarmNotification {
     /// function is handed it. It is owed by the transition rather than by [`Self::actions`], so
     /// a record carrying no action at all still carries this.
     pub state_change: state_change_events::AlarmStateChange,
+    /// Whether delivering this record also PUBLISHES that state change onto the event bus.
+    ///
+    /// True for the record of a transition, which is what the event reports. False for a record
+    /// of actions that are executed without the alarm having moved — the ones a mute rule
+    /// withheld and whose deletion releases them ([`crate::state::ComAmazonawsCloudwatchGraniteserviceversion20100801State::delete_alarm_mute_rule`]) — because no
+    /// state change happened for a bus consumer to be told about; the payload is still carried,
+    /// since an action that is handed the transition (a Lambda function) is handed this one.
+    pub publishes_state_change: bool,
 }
 
 impl AlarmNotification {
@@ -309,6 +322,26 @@ impl AlarmNotification {
     }
 }
 
+/// The action list an alarm fires on moving to `state`: "the actions to execute when this alarm
+/// transitions to the ALARM state from any other state" (`CompositeAlarm$AlarmActions`), and the
+/// same for `OKActions` and `InsufficientDataActions`.
+///
+/// ONE reading of which list belongs to which state, so the dispatch of a transition's actions
+/// and the record of the actions a transition did NOT execute cannot name different ARNs.
+pub(super) fn actions_of_state<'a>(
+    state: &str,
+    ok_actions: Option<&'a [String]>,
+    alarm_actions: Option<&'a [String]>,
+    insufficient_data_actions: Option<&'a [String]>,
+) -> Option<&'a [String]> {
+    match state {
+        super::ALARM_STATE_ALARM => alarm_actions,
+        super::ALARM_STATE_OK => ok_actions,
+        super::ALARM_STATE_INSUFFICIENT_DATA => insufficient_data_actions,
+        _ => None,
+    }
+}
+
 /// One alarm state transition, as a notification is built from it.
 ///
 /// Both kinds of alarm carry the same identity, the same three action lists and the same
@@ -346,12 +379,12 @@ impl Transition<'_> {
         // them, and one that carries no action for the state it moved to has none to fire. The
         // transition itself still happened, and the event it publishes is owed whichever is
         // the case, so it is the ACTION LIST that is empty here rather than the record absent.
-        let actions: Vec<String> = match self.new_state_value {
-            super::ALARM_STATE_ALARM => self.alarm_actions,
-            super::ALARM_STATE_OK => self.ok_actions,
-            super::ALARM_STATE_INSUFFICIENT_DATA => self.insufficient_data_actions,
-            _ => None,
-        }
+        let actions: Vec<String> = actions_of_state(
+            self.new_state_value,
+            self.ok_actions,
+            self.alarm_actions,
+            self.insufficient_data_actions,
+        )
         .filter(|_| self.actions_enabled)
         .unwrap_or_default()
         .to_vec();
@@ -439,6 +472,8 @@ impl Transition<'_> {
             subject,
             message: Value::Object(document).to_string(),
             state_change: self.state_change,
+            // This record IS a transition's, so the state change it carries is published.
+            publishes_state_change: true,
         })
     }
 }
@@ -527,12 +562,17 @@ async fn settle<Eng: Send + Sync + 'static>(
 
     // The EVENT every one of these transitions publishes goes out first, because it is owed by
     // the transition rather than by any action: a consumer of the bus sees a state change this
-    // settle materialised whether or not the alarm carries an action at all.
+    // settle materialised whether or not the alarm carries an action at all. A record of actions
+    // nothing moved the alarm for — the ones a deleted mute rule had withheld — announces no
+    // state change, because none happened.
     let changes: Vec<state_change_events::AlarmStateChange> = owed
         .iter()
+        .filter(|notification| notification.publishes_state_change)
         .map(|notification| notification.state_change.clone())
         .collect();
-    state_change_events::publish(callback, &changes).await;
+    if !changes.is_empty() {
+        state_change_events::publish(callback, &changes).await;
+    }
 
     let mut client: Option<(String, ::aws_sdk_sns::Client)> = None;
     // Every authorization decision this request has already taken. One pass settles the
@@ -596,13 +636,23 @@ async fn settle<Eng: Send + Sync + 'static>(
                 record_action(&state, &notification, action, failure.as_deref(), now);
                 continue;
             }
+            // A SCALING POLICY action is not a message to a target either: the transition is
+            // handed to the scaling service that owns the policy, which is what applies it
+            // ([`scaling_policy_actions`]). What that service then decides — to move the
+            // capacity, to hold the change back, to decline it — is no part of this action:
+            // the hand-over is what was executed, and it is recorded as executed.
+            if scaling_policy_actions::of_action_arn(action).is_some() {
+                scaling_policy_actions::execute(&state, &notification, action, now);
+                record_action(&state, &notification, action, None, now);
+                continue;
+            }
             let Some(region) = ::service_common::arn::region_of(action, SNS_ARN_NAMESPACE) else {
                 ::tracing::warn!(
                     alarm = %notification.alarm_name,
                     action = %action,
                     "this alarm action is neither an EC2 instance action, a Lambda function, \
-                     a Systems Manager OpsItem nor an SNS topic in a Region this emulator can \
-                     reach; no other action kind is executed here"
+                     a Systems Manager OpsItem, a scaling policy nor an SNS topic in a Region \
+                     this emulator can reach; no other action kind is executed here"
                 );
                 continue;
             };
@@ -742,6 +792,26 @@ pub fn drive_alarm_clock<Eng: Send + Sync + 'static>(
     engine: &::std::sync::Arc<Eng>,
     ctx: &smithy_server_runtime::OperationContext<'_>,
 ) {
+    // The same handle into this same emulator the request itself would have published through.
+    drive_alarm_clock_through(engine, ctx.callback());
+}
+
+/// [`drive_alarm_clock`] for a caller that holds the emulator handle WITHOUT a request context
+/// of its own.
+///
+/// Not every alarm in this store was written by a request to this service: another emulated
+/// service may write the alarms of its own integration straight into the store, and the series
+/// they watch may be published straight into the metric store by the service that owns it, so no
+/// handler of this service runs for either. Such an alarm is still one this store owes an
+/// evaluation — the evaluation is a fold over the datapoints the store holds, due at an instant
+/// of the clock, whoever wrote the alarm — and the clock is the only thing that performs it for
+/// a client that makes no call here at all. So the component that writes such an alarm leaves
+/// this clock running through this entry, exactly as a `PutMetricAlarm` leaves it running
+/// through the one above.
+pub fn drive_alarm_clock_through<Eng: Send + Sync + 'static>(
+    engine: &::std::sync::Arc<Eng>,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+) {
     let Some(state) = super::service_state(&**engine) else {
         return;
     };
@@ -752,9 +822,9 @@ pub fn drive_alarm_clock<Eng: Send + Sync + 'static>(
         return;
     };
     let engine = ::std::sync::Arc::clone(engine);
-    // The same handle into this same emulator the request itself would have published
-    // through, owned by the task rather than borrowed from the request that started it.
-    let callback = ctx.callback().clone();
+    // The clock outlives the request that started it, so it OWNS the handle rather than
+    // borrowing the context it came from.
+    let callback = callback.clone();
     let claimed = ::engine::ServiceState::clone(&state);
     let handle = runtime.spawn(async move {
         // `true` only if the wake-up cap is what ended the loop; a clock that ran out of work
@@ -992,7 +1062,9 @@ fn action_history_item(
     // one. Neither does an EC2 instance action, which is an operation performed on an
     // instance rather than a message handed to a target: nothing was published for it. A
     // LAMBDA function was handed the transition itself rather than the notification envelope,
-    // so that is what the record reports for it.
+    // so that is what the record reports for it. Neither is a SCALING POLICY action a message
+    // handed to a target: it is a hand-over of the transition to the service that owns the
+    // policy, so nothing was published for it either.
     //
     // `AlarmHistoryItem$HistoryData` is `@length 1..4095` and the document is JSON, so it can
     // never be truncated to fit: the published message is the one part of it whose size the
@@ -1001,6 +1073,7 @@ fn action_history_item(
     // notification itself and is the largest thing this item holds.
     let published = if ec2_instance_actions::of_action_arn(action).is_some()
         || ssm_ops_item_actions::of_action_arn(action).is_some()
+        || scaling_policy_actions::of_action_arn(action).is_some()
     {
         None
     } else if lambda_actions::of_action_arn(action).is_some() {
@@ -1120,10 +1193,19 @@ fn metric_trigger_document(alarm: &MetricAlarm) -> Value {
         alarm.namespace.as_deref().map(Value::from),
     );
     // "StatisticType" says which of the two statistic members the alarm carries, the way the
-    // model names them (`MetricAlarm$Statistic` / `MetricAlarm$ExtendedStatistic`).
+    // model names them (`MetricAlarm$Statistic` / `MetricAlarm$ExtendedStatistic`). The VALUE
+    // of a basic statistic travels in the notification's own spelling — the upper-case token —
+    // where the API spells it in title case (`Statistic` enum: SampleCount/Average/Sum/
+    // Minimum/Maximum), so a consumer matching the payload's field as an enum matches the token
+    // CloudWatch puts on the wire. A percentile travels as the alarm names it: an
+    // `ExtendedStatistic` is a value of its own family ("p95", "tm99"), not a member of that
+    // enum, so there is no other spelling of it.
     if let Some(statistic) = alarm.statistic.as_deref() {
         trigger.insert("StatisticType".to_string(), Value::from("Statistic"));
-        trigger.insert("Statistic".to_string(), Value::from(statistic));
+        trigger.insert(
+            "Statistic".to_string(),
+            Value::from(notification_statistic(statistic)),
+        );
     } else if let Some(extended) = alarm.extended_statistic.as_deref() {
         trigger.insert(
             "StatisticType".to_string(),
@@ -1180,6 +1262,19 @@ fn metric_trigger_document(alarm: &MetricAlarm) -> Value {
             .map(Value::from),
     );
     Value::Object(trigger)
+}
+
+/// A basic statistic as the NOTIFICATION spells it: the upper-case token.
+///
+/// The API spells a statistic in title case — the `Statistic` enum's own values, which is what
+/// `PutMetricAlarm` accepts and `DescribeAlarms` reports
+/// (`smithy_query(query="shape",shape="Statistic")`) — while the state-change document
+/// CloudWatch publishes to an alarm's actions carries the same statistic upper-cased. Both
+/// spellings are of the one configured value, so the alarm stores the API's and only this
+/// document re-spells it; a name of any other statistic family is not a value of that enum and
+/// is carried as the alarm names it.
+fn notification_statistic(statistic: &str) -> String {
+    statistic.to_ascii_uppercase()
 }
 
 /// One query of a `Metrics` alarm as the notification's `Trigger` carries it: the members the

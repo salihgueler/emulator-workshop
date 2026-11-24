@@ -535,6 +535,26 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// [`Self::record_role_session`]. At most [`MAX_ROLE_SESSIONS`] entries, which the
     /// same write keeps by pruning the records the clock has already expired.
     pub role_sessions: BTreeMap<String, RoleSessionRecord>,
+    /// Access key id -> the CLASS of the temporary credential that key names, for every
+    /// temporary credential this account has minted. See [`TemporaryCredentialRecord`]: it
+    /// answers what kind of credential a request was signed with, which is a different
+    /// question from [`Self::role_sessions`]' "whose policies judge it" and is answered for
+    /// the two classes that are no role's session at all. Written by the same mint that
+    /// writes a role session ([`Self::record_temporary_credential`]), and keyed alike.
+    pub temporary_credentials: BTreeMap<String, TemporaryCredentialRecord>,
+    /// Access key id -> the instant the credential was promised to expire, for every
+    /// temporary credential this account has WITHDRAWN before that instant: a session whose
+    /// role was deleted, which speaks for a principal the account no longer holds.
+    ///
+    /// The credential itself is still the one the emulator minted — its secret is intact, so
+    /// a request it signs is a genuinely signed request and never a signature failure — but
+    /// it resolves to no principal of this account, so this service refuses it at credential
+    /// resolution ([`Self::credential_is_withdrawn`]). Bounded exactly as
+    /// [`Self::role_sessions`] is: an entry past its own expiry is pruned by the next
+    /// withdrawal, because the credential is unusable from that instant whether or not
+    /// anybody called, and at [`MAX_ROLE_SESSIONS`] live entries the one closest to expiring
+    /// gives way — so no caller can grow this map without a ceiling.
+    pub withdrawn_credentials: BTreeMap<String, ::aws_smithy_types::DateTime>,
     /// `CertificateId` -> the signing certificate's record, including [`name_key`] of
     /// the user that holds it. `UploadSigningCertificate` is what fills this map,
     /// `ListSigningCertificates` pages over it, `UpdateSigningCertificate` moves one
@@ -569,6 +589,20 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// be recovered later"
     /// (`CreateServiceSpecificCredential$ServiceSpecificCredential`).
     pub service_specific_credentials: BTreeMap<String, ServiceSpecificCredentialMetadata>,
+    /// What the account keeps of each service-specific credential's SECRET half, keyed by
+    /// the same `ServiceSpecificCredentialId` [`Self::service_specific_credentials`] is:
+    /// the [`PasswordVerifier`] of that secret, never the secret.
+    ///
+    /// It exists because a long-term API key is presented BACK to the issuing service as a
+    /// bearer credential — `ServiceSpecificCredential$ServiceCredentialSecret` is "the
+    /// generated password for the service-specific credential" a client authenticates with
+    /// — so the account has to be able to answer whether a secret a later request presents
+    /// is one it issued ([`Self::service_specific_credential_for_secret`]). A verifier
+    /// answers exactly that and nothing else: the create response "is the only time that
+    /// the password for this credential set is available", so the secret itself is kept
+    /// nowhere, exactly as a console password is not
+    /// ([`Self::hold_password`]).
+    pub service_specific_credential_secrets: BTreeMap<String, PasswordVerifier>,
     /// The persisted customer managed policies, keyed by [`name_key`] of the
     /// policy name, for the same reason users and roles are: the model's
     /// `CreatePolicy$PolicyName` documentation says "IAM user, group, role, and
@@ -880,6 +914,16 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// preference is a different record from one set to the version it already had; both
     /// report [`super::account_summary::DEFAULT_GLOBAL_ENDPOINT_TOKEN_VERSION`].
     pub global_endpoint_token_version: Option<i32>,
+    /// The store the AUTHORIZATION DETAILS of this account's refusals are filed in: the
+    /// handle to the state of the service that owns and serves them
+    /// ([`super::authorization::details`]), taken from the shared engine where this store is
+    /// taken ([`service_state`]).
+    ///
+    /// It holds no record itself — the records live in the owning service's store, which is
+    /// what `GetRequestAuthorizationDetails` reads — so an account's own collections are
+    /// unchanged by it, and a process that never reached this service through its engine
+    /// simply has nothing attached.
+    pub authorization_details: super::authorization::details::AuthorizationDetailsStore,
 }
 
 impl Default for ComAmazonawsIamAwsidentitymanagementv20100508State {
@@ -937,10 +981,13 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             group_inline_policies: BTreeMap::new(),
             access_keys: BTreeMap::new(),
             role_sessions: BTreeMap::new(),
+            temporary_credentials: BTreeMap::new(),
+            withdrawn_credentials: BTreeMap::new(),
             signing_certificates: BTreeMap::new(),
             ssh_public_keys: BTreeMap::new(),
             login_profiles: BTreeMap::new(),
             service_specific_credentials: BTreeMap::new(),
+            service_specific_credential_secrets: BTreeMap::new(),
             policies: BTreeMap::new(),
             instance_profiles: BTreeMap::new(),
             role_attached_policies: BTreeMap::new(),
@@ -980,6 +1027,8 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             service_specific_credential_id_seq: 0,
             password_salt_seq: 0,
             global_endpoint_token_version: None,
+            authorization_details:
+                super::authorization::details::AuthorizationDetailsStore::default(),
         }
     }
 }
@@ -1534,6 +1583,106 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
         }
     }
 
+    /// The ACTIVE service-specific credential of `service_name` whose secret half is
+    /// `secret`, or `None` when the account issued no such credential.
+    ///
+    /// This is the question the issuing service asks of a bearer credential a client
+    /// presents to it: a long-term API key is "the generated password for the
+    /// service-specific credential", so a request carrying one speaks for the IAM user the
+    /// credential was created for, and for no other. Only an `Active` credential answers —
+    /// `ServiceSpecificCredential$Status` documents `Active` as "the key is valid for API
+    /// calls" — so a credential a caller made `Inactive` authenticates nothing, and neither
+    /// does one whose `ExpirationDate` is at or before `now_secs`: that expiry is owed by the
+    /// CLOCK ([`Self::expire_service_specific_credentials`] materialises it on the account's
+    /// own reads), so it is applied here whether or not any IAM call has run since it fell
+    /// due.
+    ///
+    /// A READ: asking changes nothing a later caller sees — the status field is left as it
+    /// stands and the due expiry is applied to the answer alone. The service name compares
+    /// case-folded, because a service principal is a DNS name.
+    pub fn service_specific_credential_for_secret(
+        &self,
+        service_name: &str,
+        secret: &str,
+        now_secs: i64,
+    ) -> Option<&ServiceSpecificCredentialMetadata> {
+        self.usable_service_specific_credentials(service_name, now_secs)
+            .find(|(credential_id, _)| self.secret_was_issued_as(credential_id, secret))
+            .map(|(_, credential)| credential)
+    }
+
+    /// The ACTIVE service-specific credential of `service_name` whose generated user
+    /// name is `service_user_name` and whose secret half is `secret`, or `None` when
+    /// the account issued no such credential.
+    ///
+    /// This is the question the issuing service asks of a credential presented as a USER
+    /// NAME AND A PASSWORD — the form `ServiceSpecificCredential$ServiceUserName` and
+    /// `$ServicePassword` carry, which is what a client presents as HTTP Basic
+    /// credentials — as [`Self::service_specific_credential_for_secret`] is the same
+    /// question for the bearer form. The user name is not the proof: it is reported by
+    /// `ListServiceSpecificCredentials`, so the PASSWORD is what has to verify, and a
+    /// request naming a user name the account holds a credential for with any other
+    /// password speaks for nobody.
+    ///
+    /// Both halves must belong to ONE credential: only an `Active` one answers, and one
+    /// past its own `ExpirationDate` at `now_secs` does not, for the reasons stated on
+    /// [`Self::service_specific_credential_for_secret`]. The user name compares
+    /// case-folded, as every IAM entity name the account keys on does — "names are not
+    /// distinguished by case" — and the generated user name is built from one.
+    ///
+    /// A READ: asking changes nothing a later caller sees.
+    pub fn service_specific_credential_for_user_name(
+        &self,
+        service_name: &str,
+        service_user_name: &str,
+        secret: &str,
+        now_secs: i64,
+    ) -> Option<&ServiceSpecificCredentialMetadata> {
+        self.usable_service_specific_credentials(service_name, now_secs)
+            .find(|(credential_id, credential)| {
+                credential
+                    .service_user_name
+                    .as_deref()
+                    .is_some_and(|held| held.eq_ignore_ascii_case(service_user_name))
+                    && self.secret_was_issued_as(credential_id, secret)
+            })
+            .map(|(_, credential)| credential)
+    }
+
+    /// Every service-specific credential of `service_name` the account would
+    /// authenticate a request with at `now_secs`, with the id it holds each under: the
+    /// one filter both questions above are asked through, so the two forms a credential
+    /// is presented in cannot differ about which credentials are usable.
+    fn usable_service_specific_credentials<'a>(
+        &'a self,
+        service_name: &str,
+        now_secs: i64,
+    ) -> impl Iterator<Item = (&'a String, &'a ServiceSpecificCredentialMetadata)> + 'a {
+        // Case-folded once and owned by the filter, so the credentials it answers are
+        // borrowed from this account alone and outlive the name that selected them.
+        let service_name = service_name.to_ascii_lowercase();
+        self.service_specific_credentials
+            .iter()
+            .filter(move |(_, credential)| {
+                let expired = credential
+                    .expiration_date
+                    .is_some_and(|expires_at| expires_at.secs() <= now_secs);
+                credential.service_name.eq_ignore_ascii_case(&service_name)
+                    && credential.status == CREDENTIAL_STATUS_ACTIVE
+                    && !expired
+            })
+    }
+
+    /// Whether `secret` is the secret half the account issued for the credential it
+    /// holds under `credential_id` — answered by the verifier it keeps of that secret
+    /// ([`Self::service_specific_credential_secrets`]), never by the secret, which the
+    /// create response is the only time of.
+    fn secret_was_issued_as(&self, credential_id: &str, secret: &str) -> bool {
+        self.service_specific_credential_secrets
+            .get(credential_id)
+            .is_some_and(|held| held.verifies(secret))
+    }
+
     /// How many sets of service-specific credentials the user keyed by `user_key`
     /// holds for `service_name` — the count
     /// [`MAX_SERVICE_SPECIFIC_CREDENTIALS_PER_SERVICE`] is taken against.
@@ -1612,27 +1761,37 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// Every modelled read of a managed policy addresses it by ARN while the map
     /// is keyed by the name (the identity IAM enforces uniqueness on), so the ARN
     /// is parsed ([`parse_policy_arn`]) for the name to look up, and the held
-    /// policy answers only when its own ARN is the one asked for — so an ARN that
-    /// carries another path, another account or another casing of the name names no
-    /// policy.
+    /// policy answers only when the ARN asked for names IT ([`same_policy_arn`]) —
+    /// so an ARN carrying another path or another account names no policy, while one
+    /// spelling the held name in another case names the policy the account holds,
+    /// because IAM entity names are not distinguished by case.
     pub fn policy_by_arn(&self, arn: &str) -> Option<&ManagedPolicy> {
         let parsed = parse_policy_arn(arn)?;
         let held = self.policies.get(&name_key(&parsed.policy_name))?;
-        (held.policy.arn.as_deref() == Some(arn)).then_some(held)
+        held.policy
+            .arn
+            .as_deref()
+            .is_some_and(|held_arn| same_policy_arn(held_arn, arn))
+            .then_some(held)
     }
 
     /// The managed policy `arn` names, if the account holds it, for a caller that
     /// is going to CHANGE it.
     ///
     /// The same lookup and the same identity test as
-    /// [`policy_by_arn`](Self::policy_by_arn) — an ARN carrying another path,
-    /// another account or another casing of the name names no policy — so a write
-    /// addressed by ARN reaches exactly the record a read of that ARN reports, and
-    /// the account's policies are never found under two different rules.
+    /// [`policy_by_arn`](Self::policy_by_arn) — an ARN carrying another path or
+    /// another account names no policy, one spelling the held name in another case
+    /// names the held policy — so a write addressed by ARN reaches exactly the record
+    /// a read of that ARN reports, and the account's policies are never found under
+    /// two different rules.
     pub fn policy_by_arn_mut(&mut self, arn: &str) -> Option<&mut ManagedPolicy> {
         let parsed = parse_policy_arn(arn)?;
         let held = self.policies.get_mut(&name_key(&parsed.policy_name))?;
-        (held.policy.arn.as_deref() == Some(arn)).then_some(held)
+        held.policy
+            .arn
+            .as_deref()
+            .is_some_and(|held_arn| same_policy_arn(held_arn, arn))
+            .then_some(held)
     }
 
     /// How many entities the managed policy `arn` names is attached to —
@@ -1656,7 +1815,15 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             .values()
             .chain(self.user_attached_policies.values())
             .chain(self.group_attached_policies.values())
-            .filter(|attached| attached.contains(arn))
+            .filter(|attached| {
+                // An attachment is held under the ARN the attach named, and an ARN
+                // spelling the policy's name in another case names the same policy
+                // ([`same_policy_arn`]), so the count is over the attachments of THIS
+                // policy however they were spelled.
+                attached
+                    .iter()
+                    .any(|attached_arn| same_policy_arn(attached_arn, arn))
+            })
             .count();
         i32::try_from(attachments).unwrap_or(i32::MAX)
     }
@@ -1675,7 +1842,9 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
         // compares against, so the count and the listing cannot disagree about
         // which entities a boundary policy relates to.
         let boundary_is = |boundary: Option<&crate::ops::types::AttachedPermissionsBoundary>| {
-            permissions_boundary_arn(boundary) == Some(arn)
+            // Compared as the attachment counts are: an ARN spelling the policy's name
+            // in another case names the same policy ([`same_policy_arn`]).
+            permissions_boundary_arn(boundary).is_some_and(|held| same_policy_arn(held, arn))
         };
         let roles = self
             .roles

@@ -66,11 +66,14 @@
 //! ## Reading the request before validating it
 //!
 //! A request's body is READ into the modelled input before any rule about its values is
-//! checked, and a value whose JSON class its member cannot be read from fails that reading
-//! rather than a rule: it is the protocol's own marshalling failure, a different error class
-//! from a constraint violation and worded in a different body member. That layer lives in
-//! [`request_layer`] and runs at the same point the Region gate does, ahead of every
-//! operation ([`OperationScopedClauseForm`]).
+//! checked, and three things fail that reading rather than a rule: bytes that are not ONE
+//! complete JSON object, which is no body of this protocol at all; a value whose JSON class
+//! its member cannot be read from; and an explicit `null` standing for a member the input
+//! requires, where a `null` on any other member simply states that member's absence. Each is
+//! the protocol's own marshalling failure, a different error class from a constraint
+//! violation and worded in a different body member. That layer lives in [`request_layer`] and
+//! runs at the same point the Region gate does, ahead of every operation
+//! ([`OperationScopedClauseForm`]).
 //!
 //! ## What every response reports about itself
 //!
@@ -121,6 +124,15 @@
 //! handed WHICH failure it was is the definition's `refusal_response`; the refusal hook sees
 //! the structural refusal alone, which is why this service uses it for input constraints.
 //!
+//! What was at fault in such a request is not always the CREDENTIAL, though: a request that
+//! presented no signature at all, one whose presentation is missing components, one that
+//! presented it in both forms at once, and one whose signature does not verify are faults in
+//! the REQUEST, and AWS's SigV4 front door answers each of them in its own class with the
+//! status a request fault carries. That layer lives in [`request_signature`] and is wired at
+//! the same definition seam, outside the one above (so the identity failures it declines fall
+//! through to it), and — for the one fault a verifier that reads a single form cannot see —
+//! ahead of every operation ([`OperationScopedClauseForm`]).
+//!
 //! ## The audit leg: what every served call is recorded as
 //!
 //! The definition this file hands back is also where this front door's AUDIT leg hangs: the
@@ -156,6 +168,11 @@ mod body_checksum;
 /// served under, and what a target naming no bound operation is refused with.
 mod front_door;
 
+/// How a request whose SigV4 signature PRESENTATION is at fault is answered — unsigned,
+/// incomplete, presented twice, or carrying a signature that does not verify — which is a
+/// fault in the request rather than in the identity it named.
+mod request_signature;
+
 /// The `AWS/DynamoDB` `SuccessfulRequestLatency` series this service publishes for each
 /// table request it serves, under the `{TableName, Operation}` dimension pair that family is
 /// reported on.
@@ -164,6 +181,11 @@ mod request_latency_metrics;
 /// The input constraints this service checks ITSELF — the ones the model declares no trait
 /// for — read off the request body so their clauses join the walk's in one refusal.
 mod request_constraints;
+
+/// The datatype defect of an `AttributeValue` a request sends, for the members that state
+/// that defect behind a sentence of their own — read off the body, because a value the codec
+/// cannot read never reaches a handler that could name its member.
+mod attribute_value_members;
 
 /// The layer BEFORE every constraint: a body value whose JSON class the member it is bound
 /// to cannot be read from, which is a marshalling failure rather than a constraint
@@ -194,9 +216,11 @@ fn reported(
 
 /// The error code this service answers an input-constraint violation with: the
 /// `ValidationException` (HTTP 400) every DynamoDB operation refuses a malformed
-/// request with. Restated here because `override_refusal` replaces the code and
-/// the message together.
-const VALIDATION_EXCEPTION: &str = "ValidationException";
+/// request with, named by the shape id the wire carries for that class
+/// ([`crate::scaffolded::VALIDATION_SHAPE_ID`] — the same id an operation's own
+/// refusal names, because it is the same class whichever layer decided it). Restated
+/// here because `override_refusal` replaces the code and the message together.
+const VALIDATION_EXCEPTION: &str = crate::scaffolded::VALIDATION_SHAPE_ID;
 
 /// The path segment the framework contributes when it steps from a collection
 /// into one of its elements (`RequestItems.<table>.member.Keys`). It is a fixed
@@ -369,16 +393,21 @@ fn states_service_checked_clause_bare(operation: &str) -> bool {
 /// The table-name member is the one such member ([`SERVICE_REQUIRED_MEMBERS`]), and the
 /// same absence of the same member is observed to be stated BOTH ways: the operations
 /// below answer `1 validation error detected: Value null at 'tableName' failed to satisfy
-/// constraint: Member must not be null` — the walk's clause inside the counting envelope —
-/// while every other operation answers the reader's own sentence. Nothing about the model
-/// distinguishes the two groups, so this list is the only place the difference is recorded,
-/// and an operation later found to state the clause needs its own entry here.
-/// `tests/all/required_member_refusals.rs` pins both groups side by side so the difference
-/// is visible rather than silent.
+/// constraint: Member must not be null` — the walk's clause inside the counting envelope,
+/// naming the member by the lowerCamel path that walk reports — while every other
+/// operation answers the reader's own sentence. Nothing about the model distinguishes the
+/// two groups — every one of these operations declares the member `@required`
+/// (`smithy_query(query="operation", operation="DescribeTable")` gives `TableName`
+/// required, target `TableArn`, `@length` 1..1024, exactly as `DeleteTable` and `Scan`
+/// declare it) — so this list is the only place the difference is recorded, and an
+/// operation later found to state the clause needs its own entry here.
+/// `tests/all/required_member_refusals.rs` pins both groups side by side, and
+/// `tests/all/absent_table_name_refusal_wording.rs` drives the clause over the forms an
+/// absence takes, so the difference is visible rather than silent.
 ///
 /// Sorted, which [`states_absent_member_as_clause`] relies on for `binary_search` and
 /// `validator_null_clause_operations_are_sorted` pins.
-const VALIDATOR_NULL_CLAUSE_OPERATIONS: &[&str] = &["DeleteTable"];
+const VALIDATOR_NULL_CLAUSE_OPERATIONS: &[&str] = &["DeleteTable", "DescribeTable", "Scan"];
 
 /// Whether `operation` states an absent such member as the walk's clause.
 fn states_absent_member_as_clause(operation: &str) -> bool {
@@ -425,6 +454,34 @@ fn checks_its_own_members(operation: &str) -> bool {
         .is_ok()
 }
 
+/// The operations whose `TableName` NAMES the table the request is creating, so the value
+/// is held to the table-name form itself and not to the bound the model declares on the
+/// member.
+///
+/// `TableName` targets the shape that also carries a table's ARN — "You can also provide
+/// the Amazon Resource Name (ARN) of the table in this parameter"
+/// (`CreateTable$TableName`), which is why the member admits far longer and far shorter
+/// values than a NAME does. A request CREATING a table states the name the table will be
+/// addressed by from then on, and that name has its own form
+/// ([`crate::state::table_name_form_clauses`]); so a bound the validating walk reports on
+/// that member is RESTATED as every way the submitted name breaks that form, and states
+/// nothing of any other member — the name is the whole selector the created resource will
+/// be addressed by, exactly as the ARN-addressed surface's own selector is
+/// ([`SELF_CHECKED_MEMBER_OPERATIONS`]).
+///
+/// The operations that RESOLVE a table the account already holds are not here: each of
+/// them accepts the ARN spelling of an existing table, so the bound its member declares is
+/// the one a caller is held to, and the walk's clause states it.
+///
+/// Sorted, which [`holds_table_name_to_its_form`] relies on for `binary_search` and
+/// `table_name_form_operations_are_sorted` pins.
+const TABLE_NAME_FORM_OPERATIONS: &[&str] = &["CreateTable"];
+
+/// Whether `operation` holds its `TableName` to the table-name form.
+fn holds_table_name_to_its_form(operation: &str) -> bool {
+    TABLE_NAME_FORM_OPERATIONS.binary_search(&operation).is_ok()
+}
+
 /// The REQUIRED TAG LISTS of that same surface, each as the member path the validating walk
 /// reports it under and the entry its own sentence names
 /// (`crate::state::no_tag_entries_message`).
@@ -453,9 +510,8 @@ const REQUIRED_TAG_LISTS: &[(&str, &str)] = &[
 /// iterates the model's declaration order, and for the enums below the service is
 /// observed to state the same values in a different one. An enum this list does not name
 /// keeps the model's order, because that is the order the service is observed to state it
-/// in (`ReturnConsumedCapacity` as `INDEXES, TOTAL, NONE` and `Select` as
-/// `ALL_ATTRIBUTES, ALL_PROJECTED_ATTRIBUTES, SPECIFIC_ATTRIBUTES, COUNT`, both the
-/// declared order — `tests/all/validation_message_wording.rs` pins them).
+/// in (`ReturnConsumedCapacity` as `INDEXES, TOTAL, NONE`, the declared order —
+/// `tests/all/validation_message_wording.rs` pins it).
 ///
 /// Nothing about the model distinguishes the two groups — the same values, a different
 /// sentence — so this is the only place the difference is recorded, and an enum later
@@ -471,11 +527,51 @@ const PUBLISHED_ENUM_ORDERS: &[&[&str]] = &[
     // `NEW_IMAGE NEW_AND_OLD_IMAGES`
     // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#ExportViewType")`).
     &["NEW_AND_OLD_IMAGES", "NEW_IMAGE"],
+    // `ExportTableToPointInTime$ExportFormat`, which the model declares as
+    // `DYNAMODB_JSON ION`
+    // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#ExportFormat")`), while
+    // the service's refusals state the two in this one.
+    &["ION", "DYNAMODB_JSON"],
+    // `AttributeDefinition$AttributeType`, the scalar type a key attribute is defined with,
+    // which the model declares as `S N B`
+    // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#ScalarAttributeType")`),
+    // while the service's refusals state the same three in this one.
+    &["B", "N", "S"],
     // `ReturnValue`, whose set the service is observed to state in THIS order; the model's
     // own declaration order is a different one
     // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#ReturnValue")`), and what
     // the literal below holds is the order the refusal STATES, not that declaration.
     &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"],
+    // `Select`, which a keyed read and a table walk both carry and the model declares as
+    // `ALL_ATTRIBUTES ALL_PROJECTED_ATTRIBUTES SPECIFIC_ATTRIBUTES COUNT`
+    // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#Select")`), while the
+    // service's refusals state the same four in this one.
+    &[
+        "SPECIFIC_ATTRIBUTES",
+        "COUNT",
+        "ALL_ATTRIBUTES",
+        "ALL_PROJECTED_ATTRIBUTES",
+    ],
+    // `Condition$ComparisonOperator`, the comparator a LEGACY filter or key condition states
+    // its operator in, which the model declares as `EQ NE IN LE LT GE GT BETWEEN NOT_NULL
+    // NULL CONTAINS NOT_CONTAINS BEGINS_WITH`
+    // (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#ComparisonOperator")`),
+    // while the service's refusals state the same thirteen in this one.
+    &[
+        "IN",
+        "NULL",
+        "BETWEEN",
+        "LT",
+        "NOT_CONTAINS",
+        "EQ",
+        "GT",
+        "NOT_NULL",
+        "NE",
+        "LE",
+        "BEGINS_WITH",
+        "GE",
+        "CONTAINS",
+    ],
 ];
 
 /// The admissible set `allowed` is STATED in: the order this service publishes for that
@@ -505,9 +601,11 @@ fn stated_enum_order(allowed: &[String]) -> Vec<String> {
 //
 //   * the ITEM-REQUEST form, which names the member by its WIRE spelling and
 //     echoes NO value — `Value at 'Limit' failed to satisfy constraint: Member
-//     must have value greater than or equal to 1` for a keyed read's or a table
-//     walk's page size below its `@range` minimum, and `Value at
-//     'RequestItems.<table>.member.Keys' …` for a batched key list past its cap;
+//     must have value greater than or equal to 1` for an item request's page size
+//     below its `@range` minimum — a keyed read's and a table walk's alike —
+//     `Value at 'TotalSegments' …` for a table walk's parallel-scan bounds, and
+//     `Value at 'RequestItems.<table>.member.Keys' …` for a batched key list past
+//     its cap;
 //   * the VALIDATOR-PATH form, which echoes no value either but names the member
 //     by the lowerCamel path the request validator builds — `Value at
 //     'requestItems' …` for a `BatchWriteItem` request map past either end of its
@@ -519,13 +617,13 @@ fn stated_enum_order(allowed: &[String]) -> Vec<String> {
 //     'timeToLiveSpecification.attributeName' …` for an empty TTL attribute name.
 //
 // All three are observed for the SAME violation class on the SAME member name
-// (`Limit`, `@range` min 1, on `Query` and `Scan` and on `ListBackups`;
+// (`Limit`, `@range` min 1, on `Query` and on `Scan` and on `ListBackups`;
 // `RequestItems`, `@length` min 1, on `BatchGetItem` and on `BatchWriteItem`), so
 // nothing about the model or about the violation distinguishes them: only the
-// OPERATION being served does, which is why [`ITEM_REQUEST_FORM_OPERATIONS`] and
-// [`VALIDATOR_PATH_FORM_OPERATIONS`] list the operations whose refusals are
-// observed to take the first two forms and every other operation takes the last.
-// [`OperationScopedClauseForm`] is how the served operation
+// OPERATION being served does, which is why
+// [`ITEM_REQUEST_FORM_OPERATIONS`] and [`VALIDATOR_PATH_FORM_OPERATIONS`] list the
+// operations whose refusals are observed to take the first two forms and every other
+// operation takes the last. [`OperationScopedClauseForm`] is how the served operation
 // reaches [`Service::override_refusal`], which the framework hands no request.
 //
 // TWO CLASSES ARE NOT PART OF THAT CHOICE, because neither is found by a
@@ -606,7 +704,7 @@ impl ClauseForm {
     }
 }
 
-/// The form `operation`'s refusals take.
+/// The form the refusals of `operation` take.
 fn clause_form(operation: &str) -> ClauseForm {
     if ITEM_REQUEST_FORM_OPERATIONS.binary_search(&operation).is_ok() {
         ClauseForm::WireMemberOnly
@@ -639,6 +737,11 @@ tokio::task_local! {
     /// checks ([`SELF_CHECKED_MEMBER_OPERATIONS`]), set and read back the same way.
     static SERVED_MEMBER_CHECK: bool;
 
+    /// The clauses the `TableName` of the request this task is serving earns for breaking
+    /// the table-name form, for an operation that holds it to that form
+    /// ([`TABLE_NAME_FORM_OPERATIONS`]), set and read back the same way.
+    static SERVED_TABLE_NAME_CLAUSES: Vec<String>;
+
     /// The clauses this service's OWN reading of the request found
     /// ([`request_constraints`]), set around the same run and read back by
     /// [`validation_envelope`] so they are counted in the one envelope beside the
@@ -650,6 +753,13 @@ tokio::task_local! {
     /// back by [`validation_envelope`]: they are the bounds the validating walk never got
     /// to, and they are worded and counted exactly as that walk's own violations are.
     static SERVED_READABLE_BODY: Option<request_constraints::ReadableBody>;
+
+    /// The clause the capped LIST of the request this task is serving earns for carrying
+    /// more elements than the model admits, with the rejected list rendered from the
+    /// request ([`request_constraints::capped_list_clause`]), set around the same run and
+    /// read back by [`validation_envelope`] in place of the walk's own clause about that
+    /// member.
+    static SERVED_CAPPED_LIST_CLAUSE: Option<request_constraints::CappedListClause>;
 }
 
 /// The form the operation this task is serving states its clauses in.
@@ -688,6 +798,16 @@ fn served_checks_its_own_members() -> bool {
         .unwrap_or(false)
 }
 
+/// The clauses the `TableName` of the request this task is serving earns for breaking the
+/// table-name form. None at all is a refusal raised outside an operation's run, where there
+/// is no request to have read a name off — and the walk's clause is what such a refusal
+/// states.
+fn served_table_name_clauses() -> Vec<String> {
+    SERVED_TABLE_NAME_CLAUSES
+        .try_with(Clone::clone)
+        .unwrap_or_default()
+}
+
 /// The clauses this service's own reading of the request it is serving found. None at all
 /// is a refusal raised outside an operation's run, where there is no request to have read.
 fn served_service_checked_clauses() -> Vec<String> {
@@ -707,6 +827,16 @@ fn served_body_violations() -> Vec<Violation> {
                 .map(request_constraints::ReadableBody::violations)
                 .unwrap_or_default()
         })
+        .unwrap_or_default()
+}
+
+/// The clause the capped list of the request this task is serving earns for carrying more
+/// elements than the model admits. None at all is a refusal raised outside an operation's
+/// run, where there is no request to have read a list off — and the walk's own clause is
+/// what such a refusal states.
+fn served_capped_list_clause() -> Option<request_constraints::CappedListClause> {
+    SERVED_CAPPED_LIST_CLAUSE
+        .try_with(Clone::clone)
         .unwrap_or_default()
 }
 
@@ -735,6 +865,16 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for OperationScopedClauseForm<E
         ctx: &'r OperationContext<'r>,
     ) -> BoxFuture<'r, aws_smithy_runtime_api::http::Response> {
         Box::pin(async move {
+            // The SIGNATURE gate, ahead of everything: a request that presented its
+            // signature in BOTH of SigV4's forms names two auth mechanisms where exactly one
+            // may be used, and AWS's front door refuses it before the request is served.
+            // It is read here because it is the one such fault a verifier cannot raise: the
+            // verifier reads ONE form, and a request whose header verifies is served with
+            // its query-string presentation never looked at ([`request_signature`], which
+            // words every other signature fault at the refusal seam instead).
+            if let Some(refusal) = request_signature::two_forms_refusal(req) {
+                return front_door::announced(req, reported(refusal));
+            }
             // The REGION gate, ahead of every operation: DynamoDB is reached through a
             // REGIONAL endpoint, and a Region the account has not turned on serves it
             // nothing at all — every request to that endpoint is refused rather than
@@ -758,28 +898,71 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for OperationScopedClauseForm<E
             let Some((operation, op)) = routed else {
                 return reported(front_door::unknown_operation_response(req));
             };
-            // DESERIALIZATION precedes every later layer: a value whose JSON class the
-            // modelled member it is bound to cannot be read from never becomes a value at
-            // all, so the request is refused as the PROTOCOL's own marshalling failure
-            // before the operation's validating walk reaches a constraint and before its
-            // handler reads or writes anything. The framework would otherwise render that
-            // codec failure in the constraint-violation envelope, which is a different
-            // error class, under a different member name, and a different remediation for
-            // the caller ([`request_layer`]). The cost is deliberate: a request's body is
-            // read twice, once here and once by the dispatch that follows.
-            let unreadable = {
+            // DESERIALIZATION precedes every later layer, and the BODY is where it starts:
+            // bytes that are not one complete JSON object are no body of this protocol at
+            // all; a value the protocol READS in another form than the one the model declares
+            // is read in that form, and the operation is served the request carrying it as
+            // read; a member the body carries as an explicit `null` is a member it does not
+            // state, so that member is absent from the request served; and a value whose JSON
+            // class the modelled member it is bound to cannot be read from never becomes a
+            // value at all, so the request is refused as the PROTOCOL's own marshalling
+            // failure before the operation's validating walk reaches a constraint and before
+            // its handler reads or writes anything. The framework would otherwise render that
+            // codec failure in the constraint-violation envelope, which is a different error
+            // class, under a different member name, and a different remediation for the
+            // caller ([`request_layer`]). The cost is deliberate: a request's body is read
+            // twice, once here and once by the dispatch that follows.
+            let reading = {
                 let protocol = svc.definition().wire_protocol(req);
-                request_layer::coercion_refusal::<Eng>(operation, protocol.protocol(), req)
+                request_layer::body_reading::<Eng>(operation, protocol.protocol(), req)
             };
-            if let Some(message) = unreadable {
-                if let Some(refusal) = request_layer::serialization_refusal(svc, req, &message) {
-                    return front_door::announced(req, reported(refusal));
+            let req = match &reading {
+                request_layer::BodyReading::AsSent => req,
+                // The request as this layer READ it — every stated absence absent and every
+                // value in the form the protocol reads it in — lives for the call it is read
+                // by, which is all the layers below borrow it for.
+                request_layer::BodyReading::Absences(read) => read,
+                // Which members the refusal's body carries is a fact of the DEFECT: a value
+                // no conversion was attempted for is refused with the error class alone.
+                request_layer::BodyReading::Unreadable(prose) => {
+                    if let Some(refusal) =
+                        request_layer::serialization_refusal(svc, req, prose.as_ref())
+                    {
+                        return front_door::announced(req, reported(refusal));
+                    }
+                    req
                 }
+                // A body that breaks the model's own rules before it can be built into an
+                // input: a member the input REQUIRES stated `null`, beside every other bound
+                // the same body breaks. They are this request's violations, so they are
+                // worded and counted exactly as the validating walk's own are
+                // ([`validation_envelope`]) — in the form the operation being served states
+                // its clauses in, which the scope below is not entered for yet.
+                request_layer::BodyReading::Invalid(violations) => {
+                    if let Some(message) = body_violation_refusal(operation, req, violations) {
+                        return front_door::announced(req, reported(validation_refusal(message)));
+                    }
+                    req
+                }
+            };
+            // And the DATATYPE of one value the body carries, for the members that state a
+            // defect of it behind a sentence of their own: such a value never becomes an
+            // input, so the member it stood in is known only while the body is still in hand
+            // ([`attribute_value_members`]). Every other value keeps the codec's own refusal,
+            // which the dispatch below raises.
+            if let Some(message) = attribute_value_members::enveloped_refusal(operation, req) {
+                return front_door::announced(req, reported(validation_refusal(message)));
             }
             // What serving this request TAKES is measured around the operation's own run,
             // which is the elapsed time its latency series reports
             // ([`request_latency_metrics`]).
             let started = ::std::time::Instant::now();
+            // The clause a capped list past its maximum earns, read off the request
+            // while it is still in hand ([`request_constraints::capped_list_clause`]).
+            let capped_list = {
+                let protocol = svc.definition().wire_protocol(req);
+                request_constraints::capped_list_clause(operation, protocol.protocol(), req)
+            };
             let answered = SERVED_CLAUSE_FORM
                 .scope(
                     clause_form(operation),
@@ -789,11 +972,21 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for OperationScopedClauseForm<E
                             states_absent_member_as_clause(operation),
                             SERVED_MEMBER_CHECK.scope(
                                 checks_its_own_members(operation),
-                                SERVED_SERVICE_CHECKED_CLAUSES.scope(
-                                    request_constraints::service_checked_clauses(operation, req),
-                                    SERVED_READABLE_BODY.scope(
-                                        request_constraints::readable_body(operation, req),
-                                        op.run(svc, req, ctx),
+                                SERVED_TABLE_NAME_CLAUSES.scope(
+                                    request_constraints::table_name_form_clauses(operation, req),
+                                    SERVED_SERVICE_CHECKED_CLAUSES.scope(
+                                        request_constraints::service_checked_clauses(
+                                            operation, req,
+                                        ),
+                                        SERVED_CAPPED_LIST_CLAUSE.scope(
+                                            capped_list,
+                                            SERVED_READABLE_BODY.scope(
+                                                request_constraints::readable_body(
+                                                    operation, req,
+                                                ),
+                                                op.run(svc, req, ctx),
+                                            ),
+                                        ),
                                     ),
                                 ),
                             ),
@@ -842,6 +1035,64 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for OperationScopedClauseForm<E
         // this wrapper cannot weaken them.
         None
     }
+}
+
+/// The `ValidationException` message the violations of a body read BEFORE any operation ran
+/// earn ([`request_layer::BodyReading::Invalid`]), worded exactly as the operation being
+/// served words the validating WALK's own violations.
+///
+/// The scopes entered here are the ones that walk's refusal is answered inside
+/// ([`OperationScopedClauseForm::run`] sets the same ones around the operation's run), so a
+/// body refused before it could be built into an input is refused in the same words as one
+/// refused after — the clause form, the members the service checks itself, and the sentences
+/// those checks state for them.
+///
+/// [`SERVED_READABLE_BODY`] is deliberately left unset: what it carries is the bounds read off
+/// a body whose walk never ran ([`request_constraints::readable_body`]), and these violations
+/// already ARE that whole reading, over every member of the body rather than its top-level
+/// strings.
+fn body_violation_refusal(
+    operation: &str,
+    req: &aws_smithy_runtime_api::http::Request,
+    violations: &[Violation],
+) -> Option<String> {
+    SERVED_CLAUSE_FORM.sync_scope(clause_form(operation), || {
+        SERVED_BARE_CLAUSE.sync_scope(states_service_checked_clause_bare(operation), || {
+            SERVED_NULL_CLAUSE.sync_scope(states_absent_member_as_clause(operation), || {
+                SERVED_MEMBER_CHECK.sync_scope(checks_its_own_members(operation), || {
+                    SERVED_TABLE_NAME_CLAUSES.sync_scope(
+                        request_constraints::table_name_form_clauses(operation, req),
+                        || {
+                            SERVED_SERVICE_CHECKED_CLAUSES.sync_scope(
+                                request_constraints::service_checked_clauses(operation, req),
+                                || validation_envelope(violations),
+                            )
+                        },
+                    )
+                })
+            })
+        })
+    })
+}
+
+/// `message` as this service's own `ValidationException` (HTTP 400), rendered in the
+/// protocol's error envelope — what a request refused AHEAD of any operation is answered
+/// with, for a refusal this service words itself rather than one the framework described
+/// structurally ([`EmulatedService::override_refusal`] answers those).
+///
+/// The status and the envelope stay with the protocol, which owns them
+/// ([`management_events::JSON_ENVELOPE`]); only the class and the sentence are this
+/// service's. No violation is stated, because the chosen wording replaces what the
+/// framework would have rendered from one.
+fn validation_refusal(message: String) -> aws_smithy_runtime_api::http::Response {
+    smithy_server_runtime::protocol_error_response_with(
+        management_events::JSON_ENVELOPE,
+        ::aws_smithy_schema_server::ProtocolError::Invalid(Vec::new()),
+        Some(Refused {
+            code: VALIDATION_EXCEPTION.to_string(),
+            message,
+        }),
+    )
 }
 
 /// The refusal a request addressed to a Region this account has not turned on is answered
@@ -902,22 +1153,26 @@ fn region_refusal<Eng: Send + Sync + 'static>(
 ///
 /// A COLLECTION member past its cap is a clause like any other: in the item-request
 /// form the member and the bound, with nothing echoed. Some recorded AWS refusals of a
-/// capped collection — the transactional `TransactItems` lists — instead echo the
-/// rejected list as the service's OWN object rendering of it
+/// capped collection — the transactional `TransactItems` lists and the PartiQL
+/// transaction's `TransactStatements`, each past its maximum — instead
+/// echo the rejected list as the service's OWN object rendering of it
 /// (`[TransactGetItem(get=Get(key={pk=AttributeValue(s=k0, n=null, …,
 /// iNT=null, dECIMALSET=null, …)}, …, workloadProfileName=null)), …]`), over
 /// fields this service's model does not declare:
 /// `smithy_query(query="shape", shape="com.amazonaws.dynamodb#AttributeValue")`
 /// gives `S N B SS NS BS M L NULL BOOL` and no `iNT`/`dECIMALSET`, and `Get`
-/// and `Put` carry no `workloadProfileName`. Those clauses are NOT rendered here, for a
-/// reason about this seam rather than about the rendering: the framework hands it a count
-/// (`<n> items`) rather than the collection, so there is nothing to render FROM — while
-/// the one member whose refusal this service does quote is reported by the HANDLER, which
-/// has the request in hand (`crate::state::rendered_batch_write_request_items`, the frame
-/// those fields belong to). Two recorded refusals of the SAME violation class (a
-/// `BatchGetItem` key list past the same 100 cap) state the no-value form this function
-/// builds, so a clause raised here states what it has: the member and the bound it broke.
-/// `tests/all/collection_cap_constraint_reports.rs` pins that over the capped
+/// and `Put` carry no `workloadProfileName`. Those clauses are not rendered BY THIS
+/// FUNCTION, for a reason about this seam rather than about the rendering: the framework
+/// hands it a count (`<n> items`) rather than the collection, so there is nothing here to
+/// render FROM. They are rendered where the REQUEST still is and substituted for this
+/// function's clause about that member
+/// (`request_constraints::capped_list_clause`), exactly as the one member whose
+/// refusal the HANDLER quotes is rendered where that handler has the request
+/// (`crate::state::rendered_batch_write_request_items`, the frame those fields belong to).
+/// Two recorded refusals of the SAME violation class (a `BatchGetItem` key list past the
+/// same 100 cap, and a transactional list below its minimum) state the no-value form this
+/// function builds, so a clause raised here states what it has: the member and the bound it
+/// broke. `tests/all/collection_cap_constraint_reports.rs` pins that over the capped
 /// collections of the batched and transactional operations.
 fn violation_clause(violation: &Violation, form: ClauseForm, alone: bool) -> Option<String> {
     match &violation.kind {
@@ -979,8 +1234,39 @@ fn as_stated(violation: &Violation) -> Violation {
             ),
             ..violation.clone()
         },
-        _ => violation.clone(),
+        _ => quoting_an_empty_collection(violation),
     }
+}
+
+/// `violation` with the walk's SUMMARY of an empty collection replaced by the collection
+/// itself, where the clause echoes a value.
+///
+/// A clause states the value the request carried, and the validating walk hands this seam
+/// its own summary of a collection it length-checked (`<n> items` for a list, `<n>
+/// entries` for a map) rather than the collection — neither of which any caller sent. For
+/// a collection that HOLDS something there is nothing here to render from (see the
+/// paragraph above [`violation_clause`]), but a collection the walk counted as EMPTY has
+/// exactly one rendering whatever it held nothing of, so that one is restored: an empty
+/// list is quoted as the empty list and an empty map as the empty map, through the shared
+/// renderings every service quotes a submitted collection with
+/// (`service_common::validation_message::quoting_the_submitted_collection`, which is also
+/// what holds the restoring to the two `@length` classes). The requirement half, the path
+/// and the envelope stay the framework's.
+fn quoting_an_empty_collection(violation: &Violation) -> Violation {
+    let Some(stored) = violation.value.as_deref() else {
+        return violation.clone();
+    };
+    let empty = if ::service_common::validation_message::list_item_count(stored) == Some(0) {
+        ::service_common::validation::rendered_list(&[])
+    } else if ::service_common::validation_message::map_entry_count(stored) == Some(0) {
+        ::service_common::validation::rendered_map(&[])
+    } else {
+        return violation.clone();
+    };
+    ::service_common::validation_message::quoting_the_submitted_collection(
+        violation.clone(),
+        ::service_common::validation::SubmittedEcho::Rendered(empty),
+    )
 }
 
 /// The member whose violation is reported ALONE, masking every other violation the same
@@ -1036,6 +1322,14 @@ fn validation_envelope(violations: &[Violation]) -> Option<String> {
             return Some(crate::state::no_tag_entries_message(entry));
         }
     }
+    // A `TableName` that NAMES the table the request creates is held to the table-name form
+    // rather than to the bound the ARN-accepting member declares, so a request whose name
+    // breaks that form is refused by every way it breaks it, and states nothing of any
+    // other member — the name is the whole selector the created resource will be addressed
+    // by ([`TABLE_NAME_FORM_OPERATIONS`]).
+    if let Some(refusal) = crate::state::validation_message(served_table_name_clauses()) {
+        return Some(refusal);
+    }
     if let Some(absent) = missing_service_required_member(violations) {
         if !served_states_absent_member_as_clause() {
             return Some(crate::state::missing_parameter_message(&absent));
@@ -1079,9 +1373,18 @@ fn validation_envelope(violations: &[Violation]) -> Option<String> {
     // declared bounds never reaches one — every clause of it is the validator's, in the
     // validator's own form ([`SERVICE_CHECKED_ENUMS`]).
     let alone = reported.len() == 1 && served_service_checked_clauses().is_empty();
+    // The clause about a capped list past its maximum is the one the SERVICE words, with
+    // the rejected list rendered from the request: the walk reports the violation but carries
+    // only its own summary of the collection, so the clause is substituted for that member's
+    // and every other clause of the same refusal is the walk's
+    // ([`request_constraints::capped_list_clause`]).
+    let capped_list = served_capped_list_clause();
     let clauses: Vec<String> = in_stated_member_order(&reported)
         .into_iter()
-        .map(|violation| violation_clause(violation, served_clause_form(), alone))
+        .map(|violation| match capped_list.as_ref() {
+            Some(capped) if violation.path == capped.path => Some(capped.clause.clone()),
+            _ => violation_clause(violation, served_clause_form(), alone),
+        })
         .collect::<Option<Vec<_>>>()?;
     // The violations this service found by READING the request are violations of the same
     // input, so they are clauses of the same envelope and are counted with the walk's
@@ -1135,14 +1438,6 @@ const STATED_MEMBER_ORDERS: &[&[&str]] = &[
     // their elements is ordered by the list it belongs to whichever position and member
     // inside the element it is about.
     &["globalSecondaryIndexes", "localSecondaryIndexes"],
-    // The capacity pair a table declaration or an update carries, which the model declares
-    // as `ReadCapacityUnits` then `WriteCapacityUnits` (`smithy_query(query="shape",
-    // shape="com.amazonaws.dynamodb#ProvisionedThroughput")`): the service states the
-    // WRITE dimension's clause first.
-    &[
-        "provisionedThroughput.writeCapacityUnits",
-        "provisionedThroughput.readCapacityUnits",
-    ],
     // The members of a KEYED ITEM request, which the model declares as `TableName`, `Key`,
     // then (far later) `ReturnValues` and `ReturnConsumedCapacity`
     // (`smithy_query(query="operation", operation="UpdateItem")`): the service states the
@@ -1154,11 +1449,26 @@ const STATED_MEMBER_ORDERS: &[&[&str]] = &[
         "returnValues",
         "key",
     ],
+    // The capacity MODE and the key schema of a table declaration, which the model declares
+    // as `KeySchema` then `BillingMode` (`smithy_query(query="operation",
+    // operation="CreateTable")`): the service states the MODE's clause first. Named by the
+    // schema's LIST member, so a clause about one of its elements is ordered by the list it
+    // belongs to whichever position and member inside the element it is about.
+    &["billingMode", "keySchema"],
+    // The key schema of a table declaration and the attribute definitions it draws its
+    // elements from, which the model declares as `AttributeDefinitions` then `KeySchema`
+    // (`smithy_query(query="operation", operation="CreateTable")`): the service states the
+    // SCHEMA's clauses first — so one over-long attribute name, which breaks a bound in both
+    // lists, is reported under the key schema before the definitions. Named by the two LIST
+    // members, so a clause about one of their elements is ordered by the list it belongs to
+    // whichever position and member inside the element it is about.
+    &["keySchema", "attributeDefinitions"],
 ];
 
 /// `violations` in the order their clauses are stated: the order
 /// [`STATED_MEMBER_ORDERS`] publishes for the input they are all members of, and
-/// otherwise the order the walk reported.
+/// otherwise the order the walk reported — and then, among the clauses about members of ONE
+/// structure, the order [`PUBLISHED_SIBLING_ORDERS`] publishes for that structure.
 ///
 /// An entry applies only when it names EVERY violated member, so a refusal that mixes a
 /// member the entry knows with one it does not keeps the walk's order rather than
@@ -1169,10 +1479,73 @@ fn in_stated_member_order<'v>(violations: &[&'v Violation]) -> Vec<&'v Violation
         .iter()
         .find(|order| violations.iter().all(|violation| at_in(order, violation).is_some()))
     else {
-        return stated;
+        return in_published_sibling_order(stated);
     };
     stated.sort_by_key(|violation| at_in(order, violation).unwrap_or(order.len()));
+    in_published_sibling_order(stated)
+}
+
+/// The members of ONE STRUCTURE whose clauses this service states in an order of its own,
+/// each written in the order it states them, by the member names the validating walk reports
+/// them under.
+///
+/// The capacity pair is the one such structure: `ProvisionedThroughput` declares
+/// `ReadCapacityUnits` then `WriteCapacityUnits` (`smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#ProvisionedThroughput")`), while the service is observed to
+/// state the WRITE dimension's clause first. It is a property of that STRUCTURE rather than
+/// of the input that carries it, so it holds wherever the structure stands — the table's own
+/// capacity, and the capacity of an index inside a list of index updates.
+///
+/// Nothing about the model distinguishes such a structure from one stated in the declared
+/// order, so this is the only place the difference is recorded.
+/// `tests/all/required_null_member_reports.rs` reads it back over a nested capacity pair.
+const PUBLISHED_SIBLING_ORDERS: &[&[&str]] = &[&["writeCapacityUnits", "readCapacityUnits"]];
+
+/// `stated` with the clauses about members of one structure in the order
+/// [`PUBLISHED_SIBLING_ORDERS`] publishes for it.
+///
+/// The clauses keep the POSITIONS they already hold and are permuted among themselves, so
+/// nothing about where a structure's clauses sit relative to any other member's changes: the
+/// only thing decided here is which of the structure's own members is stated first. A
+/// structure only one of whose members is reported has nothing to reorder.
+fn in_published_sibling_order(mut stated: Vec<&Violation>) -> Vec<&Violation> {
+    for order in PUBLISHED_SIBLING_ORDERS {
+        let mut parents: Vec<String> = Vec::new();
+        for violation in &stated {
+            if let Some((parent, _)) = sibling_in(order, violation) {
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        for parent in parents {
+            let slots: Vec<usize> = (0..stated.len())
+                .filter(|at| {
+                    sibling_in(order, stated[*at])
+                        .is_some_and(|(named, _)| named == parent)
+                })
+                .collect();
+            if slots.len() < 2 {
+                continue;
+            }
+            let mut held: Vec<&Violation> = slots.iter().map(|at| stated[*at]).collect();
+            held.sort_by_key(|violation| {
+                sibling_in(order, violation).map_or(order.len(), |(_, at)| at)
+            });
+            for (slot, violation) in slots.iter().zip(held) {
+                stated[*slot] = violation;
+            }
+        }
+    }
     stated
+}
+
+/// The structure `violation`'s member belongs to and where that member sits in `order`, or
+/// `None` for a clause about a member the order does not name.
+fn sibling_in(order: &[&str], violation: &Violation) -> Option<(String, usize)> {
+    let (parent, member) = violation.path.rsplit_once('.')?;
+    let at = order.iter().position(|named| *named == member)?;
+    Some((parent.to_string(), at))
 }
 
 /// Where `violation`'s member sits in `order`, or `None` for a member it does not name.
@@ -1261,15 +1634,20 @@ fn resource_arn_violation(violations: &[Violation]) -> Option<&Option<String>> {
 /// is read one way on both sides.
 const STREAMS_TARGET_SERVICE_KEY: &str = "dynamodbstreams";
 
-/// The two codes this service answers a request the emulator's authentication layer refused
+/// The codes this service answers a request the emulator's authentication layer refused
 /// with (see [`service_common::authentication_refusal`], which owns the rule and the
 /// sentences): the `awsJson` unknown-credential code for an access key id that resolves to
 /// no credential, and the `awsJson` signature code for one that resolves and whose signature
 /// does not verify. Neither is `AccessDenied`, which is this service's answer to a KNOWN
 /// principal whose policies do not permit the action.
+///
+/// A request that presented NO credential at all is named by this endpoint's OWN front door
+/// instead ([`request_signature`], whose class is namespaced and whose status is the one a
+/// fault in the request carries), so none is named here.
 const AUTHENTICATION_REFUSAL: StatedAuthenticationRefusal = StatedAuthenticationRefusal {
     unresolved_credential: "UnrecognizedClientException",
     signature_mismatch: "InvalidSignatureException",
+    missing_credential: None,
 };
 
 /// The `com-amazonaws-dynamodb-dynamodb-20120810` emulated service: the generated [`ServiceDefinition`] plus
@@ -1284,8 +1662,10 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// ([`AUTHENTICATION_REFUSAL`]), and INSIDE both the AUDITED routing table every
     /// request this service serves is resolved through ([`management_events`]).
     entry: RequestIdEnvelopeDefinition<
-        AuthenticationRefusalDefinition<
-            management_events::AuditedDefinition<crate::ServiceDefinition<Eng>>,
+        request_signature::FaultStatedDefinition<
+            AuthenticationRefusalDefinition<
+                management_events::AuditedDefinition<crate::ServiceDefinition<Eng>>,
+            >,
         >,
     >,
     /// The dispatch `override_operation` hands back, which carries the served
@@ -1310,7 +1690,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         let audited = management_events::audited_table(&engine);
         Self {
             entry: RequestIdEnvelopeDefinition::reporting(
-                AuthenticationRefusalDefinition::new(
+                // The SIGNATURE-fault layer is outside the credential one, because it
+                // answers the refusals that are about the REQUEST's signature material and
+                // leaves the identity failures — a key id that resolves to no credential —
+                // to the layer below it.
+                request_signature::FaultStatedDefinition::new(AuthenticationRefusalDefinition::new(
                     // The audited table is the INNERMOST wrapper, so every layer that
                     // resolves an operation for a request — the router, this service's own
                     // dispatch, the envelope wrappers around it — reaches the audited
@@ -1321,7 +1705,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                         audited,
                     ),
                     AUTHENTICATION_REFUSAL,
-                ),
+                )),
                 reported,
             ),
             clause_form_scope: OperationScopedClauseForm { engine },
@@ -1436,9 +1820,10 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
 #[cfg(test)]
 mod tests {
     use super::{
-        checks_its_own_members, clause_form, stated_enum_order, states_absent_member_as_clause,
-        states_service_checked_clause_bare, ClauseForm, BARE_CLAUSE_OPERATIONS,
-        ITEM_REQUEST_FORM_OPERATIONS, PUBLISHED_ENUM_ORDERS, SELF_CHECKED_MEMBER_OPERATIONS,
+        checks_its_own_members, clause_form, holds_table_name_to_its_form, served_clause_form,
+        stated_enum_order, states_absent_member_as_clause, states_service_checked_clause_bare,
+        ClauseForm, BARE_CLAUSE_OPERATIONS, ITEM_REQUEST_FORM_OPERATIONS, PUBLISHED_ENUM_ORDERS,
+        SELF_CHECKED_MEMBER_OPERATIONS, TABLE_NAME_FORM_OPERATIONS,
         VALIDATOR_NULL_CLAUSE_OPERATIONS, VALIDATOR_PATH_FORM_OPERATIONS,
     };
 
@@ -1468,18 +1853,13 @@ mod tests {
 
     #[test]
     fn a_set_with_no_published_order_keeps_the_order_it_arrived_in() {
-        // `ReturnConsumedCapacity` and `Select`, whose recorded refusals state the
-        // model's own declaration order, plus a subset of a published set (same values,
-        // one missing), which is a different set and not that enum.
+        // `ReturnConsumedCapacity`, whose recorded refusals state the model's own
+        // declaration order, plus a subset of a published set (same values, one missing),
+        // which is a different set and not that enum.
         for declared in [
             owned(&["INDEXES", "TOTAL", "NONE"]),
-            owned(&[
-                "ALL_ATTRIBUTES",
-                "ALL_PROJECTED_ATTRIBUTES",
-                "SPECIFIC_ATTRIBUTES",
-                "COUNT",
-            ]),
             owned(&["OLD_IMAGE", "KEYS_ONLY", "NEW_IMAGE"]),
+            owned(&["SPECIFIC_ATTRIBUTES", "COUNT", "ALL_ATTRIBUTES"]),
         ] {
             let stated = stated_enum_order(&declared);
             assert_eq!(
@@ -1544,6 +1924,20 @@ mod tests {
                 "case {operation:?}: expected the walk's clause, got the service's sentence"
             );
         }
+        // The operations observed to state the reader's own parameter-required sentence
+        // for the same absence, which is what tells the two groups apart.
+        for operation in [
+            "CreateTable",
+            "DescribeKinesisStreamingDestination",
+            "GetItem",
+            "PutItem",
+            "Query",
+        ] {
+            assert!(
+                !states_absent_member_as_clause(operation),
+                "case {operation:?}: expected the service's sentence, got the walk's clause"
+            );
+        }
     }
 
     #[test]
@@ -1573,6 +1967,32 @@ mod tests {
             assert!(
                 !checks_its_own_members(operation),
                 "case {operation:?}: expected the walk's clause, got the service's sentence"
+            );
+        }
+    }
+
+    #[test]
+    fn table_name_form_operations_are_sorted() {
+        let mut sorted = TABLE_NAME_FORM_OPERATIONS.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            TABLE_NAME_FORM_OPERATIONS,
+            sorted.as_slice(),
+            "case the table-name-form list: expected it sorted for `binary_search`, got \
+             {TABLE_NAME_FORM_OPERATIONS:?}"
+        );
+        for operation in TABLE_NAME_FORM_OPERATIONS {
+            assert!(
+                holds_table_name_to_its_form(operation),
+                "case {operation:?}: expected the table-name form, got the walk's clause"
+            );
+        }
+        // The operations that RESOLVE a table the account already holds, whose member
+        // accepts that table's ARN as well as its name.
+        for operation in ["DescribeTable", "GetItem", "PutItem", "UpdateTable", "DeleteTable"] {
+            assert!(
+                !holds_table_name_to_its_form(operation),
+                "case {operation:?}: expected the walk's clause, got the table-name form"
             );
         }
     }
@@ -1622,5 +2042,32 @@ mod tests {
                 "case {operation:?}: expected the request-validator form, got {form:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_operation_states_one_form_for_every_member_it_refuses() {
+        // The form is a fact of the served OPERATION alone, so every member of one takes
+        // it: a keyed read and a table walk state their page size, and the walk's
+        // parallel-scan bounds, in the one form their operation states.
+        for operation in ["Query", "Scan"] {
+            for member in ["limit", "Limit", "totalSegments", "TotalSegments"] {
+                let form = clause_form(operation);
+                assert_eq!(
+                    form,
+                    ClauseForm::WireMemberOnly,
+                    "case {operation:?} member {member:?}: expected the item-request form, got \
+                     {form:?}"
+                );
+            }
+        }
+        // And a refusal raised outside any operation's run states the validator's form,
+        // which is the general one.
+        let outside = served_clause_form();
+        assert_eq!(
+            outside,
+            ClauseForm::PathAndValue,
+            "case \"outside an operation's run\": expected the request-validator form, got \
+             {outside:?}"
+        );
     }
 }

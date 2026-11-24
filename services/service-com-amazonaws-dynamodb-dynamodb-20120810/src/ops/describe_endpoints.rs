@@ -3,24 +3,28 @@
 //! @op DescribeEndpoints
 //!
 //! IMPLEMENTED: endpoint discovery, answered with "the regional endpoint information" (the
-//! doc below) as the one address this emulator is SERVED at — its own front door's
-//! `host[:port]`, with no scheme and no path, which is the form the modelled `Address`
-//! carries.
+//! doc below) as the `host[:port]` THIS emulator is served at — a host and a port, no scheme
+//! and no path, which is the form the modelled `Address` carries.
 //!
-//! That is what a discovery client needs of an `Address`: it caches the value and re-targets
-//! its next call at it, so the address has to be one a client on this machine RESOLVES and
-//! reaches this emulator at. The emulator's front door is that address — it is where every
-//! service of this emulator is served, and a request arriving there is routed to this
-//! service by the credential scope it is signed with — so the announced value is the
-//! endpoint this process answers on and never a name in a zone AWS publishes its own
-//! endpoints in, which resolves off this machine (or to genuine AWS infrastructure) and
-//! would send a client that honours it out of the emulated environment carrying the
-//! credentials it is holding.
+//! The answer is an address a discovery client caches and then DIALS, so the only thing it
+//! may carry is an address this process answers on: the endpoint the emulator publishes
+//! ([`::service_common::data_plane_addressing::emulator_endpoint_authority`]). A name of this
+//! emulator's own invention — this service and the region under the serving host's zone —
+//! identifies the endpoint but resolves nowhere, because nothing answers for a sub-name of
+//! the host this process is reached at, so a client that honours it reaches no endpoint at
+//! all.
 //!
-//! Nothing about a request moves the answer: the serving address is a property of the
-//! PROCESS, so neither the socket a request arrived on, nor the endpoint VARIANT it arrived
-//! through (a FIPS or dual-stack host), nor the region it addresses is carried into the
-//! answer — this process serves one endpoint and it is none of those.
+//! It is never a name in a zone AWS publishes its own endpoints in either: such a name
+//! resolves off this machine (or to genuine AWS infrastructure), which would send a client
+//! that honours it out of the emulated environment carrying the credentials it is holding.
+//! The one endpoint this emulator serves resolves a request to the service its SigV4
+//! credential scope names, so a client that re-targets itself at the discovered address
+//! reaches this service, in the region it signs for.
+//!
+//! Nothing of a request moves the answer: the serving address is a property of the PROCESS,
+//! so neither the socket a request arrived on, nor the endpoint VARIANT it arrived through (a
+//! FIPS or dual-stack host), nor the region it addresses is carried into it — this process
+//! serves one endpoint for every region and it is none of those names.
 //!
 //! ## Shape of an operation
 //!
@@ -79,14 +83,15 @@ use super::types::*;
 const ENDPOINT_CACHE_PERIOD_MINUTES: i64 = 24 * 60;
 
 /// The address discovery advertises, in the form the modelled `Address` carries (a host and
-/// a port, no scheme and no path): the one endpoint this emulator is SERVED at, which is the
-/// address a client that caches it can reach this service at.
+/// a port, no scheme and no path): the `host[:port]` of the ONE endpoint this emulator serves
+/// its whole surface at.
 ///
-/// Read through the tree's one statement of that address
-/// ([`::service_common::data_plane_addressing::emulator_endpoint_authority`], "the
-/// `host[:port]` of the ONE endpoint this emulator serves its whole surface at — what a
-/// DISCOVERY operation publishes for a plane the client then DIALS"), so the value announced
-/// is the front door's own published base and no request moves it.
+/// Read through the tree's one statement of that address — the front door's own published
+/// base ([`::service_common::data_plane_addressing::emulator_endpoint_authority`], "the
+/// `host[:port]` of the ONE endpoint this emulator serves its whole surface at … what a
+/// DISCOVERY operation publishes for a plane the client then DIALS") — and handed on
+/// unchanged: a value a client has to resolve and dial is reported as the address this
+/// process is reached at, never as a name derived from it.
 fn advertised_address(ctx: &smithy_server_runtime::OperationContext<'_>) -> String {
     ::service_common::data_plane_addressing::emulator_endpoint_authority(ctx)
 }
@@ -159,11 +164,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
         // `DescribeEndpointsRequest` has no members, and the answer is the address this
-        // process is served at — not a property of the store — so no state is read or
+        // emulator is served at — not a property of the store — so no state is read or
         // written here.
         let _ = (&input, &self.engine);
-        // One endpoint serves the region a request addresses, so exactly one is reported: a
-        // client discovers the endpoint it is to talk to, not a list of every region's.
+        // One endpoint serves every request this emulator answers, so exactly one is
+        // reported: a client discovers the endpoint it is to talk to, not a list of every
+        // region's.
         Ok(DescribeEndpointsOutput {
             endpoints: vec![Endpoint {
                 address: advertised_address(ctx),

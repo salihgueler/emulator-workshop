@@ -295,10 +295,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         .map_err(lift)?;
 
         // "up to 25 item put or delete operations", and "a map of ONE OR MORE table
-        // names": the bound the model declares for this member is on the OPERATIONS,
-        // counted across every table the request grouped them under, so a batch that
-        // spreads 26 writes over two tables is refused as well, and so is one that asks
-        // for no operation at all ([`crate::state::batch_write_requests_outside_bound`]).
+        // names": the `@length` the model declares is on the write-request list one table
+        // was given, while the ceiling of 25 is on the OPERATIONS counted across every
+        // table the request grouped them under — so a batch that spreads 26 writes over
+        // two tables is refused for the CALL's quota, one that gives a single table 26 is
+        // refused for that list's own bound, and one that asks for no operation at all is
+        // refused for the other end of it
+        // ([`crate::state::batch_write_requests_outside_bound`]).
         let requested: usize = input.request_items.values().map(Vec::len).sum();
         if let Some(refusal) =
             crate::state::batch_write_requests_outside_bound(&input.request_items, requested)
@@ -420,6 +423,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         let mut item = put.item.clone();
                         crate::state::canonicalize_item(&mut item).map_err(lift)?;
                         let table = store.active_table(&region, &name, now).map_err(lift)?;
+                        // The HALF of the item-size quota that needs the table: what the
+                        // item is charged includes the entry a local secondary index of
+                        // this table would hold for it, which the quota counts beside the
+                        // item ([`crate::state::Table::item_size_exceeded`]). The bytes
+                        // the request carried were bounded above, before any table was
+                        // looked up.
+                        if table.item_size_exceeded(&item) {
+                            return Err(crate::scaffolded::Scaffolded::validation(
+                                crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                            ));
+                        }
                         table.check_index_keys(&item).map_err(lift)?;
                         PendingWrite::Put {
                             key: table.key_of_multi_item(&item).map_err(lift)?,
@@ -583,6 +597,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             consumed_capacity: ledger.consumed_capacity(
                 input.return_consumed_capacity.as_deref(),
                 crate::state::CapacityKind::Write,
+                crate::state::KindReport::Itemised,
             ),
         })
     }

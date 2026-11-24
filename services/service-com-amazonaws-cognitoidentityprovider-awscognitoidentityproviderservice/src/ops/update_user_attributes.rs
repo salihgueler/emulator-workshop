@@ -17,7 +17,9 @@
 //! * An attribute the pool's schema does not declare cannot hold a value, and
 //!   one it declares immutable cannot change, so both are refused with
 //!   `InvalidParameterException` — as is blanking an attribute the schema marks
-//!   required, which must keep a value.
+//!   required, which must keep a value, and naming a verified flag, which
+//!   records this service's own confirmation and so is non-mutable to the user
+//!   it vouches for ([`crate::state::VerifiedFlagAuthority::NotTheirs`]).
 //! * One value per attribute: `AttributeType` is "the name and value of a user
 //!   attribute" (this service's model), so a list naming the same attribute
 //!   twice asks for two values of one attribute, and a list naming more
@@ -29,8 +31,8 @@
 //!   request with a blank value" (this operation's own documentation), so a
 //!   blank value REMOVES the stored attribute rather than storing an empty one.
 //! * A new `email` or `phone_number` is no longer the value that was confirmed,
-//!   so its verified flag ([`crate::state::verified_flag`]) goes false unless
-//!   the request sets that flag itself — and a DELETED one takes its flag with
+//!   so its verified flag ([`crate::state::verified_flag`]) goes false — and a
+//!   DELETED one takes its flag with
 //!   it, there being no value left to vouch for — and a pool that verifies the attribute
 //!   or requires verification before the update gets a
 //!   `CodeDeliveryDetails` entry naming the masked destination and the medium.
@@ -301,10 +303,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     pool,
                     user,
                     &input.user_attributes,
-                    // The caller IS the user whose values these are, so a verified
-                    // flag it submits is stored as the value of a `Boolean`
-                    // attribute and asserts nothing about the value beside it.
-                    crate::state::VerifiedFlagAuthority::Records,
+                    // The caller IS the user whose values these are, so a
+                    // verified flag is not its to write at all: a request that
+                    // names one is refused as a write of a non-mutable
+                    // attribute.
+                    crate::state::VerifiedFlagAuthority::NotTheirs,
                 )
                 .map_err(refused)?
             };
@@ -316,11 +319,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .and_then(|pool| pool.apply_attribute_update(&plan, now))
                 .ok_or_else(internal_error)?;
 
-            // A pool that routes its email to a custom sender delivers each code this
-            // update sent by handing it to that function instead of mailing it — one
-            // invocation per message, read back from the codes the write recorded. The
-            // app client is the one the access token was issued to, since this
-            // operation names none.
+            // A pool that routes a medium's messages to a custom sender delivers each code
+            // this update sent by handing it to that function instead of sending it — one
+            // invocation per message, read back from the codes the write recorded, each to
+            // the sender of the medium its own attribute is reached over. The app client is
+            // the one the access token was issued to, since this operation names none.
             let client_id = guard
                 .token(&input.access_token)
                 .map(|record| record.client_id.clone());
@@ -333,10 +336,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     let issued = user.outstanding_code(
                         &crate::state::CodePurpose::AttributeVerification(attribute.clone()),
                     )?;
-                    crate::state::lambda_triggers::custom_email::custom_email_sender(
+                    let sender =
+                        crate::state::lambda_triggers::custom_sender::Sender::of_attribute(
+                            attribute,
+                        )?;
+                    crate::state::lambda_triggers::custom_sender::pending(
                         pool,
                         user,
-                        crate::state::lambda_triggers::custom_email::CustomEmailSource::UpdateUserAttribute,
+                        sender,
+                        crate::state::lambda_triggers::custom_sender::Stage::UpdateUserAttribute,
                         crate::state::lambda_triggers::Caller::of(ctx.parts(), client_id.as_deref()),
                         input.client_metadata.as_ref(),
                         &issued.code,
@@ -347,11 +355,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         for invocation in pending {
-            crate::state::lambda_triggers::custom_email::invoke_custom_email_sender(
-                ctx, invocation,
-            )
-            .await
-            .map_err(trigger_failed)?;
+            crate::state::lambda_triggers::custom_sender::invoke(ctx, invocation)
+                .await
+                .map_err(trigger_failed)?;
         }
 
         // Delivery details report the messages this update actually sent, so
@@ -390,6 +396,17 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> UpdateUser
             )
             .into()
         }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            UpdateUserAttributesErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
     }
 }
 
@@ -412,6 +429,12 @@ fn refused(refusal: crate::state::AttributeUpdateRefusal) -> UpdateUserAttribute
 fn token_rejected(rejection: crate::state::TokenRejection) -> UpdateUserAttributesError {
     match rejection {
         crate::state::TokenRejection::NotAnAccessToken => not_authorized("Invalid Access Token"),
+        // A token REWRITTEN after the pool signed it, or signed by a key the pool does
+        // not publish: the signature does not check out against the pool's published key
+        // set, which is told apart from a value that is no signed token of this service.
+        crate::state::TokenRejection::SignatureNotVerified => {
+            not_authorized(crate::state::ACCESS_TOKEN_SIGNATURE_UNVERIFIED_MESSAGE)
+        }
         // A token this emulator issued and a sign-out or a revocation has since
         // invalidated, which is told apart from a value that resolves to no access
         // token at all.

@@ -188,11 +188,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let name = crate::state::resolve_table_name_in(&input.table_name, &region)
             .map_err(|error| lift(&input.table_name, error))?;
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
         let table = store
             .table(&region, &name)
             .map_err(|error| lift(&name, error))?;
+        // A caller the policies in force do not let back this table up is refused before
+        // anything is catalogued.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            table,
+            "dynamodb:CreateBackup",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
         // A table the backup path cannot act on is reported as no table at all
         // ([`crate::state::backup_path_acts_on`]): there is no settled table to catalogue
         // yet, or no longer one, so this is the terminal "there is nothing there" the
@@ -259,8 +273,12 @@ fn store_unavailable() -> CreateBackupError {
 /// table with the name TableName does not currently exist within the subscriber's account
 /// or the subscriber is operating in the wrong Amazon Web Services Region" — which is the
 /// miss this operation models, rather than the control plane's
-/// `ResourceNotFoundException`, which it does not. The message is built from the request:
-/// the table it asked for.
+/// `ResourceNotFoundException`, which it does not. The message names the TABLE the
+/// request's `TableName` resolved to: that member carries either documented form of the
+/// table ("You can also provide the Amazon Resource Name (ARN) of the table in this
+/// parameter"), and the refusal is about the table the value resolves to rather than the
+/// form it was sent in — unlike an ARN-only member, whose value IS what the refusal echoes
+/// (`crate::ops::export_table_to_point_in_time`).
 fn lift(table_name: &str, error: crate::state::RequestError) -> CreateBackupError {
     match error {
         crate::state::RequestError::NotFound(_) => table_not_found(table_name),

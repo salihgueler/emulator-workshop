@@ -81,6 +81,18 @@ pub const MAX_RESOURCE_IDS: usize = 1000;
 /// `@range`, so without this a request could ask for `i32::MAX` records.
 pub const MAX_INSTANCES_PER_RUN: i32 = 64;
 
+/// The most block device mappings one `RunInstances` call may name.
+///
+/// CHOSEN, for the reason [`MAX_INSTANCES_PER_RUN`] is: `BlockDeviceMappings` carries no
+/// modelled `@length`, and every entry of it is walked by the launch — for the
+/// `KmsKeyId`/`Encrypted` pairing, for the root device overlay and for the keys the launch
+/// resolves against the service that owns them — so without a ceiling one request could turn a
+/// list as long as its body has room for into that much work before any other bound is reached.
+/// It sits far above the Amazon EBS volumes an instance can hold at all (the EC2 User Guide's
+/// instance volume limits put those in the tens), so no launch an instance type could serve
+/// reaches it.
+pub const MAX_BLOCK_DEVICE_MAPPINGS: usize = 64;
+
 /// The most instances this emulator holds at once.
 ///
 /// Also CHOSEN. Terminated instances are kept (the real service reports them for a
@@ -95,9 +107,14 @@ pub const MAX_STORED_INSTANCES: usize = 4096;
 /// stored instances, and the model bounds none of the three.
 pub const MAX_FILTERS: usize = 32;
 
-/// The most values one `DescribeInstances` filter may carry. CHOSEN, see
-/// [`MAX_FILTERS`].
-pub const MAX_FILTER_VALUES: usize = 64;
+/// The most values one `DescribeInstances` filter may carry.
+///
+/// AWS's own per-call cap: EC2's describe operations refuse a filter carrying more than 200
+/// values ("the maximum number of filter values specified on a single call is 200"), so a
+/// request at or below it is SERVED — with the resources its values select, and with an
+/// empty set when they select none — rather than refused. The model declares no `@length` on
+/// `Filter$Values`, so the handler is the only place the bound can exist.
+pub const MAX_FILTER_VALUES: usize = 200;
 
 /// The largest page `DescribeInstances` will serve, and the page size it uses when
 /// the request names none.
@@ -259,17 +276,30 @@ pub const TRANSITION_DELAY: Duration = Duration::from_millis(500);
 /// create still answers off the record as it stored it.
 pub const VPC_PROVISIONING_DELAY: Duration = Duration::ZERO;
 
-/// The `DescribeInstances` filter names this slice resolves.
+/// The `DescribeInstances` filter names this slice reads off the stored instance RECORD.
 ///
 /// Source: the `Filters` member documentation of
 /// `com.amazonaws.ec2#DescribeInstancesRequest`
 /// (`smithy_query(query="doc",shape="DescribeInstancesRequest",member="Filters")`).
-/// It lists many more; the ones here are those whose value this slice actually
-/// stores. `tag:<key>` is matched separately because its name carries the key.
+/// The ones here are the documented names whose value the record itself carries; every
+/// OTHER documented name is answered off the instance REPORT
+/// ([`REPORTED_INSTANCE_FILTERS`]), and the two together are the catalog
+/// [`filter_name_supported`] accepts. `tag:<key>` is matched separately because its name
+/// carries the key.
+///
+/// The last three are the EC2-Classic names AWS documents beside the `tag:<key>` family and
+/// the `instance.group-*` pair — `group-id` and `group-name` filter a reservation's own
+/// EC2-Classic group list (`Reservation$Groups`, which AWS documents as "not supported" and
+/// no VPC instance carries, so they match nothing), and `tag-value` the values of the
+/// resource's tags. They are accepted rather than refused because EC2 answers a request
+/// carrying one with the instances it selects, which for the first two is none.
 pub const SUPPORTED_INSTANCE_FILTERS: &[&str] = &[
     "architecture",
     "availability-zone",
     "availability-zone-id",
+    // "capacity-reservation-id - The ID of the Capacity Reservation into which the instance
+    // was launched", which an instance that targeted one stores.
+    "capacity-reservation-id",
     "client-token",
     "ebs-optimized",
     "image-id",
@@ -300,6 +330,9 @@ pub const SUPPORTED_INSTANCE_FILTERS: &[&str] = &[
     "state-reason-message",
     "subnet-id",
     "tag-key",
+    "tag-value",
+    "group-id",
+    "group-name",
     "vpc-id",
     // The interfaces attached to the instance, which the launch's own primary interface
     // means every instance has: the members of each one that this slice stores.
@@ -348,9 +381,12 @@ pub const RESERVED_TAG_PREFIX: &str = "aws:";
 ///
 /// From the member's documentation: "You can specify tags for the following
 /// resources only: Instances Volumes Spot Instance requests Network interfaces".
-/// Only the `instance` entry has a resource this slice stores; a specification for
-/// one of the others is accepted — the launch is not refused for naming a type the
-/// operation documents — and its tags are carried by no resource here.
+/// A launch creates a resource of the first, second and fourth of those, and each
+/// carries the tags its own entries name
+/// ([`crate::state::launch_resource_tags`]); this slice stores no Spot Instance
+/// request for a launch, so a specification for one is accepted — the launch is not
+/// refused for naming a type the operation documents — and its tags are carried by
+/// no resource here.
 pub const RUN_INSTANCES_TAGGABLE_RESOURCES: &[&str] = &[
     "instance",
     "volume",
@@ -414,12 +450,21 @@ impl InstanceStateName {
     }
 }
 
-/// A state change the CLOCK owes an instance: the state it moves to, and the
-/// instant from which that move is due.
+/// A state change the CLOCK owes an instance: the state it moves to, the
+/// instant from which that move is due, and the reason it is made for.
 #[derive(Debug, Clone)]
 pub struct PendingTransition {
     pub to: InstanceStateName,
     pub due_at: Instant,
+    /// The `StateReason` code and message this move records when it is applied, for a move
+    /// made for a reason of its own — and `None` for one that changes no reason, which is
+    /// every move a caller asked for (those record their reason when the call is served,
+    /// since the caller is told the instance is on its way).
+    ///
+    /// Carried with the move rather than written when the move is SCHEDULED, because the
+    /// reason is the reason for the transition: an instance still in its previous state
+    /// reports the reason of the transition that put it there, not of the one it is owed.
+    pub reason: Option<(String, String)>,
 }
 
 impl PendingTransition {
@@ -428,6 +473,37 @@ impl PendingTransition {
         Self {
             to,
             due_at: Instant::now() + TRANSITION_DELAY,
+            reason: None,
+        }
+    }
+
+    /// The same transition, recording the `StateReason` `(code, message)` when it is applied.
+    #[must_use]
+    pub fn reporting(mut self, code: String, message: String) -> Self {
+        self.reason = Some((code, message));
+        self
+    }
+
+    /// A transition to `to`, due [`TRANSITION_DELAY`] after `started_at` — the instant the
+    /// change that starts it was OWED, which is not the instant it is applied when a
+    /// clock-owed change is materialised after the fact.
+    ///
+    /// A change a caller asks for is owed at the instant of that call, so
+    /// [`Self::starting_now`] is what a handler uses. A change the CLOCK owes — a capacity
+    /// change of an Auto Scaling group, a step of an instance refresh — is owed at the
+    /// instant it fell due, whether or not anything looked then: a pass that retires it
+    /// later must not restart the span it has already sat through, or the move would still
+    /// be pending when the work that owed it is already reported complete. A span that has
+    /// wholly elapsed leaves the move due at once, and an instant in the future is treated
+    /// as now.
+    pub fn starting_at(to: InstanceStateName, started_at: SystemTime) -> Self {
+        let elapsed = SystemTime::now()
+            .duration_since(started_at)
+            .unwrap_or_default();
+        Self {
+            to,
+            due_at: due_instant(TRANSITION_DELAY.saturating_sub(elapsed)),
+            reason: None,
         }
     }
 }
@@ -493,6 +569,17 @@ pub struct InstanceRecord {
     pub private_ip: String,
     pub private_dns_name: String,
     pub public_ip: Option<String>,
+    /// Whether this instance is one AMAZON maps a public IPv4 address to — the launch asked
+    /// for one, or the subnet it is in assigns one ("indicates whether instances launched in
+    /// this subnet receive a public IPv4 address", `Subnet$MapPublicIpOnLaunch`).
+    ///
+    /// Held because such an address belongs to the RUNNING instance: it is released when the
+    /// instance stops and a different one is assigned when it starts again
+    /// ([`crate::state::instance_mapped_public_ipv4`]), so what has to survive the stop is
+    /// the fact that this instance gets one rather than the address itself. An instance whose
+    /// public address is an Elastic IP the account allocated is NOT one of these: that
+    /// allocation outlives the running instance.
+    pub mapped_public_ipv4: bool,
     pub state: InstanceStateName,
     /// The next state the clock owes this instance, if any.
     pub pending_transition: Option<PendingTransition>,
@@ -519,6 +606,11 @@ pub struct InstanceRecord {
     /// that program, inside the bounded tree it runs in
     /// ([`crate::state::guest_console::boot_console`]).
     pub guest_files: BTreeMap<String, String>,
+    /// The SERVICES this instance's guest runs: what its own program installed, what it
+    /// enabled to come up on every boot, and what is listening on which port right now. What
+    /// another service reaches a workload of this instance through
+    /// ([`crate::state::guest_services`]), written only by the programs that guest runs.
+    pub guest_runtime: crate::state::guest_services::GuestRuntime,
     /// When the guest is owed its next BOOT, or `None` when it is owed none: the instant a
     /// launch, a start or a queued reboot made the operating system due to come up. Spent by
     /// [`ComAmazonawsEc2Amazonec2State::boot_due_instance_guests`], exactly as
@@ -594,8 +686,44 @@ pub struct InstanceRecord {
     /// launched instance ([`ComAmazonawsEc2Amazonec2State::mint_launched_root_volume`]), so
     /// this is what carries the launch's own answer to it.
     pub root_block_device: Option<EbsBlockDevice>,
+    /// The OTHER Amazon EBS devices this instance's launch resolved for it, as
+    /// `(device name, device)`: one entry per `BlockDeviceMappings` entry of the launch that
+    /// names an Amazon EBS device other than the root one, read by
+    /// [`ComAmazonawsEc2Amazonec2State::launch_data_block_devices`].
+    ///
+    /// "The block device mapping, which defines the EBS volumes and instance store volumes to
+    /// attach to the instance at launch" (`RunInstancesRequest$BlockDeviceMappings`): those
+    /// volumes are created BY the launch, so they are held on the record for the same reason
+    /// the root device is — the store's one writer of a launched instance mints them
+    /// ([`ComAmazonawsEc2Amazonec2State::mint_launched_data_volumes`]).
+    pub data_block_devices: Vec<(String, EbsBlockDevice)>,
     pub disable_api_termination: bool,
     pub tags: BTreeMap<String, String>,
+    /// The tags this launch asks for on the EBS VOLUMES it creates: "the tags to apply to
+    /// the resources that are created during instance launch"
+    /// (`RunInstancesRequest$TagSpecifications`), read for the `volume` resource type
+    /// ([`crate::state::launch_resource_tags`]).
+    ///
+    /// Held on the record for the same reason [`InstanceRecord::root_block_device`] is: the
+    /// volume is minted by the store's one writer of a launched instance
+    /// ([`ComAmazonawsEc2Amazonec2State::mint_launched_root_volume`]), so this is what
+    /// carries the launch's own answer to it. Empty for a launch that named no such
+    /// specification, which is a volume with no tags.
+    pub launched_volume_tags: Vec<Tag>,
+    /// The tags this launch asks for on the NETWORK INTERFACES it creates, read for the
+    /// `network-interface` resource type and held exactly as
+    /// [`InstanceRecord::launched_volume_tags`] is.
+    ///
+    /// They reach the interfaces the launch CREATES and no others: an interface the launch
+    /// only attaches is a resource it did not create, so its own tags are left as they are.
+    ///
+    /// Both lists are what the LAUNCH ASKED FOR, read once by the minting seam above and
+    /// never again: the live tag set of a volume or an interface is the one that resource's
+    /// own record holds, which is what every reader of its tags reports and what a later
+    /// `CreateTags` or `DeleteTags` writes. The caller-chosen bytes they retain are charged
+    /// against the store's ceiling by the launch that stored them, beside the instance's own
+    /// tags (`crate::ops::run_instances`).
+    pub launched_interface_tags: Vec<Tag>,
     pub client_token: Option<String>,
     /// The Spot Instance request this instance was launched to fulfill, for an instance
     /// that was: "if the request is a Spot Instance request, the ID of the request"
@@ -628,13 +756,20 @@ pub struct ReservationRecord {
     pub instance_ids: Vec<String>,
 }
 
-/// How many Availability Zones a Region reports.
+/// The most Availability Zones a Region reports.
 ///
-/// AWS gives a standard Region at least three Availability Zones; the exact count
-/// varies by Region and the zone-name -> zone-id mapping varies by account, neither of
-/// which a request carries, so every Region here reports exactly that guaranteed
-/// minimum with a stable name -> id mapping.
-pub const AVAILABILITY_ZONES_PER_REGION: usize = 3;
+/// WHICH zones a Region has are the ones AWS publishes for it
+/// ([`availability_zones_in_region`], over `service_common::aws_availability_zones`): most
+/// Regions expose three and several expose more, the widest published list being the oldest
+/// Region's six. A bound over "one record, or one request entry, per zone of a Region" is
+/// taken against that widest list, so no Region's own count can overflow it.
+pub const MAX_AVAILABILITY_ZONES_PER_REGION: usize = 6;
+
+/// The FEWEST Availability Zones a Region reports: AWS gives a standard Region at least
+/// three, which is also what most of them expose
+/// (`service_common::aws_availability_zones`). A figure that must be the SAME for every
+/// Region of one answer is scaled by this floor rather than by one Region's own count.
+pub const MIN_AVAILABILITY_ZONES_PER_REGION: usize = 3;
 
 /// `AvailabilityZone$ZoneType` for an Availability Zone, as opposed to a Local Zone or
 /// a Wavelength Zone. From the member's own doc ("Valid values:
@@ -1383,6 +1518,11 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// minted, so a repeat of the same request answers with that filter instead of
     /// creating a second one.
     pub traffic_mirror_filter_client_tokens: HashMap<String, String>,
+    /// A `CreateTrafficMirrorFilterRule` `ClientToken` and the Traffic Mirror filter rule id
+    /// it minted, so a repeat of the same request answers with that rule instead of creating
+    /// a second one — the same seam [`Self::traffic_mirror_filter_client_tokens`] is for a
+    /// filter. The rules themselves live on the filter records, in the direction's own list.
+    pub traffic_mirror_filter_rule_client_tokens: HashMap<String, String>,
     /// Every Traffic Mirror session the account holds, by `TrafficMirrorSessionId`, as the
     /// modelled [`crate::ops::types::TrafficMirrorSession`] shape itself — so a member a
     /// writer sets round-trips through a describe without a field-by-field copy that can
@@ -1699,6 +1839,12 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// `ClientVpnEndpointId` resolves it here, through
     /// [`require_known_client_vpn_endpoint`].
     pub client_vpn_endpoints: BTreeMap<String, crate::ops::types::ClientVpnEndpoint>,
+    /// The `deleting` -> `deleted` move the clock owes a Client VPN endpoint
+    /// `DeleteClientVpnEndpoint` has begun taking down, by `ClientVpnEndpointId` — see
+    /// [`PendingStateMove`]. The endpoint itself is the modelled shape above, which carries
+    /// no room for an owed move, so the move is kept beside it the way a NAT gateway's and a
+    /// VPC endpoint's are ([`Self::nat_gateway_moves`], [`Self::vpc_endpoint_moves`]).
+    pub client_vpn_endpoint_moves: BTreeMap<String, PendingStateMove>,
     /// Every target network associated with one of those endpoints, by the association's own
     /// id, as the modelled [`crate::ops::types::TargetNetwork`] shape plus the move the clock
     /// owes it ([`ClientVpnTargetNetworkRecord`]).
@@ -1737,11 +1883,35 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// EC2 call, so [`ComAmazonawsEc2Amazonec2State::insert_client_vpn_connection`] is the
     /// one way one enters this map.
     pub client_vpn_connections: BTreeMap<String, ClientVpnConnectionRecord>,
+    /// Every ingress authorization rule of those endpoints, by
+    /// [`ClientVpnAuthorizationRuleKey`] — the endpoint, the network and the group that name
+    /// ONE rule — as the modelled [`crate::ops::types::AuthorizationRule`] shape plus the
+    /// move the clock owes it ([`ClientVpnAuthorizationRuleRecord`]).
+    ///
+    /// Keyed by those three rather than by an id because a rule HAS no id of its own: it is
+    /// what `RevokeClientVpnIngress` names one by, and it is what makes a second
+    /// `AuthorizeClientVpnIngress` for the same network and group a duplicate
+    /// ([`client_vpn_duplicate_authorization_rule`]) rather than a second rule. The key order
+    /// is the order `DescribeClientVpnAuthorizationRules` reports and pages over.
+    /// [`ComAmazonawsEc2Amazonec2State::insert_client_vpn_authorization_rule`] is the one way
+    /// a rule is stored.
+    pub client_vpn_authorization_rules:
+        BTreeMap<ClientVpnAuthorizationRuleKey, ClientVpnAuthorizationRuleRecord>,
     /// A `CreateClientVpnRoute` `ClientToken` and the route that request added, so a repeat
     /// of the same request answers with that route instead of refusing it as a duplicate —
     /// "Unique, case-sensitive identifier that you provide to ensure the idempotency of the
     /// request" (`CreateClientVpnRouteRequest$ClientToken`).
     pub client_vpn_route_client_tokens: HashMap<String, ClientVpnRouteKey>,
+    /// An `AuthorizeClientVpnIngress` `ClientToken` and the authorization rule that request
+    /// added, so a repeat of the same request answers with that rule instead of refusing it
+    /// as a duplicate — "Unique, case-sensitive identifier that you provide to ensure the
+    /// idempotency of the request" (`AuthorizeClientVpnIngressRequest$ClientToken`).
+    ///
+    /// One entry per stored rule at most: the revoke that drops a rule drops every token that
+    /// names it ([`ComAmazonawsEc2Amazonec2State::revoke_client_vpn_authorization_rule`]), so
+    /// the map is bounded by the rule ceiling and by [`MAX_CLIENT_TOKEN_CHARS`].
+    pub client_vpn_authorization_rule_client_tokens:
+        HashMap<String, ClientVpnAuthorizationRuleKey>,
     /// An `AssociateClientVpnTargetNetwork` `ClientToken` and the `AssociationId` that
     /// request minted, so a repeat of the same request answers with that association instead
     /// of refusing it as a duplicate — "Unique, case-sensitive identifier that you provide to
@@ -2001,6 +2171,15 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// id it is given here before it removes anything, while `DescribeFlowLogs` treats the
     /// ids it is given as a FILTER over the same map.
     pub flow_logs: BTreeMap<String, FlowLogRecord>,
+    /// Where the DELIVERY of each of those flow logs has got to, and the one in-process clock
+    /// that advances it ([`FlowLogDeliveryPublisher`]).
+    ///
+    /// Beside the flow log store rather than on the record, for the reason
+    /// [`Self::nat_gateway_metrics`] sits beside its own: that store holds the modelled
+    /// `FlowLog` shape itself, which carries no member for the window a flow log has published
+    /// through. The records themselves are never held here — they live in the CloudWatch Logs
+    /// group the flow log names, which is their one home.
+    pub flow_log_delivery: FlowLogDeliveryPublisher,
     /// A `CreateFlowLogs` `ClientToken` and the flow log ids that request minted, so a
     /// repeat of the same request answers with those flow logs instead of turning on a
     /// second set: "Unique, case-sensitive identifier that you provide to ensure the
@@ -2104,6 +2283,15 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// A `CreateVerifiedAccessGroup` `ClientToken` and the group id it minted, so a repeat
     /// of the same request answers with that group instead of creating a second one.
     pub verified_access_group_client_tokens: HashMap<String, String>,
+    /// A `ModifyVerifiedAccessGroup` `ClientToken` and the modification it made, so a repeat
+    /// of the same request applies nothing further and the same token carrying a different
+    /// request is refused instead of modifying the group twice. Separate from
+    /// [`Self::verified_access_group_client_tokens`] for the reason the modify of an instance
+    /// keeps its own map: a token names the request it was given with, so a modification
+    /// carrying the token some create was given is a modification, not a replay of that
+    /// create.
+    pub verified_access_group_modification_client_tokens:
+        HashMap<String, VerifiedAccessGroupModification>,
     /// A `DeleteVerifiedAccessGroup` `ClientToken` and the group that call removed, newest
     /// LAST, so a retry of the same delete answers what the first one answered instead of an
     /// id that names nothing. The record itself is kept, because the group is gone from
@@ -2135,6 +2323,14 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// [`Self::verified_access_group_deletions`] holds for that resource, bounded the same way by
     /// [`MAX_REMEMBERED_VERIFIED_ACCESS_ENDPOINT_DELETIONS`].
     pub verified_access_endpoint_deletions: VecDeque<(String, VerifiedAccessEndpointRecord)>,
+    /// A `ModifyVerifiedAccessEndpointPolicy` `ClientToken` and the policy modification it
+    /// applied, so a repeat of the same request applies nothing further and the same token
+    /// carrying a different request is refused instead of rewriting the endpoint's policy
+    /// twice. Separate from [`Self::verified_access_endpoint_client_tokens`] for the reason
+    /// [`Self::verified_access_group_modification_client_tokens`] is separate from the
+    /// create's: a token names the request it was given with.
+    pub verified_access_endpoint_policy_client_tokens:
+        HashMap<String, VerifiedAccessEndpointPolicyModification>,
     /// Every AMI the account can see, by `ImageId`, as the modelled [`Image`] shape itself
     /// — the Amazon-published catalog a fresh account already has (see the module docs)
     /// plus any image a writer stores later. Ordered by id, which is the order the
@@ -2327,6 +2523,31 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// of a group gives back. Ordered by id, which is the order
     /// `DescribeSecurityGroupRules` reports and pages over.
     pub security_group_rules: BTreeMap<String, SecurityGroupRuleRecord>,
+    /// The tags of the security-group rules a delete ORPHANED, by rule id: the tag records
+    /// that outlived the rules they were written on.
+    ///
+    /// A tag of a security-group rule is held by the TAGGING surface under the rule's id
+    /// rather than by the rule record, so removing the container a rule belongs to — its
+    /// group, or a VPC that takes its groups with it — removes the rules and the deleted
+    /// resources' OWN tags, and leaves the orphaned rules' tags reported
+    /// ([`ComAmazonawsEc2Amazonec2State::remove_security_group`] is the one writer, and
+    /// `DescribeTags` reports them through
+    /// [`ComAmazonawsEc2Amazonec2State::tag_descriptions`]). Deleting a RULE — a revoke, or
+    /// a modify that replaces one — takes its tags with it, because that call deletes the
+    /// rule itself rather than orphaning it.
+    ///
+    /// Report-only: the rule is gone, so a tagging call naming the id is refused the way
+    /// every other id that names no resource is
+    /// ([`ComAmazonawsEc2Amazonec2State::resource_tags_mut`] resolves no entry here). Nothing
+    /// reclaims this store, so the writer holds it to BOTH ceilings such a store is held to:
+    /// the per-store record count ([`MAX_STORED_RECORDS_PER_STORE`]) and the byte budget
+    /// ([`MAX_STORED_BYTES`]), which each retained record is charged a stored record's
+    /// overhead plus its tags against — past either, a removed rule's tags go with it rather
+    /// than growing this process. Ordered by rule id, the order `DescribeTags` sorts its
+    /// report in anyway.
+    ///
+    /// Starts EMPTY: a fresh account has deleted nothing, so no rule has been orphaned.
+    pub orphaned_security_group_rule_tags: BTreeMap<String, Vec<Tag>>,
     /// Every association between one of the account's security groups and a VPC it was not
     /// created in, by the (`GroupId`, `VpcId`) pair the association IS — see
     /// [`SecurityGroupVpcAssociationRecord`] and the module docs. One entry per pair,
@@ -2367,6 +2588,24 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// Empty for a fresh account: nothing in AWS makes a snapshot until a caller asks for
     /// one. [`Self::insert_snapshot`] is the one writer.
     pub snapshots: BTreeMap<String, SnapshotRecord>,
+    /// Who, beside the account that owns it, may create a volume from one snapshot of the
+    /// account-visible inventory, by `SnapshotId` — see
+    /// [`snapshot_create_volume_permissions`].
+    ///
+    /// Empty for a fresh account, and for every snapshot nobody has shared: the OWNER's
+    /// permission is implicit, so only the grants `ModifySnapshotAttribute` records live here.
+    /// [`Self::grant_snapshot_create_volume_permissions`] and
+    /// [`Self::revoke_snapshot_create_volume_permissions`] are the writers,
+    /// [`Self::forget_snapshot_create_volume_permissions`] the one way a whole entry goes.
+    pub snapshot_create_volume_permissions: BTreeMap<String, SnapshotCreateVolumePermissions>,
+    /// The archive or restore action last asked for one snapshot of the account, by
+    /// `SnapshotId` — see [`snapshot_tiering`].
+    ///
+    /// Empty for a fresh account, and for every snapshot nothing has ever archived: a snapshot
+    /// is created in the standard tier, so there is no tiering action to describe until a
+    /// caller asks for one. [`Self::begin_snapshot_archival`] is the writer and
+    /// [`Self::forget_snapshot_tiering`] the one way an entry goes.
+    pub snapshot_tiering: BTreeMap<String, SnapshotTieringRecord>,
     /// Every EBS snapshot of the account that is currently in the Recycle Bin, by
     /// `SnapshotId`, as a [`RecycledSnapshotRecord`]: the modelled
     /// [`crate::ops::types::SnapshotRecycleBinInfo`] entry `ListSnapshotsInRecycleBin`
@@ -2933,6 +3172,15 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// [`Self::vpc_endpoint_client_tokens`] sits beside the endpoint store, because that
     /// store holds the modelled shape itself.
     pub vpc_endpoint_service_client_tokens: HashMap<String, String>,
+    /// When the verification of an endpoint service's private DNS name falls due, by
+    /// `ServiceId` — the verification counterpart of [`Self::vpc_endpoint_moves`], beside
+    /// [`Self::vpc_endpoint_services`] rather than inside it because that store holds the
+    /// modelled [`ServiceConfiguration`] shape itself, which carries no member for a due
+    /// instant. `StartVpcEndpointServicePrivateDnsVerification` leaves the name in the
+    /// non-terminal `pendingVerification` state, so the clock owes it `verified`
+    /// [`TRANSITION_DELAY`] later whether or not anybody calls again; a service nothing has
+    /// started a verification for has no entry here.
+    pub vpc_endpoint_service_private_dns_verified_at: BTreeMap<String, Instant>,
     /// Every connection notification the account holds, by `ConnectionNotificationId`, as
     /// the modelled [`ConnectionNotification`] shape itself — see the module docs. Ordered
     /// by that id, which is the order `DescribeVpcEndpointConnectionNotifications` reports
@@ -3001,9 +3249,19 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// Ordered by id, the stable order every reader of it reports in.
     ///
     /// `CreateTransitGatewayPolicyTable` is the operation that adds one and
-    /// `DeleteTransitGatewayPolicyTable` the one that removes it; that delete is still a
-    /// scaffold, so nothing takes a table out of this store yet.
+    /// `DeleteTransitGatewayPolicyTable` the one that removes it, through
+    /// [`Self::begin_transit_gateway_policy_table_deletion`] and the removal the clock then
+    /// owes it.
     pub transit_gateway_policy_tables: BTreeMap<String, TransitGatewayPolicyTableRecord>,
+    /// The REMOVAL the clock owes one transit gateway policy table a
+    /// `DeleteTransitGatewayPolicyTable` left `deleting`, by `TransitGatewayPolicyTableId`,
+    /// and the instant it falls due.
+    ///
+    /// Beside [`Self::transit_gateway_policy_tables`] rather than on the record, because what
+    /// is owed is not a state move but the table's removal — the same arrangement as
+    /// [`Self::transit_gateway_delete_at`]. Only a table a delete has been asked for has an
+    /// entry here, so a table nobody deleted is never taken out of the store.
+    pub transit_gateway_policy_table_delete_at: BTreeMap<String, Instant>,
     /// Every transit gateway metering policy the account holds, by
     /// `TransitGatewayMeteringPolicyId`, as the modelled [`TransitGatewayMeteringPolicy`]
     /// shape itself — see the module docs. Ordered by id, the stable order every reader of
@@ -3182,6 +3440,12 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// [`Self::ipam_scope_create_complete_at`], on the same monotonic clock and the same
     /// [`TRANSITION_DELAY`], applied by [`Self::materialize_due_transitions`].
     pub ipam_prefix_list_resolver_create_complete_at: BTreeMap<String, Instant>,
+    /// When a `modify-in-progress` resolver's move to `modify-complete` falls due, by
+    /// `IpamPrefixListResolverId` — what `ModifyIpamPrefixListResolver` records for the resolver
+    /// it modified ([`Self::modify_ipam_prefix_list_resolver`]), on the same monotonic clock and
+    /// the same [`TRANSITION_DELAY`] as the creation above and applied by
+    /// [`Self::materialize_due_transitions`].
+    pub ipam_prefix_list_resolver_modify_complete_at: BTreeMap<String, Instant>,
     /// When a `delete-in-progress` resolver's move to `delete-complete` falls due, by
     /// `IpamPrefixListResolverId` — the other end of the same resolver's life, owed on the same
     /// monotonic clock and the same [`TRANSITION_DELAY`] as its creation above and applied by
@@ -3207,6 +3471,13 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// the same monotonic clock and the same [`TRANSITION_DELAY`].
     /// [`Self::materialize_due_transitions`] applies it.
     pub ipam_prefix_list_resolver_target_create_complete_at: BTreeMap<String, Instant>,
+    /// When a `modify-in-progress` resolver target's move to `modify-complete` falls due, by
+    /// `IpamPrefixListResolverTargetId` — what `ModifyIpamPrefixListResolverTarget` records for
+    /// the target it modified
+    /// ([`Self::modify_ipam_prefix_list_resolver_target`]), on the same monotonic clock and the
+    /// same [`TRANSITION_DELAY`] as the creation above and applied by
+    /// [`Self::materialize_due_transitions`], which SYNCHRONIZES the target as it applies it.
+    pub ipam_prefix_list_resolver_target_modify_complete_at: BTreeMap<String, Instant>,
     /// A `CreateIpamPrefixListResolverTarget` `ClientToken` and the
     /// `IpamPrefixListResolverTargetId` that call minted, so a replay of the same request
     /// answers with that target instead of creating a second one: "a unique, case-sensitive
@@ -3318,6 +3589,21 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// the modelled shape itself, which carries no member for when a transient
     /// `NatGatewayState` resolves. A gateway whose state is terminal has no entry here.
     pub nat_gateway_moves: BTreeMap<String, PendingStateMove>,
+    /// When the RELEASE of one NAT gateway private IPv4 address an
+    /// `UnassignPrivateNatGatewayAddress` is draining falls due, by `(NatGatewayId, private
+    /// address)`: "A private IP address will only be released at the end of
+    /// MaxDrainDurationSeconds … After the existing connections drain out, the private IP
+    /// addresses are released" (`UnassignPrivateNatGatewayAddress`). Until then the address
+    /// stays ON the gateway, in the transient
+    /// [`NAT_GATEWAY_ADDRESS_STATUS_UNASSIGNING`] status.
+    ///
+    /// Beside the gateway store for the same reason the moves above are: that store holds the
+    /// modelled shape itself, which carries no member for when a drain runs out. Monotonic
+    /// ([`Instant`]), because it is only ever compared against the clock and never reported.
+    /// An address nobody is unassigning has no entry here
+    /// ([`ComAmazonawsEc2Amazonec2State::release_drained_nat_gateway_addresses`] drops each
+    /// one as it is applied).
+    pub nat_gateway_address_drains: BTreeMap<(String, String), Instant>,
     /// Where the CloudWatch series each available NAT gateway publishes has got to, and the
     /// one in-process clock that advances them ([`NatGatewayMetricPublisher`]).
     ///
@@ -3672,6 +3958,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
         let mut state = Self {
             traffic_mirror_filters: BTreeMap::new(),
             traffic_mirror_filter_client_tokens: HashMap::new(),
+            traffic_mirror_filter_rule_client_tokens: HashMap::new(),
             traffic_mirror_sessions: BTreeMap::new(),
             traffic_mirror_targets: BTreeMap::new(),
             traffic_mirror_target_client_tokens: HashMap::new(),
@@ -3716,6 +4003,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             route_table_client_tokens: HashMap::new(),
             // A fresh account monitors nothing, so it holds no flow log.
             flow_logs: BTreeMap::new(),
+            flow_log_delivery: FlowLogDeliveryPublisher::default(),
             flow_log_client_tokens: HashMap::new(),
             verified_access_trust_providers: BTreeMap::new(),
             verified_access_trust_provider_client_tokens: HashMap::new(),
@@ -3734,11 +4022,13 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             verified_access_instance_deletions: VecDeque::new(),
             verified_access_groups: BTreeMap::new(),
             verified_access_group_client_tokens: HashMap::new(),
+            verified_access_group_modification_client_tokens: HashMap::new(),
             verified_access_group_deletions: VecDeque::new(),
             verified_access_endpoints: BTreeMap::new(),
             verified_access_endpoint_client_tokens: HashMap::new(),
             verified_access_endpoint_delete_at: BTreeMap::new(),
             verified_access_endpoint_deletions: VecDeque::new(),
+            verified_access_endpoint_policy_client_tokens: HashMap::new(),
             local_gateway_route_table_virtual_interface_group_associations: BTreeMap::new(),
             local_gateway_route_table_vpc_associations: BTreeMap::new(),
             // A local gateway route table lives on an Outpost, which no EC2 call creates.
@@ -3758,12 +4048,16 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             // A fresh account has created no Client VPN endpoint, so it holds none and no
             // target network is associated with one either.
             client_vpn_endpoints: BTreeMap::new(),
+            client_vpn_endpoint_moves: BTreeMap::new(),
             client_vpn_target_networks: BTreeMap::new(),
             // No endpoint, so no route table of one holds a route either.
             client_vpn_routes: BTreeMap::new(),
             // No endpoint, so no client has connected to one either.
             client_vpn_connections: BTreeMap::new(),
+            // No endpoint, so no authorization rule grants access through one either.
+            client_vpn_authorization_rules: BTreeMap::new(),
             client_vpn_route_client_tokens: HashMap::new(),
+            client_vpn_authorization_rule_client_tokens: HashMap::new(),
             client_vpn_target_network_client_tokens: HashMap::new(),
             client_vpn_endpoint_client_tokens: HashMap::new(),
             // A fresh account has associated no IAM role with an ACM certificate, so no
@@ -3830,6 +4124,8 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             iam_instance_profile_association_by_instance: BTreeMap::new(),
             iam_instance_profile_association_due_at: BTreeMap::new(),
             security_group_rules: BTreeMap::new(),
+            // A fresh account has deleted nothing, so no security-group rule is orphaned.
+            orphaned_security_group_rule_tags: BTreeMap::new(),
             // A fresh account has associated no security group with a second VPC.
             security_group_vpc_associations: BTreeMap::new(),
             launch_templates: BTreeMap::new(),
@@ -3839,6 +4135,11 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             volumes: BTreeMap::new(),
             volume_client_tokens: HashMap::new(),
             snapshots: BTreeMap::new(),
+            // A fresh account has shared no snapshot, so no snapshot carries a create volume
+            // permission beyond its owner's implicit one.
+            snapshot_create_volume_permissions: BTreeMap::new(),
+            // A fresh account has archived no snapshot, so no snapshot has a tiering action.
+            snapshot_tiering: BTreeMap::new(),
             // A fresh account has deleted no snapshot, so the Recycle Bin is keeping none.
             snapshots_in_recycle_bin: BTreeMap::new(),
             import_snapshot_tasks: BTreeMap::new(),
@@ -3933,6 +4234,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             vpc_endpoint_moves: BTreeMap::new(),
             vpc_endpoint_client_tokens: HashMap::new(),
             vpc_endpoint_service_client_tokens: HashMap::new(),
+            vpc_endpoint_service_private_dns_verified_at: BTreeMap::new(),
             vpc_endpoint_connection_notifications: BTreeMap::new(),
             vpc_endpoint_associations: BTreeMap::new(),
             customer_gateways: BTreeMap::new(),
@@ -3945,6 +4247,8 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             transit_gateway_route_table_announcements: BTreeMap::new(),
             transit_gateway_connect_peers: BTreeMap::new(),
             transit_gateway_policy_tables: BTreeMap::new(),
+            // A fresh account has created no policy table, so none is being deleted either.
+            transit_gateway_policy_table_delete_at: BTreeMap::new(),
             transit_gateway_metering_policies: BTreeMap::new(),
             transit_gateway_metering_policy_moves: BTreeMap::new(),
             // A fresh account holds no metering policy, so no policy holds an entry either.
@@ -3975,10 +4279,12 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             ipam_prefix_list_resolvers: BTreeMap::new(),
             ipam_prefix_list_resolver_rules: BTreeMap::new(),
             ipam_prefix_list_resolver_create_complete_at: BTreeMap::new(),
+            ipam_prefix_list_resolver_modify_complete_at: BTreeMap::new(),
             ipam_prefix_list_resolver_delete_complete_at: BTreeMap::new(),
             ipam_prefix_list_resolver_client_tokens: HashMap::new(),
             ipam_prefix_list_resolver_targets: BTreeMap::new(),
             ipam_prefix_list_resolver_target_create_complete_at: BTreeMap::new(),
+            ipam_prefix_list_resolver_target_modify_complete_at: BTreeMap::new(),
             ipam_prefix_list_resolver_target_client_tokens: HashMap::new(),
             ipam_internet_registry_associations: BTreeMap::new(),
             ipam_internet_registry_association_client_tokens: HashMap::new(),
@@ -4004,6 +4310,8 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             nat_gateways: BTreeMap::new(),
             nat_gateway_address_transitions: BTreeMap::new(),
             nat_gateway_moves: BTreeMap::new(),
+            // A fresh account is unassigning no NAT gateway address, so none is draining.
+            nat_gateway_address_drains: BTreeMap::new(),
             // A fresh account holds no NAT gateway, so no series is running and no clock
             // advances one.
             nat_gateway_metrics: NatGatewayMetricPublisher::default(),

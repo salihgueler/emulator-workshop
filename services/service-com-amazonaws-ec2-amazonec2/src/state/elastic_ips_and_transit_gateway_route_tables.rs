@@ -91,15 +91,19 @@ impl ComAmazonawsEc2Amazonec2State {
             instance_match_criteria: Some(spec.instance_match_criteria),
             create_date: Some(system_time_to_date_time(spec.created_at)),
             tags: Some(spec.tags),
-            // This emulator has no Outposts, no Capacity Reservation Fleets and no cluster
-            // placement groups to create a reservation in, so a reservation belongs to
-            // none of them.
+            // This emulator has no Outposts and no cluster placement groups to create a
+            // reservation in, so a reservation belongs to neither. A reservation a Capacity
+            // Reservation Fleet reserves its capacity through names that Fleet — "The ID of
+            // the Capacity Reservation Fleet to which the Capacity Reservation belongs"
+            // (`CapacityReservation$CapacityReservationFleetId`) — and one created on its own
+            // names none.
             outpost_arn: None,
-            capacity_reservation_fleet_id: None,
+            capacity_reservation_fleet_id: spec.capacity_reservation_fleet_id,
             placement_group_arn: None,
-            // "Information about instance capacity usage": nothing in this emulator
-            // launches an instance INTO a Capacity Reservation, so no capacity of one is
-            // allocated to a running instance.
+            // "Information about instance capacity usage": nothing has launched into a
+            // reservation this call mints, so none of its capacity is allocated to a running
+            // instance yet. A launch that TARGETS it records the `used` allocation then
+            // ([`Self::take_capacity_reservation_capacity`]), and a termination takes it back.
             capacity_allocations: Some(Vec::new()),
             reservation_type: Some(CAPACITY_RESERVATION_TYPE_DEFAULT.to_string()),
             // "The ID of the Amazon Web Services account to which billing of the unused
@@ -160,6 +164,114 @@ impl ComAmazonawsEc2Amazonec2State {
             },
         );
         Some(capacity_reservation_id)
+    }
+
+    /// Record that one more instance now RUNS IN the Capacity Reservation
+    /// `capacity_reservation_id` names: that much of its capacity is no longer available, and
+    /// the usage it reports counts the instance.
+    ///
+    /// "The remaining capacity. Indicates the number of instances that can be launched in the
+    /// Capacity Reservation" (`CapacityReservation$AvailableInstanceCount`) and "`used`
+    /// indicates that the instance capacity is in use by instances that are running in the
+    /// Capacity Reservation" (`CapacityAllocation$AllocationType`): a launch into a
+    /// reservation takes capacity, so a reservation nothing has launched into and one holding
+    /// a running instance cannot report the same remaining capacity. The ONE writer of that,
+    /// paired with [`Self::release_capacity_reservation_capacity`], which gives it back.
+    ///
+    /// Called with the instance ALREADY in the store, so the usage it publishes counts it.
+    /// A reservation this store does not hold changes nothing: the caller has already
+    /// resolved the reservation, and this records what it resolved.
+    pub fn take_capacity_reservation_capacity(&mut self, capacity_reservation_id: &str) {
+        self.record_capacity_reservation_usage(capacity_reservation_id, 1);
+    }
+
+    /// Give one instance's capacity back to the Capacity Reservation
+    /// `capacity_reservation_id` names: an instance that has stopped running in it no longer
+    /// uses its capacity, so the reservation can be launched into again.
+    ///
+    /// The mirror of [`Self::take_capacity_reservation_capacity`] — written where an instance
+    /// LEAVES a reservation (its termination), so the capacity a reservation reports is the
+    /// capacity the instances it holds leave free. Called once the instance is already on its
+    /// way out, so the usage it publishes no longer counts it.
+    pub fn release_capacity_reservation_capacity(&mut self, capacity_reservation_id: &str) {
+        self.record_capacity_reservation_usage(capacity_reservation_id, -1);
+    }
+
+    /// Move the remaining capacity of `capacity_reservation_id` by `taken` instances —
+    /// positive for capacity a launch takes, negative for capacity a termination gives back —
+    /// and publish the usage the instances now in it make of it.
+    ///
+    /// The available count is moved by a DELTA rather than derived: capacity moved into an
+    /// interruptible allocation lowers it with no instance running
+    /// ([`Self::release_interruptible_allocation`]'s counterpart in
+    /// `ops::create_interruptible_capacity_reservation_allocation`), so deriving it from the
+    /// instances would give that capacity back. It never leaves `0..=TotalInstanceCount`,
+    /// being "the number of instances that can be launched in the Capacity Reservation"
+    /// (`CapacityReservation$AvailableInstanceCount`), which can be neither negative nor more
+    /// than the reservation reserved.
+    ///
+    /// The ALLOCATIONS are counted off the instances actually in the reservation
+    /// ([`Self::instances_in_capacity_reservation`]) — the same count
+    /// `GetCapacityReservationUsage` reports — and NOT from `TotalInstanceCount -
+    /// AvailableInstanceCount`, so interruptible capacity is never reported as `used` and the
+    /// two reports cannot disagree about one reservation.
+    fn record_capacity_reservation_usage(&mut self, capacity_reservation_id: &str, taken: i32) {
+        let used = self.instances_in_capacity_reservation(capacity_reservation_id);
+        let Some(record) = self.capacity_reservations.get_mut(capacity_reservation_id) else {
+            return;
+        };
+        let total = record.view.total_instance_count.unwrap_or_default();
+        let available = record
+            .view
+            .available_instance_count
+            .unwrap_or(total)
+            .saturating_sub(taken)
+            .clamp(0, total.max(0));
+        record.view.available_instance_count = Some(available);
+        record.view.capacity_allocations = Some(if used > 0 {
+            vec![crate::ops::types::CapacityAllocation {
+                allocation_type: Some(ALLOCATION_TYPE_USED.to_string()),
+                count: Some(used),
+                // "Additional metadata associated with the capacity allocation"
+                // (`CapacityAllocation$AllocationMetadata`): this emulator records none, so
+                // the entry carries the usage alone rather than a key nothing set.
+                allocation_metadata: None,
+            }]
+        } else {
+            Vec::new()
+        });
+    }
+
+    /// Reserve `instance_count` instances through the Capacity Reservation
+    /// `capacity_reservation_id` names: the capacity it reserves becomes that many instances,
+    /// and the capacity nothing has launched into follows it.
+    ///
+    /// "The total number of instances for which the Capacity Reservation reserves capacity"
+    /// (`CapacityReservation$TotalInstanceCount`) is what a writer that changes the reserved
+    /// capacity sets, and "The remaining capacity. Indicates the number of instances that can
+    /// be launched in the Capacity Reservation" (`$AvailableInstanceCount`) is what is left of
+    /// it once the instances already running in the reservation are counted — so resizing
+    /// never takes capacity away from an instance that is using it, and never hands out
+    /// capacity twice. The ONE writer of a resize, used where a Capacity Reservation Fleet
+    /// reserves a new target capacity through the reservations it holds.
+    ///
+    /// Silent for a reservation this store does not hold: the caller has already resolved the
+    /// reservation, and this records what it resolved.
+    pub fn resize_capacity_reservation(
+        &mut self,
+        capacity_reservation_id: &str,
+        instance_count: i32,
+    ) {
+        let Some(record) = self.capacity_reservations.get_mut(capacity_reservation_id) else {
+            return;
+        };
+        let used = record
+            .view
+            .total_instance_count
+            .unwrap_or_default()
+            .saturating_sub(record.available_instance_count());
+        record.view.total_instance_count = Some(instance_count);
+        record.view.available_instance_count = Some(instance_count.saturating_sub(used).max(0));
     }
 
     /// Cancel the Capacity Reservation `capacity_reservation_id` names, and answer whether
@@ -499,6 +611,61 @@ pub fn require_well_formed_capacity_reservation_id<E>(
     }
     Err(invalid_capacity_reservation_id_malformed(
         capacity_reservation_id,
+    ))
+}
+
+/// EC2's error code for a request a Capacity Reservation has no capacity for
+/// (`ReservationCapacityExceeded`): the reservation resolved and its attributes match, but
+/// what it holds cannot cover the request.
+pub const RESERVATION_CAPACITY_EXCEEDED: &str = "ReservationCapacityExceeded";
+
+/// Refuse a launch a targeted Capacity Reservation has no capacity for: HTTP 400
+/// [`RESERVATION_CAPACITY_EXCEEDED`].
+///
+/// "The number of instances that can be launched in the Capacity Reservation"
+/// (`CapacityReservation$AvailableInstanceCount`) is capacity in ONE Availability Zone
+/// (`$AvailabilityZone`), so a launch placed in another zone, and one asking for more
+/// instances than the reservation holds, are the same cause: there is no capacity of this
+/// reservation for the request. The reservation the request targeted is named, from the
+/// request.
+///
+/// Only the CODE is recorded for this refusal; the sentence is this crate's, built from the
+/// request the way every other refusal of this module builds one.
+pub fn reservation_capacity_exceeded<E>(
+    capacity_reservation_id: &str,
+) -> crate::scaffolded::Scaffolded<E> {
+    crate::scaffolded::Scaffolded::service_error(
+        RESERVATION_CAPACITY_EXCEEDED,
+        400,
+        format!(
+            "There is not enough capacity available in the Capacity Reservation \
+             '{capacity_reservation_id}' for this request"
+        ),
+    )
+}
+
+/// Refuse a request that targets a Capacity Reservation whose attributes are not the ones it
+/// asks for: HTTP 400 `InvalidParameterValue`.
+///
+/// A reservation serves an instance only when it "has matching attributes (instance type,
+/// platform, Availability Zone, and tenancy)" (`CapacityReservationPreference`), so a
+/// request that explicitly targets one and asks for something else has named a reservation
+/// that cannot hold it — a bad parameter value, not a reservation that does not exist: the id
+/// resolved, and retrying it unchanged can only fail again. `attribute` names which attribute
+/// disagreed, `reserved` is the value the STORED reservation carries and `requested` the one
+/// the request asked for.
+///
+/// Only the CODE is recorded for this refusal; the sentence is this crate's, built from the
+/// request and the stored reservation.
+pub fn capacity_reservation_attributes_do_not_match<E>(
+    capacity_reservation_id: &str,
+    attribute: &str,
+    reserved: &str,
+    requested: &str,
+) -> crate::scaffolded::Scaffolded<E> {
+    invalid_parameter_value(format!(
+        "The Capacity Reservation '{capacity_reservation_id}' does not have matching \
+         attributes: its {attribute} is '{reserved}' and the request asks for '{requested}'"
     ))
 }
 
@@ -1992,45 +2159,96 @@ pub fn launch_template_version_request<E>(
 ///
 /// The word itself is read first ([`launch_template_version_request`]): an alias resolves to
 /// the number the template records for it, and a number has to be a version the template
-/// holds — a version that does not exist is `InvalidLaunchTemplateId.VersionNotFound`.
+/// holds — a version that does not exist is `InvalidLaunchTemplateId.VersionNotFound`, worded
+/// the way EC2 words it for a request that RESOLVES a version against a template it named
+/// ([`specified_launch_template_version_not_found`]).
 pub fn resolve_launch_template_version<E>(
     record: &LaunchTemplateRecord,
     version: &str,
 ) -> Result<i64, Scaffolded<E>> {
+    held_launch_template_version(record, version)?.ok_or_else(|| {
+        specified_launch_template_version_not_found(record.launch_template_id(), version)
+    })
+}
+
+/// The version number a request's word resolves to AGAINST the template, with the
+/// not-found verdict left to the caller: `Ok(None)` is a word the template holds no version
+/// for, and the `Err` is the one refusal of a word that is neither an alias nor a number
+/// ([`launch_template_version_request`]).
+///
+/// The STORE half of [`resolve_launch_template_version`], separated because the message a
+/// version EC2 cannot resolve earns is a fact of the VALIDATOR that asked, not of the code
+/// they all answer ([`INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND`]): an operation whose
+/// own recorded refusal words that code its own way resolves here and builds its own
+/// sentence, so the lookup itself — alias to number, number to a version the template holds
+/// — is still defined once.
+pub fn held_launch_template_version<E>(
+    record: &LaunchTemplateRecord,
+    version: &str,
+) -> Result<Option<i64>, Scaffolded<E>> {
     let numbered = match launch_template_version_request(version)? {
         LaunchTemplateVersionRequest::Latest => record.template.latest_version_number,
         LaunchTemplateVersionRequest::Default => record.template.default_version_number,
         LaunchTemplateVersionRequest::Numbered(number) => Some(number),
     };
-    numbered
-        .filter(|number| record.versions.contains_key(number))
-        .ok_or_else(|| {
-            Scaffolded::service_error(
-                INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND,
-                400,
-                format!(
-                    "Launch template version '{version}' does not exist for launch \
-                     template '{}'",
-                    record.launch_template_id()
-                ),
-            )
-        })
+    Ok(numbered.filter(|number| record.versions.contains_key(number)))
 }
 
-/// Refuse a launch that named a version the launch template does not hold, in the wording an
-/// operation that LAUNCHES from the template answers: HTTP 400
+/// Refuse a `CreateLaunchTemplateVersion` whose `SourceVersion` the named template holds no
+/// version for: HTTP 400 [`INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND`], `Launch template
+/// version does not exist.`
+///
+/// The WRITER's wording for that code, recorded for the operation that inherits a new
+/// version's parameters from a source one: the whole sentence is fixed text, naming neither
+/// the version the request asked to copy nor the template it named — which is why it cannot
+/// be built by the resolver every READER of a version shares
+/// ([`specified_launch_template_version_not_found`]).
+pub fn source_launch_template_version_not_found<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND,
+        400,
+        "Launch template version does not exist.",
+    )
+}
+
+/// Refuse a `ModifyLaunchTemplate` whose `DefaultVersion` the named template holds no
+/// version for: HTTP 400 [`INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND`], `The launch
+/// template version <version> is not found for the specified launch template.`
+///
+/// The wording recorded for the operation that SETS a template's default version: one
+/// variable part, the version the request named, unquoted, and no template id — the template
+/// is "the specified launch template", the one the same request already named. Distinct from
+/// both the writer's sentence ([`source_launch_template_version_not_found`]) and the
+/// resolver's ([`specified_launch_template_version_not_found`]), because EC2's validators do
+/// not agree about the one code they all answer. The echo is cut to length by
+/// [`echoed_resource_id`] the way every refusal of this crate bounds a value it repeats back.
+pub fn default_launch_template_version_not_found<E>(version: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND,
+        400,
+        format!(
+            "The launch template version {} is not found for the specified launch template.",
+            echoed_resource_id(version)
+        ),
+    )
+}
+
+/// Refuse a request that named a version the launch template does not hold, in the wording
+/// EC2 answers a version RESOLUTION with: HTTP 400
 /// [`INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND`], `Could not find the specified version
 /// <version> for the launch template with ID <id>.`
 ///
-/// A SECOND wording of that code beside the one [`resolve_launch_template_version`] carries,
-/// and a named constructor rather than a literal at a call site for the reason
+/// A named constructor rather than a literal at a call site for the reason
 /// [`crate::state::specified_launch_template_id_not_found`] is one: EC2's per-operation
 /// validators do not agree about a version they cannot resolve, and WHICH wording an
-/// operation answers is a fact of that operation, recorded by its caller — the recorded
-/// `RunInstances` naming a version its launch template never minted pins this sentence. The
-/// two variable parts are the version the request named and the template's id, each cut to
-/// length by [`echoed_resource_id`] the way every refusal of this crate bounds a value it
-/// repeats back.
+/// operation answers is a fact of that operation, recorded by its caller. This is the one
+/// every operation that resolves a version to READ it or to LAUNCH from it answers — the
+/// recorded `DescribeLaunchTemplateVersions` naming a version its template never minted and
+/// the recorded `RunInstances` doing the same both pin this sentence — so
+/// [`resolve_launch_template_version`] carries it, and an operation whose own recording words
+/// the code differently builds that sentence itself. The two variable parts are the version
+/// the request named and the template's id, each cut to length by [`echoed_resource_id`] the
+/// way every refusal of this crate bounds a value it repeats back.
 pub fn specified_launch_template_version_not_found<E>(
     launch_template_id: &str,
     version: &str,
@@ -2038,11 +2256,26 @@ pub fn specified_launch_template_version_not_found<E>(
     Scaffolded::service_error(
         INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND,
         400,
-        format!(
-            "Could not find the specified version {} for the launch template with ID {}.",
-            echoed_resource_id(version),
-            echoed_resource_id(launch_template_id)
-        ),
+        specified_launch_template_version_not_found_message(launch_template_id, version),
+    )
+}
+
+/// That refusal's SENTENCE on its own, for the consumer of a launch template that reports
+/// EC2's wording inside a refusal of its own rather than answering EC2's error.
+///
+/// Amazon EC2 Auto Scaling resolving the `LaunchTemplate` a group is configured with is the
+/// caller: it opens its own refusal with its own sentence and ends it with Amazon EC2's
+/// wording for the half of the reference that did not resolve, so that half is worded HERE
+/// once, by the service that owns launch templates.
+#[must_use]
+pub fn specified_launch_template_version_not_found_message(
+    launch_template_id: &str,
+    version: &str,
+) -> String {
+    format!(
+        "Could not find the specified version {} for the launch template with ID {}.",
+        echoed_resource_id(version),
+        echoed_resource_id(launch_template_id)
     )
 }
 
@@ -2279,8 +2512,49 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// The same contract as [`Self::has_vpc_capacity`]: a create asks first and refuses
     /// with [`transit_gateway_limit_exceeded`] when it answers `false`.
+    ///
+    /// Only the gateways the account HOLDS are counted: a `deleted` one is a record of a
+    /// resource that is gone ([`Self::finish_transit_gateway_deletion`]), so it takes none of
+    /// the account's quota, and the room it occupies in this store is given back by
+    /// [`Self::release_a_deleted_transit_gateway`] when a create needs it. A teardown followed
+    /// by a create therefore succeeds however often it is repeated, while the store itself
+    /// still holds at most [`MAX_TRANSIT_GATEWAYS`] records.
     pub fn has_transit_gateway_capacity(&self) -> bool {
-        self.transit_gateways.len() < MAX_TRANSIT_GATEWAYS
+        self.transit_gateways
+            .values()
+            .filter(|transit_gateway| {
+                transit_gateway.state.as_deref() != Some(TRANSIT_GATEWAY_STATE_DELETED)
+            })
+            .count()
+            < MAX_TRANSIT_GATEWAYS
+    }
+
+    /// Give back the room the OLDEST `deleted` transit gateway occupies, and answer whether one
+    /// was given back.
+    ///
+    /// A terminal record is kept so a read and a repeat delete can still answer with it, not
+    /// for ever: this store holds at most [`MAX_TRANSIT_GATEWAYS`] gateways in all, so the
+    /// records of gateways that are gone are what a create takes its room from — oldest first,
+    /// the ids this store mints being in minting order. The bytes the record held go back to
+    /// the store's budget on exactly the terms the create charged them
+    /// ([`transit_gateway_payload_bytes`]).
+    pub fn release_a_deleted_transit_gateway(&mut self) -> bool {
+        let oldest = self
+            .transit_gateways
+            .iter()
+            .find(|(_, transit_gateway)| {
+                transit_gateway.state.as_deref() == Some(TRANSIT_GATEWAY_STATE_DELETED)
+            })
+            .map(|(transit_gateway_id, _)| transit_gateway_id.clone());
+        let Some(transit_gateway_id) = oldest else {
+            return false;
+        };
+        if let Some(transit_gateway) = self.transit_gateways.remove(&transit_gateway_id) {
+            self.release_stored_bytes(transit_gateway_payload_bytes(&transit_gateway));
+        }
+        self.transit_gateway_default_route_table
+            .remove(&transit_gateway_id);
+        true
     }
 
     /// Insert a transit gateway in `pending`, with the default route table a create owes
@@ -2307,6 +2581,12 @@ impl ComAmazonawsEc2Amazonec2State {
     /// the store's byte budget here, so a writer cannot store them uncharged, and the
     /// clock-owed `available` move is recorded rather than slept for.
     pub fn insert_transit_gateway(&mut self, spec: TransitGatewaySpec) -> String {
+        // The room this record needs comes from the records of gateways that are GONE while
+        // there is one to take it from, so the store's own ceiling bounds what it holds without
+        // a terminal record ever standing in the way of a create.
+        while self.transit_gateways.len() >= MAX_TRANSIT_GATEWAYS
+            && self.release_a_deleted_transit_gateway()
+        {}
         let transit_gateway_id = self.next_id("tgw");
         let creation_time = system_time_to_date_time(spec.created_at);
         let mut options = spec.options;
@@ -2540,13 +2820,17 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// "Deletes the specified transit gateway" is work AWS reports as under way: the
     /// `TransitGatewayState` catalog carries `deleting` and `deleted`, so the gateway is left
-    /// in the TRANSIENT state with the clock owing it the REMOVAL one [`TRANSITION_DELAY`]
+    /// in the TRANSIENT state with the clock owing it the TERMINAL one [`TRANSITION_DELAY`]
     /// later ([`Self::transit_gateway_delete_at`], applied by
     /// [`Self::materialize_due_transitions`]) — the same arrangement, on the same clock, as the
     /// `pending` a create left it in, and the one
     /// [`Self::begin_ipam_deletion`] gives a deleted IPAM. So a caller that reads straight back
-    /// still sees the delete under way and a later one finds the gateway gone, which is what
-    /// `DescribeTransitGateways` no longer carrying it means.
+    /// still sees the delete under way and a later one finds the gateway `deleted`.
+    ///
+    /// A delete the account has ALREADY asked for is answered with the gateway as it stands and
+    /// changes nothing: that work is under way or done, so a repeat delete — a retry, a cleanup
+    /// that runs twice — is accepted and reports the state the resource is in rather than
+    /// starting the move again ([`Self::transit_gateway_deletion_was_recorded`]).
     ///
     /// Any move the clock still owed the gateway is superseded: one on its way out is not going
     /// to land in the state a create or a modification was moving it to.
@@ -2554,6 +2838,9 @@ impl ComAmazonawsEc2Amazonec2State {
         &mut self,
         transit_gateway_id: &str,
     ) -> Option<TransitGateway> {
+        if self.transit_gateway_deletion_was_recorded(transit_gateway_id) {
+            return self.transit_gateways.get(transit_gateway_id).cloned();
+        }
         let transit_gateway = self.transit_gateways.get_mut(transit_gateway_id)?;
         transit_gateway.state = Some(TRANSIT_GATEWAY_STATE_DELETING.to_string());
         let view = transit_gateway.clone();
@@ -2565,11 +2852,52 @@ impl ComAmazonawsEc2Amazonec2State {
         Some(view)
     }
 
-    /// Apply the removal the clock owes a deleted transit gateway, as of `now`.
+    /// Whether the delete of `transit_gateway_id` has already been recorded: the gateway is
+    /// `deleting`, with the clock owing it the terminal state, or already `deleted`.
     ///
-    /// A gateway a `DeleteTransitGateway` left `deleting` was GONE at the instant that call
+    /// The ONE reading of that question, so the writer above and the handler that serves a
+    /// repeat delete cannot disagree about which gateways a further delete has nothing left to
+    /// ask for.
+    pub fn transit_gateway_deletion_was_recorded(&self, transit_gateway_id: &str) -> bool {
+        self.transit_gateways
+            .get(transit_gateway_id)
+            .is_some_and(|transit_gateway| {
+                matches!(
+                    transit_gateway.state.as_deref(),
+                    Some(TRANSIT_GATEWAY_STATE_DELETING | TRANSIT_GATEWAY_STATE_DELETED)
+                )
+            })
+    }
+
+    /// The transit gateway `transit_gateway_id` names that the account still HOLDS, or `None`
+    /// for an id it holds no gateway for and for one the delete has finished with.
+    ///
+    /// A `deleted` gateway is still stored and still reported
+    /// ([`TRANSIT_GATEWAY_STATE_DELETED`]) — that is what a terminal state of a REPORTED
+    /// resource means — but it attaches nothing and takes no further work, so every operation
+    /// that resolves a gateway in order to ACT on it reads it through here and tells such an id
+    /// apart from one the account holds a gateway for. A read that only reports a member of a
+    /// gateway reads the store directly, because a gateway's ARN and owner are facts of it
+    /// whatever state it ended in.
+    pub fn transit_gateway_in_service(&self, transit_gateway_id: &str) -> Option<&TransitGateway> {
+        self.transit_gateways
+            .get(transit_gateway_id)
+            .filter(|transit_gateway| {
+                transit_gateway.state.as_deref() != Some(TRANSIT_GATEWAY_STATE_DELETED)
+            })
+    }
+
+    /// Whether the account holds a transit gateway `transit_gateway_id` names that is still in
+    /// service ([`Self::transit_gateway_in_service`]).
+    pub fn holds_transit_gateway_in_service(&self, transit_gateway_id: &str) -> bool {
+        self.transit_gateway_in_service(transit_gateway_id).is_some()
+    }
+
+    /// Apply the deletion the clock owes a deleted transit gateway, as of `now`.
+    ///
+    /// A gateway a `DeleteTransitGateway` left `deleting` was deleted at the instant that call
     /// recorded for it, with the route tables that came up with it, whether or not anybody
-    /// called again — so the removal is applied from [`Self::materialize_due_transitions`], its
+    /// called again — so the move is applied from [`Self::materialize_due_transitions`], its
     /// one caller, before anything reads the store.
     pub(super) fn materialize_due_transit_gateway_deletions(&mut self, now: Instant) {
         let due: Vec<String> = self
@@ -2580,28 +2908,41 @@ impl ComAmazonawsEc2Amazonec2State {
             .collect();
         for transit_gateway_id in due {
             self.transit_gateway_delete_at.remove(&transit_gateway_id);
-            self.remove_transit_gateway(&transit_gateway_id);
+            self.finish_transit_gateway_deletion(&transit_gateway_id);
         }
     }
 
-    /// Remove the transit gateway `transit_gateway_id` names with the route tables that came
-    /// up with it, and answer it as the store held it — `None` when the account holds no such
-    /// gateway.
+    /// Finish the deletion of the transit gateway `transit_gateway_id` names: the gateway
+    /// enters the terminal [`TRANSIT_GATEWAY_STATE_DELETED`] and the route tables that came up
+    /// with it go. Answers the gateway as the store now holds it — `None` when the account
+    /// holds no such gateway.
+    ///
+    /// The gateway record itself is NOT dropped: `deleted` is a state the `TransitGatewayState`
+    /// catalog publishes for a gateway to be REPORTED in, so the record stays readable —
+    /// `DescribeTransitGateways` answers with it, and a repeat `DeleteTransitGateway` is
+    /// accepted and reports it — where an id the account never held stays a not-found. Its
+    /// caller-chosen bytes stay charged against the store's budget for exactly as long as the
+    /// record is held.
     ///
     /// "When you delete a transit gateway, we delete its default route table": a route table
     /// of the gateway cannot outlive it, so it goes here rather than being left reporting a
-    /// `TransitGatewayId` nothing resolves — and with each table go the associations and
-    /// propagations that named it. The caller-chosen bytes every removed record held go back
-    /// to the store's budget on exactly the terms the create charged them
-    /// ([`transit_gateway_payload_bytes`], [`transit_gateway_route_table_payload_bytes`]), and
-    /// so does the `available` move the clock still owed either.
-    pub fn remove_transit_gateway(&mut self, transit_gateway_id: &str) -> Option<TransitGateway> {
-        let transit_gateway = self.transit_gateways.remove(transit_gateway_id)?;
-        self.release_stored_bytes(transit_gateway_payload_bytes(&transit_gateway));
+    /// `TransitGatewayId` whose gateway takes no further work — and with each table go the
+    /// associations and propagations that named it. The caller-chosen bytes every removed
+    /// record held go back to the store's budget on exactly the terms the create charged them
+    /// ([`transit_gateway_route_table_payload_bytes`]), and so does the `available` move the
+    /// clock still owed either.
+    pub fn finish_transit_gateway_deletion(
+        &mut self,
+        transit_gateway_id: &str,
+    ) -> Option<TransitGateway> {
+        let transit_gateway = self.transit_gateways.get_mut(transit_gateway_id)?;
+        transit_gateway.state = Some(TRANSIT_GATEWAY_STATE_DELETED.to_string());
+        let view = transit_gateway.clone();
         self.transit_gateway_available_at.remove(transit_gateway_id);
         self.transit_gateway_delete_at.remove(transit_gateway_id);
-        // Which table was this gateway's default one is a fact about a gateway that is gone,
-        // so the entry goes with it rather than outliving every gateway the store ever held.
+        // Which table was this gateway's default one is a fact about a gateway that takes no
+        // further work, so the entry goes with the tables rather than outliving every gateway
+        // the store ever held.
         self.transit_gateway_default_route_table
             .remove(transit_gateway_id);
         let route_table_ids: Vec<String> = self
@@ -2628,7 +2969,7 @@ impl ComAmazonawsEc2Amazonec2State {
             self.transit_gateway_prefix_list_references
                 .retain(|(held, _), _| *held != route_table_id);
         }
-        Some(transit_gateway)
+        Some(view)
     }
 
     /// The attachments of `transit_gateway_id` whose KIND has to be deleted before the

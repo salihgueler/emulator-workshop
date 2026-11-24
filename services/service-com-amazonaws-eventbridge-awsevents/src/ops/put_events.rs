@@ -31,7 +31,9 @@
 //! `sns:Publish` for a topic, `states:StartExecution` for a state machine,
 //! `kinesis:PutRecord` for a data stream, `firehose:PutRecord` for a delivery
 //! stream, `logs:PutLogEvents` for a CloudWatch
-//! Logs log group),
+//! Logs log group, `execute-api:Invoke` for one method of a deployed API Gateway
+//! REST API stage, which is the signed HTTP request that stage serves
+//! ([`rest_api_stage`])),
 //! carrying the whole event envelope. A target that NAMES a `RoleArn` is reached
 //! by ACTING AS that role, so a role EventBridge cannot assume for the invoking
 //! rule fails the delivery whatever the target's kind is (the recorded behaviour
@@ -44,15 +46,22 @@
 //! the kinds AWS governs by the TARGET's own resource-based policy instead —
 //! "for Lambda functions, Amazon SNS topics and Amazon SQS queues, EventBridge
 //! relies on resource-based policies" — the call is made as this service's own
-//! principal, so that document alone decides the delivery and a target which has
+//! principal when the target names NO role, so that document alone decides the
+//! delivery and a target which has
 //! granted it nothing, or which denies it, receives nothing
-//! ([`crate::state::target_policy_admits`], read on a queue target and on a
+//! ([`crate::state::target_policy_decision`], read on a queue target and on a
 //! dead-letter queue by [`queue_delivery_refusal`], on a topic target by
 //! [`topic_delivery_refusal`], on a function target by
 //! [`function_delivery_refusal`] and on a log-group target by
 //! [`log_group_grants`]; what such a refusal REPORTS is the answer that
-//! target's own service gives it, so a queue's names the resource while a topic's
-//! and a function's name the permission). A topic target that is ENCRYPTED with a
+//! target's own service gives it, which for a target that IS there and refused
+//! this principal names the permission in each of those services). A target of
+//! one of those kinds that DOES name a role is reached as that role, and within
+//! one account "the resource-based policy and the identity-based policy are
+//! evaluated together, and access is granted if either allows it" — so the
+//! permissions in force on that role grant the call as well, while an explicit
+//! deny in the target's own document still refuses it whatever the role allows
+//! ([`role_grants_call`], [`admitted_by_target_or_role`]). A topic target that is ENCRYPTED with a
 //! customer managed key is decided by a second document as well — that key's own
 //! policy, since the publish has Amazon SNS generate a data key under it — so a
 //! key policy withholding `kms:GenerateDataKey` from this service is a delivery
@@ -69,7 +78,11 @@
 //! ([`crate::state::publication_refusal`]) as well as that role's policies. A
 //! forward the destination bus denies publishes nothing onto it, so none of its
 //! rules sees the event, and the refused event goes to the target's dead-letter
-//! queue carrying the condition.
+//! queue carrying the condition. A forward happens AT MOST ONCE per event: the
+//! copy published onto the destination bus is matched by that bus's rules and
+//! delivered to their targets, but a bus target of one of those rules does not
+//! forward it on ([`MAX_BUS_HOPS`]), so buses cannot be chained and no bus sees
+//! one event twice.
 //!
 //! Routing also feeds the ARCHIVES of the entry's bus: "if you do not specify a
 //! pattern to filter events sent to the archive, all events are sent to the
@@ -87,8 +100,12 @@
 //! `FailedEntryCount` is the number of entries that were
 //! NOT accepted, computed from those per-entry outcomes. An entry that does not
 //! provide each of `Detail`, `DetailType` and `Source` names no event, so it
-//! fails on its own — and a request in which NO entry provides all three is
-//! refused whole, as is one whose entries total more than the published size
+//! fails on its OWN ROW whatever the rest of the batch looks like — a batch no
+//! entry of which names an event is answered with every row failed, not refused
+//! as a request (the recorded answer to such a request is this per-entry
+//! envelope, which is what a `PutEvents` task's failure reports the rejected
+//! entries out of). What IS refused whole is a request whose entries total more
+//! than the published size
 //! bound ([`crate::state::MAX_ENTRY_SIZE_BYTES`]), which is charged on the
 //! request rather than on one entry. An entry whose `Source` claims the `aws.`
 //! namespace AWS
@@ -178,6 +195,50 @@ use api_destination::*;
 #[path = "put_events/queue_sends.rs"]
 pub(crate) mod queue_sends;
 pub(crate) use queue_sends::QueueSends;
+
+/// The Amazon ECS half of the delivery pass: the `RunTask` a rule makes when an
+/// event it matched reaches a target naming an ECS cluster.
+///
+/// The `#[path]` is what points the child at `ops/put_events/`, for the reason
+/// the api-destination module above gives.
+#[path = "put_events/ecs_task.rs"]
+mod ecs_task;
+// The items it holds are this module's own, for the reason the api-destination
+// glob above gives.
+use ecs_task::*;
+
+/// The API Gateway half of the delivery pass: the signed HTTP request made at the
+/// deployed REST API stage an `execute-api` target names, and the retries its
+/// target's `RetryPolicy` bounds.
+///
+/// The `#[path]` is what points the child at `ops/put_events/`, for the reason
+/// the api-destination module above gives. Its items are reached through the
+/// module name rather than through a glob: every one of them is about this one
+/// target kind, so naming it says which kind a line is deciding.
+#[path = "put_events/rest_api_stage.rs"]
+mod rest_api_stage;
+
+/// The AWS AppSync half of the delivery pass: the GraphQL operation a rule
+/// executes on the API field an `appsync` target names.
+///
+/// The `#[path]` is what points the child at `ops/put_events/`, for the reason
+/// the api-destination module above gives. Its items are reached through the
+/// module name rather than through a glob, for the reason the API Gateway module
+/// above gives.
+#[path = "put_events/app_sync.rs"]
+mod app_sync;
+
+/// The CloudWatch Logs half of the delivery pass: the log event a rule writes
+/// into the log group a target names, what the documents in force over that
+/// group admit of it, and the retries of a write that group would not take.
+///
+/// The `#[path]` is what points the child at `ops/put_events/`, for the reason
+/// the api-destination module above gives.
+#[path = "put_events/log_group.rs"]
+mod log_group;
+// The items it holds are this module's own, for the reason the api-destination
+// glob above gives.
+use log_group::*;
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -302,25 +363,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // PASS 1 — no lock, no routing: the checks that depend only on the
-        // entry itself, so a refusable entry never reaches the matcher.
+        // entry itself, so a refusable entry never reaches the matcher. Each of
+        // them fails its OWN entry: an entry's own property is reported on that
+        // entry's row of the answer, which is the channel this operation carries
+        // for exactly that (see this module's own documentation).
         let mut screened: Vec<Screened> = input
             .entries
             .into_iter()
             .map(|entry| screen(entry, now, service_publication))
             .collect();
-
-        // "If you submit a request in which NONE of the entries have each of
-        // these properties, EventBridge fails the entire request"
-        // (`PutEventsRequestEntry`'s documentation of `Detail`, `DetailType`
-        // and `Source`): a request in which every entry names no event at all
-        // is refused as a request, not reported entry by entry. The refusal
-        // names the property the FIRST entry was missing, so a caller sees
-        // which one to add.
-        if let Some(member) = all_entries_incomplete(&screened) {
-            return Err(crate::scaffolded::Scaffolded::validation(
-                crate::state::required_member_violation(member),
-            ));
-        }
 
         // PASS 1b — AUTHORIZE the publication, before an `EventId` is minted for
         // any entry. Publishing onto an event bus is the action
@@ -450,7 +501,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut failed = 0usize;
         for slot in screened {
             let accepted = match slot {
-                Screened::Refused { result, .. } => {
+                Screened::Refused(result) => {
                     failed += 1;
                     entries.push(result);
                     continue;
@@ -568,13 +619,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let iam = crate::state::iam_state(&*self.engine);
         let cloudwatch = crate::state::cloudwatch_state(&*self.engine);
         let glue = crate::state::glue_state(&*self.engine);
+        let appsync = crate::state::appsync_state(&*self.engine);
         let kms = crate::state::target_encryption::kms_state(&*self.engine);
+        // The base URL this emulator is reached at, which is where a delivery to
+        // an HTTP endpoint of it is addressed.
+        let endpoint = ctx.endpoint();
         let stores = Stores {
             iam: iam.as_ref(),
             cloudwatch: cloudwatch.as_ref(),
             glue: glue.as_ref(),
+            appsync: appsync.as_ref(),
             kms: kms.as_ref(),
             events: Some(&state),
+            endpoint: endpoint.as_str(),
         };
 
         // Every pattern match is counted on the matched rule's own
@@ -608,8 +665,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // An event-bus target re-publishes the event onto the bus it names,
         // whose own rules match the copy and deliver it, so the queue this pass
         // works from GROWS as such a target is reached ([`republish`]); every
-        // copy spends the same request budget, and the chain is bounded by
-        // [`MAX_BUS_HOPS`].
+        // copy spends the same request budget, and a copy that arrived by a
+        // forward is not forwarded on ([`MAX_BUS_HOPS`]).
         let mut budget = DeliveryBudget::new();
         let mut clients = Clients::default();
         // The messages this request's QUEUE targets are handed, sent to each queue
@@ -1062,31 +1119,12 @@ fn refused(code: &str, message: String) -> PutEventsResultEntry {
 
 /// What this call decided about one entry before any routing happened.
 enum Screened {
-    /// Refused by a check that needs no state at all. `missing` names the
-    /// required entry property the entry did not provide, when that is WHY it
-    /// was refused — which is what decides whether the whole request is
-    /// refused instead (see [`all_entries_incomplete`]).
-    Refused {
-        result: PutEventsResultEntry,
-        missing: Option<&'static str>,
-    },
+    /// Refused by a check that needs no state at all: a property of the ENTRY,
+    /// so it is reported on that entry's own row of the answer and the rest of
+    /// the batch is published.
+    Refused(PutEventsResultEntry),
     /// Acceptable so far; routing still has to resolve its bus.
     Accepted(Accepted),
-}
-
-/// The required entry property the FIRST entry is missing, when EVERY entry of
-/// the request is missing one of them — and `None` as soon as a single entry
-/// names an event, which is the case the per-entry failure envelope reports.
-fn all_entries_incomplete(screened: &[Screened]) -> Option<&'static str> {
-    let mut first: Option<&'static str> = None;
-    for slot in screened {
-        let missing = match slot {
-            Screened::Refused { missing, .. } => (*missing)?,
-            Screened::Accepted(_) => return None,
-        };
-        first = first.or(Some(missing));
-    }
-    first
 }
 
 /// The refusal the policies in force state against this request, or `None` when
@@ -1276,22 +1314,18 @@ fn screen(
         entry.detail_type.as_deref(),
         entry.detail.as_deref(),
     ) {
-        return Screened::Refused {
-            result: refused(
-                INVALID_ARGUMENT,
-                crate::state::required_member_violation(member),
-            ),
-            missing: Some(member),
-        };
+        return Screened::Refused(refused(
+            INVALID_ARGUMENT,
+            crate::state::required_member_violation(member),
+        ));
     }
 
     // The `aws.` namespace belongs to Amazon Web Services' own services: an
     // event whose `Source` is in it asserts an AWS service as its origin, and
     // nothing a caller can be granted lets it publish one. This is an entry's
     // own property, so the entry fails on its own row through the per-entry
-    // failure channel while the rest of the batch is still published. It is NOT
-    // a missing required property, so it never contributes to the whole-request
-    // refusal that an entry naming no event does.
+    // failure channel while the rest of the batch is still published — as every
+    // other property of one entry does.
     //
     // An emulated AWS service publishing ITS OWN events is the one origin the
     // namespace is for, and it never reaches this service over a socket: see
@@ -1301,13 +1335,10 @@ fn screen(
     let may_claim_namespace = service_publication
         && entry.source.as_deref().is_some_and(is_service_source);
     if !may_claim_namespace && entry.source.as_deref().is_some_and(is_reserved_source) {
-        return Screened::Refused {
-            result: refused(
-                NOT_AUTHORIZED_FOR_SOURCE,
-                NOT_AUTHORIZED_FOR_SOURCE_MESSAGE.to_string(),
-            ),
-            missing: None,
-        };
+        return Screened::Refused(refused(
+            NOT_AUTHORIZED_FOR_SOURCE,
+            NOT_AUTHORIZED_FOR_SOURCE_MESSAGE.to_string(),
+        ));
     }
 
     // A limit the entry's own documentation states while the model expresses
@@ -1315,10 +1346,7 @@ fn screen(
     // before this handler runs, and an entry past it is one AWS would not
     // publish, so it is failed per entry rather than published.
     if let Some(violation) = crate::state::entry_limit_violation(entry.detail_type.as_deref()) {
-        return Screened::Refused {
-            result: refused(INVALID_ARGUMENT, violation),
-            missing: None,
-        };
+        return Screened::Refused(refused(INVALID_ARGUMENT, violation));
     }
 
     // "PutEvents accepts the data in JSON format" and `Detail` is "a valid JSON
@@ -1332,10 +1360,7 @@ fn screen(
     // a document past the bound is refused here without being read.
     if let Some(detail) = entry.detail.as_deref() {
         if let Err(refusal) = crate::state::validate_detail(detail) {
-            return Screened::Refused {
-                result: refused(MALFORMED_DETAIL, refusal.message()),
-                missing: None,
-            };
+            return Screened::Refused(refused(MALFORMED_DETAIL, refusal.message()));
         }
     }
 
@@ -1479,6 +1504,15 @@ pub(crate) fn route_within(
 ) -> Option<Vec<MatchedRule>> {
     let mut matched: Vec<MatchedRule> = Vec::new();
     for rule in rules {
+        // The one class of event a rule's STATE decides a match on, ahead of its
+        // pattern: a read-only management event of the CloudTrail channel is
+        // matched only by a rule enabled for all of them.
+        if !crate::state::cloudtrail_management_events::matched_by_state(
+            envelope,
+            rule.admits_read_only_management_events,
+        ) {
+            continue;
+        }
         if crate::state::event_pattern::matches_parsed(&rule.pattern, envelope, budget) {
             matched.push(MatchedRule {
                 name: rule.name.clone(),
@@ -1554,6 +1588,10 @@ pub(crate) struct CompiledRule {
     name: String,
     pattern: ::serde_json::Map<String, ::serde_json::Value>,
     targets: Vec<CompiledTarget>,
+    /// Whether this rule is matched against the READ-ONLY management events
+    /// CloudTrail delivers, which is its `State`'s to decide
+    /// (`crate::state::cloudtrail_management_events`).
+    admits_read_only_management_events: bool,
 }
 
 /// One archive of a bus, ready to capture: its name and the parsed `EventPattern`
@@ -1679,6 +1717,17 @@ pub(crate) struct CompiledTarget {
     /// `None` for a target carrying no `SqsParameters`, which is every standard
     /// queue: such a message belongs to no group.
     message_group_id: Option<String>,
+    /// `Target$EcsParameters`: "the Amazon ECS task definition and task count to
+    /// be used, if the event target is an Amazon ECS task" — the whole of what
+    /// the `RunTask` an ECS cluster target is invoked by is made of
+    /// ([`ecs_task::run`]). `None` for a target that is not one.
+    ecs_parameters: Option<EcsParameters>,
+    /// `AppSyncParameters$GraphQLOperation`: "the GraphQL operation; that is, the
+    /// query, mutation, or subscription to be parsed and executed by the GraphQL
+    /// service" — what an AWS AppSync API target's delivery EXECUTES on the field
+    /// its ARN names ([`app_sync::execute_graphql_operation`]). `None` for a
+    /// target that is not one, and for one carrying no `AppSyncParameters`.
+    graphql_operation: Option<String>,
 }
 
 impl CompiledTarget {
@@ -1779,6 +1828,8 @@ impl CompiledRule {
             name: rule.name.clone(),
             pattern,
             targets: compiled_targets(rule, store),
+            admits_read_only_management_events:
+                crate::state::cloudtrail_management_events::admits_read_only(rule),
         })
     }
 }
@@ -1834,6 +1885,12 @@ pub(crate) fn compiled_targets(
                 .sqs_parameters
                 .as_ref()
                 .and_then(|parameters| parameters.message_group_id.clone()),
+            ecs_parameters: target.raw.ecs_parameters.clone(),
+            graphql_operation: target
+                .raw
+                .app_sync_parameters
+                .as_ref()
+                .and_then(|parameters| parameters.graph_ql_operation.clone()),
         })
         .collect()
 }
@@ -2064,10 +2121,11 @@ pub(crate) async fn deliver(
         return Handed::BudgetSpent;
     }
 
-    // What a RETRIED invocation spent, filled in by the invocation that retries
-    // (see [`invoke_api_destination`]) and read by the dead-letter message
-    // below; `None` for an invocation nothing retried.
-    let mut retries: Option<Retries> = None;
+    // What this delivery's invocation SPENT, filled in by the invocation that
+    // makes the attempts (see [`invoke_api_destination`]): how many it made,
+    // which is what the attempts are counted from, and the retry accounting the
+    // dead-letter message below reports.
+    let mut spent = Spent::default();
     // A role EventBridge cannot assume fails the delivery first of all; a role it
     // can assume is asked next whether the policies in force on it allow the
     // target's own API call, which is a question about THAT call and so is asked
@@ -2080,13 +2138,46 @@ pub(crate) async fn deliver(
     let outcome = if let Some((code, message)) = unassumable {
         crate::state::InvocationOutcome::Failed { code, message }
     } else if let Some(kind) = kind {
+        // The RESOURCE an AppSync field target's `appsync:GraphQL` is performed
+        // on, which is neither the target's own ARN nor anything the target
+        // states: it is a field the operation SELECTS, resolved through the API
+        // itself ([`app_sync::action_resources`]) — the first of them here, and
+        // every one of them where the role's grant is decided
+        // ([`app_sync::invoke_authorization_refusal`]). Nothing resolved leaves the
+        // decision to be taken over the target's own ARN, as it is for every other
+        // kind.
+        let graphql_resource = match kind {
+            TargetKind::GraphqlApiField => {
+                app_sync::action_resources(stores, handover).into_iter().next()
+            }
+            _ => None,
+        };
         let attempt = crate::state::DeliveryAttempt {
             rule: handover.rule,
             target_id: &target.id,
             action: kind.action(),
-            resource: &target.arn,
+            // The resource that action is performed ON, which is the target's own
+            // ARN for every kind but one ([`TargetKind::action_resource`]).
+            resource: graphql_resource
+                .as_deref()
+                .unwrap_or_else(|| kind.action_resource(handover)),
         };
-        match role_refusal(stores.iam, role_arn, handover.rule_arn, &attempt) {
+        // A target reached AS a role is one whose own API call that role's
+        // permissions can grant: within one account "the resource-based policy and
+        // the identity-based policy are evaluated together, and access is granted
+        // if either allows it". So for the kinds whose call AWS governs by the
+        // TARGET's own document ([`invoked_under_target_role`] answers no for
+        // them, which is why `role_arn` above is `None` there), the role the
+        // caller named is a SECOND grant of the same call — read once per handover
+        // and handed to the invocation, which would otherwise read that document
+        // alone ([`role_grants_call`]). A log-group write is made of TWO calls and
+        // asks for each of them where it decides them
+        // ([`log_group::log_group_grants`]), so the one answer about this
+        // delivery's own action is of no use to it and is not read for it.
+        let role_grants = role_arn.is_none()
+            && !matches!(kind, TargetKind::LogGroup)
+            && role_grants_call(stores, named_role, handover, &attempt);
+        match kind.role_bars(stores, role_arn, handover, &attempt) {
             Some((code, message)) => crate::state::InvocationOutcome::Failed { code, message },
             // "Input: valid JSON text passed to the target": what a target is
             // handed is a JSON document, so an input this delivery rendered that
@@ -2106,8 +2197,8 @@ pub(crate) async fn deliver(
                     }
                     match kind
                         .invoke(
-                            callback, clients, stores, region, handover, body, &mut retries,
-                            budget, sends,
+                            callback, clients, stores, region, handover, body, &mut spent,
+                            budget, sends, role_grants,
                         )
                         .await
                     {
@@ -2138,13 +2229,19 @@ pub(crate) async fn deliver(
         handover,
         body,
         &outcome,
-        retries.as_ref(),
+        spent.retries.as_ref(),
     )
     .await;
     // Every handover that reached the target's API is counted on the rule's own
     // invocation metrics, whichever way it went — a rule that is delivering is
     // as observable as one that is failing.
-    count_invocation(stores.cloudwatch, handover, &outcome, dead_lettered);
+    count_invocation(
+        stores.cloudwatch,
+        handover,
+        &outcome,
+        spent.attempts,
+        dead_lettered,
+    );
     Handed::Outcome(outcome)
 }
 
@@ -2298,12 +2395,25 @@ pub(crate) struct Stores<'a> {
     /// generated under it
     /// ([`crate::state::target_encryption::generate_data_key_denied`]).
     pub(crate) kms: Option<&'a ::engine::ServiceState<crate::state::target_encryption::KmsState>>,
+    /// The AppSync store the API an `appsync` target names is served from: the
+    /// GraphQL operation such a delivery executes is handed to that API's own
+    /// `GRAPHQL` endpoint through it ([`app_sync`]). `None` is an engine with no
+    /// AppSync mounted, which is a gap in this emulator rather than a refusal, so
+    /// nothing is attempted and nothing is invented in its place.
+    pub(crate) appsync: Option<&'a ::engine::ServiceState<crate::state::AppSyncState>>,
     /// This service's OWN store: where an api-destination invocation the
     /// destination's rate has deferred books its slot and is recorded when it is
     /// made ([`deferred`]). `None` is a delivery with no store to pace against,
     /// which is invoked without pacing rather than withheld.
     pub(crate) events:
         Option<&'a ::engine::ServiceState<crate::state::ComAmazonawsEventbridgeAwseventsState>>,
+    /// The base URL this emulator is reached at
+    /// ([`smithy_server_runtime::OperationContext::endpoint`]), which is what a
+    /// delivery to a target that is an HTTP ENDPOINT addresses: the invoke URL of
+    /// an API Gateway REST API stage is announced under this base
+    /// ([`rest_api_stage`]), because the host AWS publishes for one resolves
+    /// nowhere on the machine this emulator runs on.
+    pub(crate) endpoint: &'a str,
 }
 
 /// Hand ONE routed event to the Glue workflow `arn` names, and answer what came
@@ -2523,11 +2633,15 @@ fn invalid_input_refusal(body: &str) -> Option<crate::state::InvocationOutcome> 
 
 /// How many event-bus targets ONE published event may be re-published through.
 ///
-/// This operation's OWN bound, not a limit AWS publishes. A bus whose target is
-/// another bus can be chained, and two buses that name each other would
-/// otherwise re-publish for ever; a copy that has already crossed this many
-/// buses is not re-published again and says so in the log.
-const MAX_BUS_HOPS: usize = 2;
+/// EventBridge forwards an event between buses AT MOST ONCE: a bus target
+/// publishes the event onto the bus it names, and that bus does not forward it
+/// on, so buses cannot be chained and an event is never seen twice on one bus.
+/// A copy that reached its bus BY a forward is therefore not re-published again,
+/// whatever the Region of the bus its own rules name, and the handover says so
+/// in the log. That the bound is also what keeps two buses naming each other
+/// from re-publishing for ever is a consequence of the rule rather than its
+/// reason.
+const MAX_BUS_HOPS: usize = 1;
 
 /// The event bus a target's ARN names: the Region it lives in and its name —
 /// `None` when the ARN names anything else.
@@ -2565,7 +2679,9 @@ fn event_bus_target(arn: &str) -> Option<BusTarget> {
 /// targets — the bus is reached by publishing, not by an API call to another
 /// service. The copy is the SAME event with a NEW event id: every other member
 /// of the envelope is carried over, the `region` it was published in included,
-/// so a rule of the other Region sees where the event came from.
+/// so a rule of the other Region sees where the event came from. The forward
+/// happens at most once per event: a copy that reached its bus BY a forward is
+/// not forwarded on ([`MAX_BUS_HOPS`]).
 ///
 /// The handover spends the request's own delivery budget — charged BEFORE
 /// anything about it is decided, so every outcome it can have, a refusal and the
@@ -2627,8 +2743,9 @@ async fn republish(
     }
     if dispatch.hops >= MAX_BUS_HOPS {
         return crate::state::InvocationOutcome::NotAttempted(format!(
-            "this event has already been re-published through {MAX_BUS_HOPS} event-bus \
-             target(s), which is this emulator's bound on such a chain"
+            "this event reached event bus {} by a forward from another bus, and EventBridge \
+             forwards an event between buses at most once, so it is not forwarded on",
+            dispatch.bus
         ));
     }
     let mut envelope = match crate::state::parse_delivered_event(handover.rendered) {
@@ -2808,6 +2925,61 @@ fn assume_role_refusal(
     crate::state::role_assumption::assume_role_refusal(role_arn, rule_arn, &iam.lock())
 }
 
+/// Whether the documents in force over a target admit this delivery: the
+/// target's OWN resource-based policy, and the role the target names where it
+/// grants the same call (`role_grants`, see [`role_grants_call`]).
+///
+/// IAM's order spans the whole set, so an explicit `Deny` in the target's own
+/// document refuses the delivery whatever the role is allowed — "the
+/// resource-based policy and the identity-based policy are evaluated together,
+/// and access is granted if either allows it" is about the ALLOWs. A document
+/// that states nothing about the call grants nothing itself, which leaves the
+/// role's own grant deciding, and a target carrying no policy at all is in that
+/// same position.
+fn admitted_by_target_or_role(
+    policy: Option<&str>,
+    attempt: &crate::state::DeliveryAttempt<'_>,
+    rule_arn: &str,
+    role_grants: bool,
+) -> bool {
+    let decision = policy.map_or(
+        ::service_common::iam_authorization::Decision::NotStated,
+        |document| crate::state::target_policy_decision(document, attempt, rule_arn),
+    );
+    match decision {
+        ::service_common::iam_authorization::Decision::Allowed => true,
+        ::service_common::iam_authorization::Decision::Denied => false,
+        ::service_common::iam_authorization::Decision::NotStated => role_grants,
+    }
+}
+
+/// Whether the role the target names GRANTS `attempt` itself, as the account's
+/// IAM records show it — [`crate::state::role_grant::role_grants_delivery`],
+/// asked here with the IAM guard held for the read alone.
+///
+/// Asked of the kinds whose call AWS governs by the TARGET's own resource-based
+/// policy, where a role the caller named is the identity the call is made as and
+/// so a second grant of it (see that module): `false` for a target naming no
+/// role, for a role the account does not hold and for one whose documents do not
+/// allow the call, each of which leaves the target's own document deciding the
+/// delivery.
+fn role_grants_call(
+    stores: &Stores<'_>,
+    role_arn: Option<&str>,
+    handover: &Handover<'_>,
+    attempt: &crate::state::DeliveryAttempt<'_>,
+) -> bool {
+    let Some(iam) = stores.iam else {
+        return false;
+    };
+    crate::state::role_grant::role_grants_delivery(
+        role_arn,
+        handover.rule_arn,
+        attempt,
+        &iam.lock(),
+    )
+}
+
 /// What is recorded for a handover to a target this emulator makes no API call
 /// for: which service it would have been made on, and that there is no
 /// invocation for it. Nothing is invented in its place.
@@ -2891,6 +3063,20 @@ enum TargetKind {
     /// the target receives as the record's data, which that stream then buffers
     /// and delivers to its own destination.
     DeliveryStream,
+    /// An Amazon ECS cluster: `ecs:RunTask` running the task the target's
+    /// `EcsParameters` describe in that cluster, with what the target receives as
+    /// the run's `overrides` (see [`ecs_task::run`]).
+    EcsTask,
+    /// One method of a deployed API Gateway REST API stage: the `execute-api:Invoke`
+    /// the target's ARN names, made as the signed HTTP request that stage serves,
+    /// carrying what the target receives as the body (see
+    /// [`rest_api_stage::invoke_rest_api_stage`]).
+    RestApiStage,
+    /// One field of an AWS AppSync GraphQL API: the `appsync:GraphQL` the target's
+    /// ARN names, made by EXECUTING the target's own `GraphQLOperation` on that
+    /// API with what the target receives as the operation's variables (see
+    /// [`app_sync::execute_graphql_operation`]).
+    GraphqlApiField,
 }
 
 /// The ARN namespace of Amazon SQS, whose queues a rule delivers to.
@@ -3014,6 +3200,25 @@ impl TargetKind {
             {
                 Some(Self::DeliveryStream)
             }
+            // A cluster's ARN names the cluster directly (`cluster/<name>`): a
+            // resource addressing something WITHIN a cluster (one of its tasks,
+            // one of its services) is not a cluster, so no task is run for it.
+            ECS_ARN_NAMESPACE if ecs_task::cluster_in_arn(arn).is_some() => Some(Self::EcsTask),
+            // An invoke ARN names the api, the stage, the verb and the resource
+            // path ONE request is made to: an ARN stating fewer of those names no
+            // request at all ([`rest_api_stage::addressed_stage`]).
+            rest_api_stage::EXECUTE_API_ARN_NAMESPACE
+                if rest_api_stage::addressed_stage(arn).is_some() =>
+            {
+                Some(Self::RestApiStage)
+            }
+            // An AppSync target's ARN names the API's published GraphQL ENDPOINT, or the
+            // API (and optionally one field of it) by id: an ARN naming fewer of those
+            // names addresses no API, so no operation is executed for it
+            // ([`app_sync::addressed`]).
+            app_sync::APPSYNC_ARN_NAMESPACE if app_sync::addressed(arn).is_some() => {
+                Some(Self::GraphqlApiField)
+            }
             _ => None,
         }
     }
@@ -3035,6 +3240,58 @@ impl TargetKind {
             Self::Pipeline => "codepipeline:StartPipelineExecution",
             Self::LogGroup => crate::state::log_group_target::PUT_LOG_EVENTS_ACTION,
             Self::DeliveryStream => "firehose:PutRecord",
+            Self::EcsTask => crate::state::ecs_target::RUN_TASK_ACTION,
+            Self::RestApiStage => rest_api_stage::INVOKE_ACTION,
+            Self::GraphqlApiField => app_sync::GRAPHQL_ACTION,
+        }
+    }
+
+    /// The RESOURCE the action [`Self::action`] names is performed ON, which is
+    /// what a grant in force on the target's role has to cover.
+    ///
+    /// The target's own ARN for every kind but one: an `ecs:RunTask` is performed
+    /// on the TASK DEFINITION the run names — the resource type Amazon ECS
+    /// publishes for that action — with the cluster the task is placed in carried
+    /// as a condition key instead ([`ecs_task::run_resource`]).
+    fn action_resource<'a>(self, handover: &Handover<'a>) -> &'a str {
+        match self {
+            Self::EcsTask => ecs_task::run_resource(handover),
+            _ => handover.target.arn.as_str(),
+        }
+    }
+
+    /// Why the policies in force on the target's role bar this invocation, or
+    /// `None` when nothing of the kind can be shown.
+    ///
+    /// The shared decision for every kind AWS invokes under that role
+    /// ([`role_refusal`]), which an ECS task run takes with the cluster it places
+    /// into published as a condition key
+    /// ([`ecs_task::run_authorization_refusal`]) and which an invoke of an API
+    /// Gateway stage REPORTS as the answer the endpoint gives an identity that may
+    /// not invoke it ([`rest_api_stage::invoke_authorization_refusal`]) — as an
+    /// AppSync field's execution reports it as the answer that API's endpoint gives
+    /// such an identity ([`app_sync::invoke_authorization_refusal`]).
+    fn role_bars(
+        self,
+        stores: &Stores<'_>,
+        role_arn: Option<&str>,
+        handover: &Handover<'_>,
+        attempt: &crate::state::DeliveryAttempt<'_>,
+    ) -> Option<(String, String)> {
+        let iam = stores.iam;
+        match self {
+            Self::EcsTask => ecs_task::run_authorization_refusal(iam, role_arn, handover, attempt),
+            Self::RestApiStage => rest_api_stage::invoke_authorization_refusal(
+                iam,
+                role_arn,
+                handover,
+                attempt,
+                stores.endpoint,
+            ),
+            Self::GraphqlApiField => {
+                app_sync::invoke_authorization_refusal(stores, role_arn, handover, attempt)
+            }
+            _ => role_refusal(iam, role_arn, handover.rule_arn, attempt),
         }
     }
 
@@ -3045,6 +3302,12 @@ impl TargetKind {
     /// is recorded as NOT ATTEMPTED rather than counted as a failed invocation:
     /// dead-lettering an event for a gap in the emulator would report a failure
     /// that AWS never produces.
+    ///
+    /// `role_grants` is what the ROLE the target names says about this call, for
+    /// the kinds whose call AWS otherwise governs by the target's own
+    /// resource-based policy ([`role_grants_call`]): a delivery made as a role
+    /// that may make the call is admitted by that role, so the target's own
+    /// document is not what decides it and is not read.
     #[allow(clippy::too_many_arguments)]
     async fn invoke(
         self,
@@ -3054,9 +3317,10 @@ impl TargetKind {
         region: &str,
         handover: &Handover<'_>,
         body: &str,
-        retries: &mut Option<Retries>,
+        spent: &mut Spent,
         budget: &mut DeliveryBudget,
         sends: &mut QueueSends,
+        role_grants: bool,
     ) -> Option<crate::state::InvocationOutcome> {
         let target = handover.target;
         let arn = target.arn.as_str();
@@ -3072,7 +3336,14 @@ impl TargetKind {
             // what that batch answered, not one that was skipped.
             Self::Queue => {
                 match queue_sends::hand_over(
-                    callback, clients, stores, region, handover, body, sends,
+                    callback,
+                    clients,
+                    stores,
+                    region,
+                    handover,
+                    body,
+                    sends,
+                    role_grants,
                 )
                 .await
                 {
@@ -3085,13 +3356,16 @@ impl TargetKind {
                 // for the reason the queue branch above gives.
                 let client = clients.lambda(callback, region).clone();
                 // The FUNCTION's own resource-based policy decides this delivery
-                // before anything is invoked ([`function_delivery_refusal`]). It
-                // is read ONCE per request per function
-                // ([`Clients::function_policy`]), for the reason the queue branch
-                // above gives.
+                // before anything is invoked ([`function_delivery_refusal`]),
+                // together with the ROLE the target names where it grants the
+                // invocation too — and an explicit deny in that document still
+                // refuses whatever the role allows
+                // ([`admitted_by_target_or_role`]). It is read ONCE per request
+                // per function ([`Clients::function_policy`]), for the reason the
+                // queue branch above gives.
                 let policy = clients.function_policy(&client, arn).await;
                 if let Some(refusal) =
-                    function_delivery_refusal(policy, arn, self.action(), handover)
+                    function_delivery_refusal(policy, arn, self.action(), handover, role_grants)
                 {
                     return Some(refusal);
                 }
@@ -3120,9 +3394,13 @@ impl TargetKind {
                 // request per topic ([`Clients::topic_attributes`]), for the
                 // reason the queue branch above gives.
                 let attributes = clients.topic_attributes(&client, arn).await;
-                if let Some(refusal) =
-                    topic_delivery_refusal(attributes.as_ref(), arn, self.action(), handover)
-                {
+                if let Some(refusal) = topic_delivery_refusal(
+                    attributes.as_ref(),
+                    arn,
+                    self.action(),
+                    handover,
+                    role_grants,
+                ) {
                     return Some(refusal);
                 }
                 if let Some(refusal) =
@@ -3187,7 +3465,7 @@ impl TargetKind {
                 // name is resolved and nothing outside this process can be
                 // reached, so the endpoint's host, scheme and address range
                 // decide nothing but which emulated service claims it.
-                invoke_api_destination(callback, handover, body, retries, budget).await
+                invoke_api_destination(callback, handover, body, spent, budget).await
             }
             // A Glue workflow is reached through the store of the Glue service
             // in this SAME engine rather than through a client: the ingress
@@ -3228,8 +3506,18 @@ impl TargetKind {
                 // gives a cancellation or shutdown signal somewhere to land
                 // before it starts, as the stream branch above does.
                 ::tokio::task::yield_now().await;
-                deliver_log_event(callback, clients, region, arn, self.action(), handover, body)
-                    .await
+                deliver_log_event(
+                    callback,
+                    clients,
+                    stores,
+                    region,
+                    arn,
+                    self.action(),
+                    handover,
+                    body,
+                    spent,
+                )
+                .await
             }
             Self::DeliveryStream => {
                 // `PutRecord` addresses the stream by NAME
@@ -3266,6 +3554,38 @@ impl TargetKind {
                     )),
                 }
             }
+            Self::EcsTask => {
+                // Reading the delivered text back as the run's overrides is CPU
+                // work on this worker: yielding first gives a cancellation or
+                // shutdown signal somewhere to land before it starts, as the
+                // stream branch above does.
+                ::tokio::task::yield_now().await;
+                ecs_task::run(callback, clients, stores, region, handover, body).await
+            }
+            Self::RestApiStage => {
+                // The stage is reached over the IN-PROCESS emulator transport, the
+                // way an api destination's endpoint is: the invoke url names the
+                // api this emulator holds rather than a name anything resolves, so
+                // no socket is opened and nothing outside this process is reached.
+                rest_api_stage::invoke_rest_api_stage(
+                    callback,
+                    stores.endpoint,
+                    region,
+                    handover,
+                    body,
+                    spent,
+                    budget,
+                )
+                .await
+            }
+            Self::GraphqlApiField => {
+                // The API's own `GRAPHQL` endpoint EXECUTES the operation, in this
+                // same process: that endpoint is a socket the AppSync service
+                // serves per API rather than a route of this emulator's front
+                // door, so the request is handed to the very code it serves and no
+                // socket is opened ([`app_sync`]).
+                app_sync::execute_graphql_operation(callback, stores, region, handover, body).await
+            }
         })
     }
 
@@ -3282,6 +3602,9 @@ impl TargetKind {
             Self::Pipeline => CODEPIPELINE_ARN_NAMESPACE,
             Self::LogGroup => crate::state::log_group_target::LOGS_ARN_NAMESPACE,
             Self::DeliveryStream => FIREHOSE_ARN_NAMESPACE,
+            Self::EcsTask => ECS_ARN_NAMESPACE,
+            Self::RestApiStage => rest_api_stage::EXECUTE_API_ARN_NAMESPACE,
+            Self::GraphqlApiField => app_sync::APPSYNC_ARN_NAMESPACE,
         }
     }
 }
@@ -3432,7 +3755,7 @@ fn delivery_condition(code: &str) -> &'static str {
 /// `smithy_query(query="operation", operation="SendMessage"|"Invoke"|"Publish"|
 /// "StartExecution"|"PutRecord"|"StartPipelineExecution"|"PutLogEvents")` names
 /// the shapes, and `query="shape"` carries the `awsQueryError` code of each.
-const TARGET_RESOURCE_ABSENT_CODES: [&str; 8] = [
+const TARGET_RESOURCE_ABSENT_CODES: [&str; 9] = [
     // Amazon SQS: `QueueDoesNotExist`, whose query code is the prefixed one.
     "AWS.SimpleQueueService.NonExistentQueue",
     "QueueDoesNotExist",
@@ -3448,6 +3771,10 @@ const TARGET_RESOURCE_ABSENT_CODES: [&str; 8] = [
     "PipelineNotFoundException",
     // Amazon SNS's `NotFoundException` under its shape name.
     "NotFoundException",
+    // Amazon ECS, whose `RunTask` answers this for a cluster the account holds
+    // none of (`smithy_query(query="operation", operation="RunTask")` of that
+    // service names `ClusterNotFoundException`).
+    "ClusterNotFoundException",
 ];
 
 /// Every error code a target's service answers when it refuses the IDENTITY the
@@ -3466,6 +3793,26 @@ const TARGET_ACCESS_DENIED_CODES: [&str; 9] = [
     "KMSAccessDeniedException",
     "KMS.AccessDeniedException",
 ];
+
+/// What ONE delivery's invocation SPENT, reported by the invocation that spent
+/// it.
+///
+/// The attempts are recorded where they are MADE, whatever each attempt came to,
+/// rather than inferred from what the delivery ended as: a delivery accepted on
+/// its third attempt spent three attempts, and that is what the rule's attempt
+/// counter counts ([`count_invocation`]). The retry accounting is a separate fact
+/// about the attempts that FAILED, which only the dead-letter message reports
+/// ([`Retries`]).
+#[derive(Default)]
+struct Spent {
+    /// How many attempts the invocation made. `0` where the invocation reports
+    /// none of its own, which is every target kind whose handover is the ONE call
+    /// it makes — the kinds retried here are the ones that report this.
+    attempts: i32,
+    /// What a RETRIED invocation spent, as the dead-letter message reports it, or
+    /// `None` where there is no retry accounting to report for it.
+    retries: Option<Retries>,
+}
 
 /// What a RETRIED invocation spent, as the dead-letter message reports it.
 struct Retries {
@@ -3490,10 +3837,14 @@ const STRING_ATTRIBUTE_TYPE: &str = "String";
 /// queues, EventBridge relies on resource-based policies", and the call it makes
 /// on a queue is `sqs:SendMessage` as the service principal
 /// [`crate::state::SERVICE_PRINCIPAL`]. So the queue's OWN `Policy` attribute
-/// decides this delivery ([`crate::state::target_policy_admits`]): nothing is
+/// decides this delivery ([`crate::state::target_policy_decision`]): nothing is
 /// enqueued without a grant for that principal, an explicit deny refuses whatever
 /// else is granted, and a grant scoped by `aws:SourceArn` authorizes the
-/// deliveries of the rule it names and no other. For an ENCRYPTED queue there is
+/// deliveries of the rule it names and no other. A target naming a ROLE that may
+/// make the send is admitted by that role as well (`role_grants`, see
+/// [`role_grants_call`]), while an explicit deny in the queue's own document
+/// refuses the send whatever the role allows ([`admitted_by_target_or_role`]).
+/// For an ENCRYPTED queue there is
 /// a second document — the policy of the key its messages are encrypted under
 /// ([`queue_key_refusal`]) — and the delivery needs both.
 ///
@@ -3501,7 +3852,12 @@ const STRING_ATTRIBUTE_TYPE: &str = "String";
 /// dead-lettered and counted on `FailedInvocations` like any other failed
 /// invocation (see [`deliver`]), under the condition and sentence the refusing
 /// service's own answer gives it ([`crate::state::queue_access_refusal`] for the
-/// policy, [`queue_key_send_refusal`] for the key).
+/// policy, [`queue_key_send_refusal`] for the key) — each one's condition read off
+/// that answer's error code through the one classifier every answered refusal goes
+/// through ([`delivery_condition`]), which puts both in the class of a call an
+/// existing target refused: Amazon SQS answers a send its queue's documents
+/// withhold with its authorization code, and the key's refusal comes back as that
+/// service's `KMS.AccessDeniedException`.
 ///
 /// The attributes are read through the queue's own `GetQueueAttributes`, so what
 /// decides a delivery is what a client's last write left on the queue — a policy
@@ -3510,6 +3866,7 @@ const STRING_ATTRIBUTE_TYPE: &str = "String";
 /// `None`): the `SendMessage` that follows reports what such a queue answers,
 /// which is the queue's own refusal rather than a verdict read off a document
 /// this never saw.
+#[allow(clippy::too_many_arguments)]
 fn queue_delivery_refusal(
     attributes: Option<&QueueAttributes>,
     kms: Option<&::engine::ServiceState<crate::state::target_encryption::KmsState>>,
@@ -3518,6 +3875,7 @@ fn queue_delivery_refusal(
     action: &str,
     resource: &str,
     handover: &Handover<'_>,
+    role_grants: bool,
 ) -> Option<crate::state::InvocationOutcome> {
     let attributes = attributes?;
     let attempt = crate::state::DeliveryAttempt {
@@ -3526,10 +3884,11 @@ fn queue_delivery_refusal(
         action,
         resource,
     };
-    if !crate::state::target_policy_admits(
+    if !admitted_by_target_or_role(
         attributes.policy.as_deref(),
         &attempt,
         handover.rule_arn,
+        role_grants,
     ) {
         ::tracing::warn!(
             queue = %queue_url,
@@ -3538,8 +3897,11 @@ fn queue_delivery_refusal(
             "an EventBridge delivery was withheld: the queue's own policy does not allow this \
              service to send it a message"
         );
-        let (code, message) = crate::state::queue_access_refusal(resource);
-        return Some(crate::state::InvocationOutcome::Failed { code, message });
+        let (code, message) = crate::state::queue_access_refusal(resource, action);
+        return Some(crate::state::InvocationOutcome::Failed {
+            code: delivery_condition(code).to_string(),
+            message,
+        });
     }
     queue_key_refusal(kms, attributes, region, resource, handover)
 }
@@ -3745,11 +4107,15 @@ async fn read_queue_attributes(
 /// Lambda functions, Amazon SNS topics and Amazon SQS queues, EventBridge relies
 /// on resource-based policies", and the call it makes on a topic is `sns:Publish`
 /// as the service principal [`crate::state::SERVICE_PRINCIPAL`] — so the TOPIC's
-/// own access policy is the only document in force over this delivery and what it
-/// states decides it ([`crate::state::target_policy_admits`]): nothing is
+/// own access policy is the only document in force over this delivery when the
+/// target names no role and what it states decides it
+/// ([`crate::state::target_policy_decision`]): nothing is
 /// published without a grant for that principal, an explicit deny refuses
 /// whatever else is granted, and a grant scoped by `aws:SourceArn` authorizes the
-/// deliveries of the rule it names and no other. A topic carrying only the policy
+/// deliveries of the rule it names and no other. A target naming a ROLE that may
+/// publish is admitted by that role as well (`role_grants`, see
+/// [`role_grants_call`]), while an explicit deny in the topic's own policy refuses
+/// the publish whatever the role allows ([`admitted_by_target_or_role`]). A topic carrying only the policy
 /// Amazon SNS generates for its owner has granted this service nothing, so the
 /// publish is refused until a statement grants it.
 ///
@@ -3772,6 +4138,7 @@ fn topic_delivery_refusal(
     topic_arn: &str,
     action: &str,
     handover: &Handover<'_>,
+    role_grants: bool,
 ) -> Option<crate::state::InvocationOutcome> {
     let policy = attributes?.policy.clone();
     let attempt = crate::state::DeliveryAttempt {
@@ -3780,7 +4147,12 @@ fn topic_delivery_refusal(
         action,
         resource: topic_arn,
     };
-    if crate::state::target_policy_admits(policy.as_deref(), &attempt, handover.rule_arn) {
+    if admitted_by_target_or_role(
+        policy.as_deref(),
+        &attempt,
+        handover.rule_arn,
+        role_grants,
+    ) {
         return None;
     }
     ::tracing::warn!(
@@ -3865,7 +4237,7 @@ const SNS_AUTHORIZATION_ERROR_STATUS: u16 = 403;
 /// not publish to, because the topic granted this service nothing.
 ///
 /// The topic's own policy is what governs the delivery
-/// ([`crate::state::target_policy_admits`]), and what the delivery SEES when that
+/// ([`crate::state::target_policy_decision`]), and what the delivery SEES when that
 /// document grants nothing is Amazon SNS's own refusal of the `sns:Publish`: the
 /// authorization sentence naming the principal the call was made as, the action
 /// and the topic, followed by the metadata block an AWS error carries — the
@@ -3997,10 +4369,13 @@ const KMS_GENERATE_DATA_KEY_OPERATION: &str = "GenerateDataKey";
 /// call it makes on a function is `lambda:InvokeFunction` as the service
 /// principal [`crate::state::SERVICE_PRINCIPAL`] — so the FUNCTION's own policy
 /// is the only document in force over this delivery and what it states decides it
-/// ([`crate::state::target_policy_admits`]): nothing is invoked without a grant
+/// ([`crate::state::target_policy_decision`]): nothing is invoked without a grant
 /// for that principal, an explicit deny refuses whatever else is granted, and a
 /// grant scoped by `aws:SourceArn` authorizes the deliveries of the rule it names
-/// and no other. A function carrying no policy at all has granted this service
+/// and no other. A target naming a ROLE that may invoke the function is admitted
+/// by that role as well (`role_grants`, see [`role_grants_call`]), while an
+/// explicit deny in the function's own policy refuses the invocation whatever the
+/// role allows ([`admitted_by_target_or_role`]). A function carrying no policy at all has granted this service
 /// nothing, so the invocation is withheld until a statement grants it — and a
 /// target that is no longer there is in exactly that position, since the document
 /// that would have admitted the invocation is as absent in one case as in the
@@ -4027,6 +4402,7 @@ fn function_delivery_refusal(
     function_arn: &str,
     action: &str,
     handover: &Handover<'_>,
+    role_grants: bool,
 ) -> Option<crate::state::InvocationOutcome> {
     let policy = policy?;
     let attempt = crate::state::DeliveryAttempt {
@@ -4035,7 +4411,12 @@ fn function_delivery_refusal(
         action,
         resource: function_arn,
     };
-    if crate::state::target_policy_admits(policy.as_deref(), &attempt, handover.rule_arn) {
+    if admitted_by_target_or_role(
+        policy.as_deref(),
+        &attempt,
+        handover.rule_arn,
+        role_grants,
+    ) {
         return None;
     }
     ::tracing::warn!(
@@ -4106,7 +4487,7 @@ const LAMBDA_ACCESS_DENIED_STATUS: u16 = 403;
 /// could not invoke, because the function granted this service nothing.
 ///
 /// The function's own policy is what governs the delivery
-/// ([`crate::state::target_policy_admits`]), and what the delivery SEES when that
+/// ([`crate::state::target_policy_decision`]), and what the delivery SEES when that
 /// document grants nothing is AWS Lambda's own refusal of the invocation: the
 /// authorization sentence naming the principal the call was made as, the action
 /// and the function, followed by the metadata block an AWS error carries — the
@@ -4130,334 +4511,6 @@ fn function_invoke_refusal(function_arn: &str, action: &str) -> (String, String)
                 crate::state::SERVICE_PRINCIPAL,
                 action,
                 function_arn,
-            )
-        ),
-    )
-}
-
-/// Deliver one routed event to the CloudWatch Logs log group `arn` names: write
-/// ONE log event into it, carrying what the target receives.
-///
-/// The rule AWS follows: a rule target whose `Arn` names a log group is
-/// delivered to by WRITING the event into that group — one log event per matched
-/// event — rather than by calling an API of it, and the write is
-/// `logs:PutLogEvents` into a stream of that group made as this service's own
-/// principal, so the documents in force over the GROUP are what admit it
-/// ([`log_group_grants`]). What the log event CARRIES is the text the
-/// target receives, read as the log record it is
-/// ([`crate::state::log_group_target::log_record`]): the whole envelope under the
-/// envelope's own instant for a target taking the event as published, and the
-/// `timestamp` and `message` a reshaped input names for one that asked for
-/// something else.
-///
-/// The write is made of TWO calls, each needing its own grant: a log event can
-/// only be put into a stream that exists, so the stream is opened first. The two
-/// are decided separately, because they fail differently — a delivery whose put
-/// is not admitted writes nothing at all, while one whose stream OPEN is not
-/// admitted opens no stream and is left to the put, which succeeds into a stream
-/// the group already holds and fails for one it does not. A stream already open
-/// is the ordinary answer for the second and every later delivery, so that
-/// refusal alone is not a failed delivery. The stream is named for the RULE whose
-/// delivery writes it: no recorded answer states the name AWS gives it, and
-/// naming it after the rule keeps every delivery of one rule in one stream, in
-/// the order the deliveries were made, where a reader of the group sees them.
-async fn deliver_log_event(
-    callback: &smithy_server_runtime::EmbeddedEmulator,
-    clients: &mut Clients,
-    region: &str,
-    arn: &str,
-    action: &str,
-    handover: &Handover<'_>,
-    body: &str,
-) -> crate::state::InvocationOutcome {
-    let Some(group) = crate::state::log_group_target::log_group_name(arn) else {
-        return crate::state::InvocationOutcome::NotAttempted(
-            "the target ARN names no log group".to_string(),
-        );
-    };
-    let reshaped = handover.target.reshapes();
-    let record = match crate::state::log_group_target::log_record(body, reshaped) {
-        Ok(record) => record,
-        // The text the target asked for is no log event, so the request this
-        // delivery would make is one CloudWatch Logs refuses as
-        // [`LOGS_INVALID_PARAMETER_CODE`]: the delivery was attempted and wrote
-        // nothing, which is a FAILED invocation rather than one nobody made.
-        Err(reason) => {
-            return crate::state::InvocationOutcome::Failed {
-                code: LOGS_INVALID_PARAMETER_CODE.to_string(),
-                message: reason,
-            };
-        }
-    };
-    let event = match ::aws_sdk_cloudwatchlogs::types::InputLogEvent::builder()
-        .timestamp(record.timestamp)
-        .message(&record.message)
-        .build()
-    {
-        Ok(event) => event,
-        Err(error) => {
-            return crate::state::InvocationOutcome::NotAttempted(error.to_string());
-        }
-    };
-    // One client for every call this delivery makes on the group: the handle is a
-    // copy over the shared in-process transport, for the reason the queue branch
-    // of [`TargetKind::invoke`] gives.
-    let client = clients.logs(callback, region).clone();
-    let stream = handover.rule;
-    let stream_arn = crate::state::log_group_target::log_stream_arn(arn, stream);
-    let grants = log_group_grants(&client, arn, &stream_arn, handover).await;
-    if !grants.write {
-        ::tracing::warn!(
-            log_group = %arn,
-            rule = %handover.rule,
-            "an EventBridge delivery was withheld: no resource policy in force over the log \
-             group allows this service to write to it"
-        );
-        let (code, message) = log_group_write_refusal(&stream_arn, action);
-        return crate::state::InvocationOutcome::Failed { code, message };
-    }
-    if grants.open {
-        let opened = client
-            .create_log_stream()
-            .log_group_name(group)
-            .log_stream_name(stream)
-            .send()
-            .await;
-        if let Err(error) = &opened {
-            let code = ::aws_smithy_types::error::metadata::ProvideErrorMetadata::code(error);
-            if code != Some(LOG_STREAM_ALREADY_OPEN_CODE) {
-                return outcome(opened);
-            }
-        }
-    }
-    let answered = client
-        .put_log_events()
-        .log_group_name(group)
-        .log_stream_name(stream)
-        .log_events(event)
-        .send()
-        .await;
-    let answer = match answered {
-        Ok(answer) => answer,
-        Err(error) => return outcome::<(), _>(Err(error)),
-    };
-    // A put is answered with "the rejected events" when CloudWatch Logs would not
-    // hold one of them (`PutLogEvents$rejectedLogEventsInfo`). This delivery
-    // carries ONE event, so a rejection naming it is a delivery that wrote
-    // nothing — reported as the failure it is rather than as the 200 the call
-    // came back with, under the condition CloudWatch Logs answers a put whose
-    // event it will not hold.
-    match answer
-        .rejected_log_events_info()
-        .is_some_and(the_only_event_was_rejected)
-    {
-        true => crate::state::InvocationOutcome::Failed {
-            code: LOGS_INVALID_PARAMETER_CODE.to_string(),
-            message: LOG_EVENT_REJECTED.to_string(),
-        },
-        false => crate::state::InvocationOutcome::Invoked,
-    }
-}
-
-/// Whether `rejected` names the ONE event this delivery put.
-///
-/// The members report runs by index — events BEFORE
-/// `tooOldLogEventEndIndex`/`expiredLogEventEndIndex` and from
-/// `tooNewLogEventStartIndex` on were not held — so for a batch of one they all
-/// speak about index zero.
-fn the_only_event_was_rejected(
-    rejected: &::aws_sdk_cloudwatchlogs::types::RejectedLogEventsInfo,
-) -> bool {
-    rejected
-        .too_old_log_event_end_index()
-        .is_some_and(|end| end > 0)
-        || rejected
-            .expired_log_event_end_index()
-            .is_some_and(|end| end > 0)
-        || rejected
-            .too_new_log_event_start_index()
-            .is_some_and(|start| start == 0)
-}
-
-/// The error code CloudWatch Logs answers a create of a stream the group already
-/// holds, which for a group a rule has delivered to before is the ordinary answer
-/// rather than a failure.
-const LOG_STREAM_ALREADY_OPEN_CODE: &str = "ResourceAlreadyExistsException";
-
-/// The error code CloudWatch Logs answers a request whose parameters it will not
-/// take (`InvalidParameterException`, "a parameter is specified incorrectly"):
-/// `smithy_query(query="shape", shape="InvalidParameterException",
-/// model_path="services/service-com-amazonaws-cloudwatchlogs-logs-20140328/smithy-model/com-amazonaws-cloudwatchlogs-logs-20140328.json")`.
-///
-/// It is the condition recorded for a log-group delivery that wrote no log event
-/// for a reason about the EVENT rather than about a permission: the text the
-/// target receives is no log record
-/// ([`crate::state::log_group_target::NOT_A_LOG_RECORD`]), so the put this
-/// delivery would make is one that service refuses, or the event's instant is
-/// outside the window the group holds ([`LOG_EVENT_REJECTED`]), which is what the
-/// put itself reported. No other code is invented for either: both are what
-/// CloudWatch Logs says of a log event it will not hold.
-const LOGS_INVALID_PARAMETER_CODE: &str = "InvalidParameterException";
-
-/// The detail recorded for an event CloudWatch Logs would not hold, which is a
-/// property of its INSTANT: "events older than 14 days or preceding the log
-/// group's retention period are rejected", as are events too far in the future.
-const LOG_EVENT_REJECTED: &str =
-    "The log event's timestamp is outside the window the log group accepts, so no log event \
-     was written.";
-
-/// What the documents in force over the log group `group_arn` names admit of the
-/// write this delivery makes: opening the stream, and putting the event.
-///
-/// The SAME rule the queue, topic and function branches follow
-/// ([`queue_delivery_refusal`]): EventBridge writes into a log group as its own
-/// service principal [`crate::state::SERVICE_PRINCIPAL`], which holds no
-/// identity-based policies, so the documents in force over the GROUP are the only
-/// ones over this delivery and what they state decides it
-/// ([`crate::state::log_group_target::documents_admit`]) — nothing is written
-/// without a grant of
-/// [`crate::state::log_group_target::PUT_LOG_EVENTS_ACTION`] to that principal on
-/// the group's streams, an explicit deny in ANY of those documents refuses the
-/// write whatever another grants, and a grant scoped by `aws:SourceArn` admits
-/// the deliveries of the rule it names and no other. A group carrying no policy,
-/// and one this account does not hold at all, are in the same position: no
-/// document admits the write, so nothing is written and nothing reaches the
-/// group's API.
-///
-/// The two calls the write is made of are decided SEPARATELY, because a document
-/// may grant one and withhold the other
-/// ([`crate::state::log_group_target::CREATE_LOG_STREAM_ACTION`] for the open),
-/// and because they then fail differently (see [`deliver_log_event`]). Each is
-/// decided on the group's STREAM
-/// ([`crate::state::log_group_target::log_stream_arn`]), which is the resource
-/// CloudWatch Logs names for the write, so a grant written over the group with
-/// everything under it and one written over its streams — the two forms a client
-/// writes for a logs delivery — both admit it.
-///
-/// The documents are read through the group's own `DescribeResourcePolicies`, so
-/// what decides a delivery is what a client's last `PutResourcePolicy` left: both
-/// the policy attached to THAT group and the account's own are in force over it.
-/// A read that does not ANSWER decides nothing here, so both calls are left to be
-/// made and what the group's own API answers is what the delivery reports — the
-/// reason [`queue_policy`] gives.
-async fn log_group_grants(
-    client: &::aws_sdk_cloudwatchlogs::Client,
-    group_arn: &str,
-    stream_arn: &str,
-    handover: &Handover<'_>,
-) -> LogGroupGrants {
-    let Some(documents) = log_group_policies(client, group_arn).await else {
-        return LogGroupGrants {
-            open: true,
-            write: true,
-        };
-    };
-    let admits = |action: &'static str| {
-        let attempt = crate::state::DeliveryAttempt {
-            rule: handover.rule,
-            target_id: &handover.target.id,
-            action,
-            resource: stream_arn,
-        };
-        crate::state::log_group_target::documents_admit(
-            &documents,
-            &attempt,
-            handover.rule_arn,
-        )
-    };
-    LogGroupGrants {
-        open: admits(crate::state::log_group_target::CREATE_LOG_STREAM_ACTION),
-        write: admits(crate::state::log_group_target::PUT_LOG_EVENTS_ACTION),
-    }
-}
-
-/// Which of the two calls a log-group delivery is made of the documents in force
-/// over that group admit.
-struct LogGroupGrants {
-    /// `logs:CreateLogStream` on the group's streams: the open of the stream the
-    /// event is written into.
-    open: bool,
-    /// `logs:PutLogEvents` on them: the write itself.
-    write: bool,
-}
-
-/// Every resource-policy document in force over the log group `group_arn` names:
-/// the one attached to that group and the account's own — `None` when the service
-/// did not answer either read at all, which is a delivery nothing is known about
-/// rather than one no document admits.
-async fn log_group_policies(
-    client: &::aws_sdk_cloudwatchlogs::Client,
-    group_arn: &str,
-) -> Option<Vec<String>> {
-    // The group's OWN policy, which is what a `PutResourcePolicy` naming a
-    // `resourceArn` leaves, and then the account's — "when not specified,
-    // defaults to ACCOUNT" (`DescribeResourcePolicies$policyScope`), which is
-    // what a put naming no resource leaves.
-    let attached = client
-        .describe_resource_policies()
-        .resource_arn(group_arn)
-        .send()
-        .await;
-    let account_wide = client.describe_resource_policies().send().await;
-    let mut documents: Vec<String> = Vec::new();
-    for answered in [attached, account_wide] {
-        match answered {
-            Ok(answer) => documents.extend(
-                answer
-                    .resource_policies()
-                    .iter()
-                    .filter_map(|policy| policy.policy_document().map(ToString::to_string)),
-            ),
-            Err(error) => {
-                ::tracing::warn!(
-                    log_group = %group_arn,
-                    error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
-                    "the resource policies in force over an EventBridge target log group could \
-                     not be read"
-                );
-                return None;
-            }
-        }
-    }
-    Some(documents)
-}
-
-/// The service name Amazon CloudWatch Logs' own error metadata carries.
-const LOGS_SERVICE_NAME: &str = "AWSLogs";
-
-/// The error code CloudWatch Logs answers a caller its resource policies do not
-/// permit, and the status that answer carries:
-/// `smithy_query(query="shape", shape="AccessDeniedException",
-/// model_path="services/service-com-amazonaws-cloudwatchlogs-logs-20140328/smithy-model/com-amazonaws-cloudwatchlogs-logs-20140328.json")`
-/// — "you don't have sufficient permissions to perform this action", `httpError`
-/// 400.
-const LOGS_ACCESS_DENIED_CODE: &str = "AccessDeniedException";
-const LOGS_ACCESS_DENIED_STATUS: u16 = 400;
-
-/// The condition and the sentence EventBridge reports for a log-group target it
-/// could not write to, because no document in force over that group granted this
-/// service the write.
-///
-/// What the delivery SEES is CloudWatch Logs' own refusal of the
-/// `logs:PutLogEvents`: the authorization sentence naming the principal the call
-/// was made as, the action and the resource, followed by the metadata block an
-/// AWS error carries. The condition names the PERMISSION
-/// ([`crate::state::NO_PERMISSIONS`]) because that is what the answer is about,
-/// as a topic's and a function's do.
-///
-/// The request id is MINTED here, for the reason
-/// [`crate::state::queue_access_refusal`] gives.
-fn log_group_write_refusal(stream_arn: &str, action: &str) -> (String, String) {
-    let request_id = ::service_common::query_error_envelope::new_request_id();
-    (
-        crate::state::NO_PERMISSIONS.to_string(),
-        format!(
-            "{} (Service: {LOGS_SERVICE_NAME}; Status Code: {LOGS_ACCESS_DENIED_STATUS}; \
-             Error Code: {LOGS_ACCESS_DENIED_CODE}; Request ID: {request_id}; Proxy: null)",
-            ::service_common::iam_authorization::not_authorized_by_resource_policy(
-                crate::state::SERVICE_PRINCIPAL,
-                action,
-                stream_arn,
             )
         ),
     )
@@ -4525,6 +4578,12 @@ async fn dead_letter(
         TargetKind::Queue.action(),
         dead_letter_arn,
         handover,
+        // The dead letter is not the TARGET's invocation: EventBridge writes it
+        // as its own service principal whatever role the target names, so the
+        // dead-letter queue's own policy is the whole of what admits it ("grant
+        // permissions to the EventBridge service principal" for a dead-letter
+        // queue).
+        false,
     )
     .is_some()
     {
@@ -4568,6 +4627,17 @@ async fn dead_letter(
 /// handover that was NOT ATTEMPTED is counted on neither — nothing was invoked,
 /// and a gap in this emulator is not a failure AWS reports.
 ///
+/// Every handover that WAS attempted also counts on the rule's
+/// `InvocationAttempts`, once per attempt it made: "the number of times
+/// EventBridge attempted invoking a target" is the attempt series' total, so an
+/// attempt counts there whatever it came to — the one the target accepted as well
+/// as the ones it did not. `attempts_made` is what the invocation REPORTED
+/// spending ([`Spent`]), which is how a delivery retried three times counts three
+/// attempts whether the third was accepted or dead-lettered; a kind that reports
+/// none made the one call its handover is. That is what lets a client read "the
+/// event was handed over" off a delivery that neither failed nor was
+/// dead-lettered, which the failure counters hold no series at all for.
+///
 /// A refused handover whose event was WRITTEN to the target's dead-letter queue
 /// (`dead_lettered`, what [`dead_letter_refusal`] answers) is counted on the
 /// rule's `InvocationsSentToDlq` as well: the two are separate facts about one
@@ -4578,6 +4648,7 @@ async fn dead_letter(
 /// The decision is EventBridge's; where the metric LIVES and how it is appended
 /// is CloudWatch's, so the write itself is [`crate::state::count_invocation`] /
 /// [`crate::state::count_failed_invocation`] /
+/// [`crate::state::count_invocation_attempts`] /
 /// [`crate::state::count_invocation_sent_to_dlq`] over the CloudWatch store in
 /// this same engine. `None` is a deployment with no CloudWatch mounted, which is
 /// nothing to count on.
@@ -4585,6 +4656,7 @@ fn count_invocation(
     cloudwatch: Option<&::engine::ServiceState<crate::state::CloudWatchState>>,
     handover: &Handover<'_>,
     outcome: &crate::state::InvocationOutcome,
+    attempts_made: i32,
     dead_lettered: bool,
 ) {
     let Some(cloudwatch) = cloudwatch else {
@@ -4600,6 +4672,19 @@ fn count_invocation(
         }
         crate::state::InvocationOutcome::NotAttempted(_) => {}
     }
+    // The attempts this handover made: the ones its invocation reported, and at
+    // least the one every handover EventBridge decided is — a kind whose handover
+    // is a single call reports no count of its own, and a delivery refused before
+    // the target's API was reached is still the one attempt its
+    // `FailedInvocations` datapoint is about. A handover whose invocation was
+    // never attempted counts nothing. What range the number may take is held in
+    // one place, where the datapoints are appended
+    // ([`crate::state::count_invocation_attempts`]).
+    let attempts = match outcome {
+        crate::state::InvocationOutcome::NotAttempted(_) => 0,
+        _ => attempts_made.max(1),
+    };
+    crate::state::count_invocation_attempts(&mut cloudwatch.lock(), bus, rule, attempts);
     if dead_lettered {
         crate::state::count_invocation_sent_to_dlq(&mut cloudwatch.lock(), bus, rule);
     }
@@ -4653,6 +4738,7 @@ pub(crate) struct Clients {
     codepipeline: Option<(String, ::aws_sdk_codepipeline::Client)>,
     logs: Option<(String, ::aws_sdk_cloudwatchlogs::Client)>,
     firehose: Option<(String, ::aws_sdk_firehose::Client)>,
+    ecs: Option<(String, ::aws_sdk_ecs::Client)>,
     /// What each queue this request has already handed an event to answered when
     /// the attributes that decide a delivery to it were read, keyed by that
     /// queue's url. `None` under a url is a queue that did not answer the read,
@@ -4670,6 +4756,11 @@ pub(crate) struct Clients {
     /// The same, for each FUNCTION this request has invoked: the resource-based
     /// policy that decides the invocation ([`function_policy`]).
     function_policies: ::std::collections::BTreeMap<String, Option<Option<String>>>,
+    /// The same, for each TASK DEFINITION this request has run an ECS target's
+    /// task of: the roles a run of that revision HANDS Amazon ECS, which decide
+    /// whether the target's role may make the run at all
+    /// ([`ecs_task::task_definition_roles`]).
+    task_definition_roles: ::std::collections::BTreeMap<String, TaskDefinitionRoles>,
 }
 
 /// Build the clients the same way: over the in-process callback into this
@@ -4726,6 +4817,7 @@ impl Clients {
     // Amazon CloudWatch Logs publishes its endpoint and signs under `logs`.
     callback_client!(logs, aws_sdk_cloudwatchlogs, "logs");
     callback_client!(firehose, aws_sdk_firehose, "firehose");
+    callback_client!(ecs, aws_sdk_ecs, "ecs");
 
     /// The attributes that decide a delivery to the queue at `queue_url`, read
     /// through that queue's own `GetQueueAttributes` on first use and then
@@ -4786,6 +4878,23 @@ impl Clients {
         let read = function_policy(client, function_arn).await;
         self.function_policies
             .insert(function_arn.to_string(), read.clone());
+        read
+    }
+
+    /// The roles a run of the task-definition revision `task_definition` names
+    /// hands Amazon ECS, read once per revision per request for the reason
+    /// [`Self::queue_attributes`] gives.
+    async fn task_definition_roles(
+        &mut self,
+        client: &::aws_sdk_ecs::Client,
+        task_definition: &str,
+    ) -> TaskDefinitionRoles {
+        if let Some(held) = self.task_definition_roles.get(task_definition) {
+            return held.clone();
+        }
+        let read = task_definition_roles(client, task_definition).await;
+        self.task_definition_roles
+            .insert(task_definition.to_string(), read.clone());
         read
     }
 }

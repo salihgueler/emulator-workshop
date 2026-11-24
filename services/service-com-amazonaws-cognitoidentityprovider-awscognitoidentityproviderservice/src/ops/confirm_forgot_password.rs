@@ -310,9 +310,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // own policy, as every other password this API accepts does. Refused BEFORE
             // anything is written, and without spending the code: the reset the user asked
             // for is still outstanding, so a corrected password can still complete it.
+            // The refusal carries THIS API's own wording for a policy the password
+            // missed, which is the sentence the password-setting APIs answer and not
+            // the self-service one
+            // ([`crate::state::PasswordPolicyWording::ConfirmsPasswordReset`]).
             if let Some(message) = pool.check_password(
                 &input.password,
-                crate::state::PasswordPolicyWording::UserSuppliesPassword,
+                crate::state::PasswordPolicyWording::ConfirmsPasswordReset,
             ) {
                 return Err(invalid_password(message));
             }
@@ -358,7 +362,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         if let Some(dispatch) = dispatch {
-            crate::state::lambda_triggers::invoke(ctx, &dispatch)
+            crate::state::lambda_triggers::invoke_following(ctx, &dispatch)
                 .await
                 .map_err(trigger_failed)?;
         }
@@ -387,6 +391,17 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> ConfirmFor
         crate::state::lambda_triggers::Failure::NotInvokable(message) => {
             ConfirmForgotPasswordErrorModeled::UnexpectedLambdaException(
                 UnexpectedLambdaException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            ConfirmForgotPasswordErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
                     message: Some(message),
                 },
             )

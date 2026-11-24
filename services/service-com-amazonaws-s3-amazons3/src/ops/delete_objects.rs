@@ -9,7 +9,9 @@
 //! delete, success or failure, in the response. If the object specified in the request
 //! isn't found, Amazon S3 confirms the deletion by returning the result as deleted." A
 //! per-key failure is an `Errors` entry beside the keys that did delete, not a failure of
-//! the request; `Quiet` leaves the successes out. The bucket is addressed once, so a bucket
+//! the request; `Quiet` leaves the successes out (a `Quiet` element that states no `true`
+//! leaves the mode off, which `crate::service::wire` is where that reading lives). The
+//! bucket is addressed once, so a bucket
 //! this emulator does not hold refuses the whole request with `NoSuchBucket` (404), a code
 //! this model declares no shape for — see `crate::scaffolded`.
 //!
@@ -17,7 +19,13 @@
 //! included: an identifier that would permanently remove a version a legal hold or a
 //! running retention period protects is that key's own 403 `AccessDenied` entry
 //! ([`crate::state::Bucket::object_lock_delete_refusal`] carries the rule) and the version
-//! stays stored.
+//! stays stored. An identifier that PINS a version the bucket holds none of resolves to no
+//! version at all: while the bucket still holds OTHER versions of that key it is that key's
+//! own `NoSuchVersion` entry and those versions are left alone, and once the bucket holds no
+//! version of the key at all the key is not there, so the delete is confirmed — "if the
+//! object specified in the request isn't found, Amazon S3 confirms the deletion by returning
+//! the result as deleted" — which is the same confirmation an identifier naming only a key
+//! gets, and what makes a repeated delete of one version idempotent.
 //!
 //! ## Shape of an operation
 //!
@@ -373,7 +381,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
         // against the same answer.
         let addressed_tags = store
             .bucket(&input.bucket)
-            .map(crate::service::request_authorization::AddressedBucketTags::of)
+            .map(crate::service::request_authorization::AddressedTags::of)
             .unwrap_or_default();
         // Whether this request asks to bypass governance-mode restrictions, and the one
         // instant every Object Lock judgement in the batch is made at — so two identifiers
@@ -389,18 +397,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
             // ([`crate::service::request_authorization::delete_object_action`]). A refused
             // identifier is THIS key's failure, reported beside the keys that did delete the
             // way every other per-key refusal here is, and nothing of it is removed.
-            if let Some(message) = crate::service::request_authorization::denial(
-                &caller,
-                store
-                    .bucket(&input.bucket)
-                    .and_then(|bucket| bucket.policy.as_deref()),
-                &addressed_tags,
-                crate::service::request_authorization::delete_object_action(
-                    identifier.version_id.as_deref(),
-                ),
-                &crate::state::object_arn(&input.bucket, key),
-                &crate::service::authorization::read_conditions(),
-            ) {
+            if let Some(message) = {
+                let bucket = store.bucket(&input.bucket);
+                // The stored version THIS identifier addresses, whose own tag set answers the
+                // existing-object-tag family for its decision, through the store's one reading
+                // of an address ([`crate::state::Bucket::addressed_object`]).
+                let addressed = bucket.and_then(|bucket| {
+                    bucket.addressed_object(key, identifier.version_id.as_deref())
+                });
+                crate::service::request_authorization::denial(
+                    &caller,
+                    bucket.and_then(|bucket| bucket.policy.as_deref()),
+                    &addressed_tags.clone().with_object(addressed),
+                    crate::service::request_authorization::delete_object_action(
+                        identifier.version_id.as_deref(),
+                    ),
+                    &crate::state::object_arn(&input.bucket, key),
+                    &crate::service::authorization::read_conditions(),
+                )
+            } {
                 errors.push(Error {
                     key: Some(key.to_string()),
                     version_id: identifier.version_id.clone(),
@@ -497,14 +512,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
                 // object from a versioning-enabled bucket" — the permanent delete, which
                 // removes exactly the version named.
                 Some(version_id) => {
-                    // The BATCH path does not classify the token: what it reports per
-                    // identifier is what it could not do with the pair, and a version id it
-                    // cannot resolve names no version of this key — `NoSuchVersion`, below,
-                    // whatever the token's shape. The single-object operations judge the
-                    // argument itself (`state::version_id_is_well_formed`), which is why a
-                    // malformed id is a 400 there and this entry's own 404-class failure
-                    // here; recorded behaviour reports a token of neither shape as an absent
-                    // version in this one.
+                    // What this identifier performs is exactly what a `DeleteObject` for the
+                    // same pair performs, so what it REPORTS is that delete's own result. A
+                    // `VersionId` names ONE version, and S3 "indicates that the version ID
+                    // specified in the request does not match an existing version"
+                    // (`NoSuchVersion`) when the key is there and holds no version of that
+                    // name: the batch declares no error of its own to refuse the request
+                    // with, so that is THIS key's own failure, reported beside the keys that
+                    // did delete under the absent-version code, and nothing of the key is
+                    // taken away. The confirmation of an absent address — "if the object
+                    // specified in the request isn't found, Amazon S3 confirms the deletion by
+                    // returning the result as deleted" — belongs to an identifier whose key
+                    // the bucket holds no version of, whether or not it pins a version. A
+                    // token that is not shaped like a version id at all
+                    // ([`crate::state::version_id_is_well_formed`]) names no version of any
+                    // object either, so it is answered the same way rather than with the
+                    // argument refusal only an operation that judges one `versionId` argument
+                    // can make.
                     let removed_marker = store
                         .bucket(&input.bucket)
                         .and_then(|bucket| bucket.stored_version(key, version_id))
@@ -533,16 +557,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteObjects<Eng
                                     .then(|| version_id.to_string()),
                             });
                         }
-                        // A version the bucket holds none of is this key's own failure,
-                        // reported beside the keys that did delete rather than failing the
-                        // whole request: `NoSuchVersion`, the code a single-object delete
-                        // of the same identifier answers with.
-                        _ => errors.push(Error {
-                            key: Some(key.to_string()),
-                            version_id: Some(version_id.to_string()),
-                            code: Some(crate::state::NO_SUCH_VERSION_CODE.to_string()),
-                            message: Some(crate::state::NO_SUCH_VERSION_MESSAGE.to_string()),
-                        }),
+                        // A `VersionId` the bucket holds no version of: nothing was removed,
+                        // so nothing notifies. WHICH side of the result reports the
+                        // identifier is decided by whether the bucket holds the KEY at all —
+                        // the version chain a version-pinned identifier addresses. A key the
+                        // bucket holds no version of is a key that is not there: "if the
+                        // object specified in the request isn't found, Amazon S3 confirms the
+                        // deletion by returning the result as deleted", so that identifier is
+                        // CONFIRMED, echoing the pair it named, exactly as an identifier that
+                        // names only such a key is — which is what makes a repeated delete of
+                        // the same version idempotent. A key the bucket DOES hold versions of
+                        // is the other answer: S3 "indicates that the version ID specified in
+                        // the request does not match an existing version" (`NoSuchVersion`),
+                        // so that identifier is this key's own failure, reported beside the
+                        // keys that did delete, and the versions it holds are left alone.
+                        _ => {
+                            let holds_versions = store
+                                .bucket(&input.bucket)
+                                .is_some_and(|bucket| !bucket.object_versions(key).is_empty());
+                            if holds_versions {
+                                errors.push(Error {
+                                    key: Some(key.to_string()),
+                                    version_id: Some(version_id.to_string()),
+                                    code: Some(crate::state::NO_SUCH_VERSION_CODE.to_string()),
+                                    message: Some(
+                                        crate::state::NO_SUCH_VERSION_MESSAGE.to_string(),
+                                    ),
+                                });
+                            } else {
+                                deleted.push(DeletedObject {
+                                    key: Some(key.to_string()),
+                                    version_id: Some(version_id.to_string()),
+                                    ..DeletedObject::default()
+                                });
+                            }
+                        }
                     }
                 }
                 // Without a version id this is the simple delete: "If the object specified

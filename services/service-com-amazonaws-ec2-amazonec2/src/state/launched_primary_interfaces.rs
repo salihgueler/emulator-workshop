@@ -73,6 +73,11 @@ impl ComAmazonawsEc2Amazonec2State {
         };
         let private_ip = instance.private_ip.clone();
         let named_groups: Vec<(Option<String>, Option<String>)> = instance.security_groups.clone();
+        // "The tags to apply to the resources that are created during instance launch"
+        // (`RunInstancesRequest$TagSpecifications`): the launch's own `network-interface`
+        // entries, which this interface is one of the resources of — carried on the instance
+        // record because the interface is minted here.
+        let interface_tags = instance.launched_interface_tags.clone();
         let Some(subnet) = self.launch_subnet(
             instance.subnet_id.as_deref(),
             instance.placement_az.as_str(),
@@ -165,9 +170,11 @@ impl ComAmazonawsEc2Amazonec2State {
             attachment: Some(attachment),
             // The caller's own instance holds it; no other service manages it.
             requester: None,
-            // A launch tags the interfaces its own `TagSpecifications` name; nothing tags
-            // this record here.
-            tags: Vec::new(),
+            // The tags the launch asked for on the interfaces it creates, which is this one:
+            // the interface's OWN tags from the moment it exists, so its describe, the tag
+            // report and the account's tagged-resource view all report what the launch
+            // tagged.
+            tags: interface_tags,
             // A launch of this path asks for no IPv6 space (the launch's own IPv6 members
             // are read where the launch reads them), so this interface holds none.
             ..Default::default()
@@ -179,13 +186,18 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         // The address goes to the interface this created, out of Amazon's own pool, through
         // the one place such an address is assigned ([`Self::assign_amazon_public_ipv4`]) —
-        // so the instance, its interface's association and `DescribeNetworkInterfaces` all
-        // report the one record.
+        // which also gives the instance holding that interface the address as its own, so the
+        // instance, its interface's association and `DescribeNetworkInterfaces` all report
+        // the one record.
         if maps_public_ip_on_launch {
             if let Some(network_interface_id) = network_interface_id {
-                let assigned = self.assign_amazon_public_ipv4(&network_interface_id, &region);
+                self.assign_amazon_public_ipv4(&network_interface_id, &region);
                 if let Some(instance) = self.instances.get_mut(instance_id) {
-                    instance.public_ip = assigned;
+                    // The address is Amazon's and belongs to the RUNNING instance: a stop
+                    // releases it and a later start is given a fresh one
+                    // ([`crate::state::instance_mapped_public_ipv4`]), which is what this
+                    // records.
+                    instance.mapped_public_ipv4 = true;
                 }
             }
         }

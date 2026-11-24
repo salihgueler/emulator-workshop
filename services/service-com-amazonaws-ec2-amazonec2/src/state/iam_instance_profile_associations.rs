@@ -460,6 +460,27 @@ pub fn existing_iam_instance_profile_association<E>(instance_id: &str) -> Scaffo
     )
 }
 
+/// The sentence EC2's parameter layer gives an `iamInstanceProfile.name` that names no
+/// instance profile it can use: the value the caller sent, the parameter it sent it as, and
+/// what is wrong with it.
+///
+/// The ONE wording of it, so every refusal of an unusable profile reference words it the
+/// same way.
+fn unusable_iam_instance_profile_name(name: &str) -> String {
+    format!(
+        "Value ({name}) for parameter iamInstanceProfile.name is invalid. \
+         Invalid IAM Instance Profile name"
+    )
+}
+
+/// The same sentence for the other spelling of a profile, `iamInstanceProfile.arn`.
+fn unusable_iam_instance_profile_arn(arn: &str) -> String {
+    format!(
+        "Value ({arn}) for parameter iamInstanceProfile.arn is invalid. \
+         Invalid IAM Instance Profile ARN"
+    )
+}
+
 /// The most characters an IAM instance profile name may carry: IAM's own
 /// `instanceProfileNameType` (len 1..128, pattern `^[\w+=,.@-]+$`), the type every
 /// `InstanceProfileName` member of the IAM model carries, so a name EC2 accepts here is one
@@ -494,7 +515,7 @@ pub fn iam_instance_profile_name_is_well_formed(name: &str) -> bool {
 /// `None` when this account's IAM records hold no profile under that name: a profile this
 /// emulator has no record of is reported as the request spelled it and with NO id, rather
 /// than with one invented here.
-fn iam_held_instance_profile<Eng: Send + Sync + 'static>(
+pub(super) fn iam_held_instance_profile<Eng: Send + Sync + 'static>(
     engine: &Eng,
     name: &str,
 ) -> Option<IamInstanceProfile> {
@@ -506,6 +527,53 @@ fn iam_held_instance_profile<Eng: Send + Sync + 'static>(
         arn: Some(held.arn),
         id: Some(held.instance_profile_id),
     })
+}
+
+/// The ROLE the instance `instance_id` RUNS AS — the role the instance profile EC2 holds for
+/// that instance carries, as IAM holds that role right now — or `None` for an instance that
+/// runs as no profile, one whose profile the account's IAM records hold nothing for, and one
+/// whose profile carries no role.
+///
+/// "An instance profile can contain only one role" (`AddRoleToInstanceProfile`), so the
+/// profile names exactly one. The record is IAM's own
+/// ([`iam_store::ComAmazonawsIamAwsidentitymanagementv20100508State::instance_profile_report`]),
+/// read the way [`iam_held_instance_profile`] reads a profile beside it, so this service keeps
+/// no second copy of which role a profile carries.
+///
+/// The ONE resolution of that fact: [`instance_profile_role_name`] is the name of what this
+/// answers, and [`crate::state::instance_role_credentials`] mints a session of the very same
+/// record, so what the guest's metadata service lists under `iam/security-credentials/` and
+/// the role a session is minted for cannot come from two different readings.
+///
+/// Call it with NO guard of this service's store held: it takes this store's guard to read
+/// which profile the instance runs as, releases it, and then takes IAM's.
+pub fn instance_profile_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    instance_id: &str,
+) -> Option<::service_com_amazonaws_iam_awsidentitymanagementv20100508::ops::types::Role> {
+    let arn = {
+        let ec2 = crate::state::service_state(engine)?;
+        let store = ec2.lock();
+        store
+            .iam_instance_profile_of_instance(instance_id)
+            .and_then(|profile| profile.arn)?
+    };
+    let name = ::service_common::iam_role::instance_profile_name(&arn)?;
+    let iam = iam_store::service_state(engine)?;
+    let held = iam
+        .lock()
+        .instance_profile_report(&iam_store::name_key(name))?;
+    held.roles.first().cloned()
+}
+
+/// The NAME of the role the instance `instance_id` runs as ([`instance_profile_role`]) — what
+/// the guest's own metadata service publishes under `iam/security-credentials/`, and therefore
+/// the role IAM holds right now.
+pub fn instance_profile_role_name<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    instance_id: &str,
+) -> Option<String> {
+    instance_profile_role(engine, instance_id).map(|role| role.role_name)
 }
 
 /// The instance profile an `IamInstanceProfileSpecification` names, as an association
@@ -546,10 +614,9 @@ pub fn resolve_iam_instance_profile<E, Eng: Send + Sync + 'static>(
         )),
         (Some(arn), None) => {
             if !iam_instance_profile_arn_is_well_formed(arn) {
-                return Err(invalid_parameter_value(format!(
-                    "Value ({arn}) for parameter iamInstanceProfile.arn is invalid. \
-                     Invalid IAM Instance Profile ARN"
-                )));
+                return Err(invalid_parameter_value(
+                    unusable_iam_instance_profile_arn(arn),
+                ));
             }
             // An ARN names the profile IAM holds under exactly that ARN: the name is the
             // last segment of it, and the record is read only when the ARN IAM holds that
@@ -565,10 +632,9 @@ pub fn resolve_iam_instance_profile<E, Eng: Send + Sync + 'static>(
         }
         (None, Some(name)) => {
             if !iam_instance_profile_name_is_well_formed(name) {
-                return Err(invalid_parameter_value(format!(
-                    "Value ({name}) for parameter iamInstanceProfile.name is invalid. \
-                     Invalid IAM Instance Profile name"
-                )));
+                return Err(invalid_parameter_value(
+                    unusable_iam_instance_profile_name(name),
+                ));
             }
             Ok(
                 iam_held_instance_profile(engine, name).unwrap_or_else(|| IamInstanceProfile {
@@ -583,3 +649,56 @@ pub fn resolve_iam_instance_profile<E, Eng: Send + Sync + 'static>(
         }
     }
 }
+
+/// Refuse a request whose `IamInstanceProfile` names a profile BY NAME that this account's
+/// IAM records hold none of: HTTP 400 `InvalidParameterValue`, with the sentence EC2's
+/// parameter layer words for an `iamInstanceProfile.name` it cannot use
+/// ([`unusable_iam_instance_profile_name`]) — the value the request sent, the parameter it
+/// sent it as, and what is wrong with it. `None` leaves the request alone.
+///
+/// A launch is GIVEN the profile it names, so a name nothing holds names no profile its
+/// instances could ever run as, and EC2 refuses the request for that member rather than
+/// accepting it: that is the recorded answer to a launch naming a role's name where an
+/// instance profile's belongs.
+///
+/// Two references are NOT judged here:
+///
+/// * the ARN spelling, which may name a profile of another account or another partition —
+///   records this emulator holds none of, so a reference cannot be judged against them;
+/// * any reference at all when the ask does not REACH IAM, which is what an emulator with no
+///   IAM mounted looks like from here: nothing is then known about the profile, and a refusal
+///   has to be grounded in what IAM answered rather than assumed — the same line
+///   `state::volume_key_refusal` draws for a volume's encryption key when there is no KMS to
+///   ask.
+///
+/// IAM is reached the way any emulated service reaches another: the ONE in-process ask about
+/// an instance profile this tree has ([`::service_common::iam_client::instance_profile_is_held`]),
+/// built from the framework's operation callback, which dispatches to the IAM service mounted
+/// in this same emulator. The profiles are IAM's resources, so the answer comes from the
+/// component that owns them.
+pub async fn unheld_iam_instance_profile<E>(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    specification: &IamInstanceProfileSpecification,
+) -> Option<Scaffolded<E>> {
+    let named_by_arn = specification
+        .arn
+        .as_deref()
+        .is_some_and(|arn| !arn.is_empty());
+    let name = specification
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty() && !named_by_arn)?;
+    // IAM says this account holds no such instance profile: the refusal is grounded in what
+    // IAM answered. Every other answer — the profile is there, or the ask did not reach IAM
+    // at all — refuses nothing.
+    if ::service_common::iam_client::instance_profile_is_held(ctx, region, name).await
+        == Some(false)
+    {
+        return Some(invalid_parameter_value(unusable_iam_instance_profile_name(
+            name,
+        )));
+    }
+    None
+}
+

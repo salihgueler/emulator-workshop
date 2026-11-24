@@ -238,11 +238,9 @@ impl MaxBucketsFault {
             Self::NotAnInteger => {
                 format!("Provided {MAX_BUCKETS_ARGUMENT} not an integer or within integer range")
             }
-            Self::OutsideBounds => format!(
-                "Argument {MAX_BUCKETS_ARGUMENT} must be an integer between {} and {}",
-                MAX_BUCKETS_BOUNDS.start(),
-                MAX_BUCKETS_BOUNDS.end()
-            ),
+            Self::OutsideBounds => {
+                integer_argument_bounds_message(MAX_BUCKETS_ARGUMENT, &MAX_BUCKETS_BOUNDS)
+            }
         }
     }
 }
@@ -272,6 +270,37 @@ pub fn max_buckets_fault(value: &str) -> Option<MaxBucketsFault> {
 /// read as an integer it cannot parse where S3 serves the request.
 pub fn withholds_max_buckets(value: &str) -> bool {
     value.is_empty() || max_buckets_fault(value).is_some()
+}
+
+/// The request field a refused page bound of ANNOTATIONS is reported against — the query
+/// parameter `ListObjectAnnotations` binds it from
+/// (`smithy_query(query="operation",operation="ListObjectAnnotations")` reports
+/// `MaxAnnotationResults: {httpQuery: "max-annotation-results", range {min 1, max 1000}}`).
+pub const MAX_ANNOTATION_RESULTS_ARGUMENT: &str = "max-annotation-results";
+
+/// The bounds a page of annotations may be asked for within: that member's own published
+/// `@range`, the same source — the ceiling being the 1,000 annotations an object may carry
+/// ([`MAX_ANNOTATIONS_PER_OBJECT`]).
+pub const MAX_ANNOTATION_RESULTS_BOUNDS: ::std::ops::RangeInclusive<i32> = 1..=1_000;
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for an integer ARGUMENT whose
+/// value is outside the range that argument publishes.
+///
+/// ONE sentence for every such argument, stating the WIRE parameter the value arrived on and
+/// the two PUBLISHED bounds and nothing else: not the modelled member the value was bound to
+/// — a caller fixes a query parameter, not a Smithy path — and not the value itself, which
+/// the envelope carries beside the sentence as its `<ArgumentValue>`. Recorded behaviour for
+/// the page bounds this service publishes a range for, [`MAX_BUCKETS_ARGUMENT`] and
+/// [`MAX_ANNOTATION_RESULTS_ARGUMENT`], so the two cannot word that refusal two ways.
+pub fn integer_argument_bounds_message(
+    argument: &str,
+    bounds: &::std::ops::RangeInclusive<i32>,
+) -> String {
+    format!(
+        "Argument {argument} must be an integer between {} and {}",
+        bounds.start(),
+        bounds.end()
+    )
 }
 
 /// The request field a refused page bound of OBJECTS is reported against — the query
@@ -379,6 +408,49 @@ pub fn max_keys_fault(value: &str) -> Option<MaxKeysFault> {
 /// [`withholds_max_buckets`] states for the other page bound, over this one.
 pub fn withholds_max_keys(value: &str) -> bool {
     value.is_empty() || max_keys_fault(value).is_some()
+}
+
+/// The query parameter a version listing binds the KEY a page resumes at from
+/// (`smithy_query(query="operation",operation="ListObjectVersions")` reports
+/// `KeyMarker: {httpQuery: "key-marker"}`).
+pub const KEY_MARKER_PARAMETER: &str = "key-marker";
+
+/// The request field a version marker that anchors to no key is reported against — the query
+/// parameter a version listing binds the VERSION a page resumes at from (`VersionIdMarker:
+/// {httpQuery: "version-id-marker"}`, the same source), which is how S3's `InvalidArgument`
+/// document names the argument it rejected.
+pub const VERSION_ID_MARKER_ARGUMENT: &str = "version-id-marker";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a version listing that states
+/// a version marker and no key marker.
+///
+/// Fixed text, naming the rule the pair broke; the marker as the request spelled it travels
+/// beside it as the envelope's `<ArgumentValue>`.
+pub const VERSION_ID_MARKER_WITHOUT_KEY_MARKER_MESSAGE: &str =
+    "A version-id marker cannot be specified without a key marker.";
+
+/// The `version-id-marker` a version listing cannot resume from, or `None` for a pair it can.
+///
+/// "Specifies the object version you want to start listing from"
+/// (`ListObjectVersionsRequest$VersionIdMarker`) — a version is a position WITHIN one key's
+/// versions, which only `key-marker` names ("specifies the key to start with"), so a version
+/// marker stated without a key marker anchors to nothing and the listing is refused rather
+/// than served from the start of the bucket.
+///
+/// A marker stated with NO value states no position at all, exactly as
+/// [`withholds_empty_listing_value`] reads the other listing parameters: an empty
+/// `version-id-marker` asks to resume from no version, so it is no fault, and an empty
+/// `key-marker` names no key, so it anchors a version marker no better than an absent one —
+/// which is what keeps a request that states a marker empty and one that leaves it out the
+/// same answer.
+pub fn unanchored_version_id_marker<'v>(
+    key_marker: Option<&str>,
+    version_id_marker: Option<&'v str>,
+) -> Option<&'v str> {
+    let version_id_marker = version_id_marker.filter(|marker| !marker.is_empty())?;
+    key_marker
+        .is_none_or(str::is_empty)
+        .then_some(version_id_marker)
 }
 
 /// The query parameter every listing binds the string it rolls keys up at from: `delimiter`
@@ -494,6 +566,23 @@ pub const INVALID_CANNED_ACL_MESSAGE: &str = "";
 /// either/or, and a request that does both describes two different ACLs for one resource.
 pub const BOTH_ACL_FORMS_MESSAGE: &str =
     "Specifying both Canned ACLs and Header Grants is not allowed";
+
+/// The code S3 answers a request that carries a BODY where the ACL it names already
+/// arrived in the request's headers: "UnexpectedContent", HTTP 400 (Amazon S3 "Error
+/// responses", list of error codes).
+///
+/// The sibling of [`BOTH_ACL_FORMS_MESSAGE`] and a DIFFERENT class from it: naming one ACL
+/// in two HEADER forms is a bad argument pair, while sending a payload beside a header form
+/// is content the call does not take at all — "you can choose to set the ACL on an object
+/// using either the request body or the headers" (`PutObjectAcl`'s own documentation) — and
+/// a client branching on the code has to be able to tell "you sent a body you should not
+/// have" from any other bad request.
+pub const UNEXPECTED_CONTENT_CODE: &str = "UnexpectedContent";
+/// See [`UNEXPECTED_CONTENT_CODE`] — the fixed text S3 publishes for that code, nothing of
+/// which comes from the request.
+pub const UNEXPECTED_CONTENT_MESSAGE: &str = "This request does not support content";
+/// The HTTP status [`UNEXPECTED_CONTENT_CODE`] is rendered with: 400, from the same list.
+pub const UNEXPECTED_CONTENT_STATUS: u16 = 400;
 
 /// The code S3 answers a write whose user-defined metadata is larger than one request may
 /// carry ([`MAX_OBJECT_METADATA_BYTES`]), with HTTP 400 (Amazon S3 "Error responses", list
@@ -813,7 +902,7 @@ pub const DEFAULT_BUCKET_ABAC_STATUS: &str = "Disabled";
 /// buckets" (`PutBucketAbac`'s own documentation).
 ///
 /// Which is what makes a request addressed to such a bucket answer the condition keys naming
-/// its tags ([`crate::service::request_authorization::AddressedBucketTags`]).
+/// its tags ([`crate::service::request_authorization::AddressedTags`]).
 pub const ENABLED_BUCKET_ABAC_STATUS: &str = "Enabled";
 
 /// How many ownership control rules this emulator records for one bucket.
@@ -866,6 +955,21 @@ pub const SSE_C_ENCRYPTION_TYPE: &str = "SSE-C";
 pub fn default_blocked_encryption_types() -> Vec<String> {
     vec![SSE_C_ENCRYPTION_TYPE.to_string()]
 }
+
+/// The REASON clause S3 refuses an upload that supplies its own encryption key into a bucket
+/// whose default encryption configuration blocks that type with, as [`authorization_denial`]
+/// words the sentence around it: the setting prevented the write, and what the caller is told
+/// to do instead is ask for an encryption type the bucket does serve.
+///
+/// `BlockedEncryptionTypes` "prevent[s] the upload of new objects encrypted with the specified
+/// server-side encryption type" (`ServerSideEncryptionRule$BlockedEncryptionTypes`), so the
+/// refusal is the authorization one — the caller may not perform the write action on that
+/// resource — with this clause naming the bucket setting that refused it rather than a missing
+/// grant. Fixed text: the principal and the object the sentence names come from the request,
+/// and nothing in the clause itself does.
+pub const SSE_C_BLOCKED_REASON: &str =
+    "because this bucket has blocked upload requests that specify Server Side Encryption with \
+     Customer provided keys (SSE-C). Please specify a different server-side encryption type.";
 
 /// The `ServerSideEncryption` values a `KMSMasterKeyID` may accompany in a default
 /// encryption rule.
@@ -1165,6 +1269,35 @@ pub const ANNOTATION_NAME_TOO_LONG_CODE: &str = "AnnotationNameTooLong";
 /// model binds to that error shape.
 pub const ANNOTATION_NAME_TOO_LONG_STATUS: u16 = 400;
 
+/// The code S3 answers a write that would take an object version past the number of
+/// annotations it may carry ([`MAX_ANNOTATIONS_PER_OBJECT`]) with, at
+/// [`ANNOTATION_LIMIT_EXCEEDED_STATUS`].
+pub const ANNOTATION_LIMIT_EXCEEDED_CODE: &str = "AnnotationLimitExceeded";
+
+/// The HTTP status [`ANNOTATION_LIMIT_EXCEEDED_CODE`] is rendered with: 400, the status the
+/// model binds to the error shape of that class
+/// (`smithy_query(query="shape",shape="AnnotationLimitExceeded")` reports `httpError: 400`).
+pub const ANNOTATION_LIMIT_EXCEEDED_STATUS: u16 = 400;
+
+/// The `<Message>` S3 sends with [`ANNOTATION_LIMIT_EXCEEDED_CODE`]: the COUNTED sentence,
+/// stating how many annotations the refused write would have left the object version holding
+/// and the ceiling that count is judged against.
+///
+/// Recorded behaviour: fixed text around two variable parts, which is why this is a function
+/// rather than a row of [`crate::scaffolded::DOCUMENTED_ERROR_MESSAGES`] — that catalog holds
+/// the codes whose sentence is the same for every request. `count` is the count the refused
+/// write WOULD have produced (what the object version carries plus the one the request names)
+/// and `limit` the ceiling in force, both read off this emulator's own state rather than
+/// written here, so a caller at the ceiling learns from the refusal both how far over it is
+/// and where the ceiling is.
+///
+/// The error shape's `@documentation` ("The request would exceed the maximum number of
+/// annotations allowed per object.") is the API reference's DESCRIPTION of the condition and
+/// not the sentence on the wire, so it is not what this refusal carries.
+pub fn annotation_limit_exceeded_message(count: usize, limit: usize) -> String {
+    format!("The object annotation count ({count}) exceeds the limit ({limit}).")
+}
+
 /// The zone the rendering above names, and renders the instant in: the one S3's own error
 /// documents are written in, which its `<ArgumentValue>` dates show to be US Pacific.
 ///
@@ -1203,6 +1336,25 @@ pub fn refused_timestamp_text(date: &::aws_smithy_types::DateTime) -> String {
             .fmt(::aws_smithy_types::date_time::Format::DateTime)
             .unwrap_or_default(),
     }
+}
+
+/// A TIMESTAMP the service rejected, as the `<ArgumentValue>` of an
+/// [`INVALID_ARGUMENT_CODE`] envelope renders it where that document writes the instant as a
+/// CALENDAR date: the UTC form with whole seconds, which is the `date-time` grammar the
+/// member itself is carried in on the wire (`ObjectLockRetainUntilDate` is a timestamp whose
+/// `timestampFormat` is `date-time`) with the sub-second part dropped — so the rendering comes
+/// from the same formatter the wire does rather than from a second spelling of it.
+///
+/// Beside [`refused_timestamp_text`] rather than instead of it: the two renderings belong to
+/// different refusals — the retain-until date that does not cover an event hold is reported
+/// in this one — so each is rendered where its refusal carries it, and neither takes anything
+/// from the spelling the request happened to use.
+pub fn refused_timestamp_utc_text(date: &::aws_smithy_types::DateTime) -> String {
+    ::aws_smithy_types::DateTime::from_secs(date.secs())
+        .fmt(::aws_smithy_types::date_time::Format::DateTime)
+        // An instant outside the range a calendar date can be written in has no such
+        // rendering, and nothing of this request's own spelling is put in its place.
+        .unwrap_or_default()
 }
 
 /// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a
@@ -1439,9 +1591,16 @@ pub const INVALID_ACCESS_TIER_STATUS: u16 = 400;
 /// rather than as a bare bad argument.
 pub const INVALID_CONFIG_ID_CODE: &str = "InvalidConfigId";
 
-/// See [`INVALID_CONFIG_ID_CODE`] — the fixed text S3 sends for that condition, which
-/// states the bound rather than repeating the id the request named, so nothing of the
-/// request reaches it.
+/// See [`INVALID_CONFIG_ID_CODE`] — the fixed text the ANALYTICS family sends for that
+/// condition, which states the bound rather than repeating the id the request named, so
+/// nothing of the request reaches it.
+///
+/// The SENTENCE belongs to the family whose sub-resource the call addressed, not to the code:
+/// S3 words the one id-length rule differently per family, and the S3 Intelligent-Tiering
+/// family's own wording of it is [`INTELLIGENT_TIERING_INVALID_CONFIG_ID_MESSAGE`]
+/// ([`ConfigurationIdFamily::invalid_config_id_length_message`] is the one reading of which
+/// family states which). Neither sentence is derived from the other: each is read off that
+/// family's own wire answer.
 ///
 /// Its wording is the service's own, down to the missing full stop, and it is NOT literal at
 /// either end: the enforced bound is the inclusive range `1..=`[`MAX_CONFIGURATION_ID_CHARS`]
@@ -1451,6 +1610,20 @@ pub const INVALID_CONFIG_ID_CODE: &str = "InvalidConfigId";
 /// it verbatim.
 pub const INVALID_CONFIG_ID_MESSAGE: &str =
     "Config Id should not be more than 1 char and less than 64 chars in length";
+
+/// See [`INVALID_CONFIG_ID_CODE`] — the fixed text the S3 INTELLIGENT-TIERING family sends
+/// for that condition, which states the bound rather than repeating the id the request named,
+/// so nothing of the request reaches it either.
+///
+/// A sentence of its own beside the analytics family's [`INVALID_CONFIG_ID_MESSAGE`], because
+/// that is what the two sub-resources answer on the wire: this one spells "character" and
+/// "characters" in full, states the rule without the analytics sentence's "not", and ends in
+/// a full stop. Like that one it is NOT literal at either end — the enforced bound is the
+/// inclusive range `1..=`[`MAX_CONFIGURATION_ID_CHARS`], so an id of exactly that many
+/// characters is recorded while the sentence says "less than 64" — so the prose is reproduced
+/// as the service words it rather than rewritten to match the bound it enforces.
+pub const INTELLIGENT_TIERING_INVALID_CONFIG_ID_MESSAGE: &str =
+    "Config Id should be more than 1 character and less than 64 characters in length.";
 
 /// The HTTP status [`INVALID_CONFIG_ID_CODE`] is rendered with: 400, the status S3 gives a
 /// configuration it cannot apply.
@@ -1790,8 +1963,14 @@ impl ConfigurationIdFault {
         }
     }
 
-    /// The `<Message>` that refusal carries: the fixed sentence S3 publishes for the rule the
-    /// value broke, with nothing of the request in it.
+    /// The `<Message>` that refusal carries on the ANALYTICS sub-resource: the fixed sentence
+    /// S3 publishes there for the rule the value broke, with nothing of the request in it.
+    ///
+    /// The rule a value broke is one rule for every family ([`configuration_id_fault`]); the
+    /// WORDING is each sub-resource's own, so a family that states a class in different words
+    /// carries its own text instead — the length class on the S3 Intelligent-Tiering
+    /// sub-resource is [`INTELLIGENT_TIERING_INVALID_CONFIG_ID_MESSAGE`] rather than the
+    /// [`INVALID_CONFIG_ID_MESSAGE`] below.
     pub fn message(self) -> &'static str {
         match self {
             Self::Unstated => INVALID_CONFIGURATION_ID_MESSAGE,
@@ -1879,16 +2058,17 @@ pub const REPLICATION_CONFIGURATION_NOT_FOUND_MESSAGE: &str =
 pub const REPLICATION_CONFIGURATION_NOT_FOUND_STATUS: u16 = 404;
 
 /// The code S3 answers a `PutBucketLogging` whose `LoggingEnabled$TargetBucket` is not a
-/// bucket log files can be delivered to with: "InvalidTargetBucketForLogging - The target
-/// bucket for logging does not exist, is not owned by you, or does not have the appropriate
-/// grants for the log-delivery group." (Amazon S3 "Error responses", list of error codes),
-/// with HTTP 400.
+/// bucket log files can be delivered to with: `InvalidTargetBucketForLogging`, HTTP 400
+/// (Amazon S3 "Error responses", list of error codes).
 pub const INVALID_TARGET_BUCKET_FOR_LOGGING_CODE: &str = "InvalidTargetBucketForLogging";
-/// See [`INVALID_TARGET_BUCKET_FOR_LOGGING_CODE`] — the fixed text S3 publishes for that
-/// code, nothing of which comes from the request.
+/// The `<Message>` S3 sends with [`INVALID_TARGET_BUCKET_FOR_LOGGING_CODE`]: fixed text with
+/// no variable part, phrased the way the service words it ON THE WIRE rather than the way
+/// the error-code list DESCRIBES the condition ("the target bucket for logging does not
+/// exist, is not owned by you, or does not have the appropriate grants for the log-delivery
+/// group"), which is a description of the case and not the `<Message>` a client reads — the
+/// same distinction [`REPLICATION_CONFIGURATION_NOT_FOUND_MESSAGE`] keeps.
 pub const INVALID_TARGET_BUCKET_FOR_LOGGING_MESSAGE: &str =
-    "The target bucket for logging does not exist, is not owned by you, or does not have \
-     the appropriate grants for the log-delivery group.";
+    "The target bucket for logging does not exist";
 /// The HTTP status [`INVALID_TARGET_BUCKET_FOR_LOGGING_CODE`] is rendered with: 400, from
 /// the same list.
 pub const INVALID_TARGET_BUCKET_FOR_LOGGING_STATUS: u16 = 400;
@@ -2122,6 +2302,19 @@ pub const MALFORMED_POLICY_MESSAGE: &str =
 /// in the store — once per bucket, up to [`MAX_BUCKETS_PER_ACCOUNT`]. AWS bounds it with
 /// the bucket-policy limit it publishes, 20 KB, and refuses a longer document.
 pub const MAX_BUCKET_POLICY_BYTES: usize = 20 * 1024;
+
+/// The `<Message>` S3 sends with [`MALFORMED_POLICY_CODE`] for a document past
+/// [`MAX_BUCKET_POLICY_BYTES`].
+///
+/// Fixed text stating the PUBLISHED limit the document was judged against and nothing of the
+/// request: the number of bytes this one request carried is not part of the sentence, and
+/// neither is any member path.
+pub fn bucket_policy_too_large_message() -> String {
+    format!(
+        "Normalized policy document exceeds the maximum allowed size of \
+         {MAX_BUCKET_POLICY_BYTES} bytes"
+    )
+}
 
 /// The statements `policy` carries, or `None` when the document is not a JSON object with
 /// a `Statement` of the shape a policy writes it in: a list of statements, or a single
@@ -2424,16 +2617,35 @@ const VALUE_SPACE_PREFIXES: [(&str, &str); 7] = [
 /// about it states nothing. The caller is passed with NO principal spellings at all, which
 /// is exactly what the anonymous caller is: only a statement whose principal element reaches
 /// EVERY principal is about its request, and one naming an account or a role is not.
+///
+/// The request's own NETWORK is answered beside it ([`source_ip_conditions`], the keys this
+/// decision publishes): a grant to every principal conditioned on `aws:SourceIp` is the
+/// documented way to publish content to a set of addresses and to nobody else — the shape a
+/// bucket admitting a service's published checker blocks carries — so such a clause is
+/// DECIDED against the address the request was made from rather than left undecided, which
+/// would grant nothing to anybody.
 pub fn policy_decision_for_anonymous(
     policy: &str,
     action: &str,
     resource: &str,
 ) -> ::service_common::iam_authorization::Decision {
+    let context = source_ip_conditions();
     ::service_common::iam_authorization::resource_decision(
         policy,
-        &::service_common::iam_authorization::Request::new(action, resource, &[]),
+        &::service_common::iam_authorization::Request::new(action, resource, &[])
+            .with_context(&context)
+            .with_published_keys(ANONYMOUS_PUBLISHED_CONDITION_KEYS),
     )
 }
+
+/// The condition keys the ANONYMOUS decision ([`policy_decision_for_anonymous`]) ANSWERS, and
+/// so declares this service models for it: the address the request was made from.
+///
+/// Absence of a published key from the context means "the request carries no value", which IAM
+/// reads under a negated operator, an `IfExists` spelling and a `Null` clause; every other key
+/// leaves its statement undecided. This decision names no principal at all, so it publishes
+/// none of the keys that describe one.
+const ANONYMOUS_PUBLISHED_CONDITION_KEYS: &[&str] = &[SOURCE_IP_KEY];
 
 /// The IAM action an object READ is authorized under: "To use `GetObject`, you must have
 /// the `READ` access to the object (or version)" (`GetObject`'s own documentation), which
@@ -2467,7 +2679,7 @@ pub(super) const SECURE_TRANSPORT_VALUE: &str = "true";
 /// The condition keys a request judged here carries a value for, and so DECLARES it models
 /// — the keys whose absence from a policy's clause is decided rather than unknown. Every
 /// other key keeps the fail-closed reading ([`Bucket::caller_is_denied`]).
-pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[SECURE_TRANSPORT_KEY];
+pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[SECURE_TRANSPORT_KEY, SOURCE_IP_KEY];
 
 /// The condition-key FAMILY the TAGS of the bucket a request addressed are named in, each
 /// member after the tag key it carries: `aws:ResourceTag/Team` holds the value of the bucket
@@ -2479,6 +2691,19 @@ pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[SECURE_TRANSPORT_KEY];
 /// ABAC is enabled on your bucket, you can use tags on the bucket for access control"
 /// (`GetBucketAbac`'s own documentation).
 pub const RESOURCE_TAG_CONDITION_KEY_FAMILY: &str = "aws:ResourceTag/";
+
+/// The condition-key FAMILY the TAGS of the OBJECT a request addressed are named in, each
+/// member after the tag key it carries: `s3:ExistingObjectTag/department` holds the value of
+/// the object tag `department` (Amazon S3 User Guide, *Actions, resources, and condition keys
+/// for Amazon S3*, `s3:ExistingObjectTag/<key>` — "enables you to verify that an existing
+/// object tag has the specific tag key and value").
+///
+/// An object answers it whenever a decision is taken over the object ITSELF — the tag set
+/// stored on the version the request resolved to ([`Object::existing_object_tag_conditions`]
+/// is the one reading of that) — so an action over an existing object decides a clause
+/// written in this family, while a decision over a bucket, or over an object nothing holds,
+/// answers the family not at all.
+pub const EXISTING_OBJECT_TAG_CONDITION_KEY_FAMILY: &str = "s3:ExistingObjectTag/";
 
 /// The `Payer` value under which the REQUESTER, rather than the bucket owner, pays for a
 /// download — one of the two values `Payer` takes (`PAYER_VALUES`), the other being
@@ -2510,10 +2735,11 @@ pub const INVALID_TOKEN_MESSAGE: &str = "The provided token is malformed or othe
 /// the status and the message that code carries (same published list: "ExpiredToken — The
 /// provided token has expired", HTTP 400).
 ///
-/// What an S3 EXPRESS session the CLOCK has expired earns — "after the expiration time, any
-/// calls that you make with those credentials will fail" (`CreateSession`'s own
-/// documentation) — which is what tells a caller to take a new session rather than to fix its
-/// request.
+/// What a SECURITY TOKEN presented as the request's own credential earns once its lifetime has
+/// passed. It is NOT what an expired S3 EXPRESS SESSION earns: that token says which session a
+/// Zonal request acts under rather than being the credential the request is signed with, so a
+/// session past its expiry authorizes nothing and is refused 403 `AccessDenied` — see
+/// `crate::service::express_session`.
 pub const EXPIRED_TOKEN_CODE: &str = "ExpiredToken";
 /// See [`EXPIRED_TOKEN_CODE`].
 pub const EXPIRED_TOKEN_STATUS: u16 = 400;
@@ -2525,12 +2751,15 @@ pub const EXPIRED_TOKEN_MESSAGE: &str = "The provided token has expired.";
 /// codes: "InvalidAccessKeyId — The AWS access key ID that you provided does not exist in our
 /// records", HTTP 403).
 ///
-/// What a session credential whose principal is GONE earns — a role session whose role the
-/// account no longer holds (`sts_store::Caller::principal_is_withdrawn`) — and it is answered
-/// at credential resolution, before any policy is read: the two codes mean opposite things to
-/// a client, since this one is terminal and tells a credential provider to stop using the
-/// credential, while [`ACCESS_DENIED_CODE`] says the credential is still believed valid and
-/// only the grant is missing.
+/// What a request presenting a key id the emulator resolves to NOTHING earns — one it never
+/// issued, one `iam:DeleteAccessKey` withdrew, one presented to a service it was not scoped
+/// for ([`crate::service::sigv4`] answers that from the authentication layer's own verdict) —
+/// and what a session credential whose principal is GONE earns as well: a role session whose
+/// role the account no longer holds (`sts_store::Caller::principal_is_withdrawn`). Both are
+/// answered at credential resolution, before any policy is read: the two codes mean opposite
+/// things to a client, since this one is terminal and tells a credential provider to stop
+/// using the credential, while [`ACCESS_DENIED_CODE`] says the credential is still believed
+/// valid and only the grant is missing.
 pub const INVALID_ACCESS_KEY_ID_CODE: &str = "InvalidAccessKeyId";
 /// See [`INVALID_ACCESS_KEY_ID_CODE`].
 pub const INVALID_ACCESS_KEY_ID_STATUS: u16 = 403;
@@ -2573,15 +2802,28 @@ pub(crate) const CREDENTIAL_QUERY_PARAMETERS: [&str; 3] =
 /// in the `Authorization` header of a signed request or in the query string of a presigned
 /// one ([`CREDENTIAL_QUERY_PARAMETERS`]).
 pub fn request_is_anonymous(parts: &::http::request::Parts) -> bool {
-    let signed = parts
-        .headers
-        .get(::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| !value.trim().is_empty());
-    if signed {
+    presents_no_credential(
+        parts
+            .headers
+            .get(::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        parts.uri.query().unwrap_or_default(),
+    )
+}
+
+/// Whether a request presenting `authorization` as its `Authorization` header (`None` for one
+/// sending none) and `query` as its query string presents NO credential at all.
+///
+/// The ONE reading of that question, which the routing seam asks of the request it is handed
+/// ([`crate::service::unsigned_request`]), the wording of a refusal asks of the request it
+/// answers for ([`crate::service::sigv4`]) and a handler asks through
+/// [`request_is_anonymous`] — so no two of them can disagree about which requests speak for
+/// nobody. A header that carries only whitespace states no credential either, since there is
+/// nothing in it to resolve.
+pub fn presents_no_credential(authorization: Option<&str>, query: &str) -> bool {
+    if authorization.is_some_and(|value| !value.trim().is_empty()) {
         return false;
     }
-    let query = parts.uri.query().unwrap_or_default();
     !CREDENTIAL_QUERY_PARAMETERS
         .iter()
         .any(|parameter| crate::service::query_carries(query, parameter))

@@ -271,6 +271,14 @@ pub struct LaunchOverrides<'a> {
 /// lost by that: a fleet that names one of those override members is refused rather than
 /// answered with an instance that does not carry it.
 ///
+/// The SECURITY GROUPS a version declares are carried whichever of the two places it declares
+/// them in, read through the one reading of that pair this crate has
+/// ([`crate::state::launch_template_security_groups`]): a version that declares network
+/// interfaces names its groups on the primary one of them — "if you specify a network
+/// interface, you must specify any security groups as part of the network interface instead of
+/// using this parameter" (`RequestLaunchTemplateData$SecurityGroupIds`) — so the placement's
+/// instance comes up in the declared groups rather than in its VPC's default group.
+///
 /// "The block device mapping" (`RequestLaunchTemplateData$BlockDeviceMappings`) a version
 /// carries IS applied, read through the one conversion of a version's entries
 /// ([`template_block_device_mapping`]): the placement's root volume is the one that version
@@ -284,23 +292,12 @@ pub fn launch_from_template_data(
             .as_ref()
             .and_then(|placement| placement.availability_zone.clone())
     });
-    let groups: Vec<GroupIdentifier> = data
-        .security_group_ids
-        .iter()
-        .flatten()
-        .map(|group_id| GroupIdentifier {
-            group_id: Some(group_id.clone()),
-            group_name: None,
+    let groups: Vec<GroupIdentifier> = crate::state::launch_template_security_groups(data)
+        .into_iter()
+        .map(|(group_id, group_name)| GroupIdentifier {
+            group_id,
+            group_name,
         })
-        .chain(
-            data.security_groups
-                .iter()
-                .flatten()
-                .map(|group_name| GroupIdentifier {
-                    group_id: None,
-                    group_name: Some(group_name.clone()),
-                }),
-        )
         .collect();
     LaunchSpecification {
         image_id: over
@@ -452,6 +449,8 @@ impl ComAmazonawsEc2Amazonec2State {
             // A public address comes from a default-VPC subnet or an Elastic IP, neither of
             // which this slice models — the same answer `RunInstances` gives.
             public_ip: None,
+            // …so Amazon maps no public address to it either.
+            mapped_public_ipv4: false,
             // An instance AWS has just launched is `pending`; the clock owes it `running`,
             // on the same span as every other transition of this crate.
             state: InstanceStateName::Pending,
@@ -470,6 +469,9 @@ impl ComAmazonawsEc2Amazonec2State {
             // The guest's own storage starts empty: what is on it is what the instance's
             // user-data program puts there, boot by boot.
             guest_files: ::std::collections::BTreeMap::new(),
+            // And it is running nothing: what it runs is what that program installs and
+            // starts ([`super::guest_services`]).
+            guest_runtime: super::guest_services::GuestRuntime::default(),
             boot_due: Some(at + TRANSITION_DELAY),
             // The instance was launched when the placement fell due, not when somebody next
             // asked about it.
@@ -519,8 +521,21 @@ impl ComAmazonawsEc2Amazonec2State {
                     spec.region,
                 )
                 .map(|(_, ebs)| ebs),
+            // And the devices that specification names beside the root one, read through
+            // the one resolution of those.
+            data_block_devices: self.launch_data_block_devices(
+                launch.image_id.as_deref(),
+                launch.block_device_mappings.as_deref().unwrap_or_default(),
+                spec.region,
+            ),
             disable_api_termination: false,
             tags: spec.tags,
+            // A launch SPECIFICATION carries no `TagSpecifications` member of its own: the
+            // tags a fleet or a Spot Instance request names are read by those operations and
+            // handed here as the INSTANCE's, so the resources this launch creates beside the
+            // instance carry none.
+            launched_volume_tags: Vec::new(),
+            launched_interface_tags: Vec::new(),
             client_token: None,
             spot_instance_request_id: spec.spot_instance_request_id.map(str::to_string),
             // A launch SPECIFICATION carries no `CreditSpecification` member, so a placed

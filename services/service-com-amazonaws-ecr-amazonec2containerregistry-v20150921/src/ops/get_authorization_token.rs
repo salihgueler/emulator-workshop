@@ -14,16 +14,16 @@
 //! login`"), it expires [`AUTHORIZATION_TOKEN_LIFETIME`] after this call, and it is
 //! reported beside the registry URL a `docker login` points at.
 //!
-//! That URL names the endpoint THIS emulator serves the registry at
-//! ([`crate::state::announced_registry_endpoint`]), not the
-//! `<account>.dkr.ecr.<region>.amazonaws.com` host AWS publishes: `proxyEndpoint` is an
-//! address the client is expected to FETCH from next — it is where `docker login` and
-//! every pull after it go — and this emulator is what answers the registry API
-//! (`crate::service`'s registry data plane), so an address naming AWS's host would send
-//! the next client out of the emulator entirely. A repository's `repositoryUri` is the
-//! other kind of value: it NAMES the registry that holds the repository, by the account
-//! and Region a client derives a registry, an image reference and a cross-account check
-//! from (`crate::state::registry_address`).
+//! That URL is where `docker login` and every pull after it GO, so it names the address this
+//! caller can reach the registry API at: the endpoint this emulator answers it on
+//! (`crate::state::registry_login_url`, built on
+//! `crate::state::announced_registry_endpoint`), rather than the host AWS publishes its own
+//! registries at, which resolves nowhere near this process — and `crate::service`'s registry
+//! data plane is what answers there. A repository's `repositoryUri` is published on that same
+//! address, with the repository's name as its path and no scheme
+//! (`crate::state::registry_address`), and this plane answers at either address. WHICH
+//! registry the token speaks for is recorded with the issue, and a pull
+//! presenting it addresses that registry (`crate::state::registry_v2`).
 //!
 //! `registryIds` selects nothing. The model marks the member `@deprecated` with the
 //! reason spelled out — "This field is deprecated. The returned authorization token can
@@ -216,15 +216,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The token is for the registry of the Region the call was made against: an Amazon
         // ECR registry is one account's in one Region, so a pull presenting this credential
         // addresses that Region's registry.
+        let region = crate::state::request_region(ctx.parts());
         state.lock().record_registry_credential(
             &password,
-            &crate::state::request_region(ctx.parts()),
+            &region,
             issued_at,
             expires_at,
             &principal_arn,
         );
-        // The registry endpoint a `docker login` is pointed at: the one this emulator
-        // serves the registry API at, for this caller (see the module docs).
+        // The registry URL a `docker login` is pointed at: the endpoint this emulator
+        // answers this caller's registry requests on (see the module docs).
         let proxy_endpoint = crate::state::registry_login_url(
             &crate::state::announced_registry_endpoint(ctx),
         );

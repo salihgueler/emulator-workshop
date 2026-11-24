@@ -73,13 +73,29 @@ pub const BOUND_OPERATIONS: &[&str] = &[
     "CopyObject",
     "DeleteObject",
     "ListObjectsV2",
+    // An object's own TAG SET, which is a subresource of the object rather than of its
+    // bytes: what a handler that classifies or marks the objects it is handed reads,
+    // replaces and removes.
+    "GetObjectTagging",
+    "PutObjectTagging",
+    "DeleteObjectTagging",
     // The bucket-wide half ([`bucket`]): what a handler administering a bucket calls —
-    // reading and replacing the bucket's own notification and tagging subresources, listing
-    // the versions it holds, and removing a set of them in one call.
+    // probing whether the bucket is there and usable, listing the account's buckets,
+    // reading the Region a bucket resides in,
+    // reading and replacing the bucket's own notification, tagging, versioning and default
+    // encryption subresources, listing the versions it holds, and removing a set of them in
+    // one call.
+    "HeadBucket",
+    "ListBuckets",
+    "GetBucketLocation",
     "GetBucketNotificationConfiguration",
     "PutBucketNotificationConfiguration",
     "GetBucketTagging",
     "PutBucketTagging",
+    "GetBucketVersioning",
+    "PutBucketVersioning",
+    "GetBucketEncryption",
+    "PutBucketEncryption",
     "ListObjectVersions",
     "DeleteObjects",
 ];
@@ -92,6 +108,7 @@ pub async fn call(
     region: &str,
     operation: &str,
     body: &str,
+    chain: Option<&str>,
 ) -> Result<Answer, Refusal> {
     let input = Input::read(body)?;
     let observed = Observed::default();
@@ -101,6 +118,7 @@ pub async fn call(
         region,
         observed.clone(),
         input.text("Bucket")?.as_deref(),
+        chain,
     );
     match operation {
         "GetObject" => get_object(&client, &input, &observed).await,
@@ -108,7 +126,13 @@ pub async fn call(
         "PutObject" => put_object(&client, &input, &observed).await,
         "CopyObject" => copy_object(&client, &input, &observed).await,
         "DeleteObject" => delete_object(&client, &input, &observed).await,
+        "GetObjectTagging" => get_object_tagging(&client, &input, &observed).await,
+        "PutObjectTagging" => put_object_tagging(&client, &input, &observed).await,
+        "DeleteObjectTagging" => delete_object_tagging(&client, &input, &observed).await,
         "ListObjectsV2" => list_objects_v2(&client, &input, &observed).await,
+        "HeadBucket" => bucket::head_bucket(&client, &input, &observed).await,
+        "ListBuckets" => bucket::list_buckets(&client, &input, &observed).await,
+        "GetBucketLocation" => bucket::get_bucket_location(&client, &input, &observed).await,
         "GetBucketNotificationConfiguration" => {
             bucket::get_bucket_notification_configuration(&client, &input, &observed).await
         }
@@ -117,6 +141,10 @@ pub async fn call(
         }
         "GetBucketTagging" => bucket::get_bucket_tagging(&client, &input, &observed).await,
         "PutBucketTagging" => bucket::put_bucket_tagging(&client, &input, &observed).await,
+        "GetBucketVersioning" => bucket::get_bucket_versioning(&client, &input, &observed).await,
+        "PutBucketVersioning" => bucket::put_bucket_versioning(&client, &input, &observed).await,
+        "GetBucketEncryption" => bucket::get_bucket_encryption(&client, &input, &observed).await,
+        "PutBucketEncryption" => bucket::put_bucket_encryption(&client, &input, &observed).await,
         "ListObjectVersions" => bucket::list_object_versions(&client, &input, &observed).await,
         "DeleteObjects" => bucket::delete_objects(&client, &input, &observed).await,
         other => Err(Refusal::NotMade(format!(
@@ -148,6 +176,7 @@ fn client(
     region: &str,
     observed: Observed,
     bucket: Option<&str>,
+    chain: Option<&str>,
 ) -> Client {
     let config = ::aws_sdk_s3::Config::builder()
         .behavior_version(::aws_sdk_s3::config::BehaviorVersion::latest())
@@ -156,6 +185,18 @@ fn client(
         .force_path_style(!bucket.is_some_and(addresses_an_access_point))
         .http_client(callback.http_client())
         .interceptor(observed)
+        // The object a guest's own write stores carries the properties that CALL set and no
+        // others. Left at its default, the SDK computes a checksum of its own choosing for
+        // every upload and declares it, and the object store records THAT algorithm as the
+        // one the object was stored under — so a later read reports a transport decision
+        // rather than what the call asked for. Asking for a checksum only where an operation
+        // requires one leaves the store to apply its own default to a write that named none.
+        .request_checksum_calculation(
+            ::aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
+        )
+        // ... and the same for the object's MEDIA TYPE, which the protocol would otherwise
+        // invent for every write that declared none.
+        .interceptor(::service_common::s3_client::DeclaredMediaTypeOnly)
         .retry_config(::aws_sdk_s3::config::retry::RetryConfig::disabled())
         .timeout_config(::aws_sdk_s3::config::timeout::TimeoutConfig::disabled())
         .identity_cache(::aws_sdk_s3::config::IdentityCache::no_cache())
@@ -171,6 +212,14 @@ fn client(
             PROVIDER_NAME,
         )),
         None => config.credentials_provider(callback.aws_credentials_provider()),
+    };
+    // A call the handler makes is one HOP of the chain that reached the handler, so it carries
+    // that chain's tracing header where this invocation has one: the service that serves the
+    // call then places it in the same chain, which is what lets AWS Lambda's recursive-loop
+    // guardrail recognise a function being invoked by an event one of its own calls produced.
+    let config = match chain {
+        Some(chain) => config.interceptor(::service_common::xray_trace::ChainHop::carrying(chain)),
+        None => config,
     };
     Client::from_conf(config.build())
 }
@@ -561,6 +610,137 @@ async fn delete_object(
     observed.answer(document, Vec::new())
 }
 
+/// `GetObjectTagging`: the tag set the addressed version of the object carries.
+async fn get_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "Key", "VersionId", "ExpectedBucketOwner"])?;
+    let sent = client
+        .get_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let read = match sent {
+        Ok(read) => read,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", read.version_id());
+    // `TagSet` is a required output member, so it is reported whether or not the object
+    // carries any tags (`GetObjectTaggingOutput$TagSet`).
+    document.insert("TagSet".to_string(), tag_set_document(read.tag_set()));
+    observed.answer(document, Vec::new())
+}
+
+/// `PutObjectTagging`: the whole tag set, replacing what the object carried before.
+async fn put_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Bucket",
+        "Key",
+        "VersionId",
+        "Tagging",
+        "ExpectedBucketOwner",
+    ])?;
+    let sent = client
+        .put_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .tagging(read_tagging(input)?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let written = match sent {
+        Ok(written) => written,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", written.version_id());
+    observed.answer(document, Vec::new())
+}
+
+/// `DeleteObjectTagging`: the whole tag set removed from the addressed version.
+async fn delete_object_tagging(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["Bucket", "Key", "VersionId", "ExpectedBucketOwner"])?;
+    let sent = client
+        .delete_object_tagging()
+        .bucket(input.required_text("Bucket")?)
+        .key(input.required_text("Key")?)
+        .set_version_id(input.text("VersionId")?)
+        .set_expected_bucket_owner(input.text("ExpectedBucketOwner")?)
+        .send()
+        .await;
+    let removed = match sent {
+        Ok(removed) => removed,
+        Err(error) => return refused(&error, observed),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "VersionId", removed.version_id());
+    observed.answer(document, Vec::new())
+}
+
+/// The `Tagging` document a tag-set write carries, read off the input the handler passed.
+///
+/// `TagSet` is required on the container (`smithy_query(query="shape",shape="Tagging")`), so
+/// a container carrying none of it stops the call rather than replacing the tag set it writes
+/// with nothing. Shared by the object's tag set and the bucket's, which carry the same
+/// document.
+fn read_tagging(input: &Input) -> Result<::aws_sdk_s3::types::Tagging, Refusal> {
+    let tagging = input.required_structure("Tagging")?;
+    tagging.only(&["TagSet"])?;
+    let mut tags = Vec::new();
+    for tag in tagging.required_structures("TagSet")? {
+        tag.only(&["Key", "Value"])?;
+        tags.push(
+            ::aws_sdk_s3::types::Tag::builder()
+                .key(tag.required_text("Key")?)
+                .value(tag.required_text("Value")?)
+                .build()
+                .map_err(not_made)?,
+        );
+    }
+    ::aws_sdk_s3::types::Tagging::builder()
+        .set_tag_set(Some(tags))
+        .build()
+        .map_err(not_made)
+}
+
+/// A container the handler's document could not be read into is a call that was NOT MADE,
+/// carrying what the client said was missing.
+fn not_made<E: ::std::fmt::Display>(error: E) -> Refusal {
+    Refusal::NotMade(format!(
+        "this Amazon S3 call could not be built from the parameters it was given: {error}"
+    ))
+}
+
+/// One tag set as the answer's `TagSet` member reports it.
+fn tag_set_document(tag_set: &[::aws_sdk_s3::types::Tag]) -> Value {
+    Value::Array(
+        tag_set
+            .iter()
+            .map(|tag| {
+                let mut entry = Map::new();
+                entry.insert("Key".to_string(), Value::String(tag.key().to_string()));
+                entry.insert("Value".to_string(), Value::String(tag.value().to_string()));
+                Value::Object(entry)
+            })
+            .collect(),
+    )
+}
+
 /// `ListObjectsV2`: one page of the bucket's current objects.
 async fn list_objects_v2(
     client: &Client,
@@ -947,6 +1127,9 @@ impl Observed {
             // answer of its carries a legacy query error code.
             query_error_code: None,
             request_id: carried.request_id,
+            // An answer that is not a refusal names no error shape, so it carries none of one's
+            // members.
+            error_members: ::std::collections::BTreeMap::new(),
             streams,
             // Amazon S3's own protocol carries an object's bytes as the body itself rather
             // than as a member of a JSON document, so the bytes of this answer are the ones
@@ -989,6 +1172,9 @@ fn refused<E: ProvideErrorMetadata>(
         error_type: Some(code.to_string()),
         query_error_code: None,
         request_id: carried.request_id,
+        // The refusal reaches this seam as its code and its sentence alone
+        // (`ProvideErrorMetadata`), so no other member of its shape is here to report.
+        error_members: ::std::collections::BTreeMap::new(),
         streams: Vec::new(),
         blobs: Vec::new(),
         payload_blobs: Vec::new(),
@@ -1026,6 +1212,8 @@ fn refused_without_a_document<E: ProvideErrorMetadata>(
         error_type: Some(code),
         query_error_code: None,
         request_id: carried.request_id,
+        // The status itself is all this refusal named, so there is no shape to read members of.
+        error_members: ::std::collections::BTreeMap::new(),
         streams: Vec::new(),
         blobs: Vec::new(),
         payload_blobs: Vec::new(),

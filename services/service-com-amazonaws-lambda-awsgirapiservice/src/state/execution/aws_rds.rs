@@ -13,11 +13,24 @@
 //! its own. A handler that cannot reach this service cannot carry out that step at all, so
 //! the rotation it is driven through never finishes.
 //!
-//! EXPORTING A DATABASE'S DATA TO AMAZON S3 is the other shape, and the one a CloudFormation
+//! READING WHAT THE SERVICE OFFERS is the shape of a handler that decides before it acts: the
+//! engine versions an account can launch and the configurations each of them can be launched in
+//! are reference data the service publishes, and a periodic or scheduled handler reads them to
+//! report what has become available. A handler that cannot reach this service reads none of it.
+//!
+//! EXPORTING A DATABASE'S DATA TO AMAZON S3 is the third shape, and the one a CloudFormation
 //! custom resource's provider takes: the handler starts an export task for a snapshot, polls it
 //! to a terminal status, cancels one that is no longer wanted, and associates or drops the IAM
 //! role under which the engine reaches Amazon S3. A handler that cannot reach this service can
 //! drive none of it.
+//!
+//! READING THE PROXY A CONNECTION GOES THROUGH is the fourth: an application that connects to
+//! its database through RDS Proxy confirms its own wiring before it dials, which is reading the
+//! proxy (the secret each `Auth` entry names as the credential the proxy logs in with, and the
+//! address and the status the proxy publishes), the target group behind it, the endpoints it
+//! answers on, and the health of each registered target. A handler that cannot reach this
+//! service reads none of that, so it cannot tell a proxy it may connect through from one whose
+//! targets are unhealthy.
 //!
 //! Most services a handler reaches bind their requests with an AWS JSON protocol, where the
 //! request body IS the operation's input document, so one code path serves every operation of
@@ -57,7 +70,10 @@ use ::serde_json::{Map, Value};
 use ::smithy_server_runtime::EmbeddedEmulator;
 
 use super::aws_api::{Answer, CallerIdentity, Refusal};
-use super::sdk_call::{insert_flag, insert_number, insert_text, insert_timestamp, Input, Observed, PROVIDER_NAME};
+use super::sdk_call::{
+    insert_double, insert_flag, insert_number, insert_text, insert_timestamp, some_list, Input,
+    Observed, PROVIDER_NAME,
+};
 
 /// The service a refusal of one of these calls names, as the AWS SDKs name it.
 const SERVICE: &str = "Amazon RDS";
@@ -67,16 +83,27 @@ const SERVICE: &str = "Amazon RDS";
 /// One entry per operation [`call`] builds a request for: the surface a handler that manages
 /// a database credential uses — reading the DB instance or DB cluster the credential belongs
 /// to, and changing that resource's own configuration, which is how the master credential is
-/// put in force (`MasterUserPassword` / `RotateMasterUserPassword` on either modify) — and the
+/// put in force (`MasterUserPassword` / `RotateMasterUserPassword` on either modify) — the
+/// CATALOGUE a handler reads to learn what the service offers before it acts on a database (the
+/// engine versions it can launch and the configurations each can be launched in) — and the
 /// surface a handler that drives the database's Amazon S3 integration uses: the export task it
 /// starts, reads and cancels, and the role associations that let the engine reach Amazon S3 at
-/// all. A handler naming any other operation of the service is told the call was not made and
-/// why, because a request this module cannot bind is one it would otherwise be guessing at.
+/// all — and the PROXY READS an application makes to confirm the wiring of the connection it is
+/// about to open: the proxy itself, its target group, its endpoints and the health of each
+/// registered target. A handler naming any other operation of the service is told the call was
+/// not made and why, because a request this module cannot bind is one it would otherwise be
+/// guessing at.
 pub const BOUND_OPERATIONS: &[&str] = &[
     "DescribeDBInstances",
     "ModifyDBInstance",
     "DescribeDBClusters",
     "ModifyDBCluster",
+    "DescribeDBEngineVersions",
+    "DescribeOrderableDBInstanceOptions",
+    "DescribeDBProxies",
+    "DescribeDBProxyTargets",
+    "DescribeDBProxyTargetGroups",
+    "DescribeDBProxyEndpoints",
     "StartExportTask",
     "DescribeExportTasks",
     "CancelExportTask",
@@ -92,15 +119,32 @@ pub async fn call(
     region: &str,
     operation: &str,
     body: &str,
+    chain: Option<&str>,
 ) -> Result<Answer, Refusal> {
     let input = Input::read(SERVICE, body)?;
     let observed = Observed::of(SERVICE);
-    let client = client(callback, identity, region, observed.clone());
+    let client = client(callback, identity, region, observed.clone(), chain);
     match bound_operation(operation) {
         Some("DescribeDBInstances") => describe_db_instances(&client, &input, &observed).await,
         Some("ModifyDBInstance") => modify_db_instance(&client, &input, &observed).await,
         Some("DescribeDBClusters") => describe_db_clusters(&client, &input, &observed).await,
         Some("ModifyDBCluster") => modify_db_cluster(&client, &input, &observed).await,
+        Some("DescribeDBEngineVersions") => {
+            describe_db_engine_versions(&client, &input, &observed).await
+        }
+        Some("DescribeOrderableDBInstanceOptions") => {
+            describe_orderable_db_instance_options(&client, &input, &observed).await
+        }
+        Some("DescribeDBProxies") => describe_db_proxies(&client, &input, &observed).await,
+        Some("DescribeDBProxyTargets") => {
+            describe_db_proxy_targets(&client, &input, &observed).await
+        }
+        Some("DescribeDBProxyTargetGroups") => {
+            describe_db_proxy_target_groups(&client, &input, &observed).await
+        }
+        Some("DescribeDBProxyEndpoints") => {
+            describe_db_proxy_endpoints(&client, &input, &observed).await
+        }
         Some("StartExportTask") => start_export_task(&client, &input, &observed).await,
         Some("DescribeExportTasks") => describe_export_tasks(&client, &input, &observed).await,
         Some("CancelExportTask") => cancel_export_task(&client, &input, &observed).await,
@@ -137,11 +181,16 @@ fn bound_operation(asked: &str) -> Option<&'static str> {
 /// The transport is in-process, so everything a network client needs and this one cannot have —
 /// retries, timeouts, identity caching and stalled-stream protection, each of which needs a
 /// sleep implementation the callback transport is not given — is switched off.
+///
+/// Every request it makes carries the tracing header of the chain this invocation belongs to,
+/// where the invocation has one ([`::service_common::xray_trace::ChainHop`]): a call the
+/// handler makes is one HOP of the chain that reached the handler.
 fn client(
     callback: &EmbeddedEmulator,
     identity: Option<&CallerIdentity>,
     region: &str,
     observed: Observed,
+    chain: Option<&str>,
 ) -> Client {
     let config = ::aws_sdk_rds::Config::builder()
         .behavior_version(::aws_sdk_rds::config::BehaviorVersion::latest())
@@ -164,6 +213,11 @@ fn client(
             PROVIDER_NAME,
         )),
         None => config.credentials_provider(callback.aws_credentials_provider()),
+    };
+    // A call the handler makes is one HOP of the chain that reached the handler.
+    let config = match chain {
+        Some(chain) => config.interceptor(::service_common::xray_trace::ChainHop::carrying(chain)),
+        None => config,
     };
     Client::from_conf(config.build())
 }
@@ -403,12 +457,6 @@ async fn remove_role_from_db_instance(
         Ok(_) => observed.answer(Map::new()),
         Err(error) => observed.refused(&error),
     }
-}
-
-/// A list member as the SDK's setter takes it: `None` where the call carried none, so a
-/// member the handler left out is left out of the request rather than sent empty.
-fn some_list(values: Vec<String>) -> Option<Vec<String>> {
-    (!values.is_empty()).then_some(values)
 }
 
 /// Put a list-of-text member on an answer's document, where the answer carried entries.
@@ -664,6 +712,271 @@ async fn modify_db_cluster(
     if let Some(cluster) = modified.db_cluster() {
         document.insert("DBCluster".to_string(), db_cluster_document(cluster));
     }
+    observed.answer(document)
+}
+
+/// `DescribeDBEngineVersions`: the engine versions this account can launch, which is the
+/// CATALOGUE a handler reads to learn what the service offers before it acts on a database.
+async fn describe_db_engine_versions(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Engine",
+        "EngineVersion",
+        "DBParameterGroupFamily",
+        "Filters",
+        "MaxRecords",
+        "Marker",
+        "DefaultOnly",
+        "ListSupportedCharacterSets",
+        "ListSupportedTimezones",
+        "IncludeAll",
+    ])?;
+    let described = client
+        .describe_db_engine_versions()
+        .set_engine(input.text("Engine")?)
+        .set_engine_version(input.text("EngineVersion")?)
+        .set_db_parameter_group_family(input.text("DBParameterGroupFamily")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .set_default_only(input.boolean("DefaultOnly")?)
+        .set_list_supported_character_sets(input.boolean("ListSupportedCharacterSets")?)
+        .set_list_supported_timezones(input.boolean("ListSupportedTimezones")?)
+        .set_include_all(input.boolean("IncludeAll")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "DBEngineVersions".to_string(),
+        Value::Array(
+            described
+                .db_engine_versions()
+                .iter()
+                .map(db_engine_version_document)
+                .collect(),
+        ),
+    );
+    observed.answer(document)
+}
+
+/// `DescribeOrderableDBInstanceOptions`: the configurations an engine version can be launched
+/// in, the other half of the catalogue a handler reads before it creates or resizes a database.
+async fn describe_orderable_db_instance_options(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "Engine",
+        "EngineVersion",
+        "DBInstanceClass",
+        "LicenseModel",
+        "AvailabilityZoneGroup",
+        "Vpc",
+        "Filters",
+        "MaxRecords",
+        "Marker",
+    ])?;
+    let described = client
+        .describe_orderable_db_instance_options()
+        .engine(input.required_text("Engine")?)
+        .set_engine_version(input.text("EngineVersion")?)
+        .set_db_instance_class(input.text("DBInstanceClass")?)
+        .set_license_model(input.text("LicenseModel")?)
+        .set_availability_zone_group(input.text("AvailabilityZoneGroup")?)
+        .set_vpc(input.boolean("Vpc")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "OrderableDBInstanceOptions".to_string(),
+        Value::Array(
+            described
+                .orderable_db_instance_options()
+                .iter()
+                .map(orderable_option_document)
+                .collect(),
+        ),
+    );
+    observed.answer(document)
+}
+
+/// `DescribeDBProxies`: the proxies the account holds, or the one the call names — the first
+/// half of the wiring an application reads before it connects through one, because each proxy
+/// carries the `Auth` whose entries name the secret it logs in to the database with.
+async fn describe_db_proxies(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&["DBProxyName", "Filters", "MaxRecords", "Marker"])?;
+    let described = client
+        .describe_db_proxies()
+        .set_db_proxy_name(input.text("DBProxyName")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "DBProxies".to_string(),
+        Value::Array(
+            described
+                .db_proxies()
+                .iter()
+                .map(db_proxy_document)
+                .collect(),
+        ),
+    );
+    observed.answer(document)
+}
+
+/// `DescribeDBProxyTargets`: the databases registered behind a proxy, each with the HEALTH of
+/// the proxy's connection to it — the other half of that wiring, and what an application gates
+/// a connection attempt on.
+async fn describe_db_proxy_targets(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "DBProxyName",
+        "TargetGroupName",
+        "Filters",
+        "MaxRecords",
+        "Marker",
+    ])?;
+    let described = client
+        .describe_db_proxy_targets()
+        .db_proxy_name(input.required_text("DBProxyName")?)
+        .set_target_group_name(input.text("TargetGroupName")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "Targets".to_string(),
+        Value::Array(
+            described
+                .targets()
+                .iter()
+                .map(db_proxy_target_document)
+                .collect(),
+        ),
+    );
+    observed.answer(document)
+}
+
+/// `DescribeDBProxyTargetGroups`: the target group a proxy's registrations live in, and the
+/// connection pool settings in force for it.
+async fn describe_db_proxy_target_groups(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "DBProxyName",
+        "TargetGroupName",
+        "Filters",
+        "MaxRecords",
+        "Marker",
+    ])?;
+    let described = client
+        .describe_db_proxy_target_groups()
+        .db_proxy_name(input.required_text("DBProxyName")?)
+        .set_target_group_name(input.text("TargetGroupName")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "TargetGroups".to_string(),
+        Value::Array(
+            described
+                .target_groups()
+                .iter()
+                .map(db_proxy_target_group_document)
+                .collect(),
+        ),
+    );
+    observed.answer(document)
+}
+
+/// `DescribeDBProxyEndpoints`: the endpoints a proxy answers on — the address a client puts in
+/// its connection string, and whether that address is read/write or read-only.
+async fn describe_db_proxy_endpoints(
+    client: &Client,
+    input: &Input,
+    observed: &Observed,
+) -> Result<Answer, Refusal> {
+    input.only(&[
+        "DBProxyName",
+        "DBProxyEndpointName",
+        "Filters",
+        "MaxRecords",
+        "Marker",
+    ])?;
+    let described = client
+        .describe_db_proxy_endpoints()
+        .set_db_proxy_name(input.text("DBProxyName")?)
+        .set_db_proxy_endpoint_name(input.text("DBProxyEndpointName")?)
+        .set_filters(filters(input)?)
+        .set_max_records(input.integer("MaxRecords")?)
+        .set_marker(input.text("Marker")?)
+        .send()
+        .await;
+    let described = match described {
+        Ok(described) => described,
+        Err(error) => return observed.refused(&error),
+    };
+    let mut document = Map::new();
+    insert_text(&mut document, "Marker", described.marker());
+    document.insert(
+        "DBProxyEndpoints".to_string(),
+        Value::Array(
+            described
+                .db_proxy_endpoints()
+                .iter()
+                .map(db_proxy_endpoint_document)
+                .collect(),
+        ),
+    );
     observed.answer(document)
 }
 
@@ -947,6 +1260,571 @@ fn insert_vpc_security_groups(
     document.insert("VpcSecurityGroups".to_string(), Value::Array(held));
 }
 
+/// One `DBEngineVersion` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="DBEngineVersion")`): the engine and version it names, the
+/// parameter-group family and descriptions a client shows, the status it is published in, the
+/// versions it can be upgraded to, and what the version SUPPORTS — which is the whole reason a
+/// handler reads this catalogue before it launches or changes a database.
+fn db_engine_version_document(version: &::aws_sdk_rds::types::DbEngineVersion) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "Engine", version.engine());
+    insert_text(&mut document, "EngineVersion", version.engine_version());
+    insert_text(
+        &mut document,
+        "MajorEngineVersion",
+        version.major_engine_version(),
+    );
+    insert_text(
+        &mut document,
+        "DBParameterGroupFamily",
+        version.db_parameter_group_family(),
+    );
+    insert_text(
+        &mut document,
+        "DBEngineDescription",
+        version.db_engine_description(),
+    );
+    insert_text(
+        &mut document,
+        "DBEngineVersionDescription",
+        version.db_engine_version_description(),
+    );
+    insert_text(
+        &mut document,
+        "DBEngineVersionArn",
+        version.db_engine_version_arn(),
+    );
+    insert_text(
+        &mut document,
+        "DBEngineMediaType",
+        version.db_engine_media_type(),
+    );
+    insert_text(&mut document, "Status", version.status());
+    insert_text(&mut document, "KMSKeyId", version.kms_key_id());
+    insert_timestamp(&mut document, "CreateTime", version.create_time());
+    insert_flag(
+        &mut document,
+        "SupportsLogExportsToCloudwatchLogs",
+        version.supports_log_exports_to_cloudwatch_logs(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsReadReplica",
+        version.supports_read_replica(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsParallelQuery",
+        version.supports_parallel_query(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsGlobalDatabases",
+        version.supports_global_databases(),
+    );
+    insert_flag(&mut document, "SupportsBabelfish", version.supports_babelfish());
+    insert_flag(
+        &mut document,
+        "SupportsLimitlessDatabase",
+        version.supports_limitless_database(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsIntegrations",
+        version.supports_integrations(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsCertificateRotationWithoutRestart",
+        version.supports_certificate_rotation_without_restart(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsLocalWriteForwarding",
+        version.supports_local_write_forwarding(),
+    );
+    insert_list(
+        &mut document,
+        "ExportableLogTypes",
+        version.exportable_log_types(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedEngineModes",
+        version.supported_engine_modes(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedFeatureNames",
+        version.supported_feature_names(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedCACertificateIdentifiers",
+        version.supported_ca_certificate_identifiers(),
+    );
+    insert_list(
+        &mut document,
+        "DatabaseInstallationFiles",
+        version.database_installation_files(),
+    );
+    let upgrades: Vec<Value> = version
+        .valid_upgrade_target()
+        .iter()
+        .map(|target| {
+            let mut held = Map::new();
+            insert_text(&mut held, "Engine", target.engine());
+            insert_text(&mut held, "EngineVersion", target.engine_version());
+            insert_text(&mut held, "Description", target.description());
+            insert_flag(&mut held, "AutoUpgrade", target.auto_upgrade());
+            insert_flag(
+                &mut held,
+                "IsMajorVersionUpgrade",
+                target.is_major_version_upgrade(),
+            );
+            insert_list(&mut held, "SupportedEngineModes", target.supported_engine_modes());
+            Value::Object(held)
+        })
+        .collect();
+    if !upgrades.is_empty() {
+        document.insert("ValidUpgradeTarget".to_string(), Value::Array(upgrades));
+    }
+    insert_character_sets(
+        &mut document,
+        "SupportedCharacterSets",
+        version.supported_character_sets(),
+    );
+    insert_character_sets(
+        &mut document,
+        "SupportedNcharCharacterSets",
+        version.supported_nchar_character_sets(),
+    );
+    if let Some(default) = version.default_character_set() {
+        document.insert(
+            "DefaultCharacterSet".to_string(),
+            character_set_document(default),
+        );
+    }
+    let zones: Vec<Value> = version
+        .supported_timezones()
+        .iter()
+        .map(|zone| {
+            let mut held = Map::new();
+            insert_text(&mut held, "TimezoneName", zone.timezone_name());
+            Value::Object(held)
+        })
+        .collect();
+    if !zones.is_empty() {
+        document.insert("SupportedTimezones".to_string(), Value::Array(zones));
+    }
+    Value::Object(document)
+}
+
+/// The CHARACTER SETS an engine version publishes for a member, where it publishes any.
+fn insert_character_sets(
+    document: &mut Map<String, Value>,
+    name: &str,
+    sets: &[::aws_sdk_rds::types::CharacterSet],
+) {
+    if sets.is_empty() {
+        return;
+    }
+    let held: Vec<Value> = sets.iter().map(character_set_document).collect();
+    document.insert(name.to_string(), Value::Array(held));
+}
+
+/// One `CharacterSet` as the answer's document carries it.
+fn character_set_document(set: &::aws_sdk_rds::types::CharacterSet) -> Value {
+    let mut held = Map::new();
+    insert_text(&mut held, "CharacterSetName", set.character_set_name());
+    insert_text(
+        &mut held,
+        "CharacterSetDescription",
+        set.character_set_description(),
+    );
+    Value::Object(held)
+}
+
+/// One `OrderableDBInstanceOption` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="OrderableDBInstanceOption")`): the engine version and
+/// instance class the option is for, where it can be launched, and the storage and feature
+/// bounds a handler sizes a database against.
+fn orderable_option_document(
+    option: &::aws_sdk_rds::types::OrderableDbInstanceOption,
+) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "Engine", option.engine());
+    insert_text(&mut document, "EngineVersion", option.engine_version());
+    insert_text(&mut document, "DBInstanceClass", option.db_instance_class());
+    insert_text(&mut document, "LicenseModel", option.license_model());
+    insert_text(
+        &mut document,
+        "AvailabilityZoneGroup",
+        option.availability_zone_group(),
+    );
+    insert_text(&mut document, "StorageType", option.storage_type());
+    insert_flag(&mut document, "Vpc", option.vpc());
+    insert_flag(&mut document, "MultiAZCapable", option.multi_az_capable());
+    insert_flag(
+        &mut document,
+        "ReadReplicaCapable",
+        option.read_replica_capable(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsStorageEncryption",
+        option.supports_storage_encryption(),
+    );
+    insert_flag(&mut document, "SupportsIops", option.supports_iops());
+    insert_flag(
+        &mut document,
+        "SupportsStorageThroughput",
+        option.supports_storage_throughput(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsEnhancedMonitoring",
+        option.supports_enhanced_monitoring(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsIAMDatabaseAuthentication",
+        option.supports_iam_database_authentication(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsPerformanceInsights",
+        option.supports_performance_insights(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsGlobalDatabases",
+        option.supports_global_databases(),
+    );
+    insert_flag(&mut document, "SupportsClusters", option.supports_clusters());
+    insert_flag(
+        &mut document,
+        "SupportsStorageAutoscaling",
+        option.supports_storage_autoscaling(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsKerberosAuthentication",
+        option.supports_kerberos_authentication(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsDedicatedLogVolume",
+        option.supports_dedicated_log_volume(),
+    );
+    insert_flag(
+        &mut document,
+        "SupportsHttpEndpoint",
+        option.supports_http_endpoint(),
+    );
+    insert_flag(&mut document, "OutpostCapable", option.outpost_capable());
+    insert_number(
+        &mut document,
+        "MinStorageSize",
+        option.min_storage_size().map(i64::from),
+    );
+    insert_number(
+        &mut document,
+        "MaxStorageSize",
+        option.max_storage_size().map(i64::from),
+    );
+    insert_number(
+        &mut document,
+        "MinIopsPerDbInstance",
+        option.min_iops_per_db_instance().map(i64::from),
+    );
+    insert_number(
+        &mut document,
+        "MaxIopsPerDbInstance",
+        option.max_iops_per_db_instance().map(i64::from),
+    );
+    insert_number(
+        &mut document,
+        "MinStorageThroughputPerDbInstance",
+        option.min_storage_throughput_per_db_instance().map(i64::from),
+    );
+    insert_number(
+        &mut document,
+        "MaxStorageThroughputPerDbInstance",
+        option.max_storage_throughput_per_db_instance().map(i64::from),
+    );
+    insert_double(&mut document, "MinIopsPerGib", option.min_iops_per_gib());
+    insert_double(&mut document, "MaxIopsPerGib", option.max_iops_per_gib());
+    insert_double(
+        &mut document,
+        "MinStorageThroughputPerIops",
+        option.min_storage_throughput_per_iops(),
+    );
+    insert_double(
+        &mut document,
+        "MaxStorageThroughputPerIops",
+        option.max_storage_throughput_per_iops(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedEngineModes",
+        option.supported_engine_modes(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedNetworkTypes",
+        option.supported_network_types(),
+    );
+    insert_list(
+        &mut document,
+        "SupportedActivityStreamModes",
+        option.supported_activity_stream_modes(),
+    );
+    let zones: Vec<Value> = option
+        .availability_zones()
+        .iter()
+        .map(|zone| {
+            let mut held = Map::new();
+            insert_text(&mut held, "Name", zone.name());
+            Value::Object(held)
+        })
+        .collect();
+    if !zones.is_empty() {
+        document.insert("AvailabilityZones".to_string(), Value::Array(zones));
+    }
+    let features: Vec<Value> = option
+        .available_processor_features()
+        .iter()
+        .map(|feature| {
+            let mut held = Map::new();
+            insert_text(&mut held, "Name", feature.name());
+            insert_text(&mut held, "DefaultValue", feature.default_value());
+            insert_text(&mut held, "AllowedValues", feature.allowed_values());
+            Value::Object(held)
+        })
+        .collect();
+    if !features.is_empty() {
+        document.insert(
+            "AvailableProcessorFeatures".to_string(),
+            Value::Array(features),
+        );
+    }
+    Value::Object(document)
+}
+
+/// One `DBProxy` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="DBProxy")`): its name and ARN, the status it is in, the
+/// engine family and network placement it serves, the address a client connects to, the role it
+/// reads its credentials with and the `Auth` entries naming those credentials.
+fn db_proxy_document(proxy: &::aws_sdk_rds::types::DbProxy) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "DBProxyName", proxy.db_proxy_name());
+    insert_text(&mut document, "DBProxyArn", proxy.db_proxy_arn());
+    insert_text(
+        &mut document,
+        "Status",
+        proxy.status().map(|status| status.as_str()),
+    );
+    insert_text(&mut document, "EngineFamily", proxy.engine_family());
+    insert_text(&mut document, "VpcId", proxy.vpc_id());
+    insert_list(
+        &mut document,
+        "VpcSecurityGroupIds",
+        proxy.vpc_security_group_ids(),
+    );
+    insert_list(&mut document, "VpcSubnetIds", proxy.vpc_subnet_ids());
+    insert_text(
+        &mut document,
+        "DefaultAuthScheme",
+        proxy.default_auth_scheme(),
+    );
+    insert_text(
+        &mut document,
+        "EndpointNetworkType",
+        proxy.endpoint_network_type().map(|kind| kind.as_str()),
+    );
+    insert_text(
+        &mut document,
+        "TargetConnectionNetworkType",
+        proxy
+            .target_connection_network_type()
+            .map(|kind| kind.as_str()),
+    );
+    insert_text(&mut document, "RoleArn", proxy.role_arn());
+    insert_text(&mut document, "Endpoint", proxy.endpoint());
+    insert_flag(&mut document, "RequireTLS", proxy.require_tls());
+    insert_number(
+        &mut document,
+        "IdleClientTimeout",
+        proxy.idle_client_timeout().map(i64::from),
+    );
+    insert_flag(&mut document, "DebugLogging", proxy.debug_logging());
+    insert_timestamp(&mut document, "CreatedDate", proxy.created_date());
+    insert_timestamp(&mut document, "UpdatedDate", proxy.updated_date());
+    let auth: Vec<Value> = proxy.auth().iter().map(user_auth_config_document).collect();
+    if !auth.is_empty() {
+        document.insert("Auth".to_string(), Value::Array(auth));
+    }
+    Value::Object(document)
+}
+
+/// One `UserAuthConfigInfo` as the answer's document carries it
+/// (`smithy_query(query="shape",shape="UserAuthConfigInfo")`): the database user the proxy logs
+/// in as, the scheme it authenticates with and the SECRET that credential lives in — which is
+/// what a handler resolves to find the credential its proxy connects with. The secret's VALUE is
+/// not part of it: that is Secrets Manager's own answer to whoever may read the secret.
+fn user_auth_config_document(auth: &::aws_sdk_rds::types::UserAuthConfigInfo) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "Description", auth.description());
+    insert_text(&mut document, "UserName", auth.user_name());
+    insert_text(
+        &mut document,
+        "AuthScheme",
+        auth.auth_scheme().map(|scheme| scheme.as_str()),
+    );
+    insert_text(&mut document, "SecretArn", auth.secret_arn());
+    insert_text(
+        &mut document,
+        "IAMAuth",
+        auth.iam_auth().map(|mode| mode.as_str()),
+    );
+    insert_text(
+        &mut document,
+        "ClientPasswordAuthType",
+        auth.client_password_auth_type().map(|kind| kind.as_str()),
+    );
+    Value::Object(document)
+}
+
+/// One `DBProxyTarget` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="DBProxyTarget")`): the database it represents, the
+/// address and port the proxy reaches it at, the kind of database it is, whether it is
+/// read/write or read-only, and the HEALTH of the proxy's connection to it.
+fn db_proxy_target_document(target: &::aws_sdk_rds::types::DbProxyTarget) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "TargetArn", target.target_arn());
+    insert_text(&mut document, "Endpoint", target.endpoint());
+    insert_text(&mut document, "TrackedClusterId", target.tracked_cluster_id());
+    insert_text(&mut document, "RdsResourceId", target.rds_resource_id());
+    insert_number(&mut document, "Port", target.port().map(i64::from));
+    insert_text(
+        &mut document,
+        "Type",
+        target.r#type().map(|kind| kind.as_str()),
+    );
+    insert_text(
+        &mut document,
+        "Role",
+        target.role().map(|role| role.as_str()),
+    );
+    if let Some(health) = target.target_health() {
+        let mut held = Map::new();
+        insert_text(
+            &mut held,
+            "State",
+            health.state().map(|state| state.as_str()),
+        );
+        insert_text(
+            &mut held,
+            "Reason",
+            health.reason().map(|reason| reason.as_str()),
+        );
+        insert_text(&mut held, "Description", health.description());
+        document.insert("TargetHealth".to_string(), Value::Object(held));
+    }
+    Value::Object(document)
+}
+
+/// One `DBProxyTargetGroup` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="DBProxyTargetGroup")`): the proxy it belongs to, its own
+/// name and ARN, the status it is in and the connection pool settings in force for it.
+///
+/// `ConnectionPoolConfig$InitQuery` is among them: the model marks that member sensitive, which
+/// governs what is LOGGED rather than what the service answers — the setting is part of the target
+/// group's configuration, and this seam hands a handler the members the service reported, nothing
+/// of its own and nothing less.
+fn db_proxy_target_group_document(group: &::aws_sdk_rds::types::DbProxyTargetGroup) -> Value {
+    let mut document = Map::new();
+    insert_text(&mut document, "DBProxyName", group.db_proxy_name());
+    insert_text(&mut document, "TargetGroupName", group.target_group_name());
+    insert_text(&mut document, "TargetGroupArn", group.target_group_arn());
+    insert_flag(&mut document, "IsDefault", group.is_default());
+    insert_text(&mut document, "Status", group.status());
+    insert_timestamp(&mut document, "CreatedDate", group.created_date());
+    insert_timestamp(&mut document, "UpdatedDate", group.updated_date());
+    if let Some(pool) = group.connection_pool_config() {
+        let mut held = Map::new();
+        insert_number(
+            &mut held,
+            "MaxConnectionsPercent",
+            pool.max_connections_percent().map(i64::from),
+        );
+        insert_number(
+            &mut held,
+            "MaxIdleConnectionsPercent",
+            pool.max_idle_connections_percent().map(i64::from),
+        );
+        insert_number(
+            &mut held,
+            "ConnectionBorrowTimeout",
+            pool.connection_borrow_timeout().map(i64::from),
+        );
+        insert_list(
+            &mut held,
+            "SessionPinningFilters",
+            pool.session_pinning_filters(),
+        );
+        insert_text(&mut held, "InitQuery", pool.init_query());
+        document.insert("ConnectionPoolConfig".to_string(), Value::Object(held));
+    }
+    Value::Object(document)
+}
+
+/// One `DBProxyEndpoint` as the answer's document carries it, read the same way
+/// (`smithy_query(query="shape",shape="DBProxyEndpoint")`): the proxy it belongs to, its own
+/// name and ARN, the status it is in, where it is placed, the address a client connects to and
+/// whether that address is the proxy's default one.
+fn db_proxy_endpoint_document(endpoint: &::aws_sdk_rds::types::DbProxyEndpoint) -> Value {
+    let mut document = Map::new();
+    insert_text(
+        &mut document,
+        "DBProxyEndpointName",
+        endpoint.db_proxy_endpoint_name(),
+    );
+    insert_text(
+        &mut document,
+        "DBProxyEndpointArn",
+        endpoint.db_proxy_endpoint_arn(),
+    );
+    insert_text(&mut document, "DBProxyName", endpoint.db_proxy_name());
+    insert_text(
+        &mut document,
+        "Status",
+        endpoint.status().map(|status| status.as_str()),
+    );
+    insert_text(&mut document, "VpcId", endpoint.vpc_id());
+    insert_list(
+        &mut document,
+        "VpcSecurityGroupIds",
+        endpoint.vpc_security_group_ids(),
+    );
+    insert_list(&mut document, "VpcSubnetIds", endpoint.vpc_subnet_ids());
+    insert_text(&mut document, "Endpoint", endpoint.endpoint());
+    insert_timestamp(&mut document, "CreatedDate", endpoint.created_date());
+    insert_text(
+        &mut document,
+        "TargetRole",
+        endpoint.target_role().map(|role| role.as_str()),
+    );
+    insert_flag(&mut document, "IsDefault", endpoint.is_default());
+    insert_text(
+        &mut document,
+        "EndpointNetworkType",
+        endpoint.endpoint_network_type().map(|kind| kind.as_str()),
+    );
+    Value::Object(document)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{bound_operation, BOUND_OPERATIONS};
@@ -982,6 +1860,26 @@ mod tests {
                 Some("ModifyDBCluster"),
             ),
             ("a lower-cased name", "describedbclusters", Some("DescribeDBClusters")),
+            (
+                "the engine-version catalogue read, titled word by word",
+                "DescribeDbEngineVersions",
+                Some("DescribeDBEngineVersions"),
+            ),
+            (
+                "the orderable-options catalogue read, titled the same way",
+                "DescribeOrderableDbInstanceOptions",
+                Some("DescribeOrderableDBInstanceOptions"),
+            ),
+            (
+                "the proxy read, titled word by word",
+                "DescribeDbProxies",
+                Some("DescribeDBProxies"),
+            ),
+            (
+                "the proxy's target health read, titled the same way",
+                "DescribeDbProxyTargets",
+                Some("DescribeDBProxyTargets"),
+            ),
             ("an operation of this service the seam does not bind", "DeleteDBInstance", None),
             ("an operation of no service at all", "Elsewhere", None),
             ("the empty name", "", None),

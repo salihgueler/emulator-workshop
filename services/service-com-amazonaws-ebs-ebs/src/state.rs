@@ -79,6 +79,11 @@ pub const MAX_STORED_BLOCKS_TOTAL: usize = 512;
 pub const MAX_STORED_SNAPSHOTS: usize = 1024;
 
 /// The number of block indexes a volume of `volume_size` GiB addresses.
+///
+/// Every block a snapshot holds sits below this bound for the snapshot's OWN
+/// `volume_size`, whether the block arrived through a write or was inherited from a
+/// parent snapshot, so the indexes a snapshot reports are exactly the indexes it accepts
+/// a write at.
 pub fn blocks_in_volume(volume_size: i64) -> i64 {
     volume_size.saturating_mul(BLOCKS_PER_GIB)
 }
@@ -129,6 +134,94 @@ impl SseType {
             Self::SseEbs => "sse-ebs",
             Self::SseKms => "sse-kms",
         }
+    }
+}
+
+/// The server-side encryption ONE snapshot has: whether it is encrypted, the encryption
+/// type it reports and the KMS key it is encrypted under.
+///
+/// The three are one fact, so they travel as one value: a snapshot that is encrypted has an
+/// SSE type, a snapshot encrypted under a caller-named key reports that key beside the
+/// [`SseType::SseKms`] type, and a snapshot that is not encrypted has neither a type nor a
+/// key ([`SseType`] explains why "none" is an absent member rather than a value). Deciding
+/// them one at a time is what let a snapshot be stored as not encrypted beside an SSE type —
+/// a record no reader can interpret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotEncryption {
+    /// Whether the snapshot is encrypted at all.
+    pub encrypted: bool,
+    /// The server-side encryption type, present exactly when the snapshot is encrypted.
+    pub sse_type: Option<SseType>,
+    /// The ARN of the KMS key the snapshot is encrypted under, for a snapshot encrypted
+    /// under a key a caller named.
+    pub kms_key_arn: Option<String>,
+}
+
+impl SnapshotEncryption {
+    /// No server-side encryption at all: no type and no key either.
+    pub const fn unencrypted() -> Self {
+        Self {
+            encrypted: false,
+            sse_type: None,
+            kms_key_arn: None,
+        }
+    }
+
+    /// Encrypted with the EBS-managed key, which is the key a request that asks for
+    /// encryption without naming one gets, and for which there is no caller-visible key
+    /// reference to report.
+    pub const fn ebs_managed() -> Self {
+        Self {
+            encrypted: true,
+            sse_type: Some(SseType::SseEbs),
+            kms_key_arn: None,
+        }
+    }
+
+    /// Encrypted under the KMS key `kms_key_arn`, which the snapshot reports beside its
+    /// type.
+    pub fn kms(kms_key_arn: String) -> Self {
+        Self {
+            encrypted: true,
+            sse_type: Some(SseType::SseKms),
+            kms_key_arn: Some(kms_key_arn),
+        }
+    }
+}
+
+/// The encryption a snapshot `StartSnapshot` creates has, from the request's own
+/// `Encrypted` and `KmsKeyArn` and from the encryption of the parent it is started from.
+///
+/// "The encryption status of the snapshot depends on the values that you specify for
+/// Encrypted, KmsKeyArn, and ParentSnapshotId"
+/// (`smithy_query(query="doc",shape="com.amazonaws.ebs#StartSnapshotRequest",member="Encrypted")`,
+/// repeated verbatim on `KmsKeyArn` and on `ParentSnapshotId`), so all three decide it:
+///
+/// * a request naming its own key encrypts the new snapshot under THAT key, whether or not
+///   it starts from a parent — the child of an encrypted parent is re-encrypted under the
+///   key the request named;
+/// * otherwise a snapshot started from a parent has the parent's encryption WHOLE — whether
+///   it is encrypted, its type and its key together — which is why asking for encryption
+///   beside a parent is refused ([`PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE`]): the parent
+///   decides it;
+/// * otherwise `Encrypted` asks for the EBS-managed key;
+/// * and a request that carries none of the three creates an unencrypted snapshot: the
+///   account-level "encryption by default" setting the same sentence names is held by
+///   another service's state and is not a fact this service can read, so nothing raises
+///   that snapshot's encryption.
+pub fn snapshot_encryption(
+    encrypted: Option<bool>,
+    kms_key_arn: Option<&str>,
+    parent: Option<&SnapshotEncryption>,
+) -> SnapshotEncryption {
+    if let Some(kms_key_arn) = kms_key_arn {
+        SnapshotEncryption::kms(kms_key_arn.to_string())
+    } else if let Some(parent) = parent {
+        parent.clone()
+    } else if encrypted == Some(true) {
+        SnapshotEncryption::ebs_managed()
+    } else {
+        SnapshotEncryption::unencrypted()
     }
 }
 
@@ -187,14 +280,29 @@ pub struct Snapshot {
     /// When the snapshot's `Timeout` elapses: also the instant the block tokens it
     /// hands out stop being valid, which is what `ListSnapshotBlocks$ExpiryTime`
     /// reports ("The time when the `BlockToken` expires").
+    ///
+    /// Anchored at the LAST thing that happened to the snapshot — the call that started
+    /// it, or the last block written into it ([`Self::reanchor_timeout`]) — because
+    /// `StartSnapshotRequest$Timeout` is the time after which the snapshot is cancelled
+    /// if "No blocks are written to the snapshot" OR "The snapshot is not completed after
+    /// writing the last block of data".
     pub expiry_time: SystemTime,
     pub description: Option<String>,
     pub tags: Vec<StoredTag>,
     pub parent_snapshot_id: Option<String>,
+    /// The ARN of the KMS key this snapshot is encrypted under, for a snapshot encrypted
+    /// under a key a caller named. One third of [`Self::encryption`], which is where the
+    /// three encryption members are decided together.
     pub kms_key_arn: Option<String>,
+    /// Whether this snapshot is encrypted. One third of [`Self::encryption`].
     pub encrypted: bool,
     /// The server-side encryption this snapshot has, or `None` when it has none — in
     /// which case `SseType` is omitted from a response rather than reported as `none`.
+    ///
+    /// One third of [`Self::encryption`]: present exactly when
+    /// [`encrypted`](Self::encrypted) is set, because a snapshot either has server-side
+    /// encryption (and then a type, and a key reference when a caller named one) or has
+    /// none of the three.
     pub sse_type: Option<SseType>,
     pub timeout_minutes: i32,
     /// The `ChangedBlocksCount` of the `CompleteSnapshot` this snapshot accepted, or `None`
@@ -211,6 +319,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// This snapshot's server-side encryption, as the one value its three encryption
+    /// members hold between them.
+    ///
+    /// What a snapshot started from this one as its `ParentSnapshotId` inherits: the parent
+    /// decides the child's encryption status, so the child takes this whole value rather
+    /// than one member of it ([`snapshot_encryption`]).
+    pub fn encryption(&self) -> SnapshotEncryption {
+        SnapshotEncryption {
+            encrypted: self.encrypted,
+            sse_type: self.sse_type,
+            kms_key_arn: self.kms_key_arn.clone(),
+        }
+    }
+
     /// Whether this snapshot's content is final: `CompleteSnapshot` sealed it.
     ///
     /// "You cannot write new blocks to a snapshot after it has been completed", so this
@@ -273,9 +395,28 @@ impl Snapshot {
             // completed"), which only a snapshot that completed has.
             self.completed_at = Some(now);
         } else {
-            self.status = SnapshotStatus::Error;
+            // The content is not the content its producer claimed, so the snapshot is
+            // finalised to `error` — and a snapshot in `error` keeps no block
+            // ([`Self::finalise_to_error`]).
+            self.finalise_to_error();
         }
         self.status
+    }
+
+    /// Finalise this snapshot to `error` and release every block it holds.
+    ///
+    /// `error` is TERMINAL: no read resolves such a snapshot ([`Self::is_readable`]), no
+    /// write is accepted into it ([`Self::accepts_writes`]) and no completion moves it on,
+    /// so nothing can ever reach its content again. Its bytes are therefore released here
+    /// — and with them the block tokens, which live on the entries — whichever fact
+    /// finalised it: a `Timeout` that elapsed while it was still pending, or a completion
+    /// declaring a different number of blocks from the number written into it. The
+    /// retention policy belongs to the STATUS, not to one route into it, so the blocks a
+    /// snapshot nothing can read holds never keep holding this store's budget
+    /// ([`ComAmazonawsEbsEbsState::stored_block_count`]).
+    pub fn finalise_to_error(&mut self) {
+        self.status = SnapshotStatus::Error;
+        self.blocks.clear();
     }
 
     /// Whether the READ path — the operations that report a snapshot's blocks — can see
@@ -289,6 +430,35 @@ impl Snapshot {
     /// which would say the snapshot exists and holds no block.
     pub fn is_readable(&self) -> bool {
         self.status == SnapshotStatus::Completed
+    }
+
+    /// Re-anchor the instant this snapshot's `Timeout` falls due to `timeout_minutes`
+    /// after `now`, the instant a block was just written into it.
+    ///
+    /// `StartSnapshotRequest$Timeout` documents TWO triggers for the automatic
+    /// cancellation — the snapshot has no blocks written to it, and the snapshot "is not
+    /// completed after writing the last block of data" — so the deadline is `Timeout`
+    /// after whichever came last, the start or the last accepted write. A producer that
+    /// keeps writing is therefore never cancelled while it is making progress, and the
+    /// window a snapshot has to be completed in reopens on every write.
+    ///
+    /// The caller refreshes the transition schedule
+    /// ([`ComAmazonawsEbsEbsState::refresh_transition_schedule`]) once the record is
+    /// stored, because the moved deadline may be the earliest one outstanding.
+    pub fn reanchor_timeout(&mut self, now: SystemTime) {
+        self.expiry_time = expiry_from_timeout(now, self.timeout_minutes);
+    }
+
+    /// Whether this snapshot holds NO block, at any index: there is no content in it to
+    /// read or to compare.
+    ///
+    /// Content, not authorship: a snapshot taken from a parent starts life holding every
+    /// block of that parent ([`BlockEntry::written`] is what records which of them this
+    /// snapshot's own producer wrote), and those inherited blocks are as readable through
+    /// it as blocks it wrote itself, so they are content it holds. Only a snapshot that
+    /// came from no parent and had nothing put into it holds none.
+    pub fn holds_no_block(&self) -> bool {
+        self.blocks.is_empty()
     }
 }
 
@@ -358,11 +528,13 @@ impl ComAmazonawsEbsEbsState {
 
     /// Materialise every status change the CLOCK has already made due.
     ///
-    /// One is owed, at an instant stored when the call that started it ran, so it was
-    /// owed whether or not anybody called again: a `Timeout`.
+    /// One is owed, at an instant stored by the last call that touched the snapshot — the
+    /// one that started it, or the one that last wrote a block into it — so it was owed
+    /// whether or not anybody called again: a `Timeout`.
     /// `StartSnapshotRequest$Timeout` documents that a snapshot is "automatically
-    /// cancelled" when it is not completed within that many minutes; a cancelled
-    /// snapshot is what the modeled `Status` enum calls `error`.
+    /// cancelled" that many minutes after it was started with no block written to it, or
+    /// after the last block of data was written to it without a completion following; a
+    /// cancelled snapshot is what the modeled `Status` enum calls `error`.
     ///
     /// Every handler applies this before reading, and it never moves a status the clock
     /// did not already owe. A sealed snapshot has nothing left to cancel, so only a
@@ -371,7 +543,8 @@ impl ComAmazonawsEbsEbsState {
     /// A cancelled snapshot can never be completed, nor its blocks listed or fetched
     /// again, so this is also where their bytes are released (and with them their block
     /// tokens, which live on the entries): it is this store's retention policy, not just
-    /// a status flip.
+    /// a status flip, and it is the policy of the `error` status itself
+    /// ([`Snapshot::finalise_to_error`]) rather than of this route into it.
     pub fn apply_due_transitions(&mut self, now: SystemTime) {
         // Nothing is due yet, so do not walk the map on every request.
         if self.next_transition_due.is_none_or(|due| now < due) {
@@ -382,15 +555,14 @@ impl ComAmazonawsEbsEbsState {
                 continue;
             }
             if now >= snapshot.expiry_time {
-                snapshot.status = SnapshotStatus::Error;
-                snapshot.blocks.clear();
+                snapshot.finalise_to_error();
             }
         }
         self.refresh_transition_schedule();
     }
 
     /// Recompute the earliest transition still outstanding. Call after storing a
-    /// snapshot or sealing one.
+    /// snapshot, writing a block into one or sealing one.
     pub fn refresh_transition_schedule(&mut self) {
         self.next_transition_due = self
             .snapshots
@@ -398,6 +570,33 @@ impl ComAmazonawsEbsEbsState {
             .filter(|snapshot| snapshot.status == SnapshotStatus::Pending)
             .map(|snapshot| snapshot.expiry_time)
             .min();
+    }
+
+    /// Store `entry` at `block_index` of the snapshot `snapshot_id` names, as of `now`,
+    /// and answer the entry as it is now stored (`None` for an id this store holds no
+    /// snapshot under).
+    ///
+    /// Writing a block is also what re-anchors that snapshot's `Timeout`
+    /// ([`Snapshot::reanchor_timeout`]): the two belong to one call, because the deadline
+    /// the store enforces is measured from the last block written, so a write that moved
+    /// the content without moving the deadline would cancel an upload that is still
+    /// making progress and release the blocks it had already accepted. Only a pending
+    /// snapshot ever gets here — "The target snapshot must be in the pending state"
+    /// (`PutSnapshotBlock`), which its handler enforces before it stores anything — so the
+    /// deadline this moves is always one that is still outstanding.
+    pub fn write_block(
+        &mut self,
+        snapshot_id: &str,
+        block_index: i32,
+        entry: BlockEntry,
+        now: SystemTime,
+    ) -> Option<&BlockEntry> {
+        let snapshot = self.snapshots.get_mut(snapshot_id)?;
+        snapshot.blocks.insert(block_index, entry);
+        snapshot.reanchor_timeout(now);
+        // The moved deadline may be the earliest one outstanding, or may have been it.
+        self.refresh_transition_schedule();
+        self.snapshots.get(snapshot_id)?.blocks.get(&block_index)
     }
 
     /// Remove the snapshot `snapshot_id` names, and everything stored only with it.
@@ -462,6 +661,10 @@ impl ComAmazonawsEbsEbsState {
     }
 
     /// The blocks this store currently holds across every snapshot.
+    ///
+    /// What the storage guards are measured against, so it counts the entries that are
+    /// really resident: a snapshot finalised to `error` holds none
+    /// ([`Snapshot::finalise_to_error`]), so no unreachable content keeps the budget.
     pub fn stored_block_count(&self) -> usize {
         self.snapshots
             .values()
@@ -619,8 +822,12 @@ pub fn unsupported_checksum_algorithm_message(algorithm: &str) -> String {
 /// service accepts: a request-derived template naming only the rejected value.
 ///
 /// It states no bound: the refusal reports which input was rejected, and the bound that
-/// rejected it ([`MAX_VOLUME_SIZE_GIB`], from `StartSnapshotRequest$VolumeSize`'s "The
-/// maximum size is 65536 GiB (64 TiB)") is documentation, not part of this sentence.
+/// rejected it is documentation, not part of this sentence. Two bounds reject a
+/// `VolumeSize`, and both are reported with THIS one sentence, since both are the same
+/// member carrying a size the service will not accept: [`MAX_VOLUME_SIZE_GIB`], from
+/// `StartSnapshotRequest$VolumeSize`'s "The maximum size is 65536 GiB (64 TiB)", and the
+/// volume of the `ParentSnapshotId` the snapshot starts from, below which the requested
+/// volume could not address the content it inherits (see [`blocks_in_volume`]).
 pub fn invalid_volume_size_message(volume_size: i64) -> String {
     format!("Invalid volume size: {volume_size}")
 }
@@ -668,6 +875,26 @@ pub fn unrelated_snapshots_message(first_snapshot_id: &str, second_snapshot_id: 
     format!("The snapshot {first_snapshot_id} and {second_snapshot_id} are not related.")
 }
 
+/// The message `ListChangedBlocks` answers with when the snapshot the URI names holds no
+/// block at all, so there is no content for the comparison to report.
+///
+/// A request-derived template naming ONE value, the snapshot id as the request spelled it:
+/// `Snapshot (<snapshotId>) is empty`. Nothing else of the request or of the stored
+/// snapshot appears in it.
+pub fn empty_snapshot_message(snapshot_id: &str) -> String {
+    format!("Snapshot ({snapshot_id}) is empty")
+}
+
+/// The message `ListChangedBlocks` answers with when the request names no first snapshot to
+/// compare against: the member is absent. A value that IS carried but satisfies neither the
+/// member's `@length` nor its `@pattern` is refused at the request boundary instead, against
+/// the model's own constraints.
+///
+/// FIXED and request-independent: the sentence names the member's ROLE in the comparison
+/// and echoes nothing of the request, which is what tells it from the refusal of a snapshot
+/// that resolves but holds no block ([`empty_snapshot_message`], which names that snapshot).
+pub const MISSING_FIRST_SNAPSHOT_MESSAGE: &str = "First snapshot should not be empty or null";
+
 /// The message `PutSnapshotBlock` answers with when the snapshot the write names has
 /// already been sealed: "You cannot write new blocks to a snapshot after it has been
 /// completed" (`CompleteSnapshot`).
@@ -703,11 +930,14 @@ pub fn fingerprint_hex_sha256(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// The expiry instant of a snapshot started at `start_time` with a `Timeout` of
-/// `timeout_minutes`.
-pub fn expiry_from_timeout(start_time: SystemTime, timeout_minutes: i32) -> SystemTime {
+/// The instant a `Timeout` of `timeout_minutes` anchored at `anchor` falls due.
+///
+/// `anchor` is the last thing that happened to the snapshot: the call that started it
+/// while no block has been written to it, and the last accepted write once one has
+/// ([`Snapshot::reanchor_timeout`]).
+pub fn expiry_from_timeout(anchor: SystemTime, timeout_minutes: i32) -> SystemTime {
     let minutes = u64::try_from(timeout_minutes).unwrap_or(0);
-    start_time + Duration::from_secs(minutes.saturating_mul(60))
+    anchor + Duration::from_secs(minutes.saturating_mul(60))
 }
 
 /// Encode the opaque `NextToken` that resumes a `ListSnapshotBlocks` page at

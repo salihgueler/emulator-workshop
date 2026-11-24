@@ -401,65 +401,42 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         };
 
         // Members whose semantics this emulator cannot carry out faithfully — the same
-        // list `PutObject` refuses a write for, plus the copy-source half of SSE-C:
+        // list `PutObject` refuses a write for, minus the destination preconditions.
         //
-        // * `If-Match` / `If-None-Match` make the DESTINATION write conditional, and the
-        //   documented answers when the condition fails are HTTP 412 `PreconditionFailed`
-        //   and 409 `ConditionalRequestConflict` on a key this operation does not read
-        //   before writing it.
-        // * the SSE-C members carry a customer-provided KEY. S3 "doesn't store the
-        //   encryption key you provide", so an object written under one could not be read
-        //   back here, and no object this store holds was encrypted with one — which is
-        //   also why the `x-amz-copy-source-server-side-encryption-customer-*` members
-        //   have nothing to decrypt.
-        // * the Object Lock EVENT hold members decide when a period starts running from an
-        //   event nothing here raises, so no stored version can carry one.
+        // The copy-source SSE-C members are NOT in this list: a SOURCE object stored under a
+        // customer-provided key is READ with the key they present, which is judged below
+        // against the digest that object recorded — the one comparison every read of such an
+        // object is decided by.
         //
-        // The copy-source PRECONDITIONS are not in this list: they are judged below
-        // against the stored source object, and a condition that does not hold is answered
-        // with the 412 S3 documents for them.
+        // The DESTINATION's own SSE-C members are NOT in this list either: whether a copy may
+        // ask for one at all is the DESTINATION BUCKET's to answer — a directory bucket does not
+        // serve that encryption form at all — so they are judged below, once that bucket is
+        // resolved.
         //
-        // The Object Lock MODE, RETAIN-UNTIL DATE and LEGAL HOLD are not in this list
-        // either: they are the lock the destination version is stored with, recorded on it
-        // below exactly as `PutObject` records its own.
-        for (member, present) in [
-            ("If-Match", input.if_match.is_some()),
-            ("If-None-Match", input.if_none_match.is_some()),
-            (
-                "x-amz-server-side-encryption-customer-algorithm",
-                input.sse_customer_algorithm.is_some(),
-            ),
-            (
-                "x-amz-server-side-encryption-customer-key",
-                input.sse_customer_key.is_some(),
-            ),
-            (
-                "x-amz-copy-source-server-side-encryption-customer-algorithm",
-                input.copy_source_sse_customer_algorithm.is_some(),
-            ),
-            (
-                "x-amz-copy-source-server-side-encryption-customer-key",
-                input.copy_source_sse_customer_key.is_some(),
-            ),
-            (
-                "x-amz-object-lock-event-hold",
-                input.object_lock_event_hold.is_some(),
-            ),
-            (
-                "x-amz-object-lock-event-hold-duration-days",
-                input.object_lock_event_hold_duration_days.is_some(),
-            ),
-            (
-                "x-amz-object-lock-event-hold-duration-years",
-                input.object_lock_event_hold_duration_years.is_some(),
-            ),
-        ] {
-            if present {
-                return Err(crate::scaffolded::Scaffolded::not_implemented(&format!(
-                    "CopyObject with {member}"
-                )));
-            }
-        }
+        // Neither the copy-source PRECONDITIONS nor the DESTINATION's are in this list: both
+        // are judged below — the source's against the stored source object, the destination's
+        // against what the destination key holds — and a condition that does not hold is
+        // answered with the 412 S3 documents for them.
+        //
+        // The Object Lock MODE, RETAIN-UNTIL DATE, LEGAL HOLD and EVENT HOLD are not in this
+        // list either: they are the lock the destination version is stored with, recorded on
+        // it below exactly as `PutObject` records its own.
+
+        // The CUSTOMER-PROVIDED key this copy presents for the SOURCE object, read off the
+        // three `x-amz-copy-source-` members that carry it through the one rule every call of
+        // this service reads such a key by ([`crate::state::requested_customer_key`]): "the
+        // encryption key provided in this header must be the same one that was used when the
+        // source object was created" (`CopyObjectRequest$CopySourceSSECustomerKey`), so the key
+        // itself is judged here — any of the three members that does not hold is a value S3
+        // cannot use, refused before anything is read or written — and WHETHER it is the
+        // source's own below, once that object has been read.
+        let copy_source_key = crate::state::requested_customer_key(
+            input.copy_source_sse_customer_algorithm.as_deref(),
+            input.copy_source_sse_customer_key.as_deref(),
+            input.copy_source_sse_customer_key_md5.as_deref(),
+            None,
+        )
+        .map_err(crate::scaffolded::Scaffolded::customer_key)?;
 
         // The confused-deputy guard for either bucket, judged through the one rule every
         // operation of this service judges it by: "if the account ID that you provide does
@@ -480,12 +457,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         // The DESTINATION key this copy writes, judged on its bytes alone before anything
         // else: a name S3 cannot store is refused whatever the source is
         // ([`crate::service::object_write::key_refusal`] holds both published rules).
-        if let Some((code, message)) = crate::service::object_write::key_refusal(&input.key) {
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                code,
-                crate::service::object_write::KEY_REFUSAL_STATUS,
-                message,
-            ));
+        if let Some(refusal) = crate::service::object_write::key_refusal(&input.key) {
+            return Err(refusal.scaffolded());
         }
 
         // The canned ACL this copy asks the destination object to be stored with has to be
@@ -500,6 +473,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             super::types::COPY_OBJECT_INPUT_SCHEMA,
         ) {
             return Err(crate::scaffolded::Scaffolded::invalid_canned_acl(value));
+        }
+
+        // The storage class it asks the destination object to be stored under has to be one
+        // the `StorageClass` member publishes, judged HERE for the same reason and through
+        // the same reading ([`crate::service::object_write::rejected_storage_class`]). A
+        // PUBLISHED class the destination bucket cannot host is the same refusal, taken below
+        // once that bucket is known.
+        if let Some(refusal) = crate::service::object_write::rejected_storage_class(
+            ctx.parts(),
+            super::types::COPY_OBJECT_INPUT_SCHEMA,
+        ) {
+            return Err(refusal);
         }
 
         // An ACL arrives in ONE of the two header forms: "you can specify a canned ACL … or
@@ -599,25 +584,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         let excludes_annotations = input.annotation_directive.as_deref() == Some(DIRECTIVE_EXCLUDE);
 
         // The Object Lock this copy asks for the DESTINATION version to be stored with, read
-        // off the three members that carry it through the one rule every write in this
-        // service reads them by ([`crate::state::requested_object_lock`]). Half a retention
-        // describes no period and a date outside the range this platform holds names no
-        // instant: either is a parameter that is not valid for the request, which is what the
-        // modelled `InvalidRequest` reports. A date that is not in the FUTURE is a bad VALUE
-        // in a named field instead, so it is refused as that field's `InvalidArgument`.
+        // off the members that carry it through the one rule every write in this service
+        // reads them by ([`crate::state::requested_object_lock`]), and refused through the one
+        // place those refusals are built
+        // ([`crate::scaffolded::Scaffolded::object_lock_rejection`]) — so a lock this copy
+        // cannot be given is answered exactly as the one-shot write answers it.
         let requested_lock = match crate::state::requested_object_lock(
-            input.object_lock_mode.as_deref(),
-            input.object_lock_retain_until_date.as_ref(),
-            input.object_lock_legal_hold_status.as_deref(),
+            crate::state::RequestedObjectLockMembers {
+                mode: input.object_lock_mode.as_deref(),
+                retain_until_date: input.object_lock_retain_until_date.as_ref(),
+                legal_hold_status: input.object_lock_legal_hold_status.as_deref(),
+                event_hold: input.object_lock_event_hold.as_deref(),
+                event_hold_duration_days: input.object_lock_event_hold_duration_days,
+                event_hold_duration_years: input.object_lock_event_hold_duration_years,
+            },
             ::std::time::SystemTime::now(),
         ) {
             Ok(requested) => requested,
-            Err(crate::state::ObjectLockRequestRejection::RetainUntilDateNotInFuture) => {
-                return Err(crate::scaffolded::Scaffolded::retain_until_date_not_in_future(
+            Err(rejection) => {
+                return Err(crate::scaffolded::Scaffolded::object_lock_rejection(
+                    rejection,
+                    crate::state::OBJECT_LOCK_RETAIN_UNTIL_DATE_HEADER,
                     input.object_lock_retain_until_date.as_ref(),
-                ))
+                )
+                .unwrap_or_else(|| {
+                    CopyObjectErrorModeled::InvalidRequest(InvalidRequest {}).into()
+                }))
             }
-            Err(_) => return Err(CopyObjectErrorModeled::InvalidRequest(InvalidRequest {}).into()),
         };
 
         // The role the DESTINATION bucket replicates under was resolved against IAM before
@@ -643,6 +636,46 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         let Some(destination) = store.bucket(&input.bucket) else {
             return Err(CopyObjectErrorModeled::NoSuchBucket(NoSuchBucket {}).into());
         };
+        // WHAT KIND of bucket the copy writes into, read here and carried past the guard: the
+        // tag set a copy into a DIRECTORY bucket may write is judged below, once the directive
+        // and the source have settled what that set is.
+        let into_a_directory_bucket = destination.is_directory();
+        // The DESTINATION's own SSE-C members, judged now that the bucket they address is
+        // resolved: a DIRECTORY bucket does not serve that encryption form at all, so the
+        // refusal names the restriction that kind of bucket publishes
+        // ([`crate::service::object_write::directory_bucket_customer_key_refusal`], the one
+        // place that rule lives for every write of this service), while on a general purpose
+        // bucket — which does serve it — a customer-provided key is a member this emulator has
+        // not written, and keeps the scaffold's 501 naming that member. Either way nothing is
+        // written.
+        if let Some(message) = crate::service::object_write::directory_bucket_customer_key_refusal(
+            destination,
+            input.sse_customer_algorithm.as_deref(),
+            input.sse_customer_key.as_deref(),
+            input.sse_customer_key_md5.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::NOT_IMPLEMENTED_CODE,
+                crate::state::NOT_IMPLEMENTED_STATUS,
+                message,
+            ));
+        }
+        for (member, present) in [
+            (
+                "x-amz-server-side-encryption-customer-algorithm",
+                input.sse_customer_algorithm.is_some(),
+            ),
+            (
+                "x-amz-server-side-encryption-customer-key",
+                input.sse_customer_key.is_some(),
+            ),
+        ] {
+            if present {
+                return Err(crate::scaffolded::Scaffolded::not_implemented(&format!(
+                    "CopyObject with {member}"
+                )));
+            }
+        }
         let mut encryption = if requested.names_no_member() {
             destination.default_object_encryption()
         } else {
@@ -693,11 +726,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             // A copy supplying a customer-provided key is refused above, so this request
             // carries no value for that key.
             sse_customer_algorithm: None,
+            // The conditional-write preconditions on the DESTINATION this request carried,
+            // which a policy that makes overwrite protection mandatory is written over.
+            if_match: input.if_match.as_deref(),
+            if_none_match: input.if_none_match.as_deref(),
         };
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             destination.policy.as_deref(),
-            &crate::service::request_authorization::AddressedBucketTags::of(destination),
+            &crate::service::request_authorization::AddressedTags::of(destination),
             PUT_OBJECT_ACTION,
             &crate::state::object_arn(&input.bucket, &input.key),
             &write_context.conditions(),
@@ -747,7 +784,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             source_bucket.policy.as_deref(),
-            &crate::service::request_authorization::AddressedBucketTags::of(source_bucket),
+            // The stored version the copy READS, whose own tag set answers the
+            // existing-object-tag family for this decision, through the store's one reading of
+            // an address ([`crate::state::Bucket::addressed_object`]) — nothing at all for a
+            // reference holding nothing, which the read below is what reports.
+            &crate::service::request_authorization::AddressedTags::of(source_bucket).with_object(
+                source_bucket.addressed_object(&source.key, source.version_id.as_deref()),
+            ),
             crate::service::request_authorization::get_object_action(source.version_id.as_deref()),
             &crate::state::object_arn(&source.bucket, &source.key),
             &crate::service::authorization::read_conditions(),
@@ -865,6 +908,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             &source_object,
         ) {
             return Err(crate::scaffolded::Scaffolded::precondition_failed(unmet));
+        }
+
+        // A copy READS the source object's bytes, so a source stored under a CUSTOMER-PROVIDED
+        // key is read with the key the `x-amz-copy-source-` members present: "the encryption
+        // key provided in this header must be the same one that was used when the source object
+        // was created" (`CopyObjectRequest$CopySourceSSECustomerKey`). The decision is the
+        // digest the source object recorded against the digest of the key this request carried
+        // — the one comparison every read of such an object is decided by
+        // ([`crate::state::sse_customer::copy_source_refusal`], which words the key that is not
+        // the source's as the COPY's parameters not matching the ones the source was stored
+        // under). Judged BEFORE the destination is written, so a copy that cannot read its
+        // source leaves no object at the destination key.
+        if let Some(refusal) = crate::state::sse_customer::copy_source_refusal(
+            &source_object.encryption,
+            copy_source_key.as_ref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::customer_key_read(refusal));
         }
 
         // A copy READS the source object's bytes, so an SSE-KMS source is read through the
@@ -1055,6 +1115,66 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             source_object.tags.clone()
         };
 
+        // A copy into a DIRECTORY bucket may write no tags at all: "for directory buckets in a
+        // `CopyObject` operation, only the empty tag-set is supported. Any requests that
+        // attempt to write non-empty tags into directory buckets will receive a `501 Not
+        // Implemented` status code" (`CopyObjectRequest$TaggingDirective`), which that member
+        // then lists the three forms of — a `COPY` of a source object that has non-empty tags,
+        // a `REPLACE` setting a non-empty `x-amz-tagging`, and a request that states no
+        // directive at all over a tagged source, the directive's default being `COPY`.
+        //
+        // So the rule is about the tag set the copy WOULD WRITE, whichever of the three asked
+        // for it: `tags` above is that set, resolved from the directive and the source, so one
+        // test covers all three forms and the empty cases that same member lists as allowed
+        // are served. The refusal is the 501 that member names, and it is answered before
+        // anything is written.
+        //
+        // WHICH restriction it names is read off where those tags came from, because the
+        // sentence is the only thing that tells the two apart and the remedy differs: a copy
+        // CARRYING OVER the source's tag set is refused for that carrying over
+        // ([`crate::service::directory_bucket::COPYING_SOURCE_OBJECT_TAGS`], whose remedy is
+        // `TaggingDirective=REPLACE` over an empty tag set), and a request STATING a tag set of
+        // its own is refused for the object tag-set plane this kind of bucket does not have
+        // ([`crate::service::directory_bucket::OBJECT_TAGS`], the sentence every call asking a
+        // directory bucket for that plane earns).
+        if into_a_directory_bucket && !tags.is_empty() {
+            let restriction = match replaces_tags {
+                true => crate::service::directory_bucket::OBJECT_TAGS,
+                false => crate::service::directory_bucket::COPYING_SOURCE_OBJECT_TAGS,
+            };
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::NOT_IMPLEMENTED_CODE,
+                crate::state::NOT_IMPLEMENTED_STATUS,
+                crate::service::directory_bucket::unsupported_message(restriction),
+            ));
+        }
+
+        // The DESTINATION's conditional members, judged against what the destination key
+        // holds NOW — the copy's write is what they make conditional, so they are judged
+        // here, immediately before it, through the one rule every conditional write in this
+        // service is judged by ([`crate::state::unmet_write_precondition`]). A refused copy
+        // writes nothing, so the object the destination key holds is left exactly as it was
+        // and the caller can read its tag and retry; an `If-Match` at a key holding no live
+        // object names the tag of nothing at all, so what the caller is told is that the key
+        // is not there.
+        if let Some(unmet) = crate::state::unmet_write_precondition(
+            store
+                .bucket(&input.bucket)
+                .and_then(|bucket| bucket.object(&input.key))
+                .map(|object| object.etag.as_str()),
+            input.if_match.as_deref(),
+            input.if_none_match.as_deref(),
+        ) {
+            return Err(match unmet {
+                crate::state::UnmetWriteCondition::NoSuchKey => {
+                    crate::scaffolded::Scaffolded::no_such_key()
+                }
+                crate::state::UnmetWriteCondition::Condition(condition) => {
+                    crate::scaffolded::Scaffolded::precondition_failed(condition)
+                }
+            });
+        }
+
         // The destination object. Its bytes are the source's, so its entity tag is the
         // digest of those bytes, computed the one way every object's is
         // ([`crate::state::object_etag`]) — except where the DESTINATION's own encryption
@@ -1193,12 +1313,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             // metadata past the published 2 KB is refused with the code S3 publishes for
             // exactly that condition, naming the request's own total and the ceiling
             // ([`crate::scaffolded::Scaffolded::metadata_too_large`]).
-            crate::state::ObjectWrite::KeyTooLong { .. } => {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::service::object_write::KEY_TOO_LONG_CODE,
-                    crate::service::object_write::KEY_REFUSAL_STATUS,
-                    crate::service::object_write::KEY_TOO_LONG_MESSAGE,
-                ));
+            crate::state::ObjectWrite::KeyTooLong { bytes } => {
+                return Err(
+                    crate::service::object_write::KeyRefusal::TooLong { bytes }.scaffolded()
+                );
             }
             crate::state::ObjectWrite::MetadataTooLarge { bytes } => {
                 return Err(crate::scaffolded::Scaffolded::metadata_too_large(bytes));
@@ -1331,7 +1449,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             // bucket's default when it named none.
             server_side_encryption: encryption.sse_algorithm.clone(),
             ssekms_key_id: encryption.kms_key_id.clone(),
-            ssekms_encryption_context: encryption.kms_encryption_context.clone(),
+            // The context the destination object's data key is BOUND to, reported the one
+            // way every write of this service reports it
+            // ([`crate::state::sse_kms::reported_encryption_context`]): the entry naming
+            // what S3 encrypted beside the pairs the request supplied.
+            ssekms_encryption_context: crate::state::sse_kms::reported_encryption_context(
+                &input.bucket,
+                &input.key,
+                &encryption,
+            ),
             bucket_key_enabled: encryption.reported_bucket_key_enabled(),
             // "If the object expiration is configured, the response includes this header"
             // (`CopyObjectOutput$Expiration`): the DESTINATION bucket's lifecycle

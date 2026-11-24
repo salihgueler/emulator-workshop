@@ -11,17 +11,27 @@
 //! the other half of it, the only thing a client can still learn about the records that were
 //! dropped:
 //!
-//! * WHAT IS RECORDED IS THE BATCH, NOT ITS PAYLOADS. The destination gets one record per
+//! * WHAT EVERY DESTINATION IS TOLD IS THE BATCH. The destination gets one record per
 //!   discarded batch ([`batch_record`]) naming the function, what ended the batch, how many
 //!   attempts it had and what the last of them answered, beside the batch itself: the stream
 //!   it was read from, the shard, the sequence numbers it starts and ends at, when its first
 //!   and last record arrived and how many records it held. That window is what a client
-//!   replays the dropped records from, which a copy of the payloads would not give it — the
-//!   records are still in the shard for its retention period.
+//!   replays the dropped records from — the records are still in the shard for its retention
+//!   period.
+//! * A BUCKET IS ALSO TOLD THE EVENT. An object has no message-size limit to drop a payload
+//!   against, so for a bucket destination alone the record carries, beside that pointer, the
+//!   WHOLE event the invocation was made with ([`object_record`]) — the records as the
+//!   function was handed them — which is what lets a client replay the batch out of the
+//!   object itself rather than out of the stream. A queue and a topic are told the pointer
+//!   and nothing more.
 //! * WHERE IT GOES IS WHAT THE MAPPING NAMES. `DestinationConfig$OnFailure` is "the
 //!   destination configuration for failed invocations", whose `Destination` is "the Amazon
 //!   Resource Name (ARN) of the destination resource", and a mapping naming none has nowhere
-//!   to record a discarded batch, so nothing is written for it.
+//!   to record a discarded batch, so nothing is written for it. HOW it goes there is the
+//!   destination service's own write ([`deliver`]): a message of the record for a queue or a
+//!   topic, and one OBJECT holding it for a bucket — under the prefix that destination names,
+//!   at the key such an object takes ([`record_object_key_suffix`]), so one discarded batch is
+//!   one object and a reader lists them under that prefix.
 //! * A HEALTHY BATCH RECORDS NOTHING. The record exists for the batch Lambda gave up on, so
 //!   a batch that was processed — or one that is still being attempted — writes nothing to
 //!   the destination at all.
@@ -55,6 +65,10 @@ pub const KINESIS_BATCH_INFO: &str = "KinesisBatchInfo";
 /// The member the batch of an Amazon DynamoDB table's stream is described under.
 pub const DYNAMODB_STREAM_BATCH_INFO: &str = "DDBStreamBatchInfo";
 
+/// The member the EVENT the invocation was made with is carried under, for the one
+/// destination kind that is told it ([`object_record`]).
+pub const RECORD_PAYLOAD: &str = "payload";
+
 /// The destination a mapping's `DestinationConfig$OnFailure` names, or `None` when it names
 /// none.
 ///
@@ -75,6 +89,9 @@ pub fn on_failure_destination(destination_config: Option<&DestinationConfig>) ->
 
 /// One batch a mapping has given up on: everything the record written for it is built from.
 pub(super) struct FailedBatch<'batch> {
+    /// The mapping's own `UUID`, which the KEY of the object a batch recorded in a bucket is
+    /// written under names ([`record_object_key_suffix`]).
+    pub(super) uuid: &'batch str,
     /// The mapping that read the batch, which names the function, the stream and the
     /// destination.
     pub(super) run: &'batch ShardSourcedMapping,
@@ -87,6 +104,10 @@ pub(super) struct FailedBatch<'batch> {
     /// What the LAST attempt's invocation answered, and `None` when that attempt could not
     /// invoke the function at all.
     pub(super) answered: Option<&'batch Answered>,
+    /// The EVENT the function was invoked with for this batch — "Lambda reads items from the
+    /// event source and invokes the function" — which a BUCKET destination's object carries
+    /// whole ([`object_record`]).
+    pub(super) event: &'batch Value,
 }
 
 /// Write the record of the batch `batch` names to the destination its mapping configures, and
@@ -120,15 +141,9 @@ pub(super) async fn discard_batch(
         );
         return;
     }
-    let record = batch_record(batch, SystemTime::now());
-    let delivered = deliver(
-        callback,
-        clients,
-        &batch.run.region,
-        destination,
-        &record.to_string(),
-    )
-    .await;
+    let at = SystemTime::now();
+    let record = batch_record(batch, at);
+    let delivered = deliver(callback, clients, destination, &record, batch, at).await;
     if let Err(detail) = delivered {
         // The write is not part of what any caller was told — no client asked for this batch
         // to be read — so a failure is reported here and nothing is retried.
@@ -277,35 +292,70 @@ fn stamped(record: &ShardRecord) -> Option<String> {
         .map(crate::state::iso8601)
 }
 
-/// Write `body` to the destination `destination` names, and report whether that destination
+/// Write `record` to the destination `destination` names, and report whether that destination
 /// ACCEPTED it.
 ///
 /// Which call is made follows from the SERVICE the destination's ARN names, because a
 /// destination is a resource Lambda writes to with that service's own write. The kinds
 /// `OnFailure$Destination` enumerates for a shard source are "an Amazon SNS topic, Amazon SQS
-/// queue, or Amazon S3 bucket"; the two whose write is one message of the record travel here,
-/// and a destination of any other kind is reported as a record that was not written rather
-/// than counted as written.
+/// queue, or Amazon S3 bucket" — a message of the record for the first two, and ONE OBJECT
+/// holding it for the third ([`put_record_object`]), which is the one kind told the event
+/// itself as well ([`object_record`]) — and a destination of any other kind is reported as a
+/// record that was not written rather than counted as written.
 async fn deliver(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     clients: &mut Clients,
-    stream_region: &str,
     destination: &str,
-    body: &str,
+    record: &Value,
+    batch: &FailedBatch<'_>,
+    at: SystemTime,
 ) -> Result<(), String> {
     let Some(parsed) = ::service_common::arn::parse(destination) else {
         return Err(format!("{destination} is no resource of any service"));
     };
-    // A resource is reached in the Region its OWN ARN names; an ARN that names none is
-    // reached where the stream is.
+    // A resource is reached in the Region its OWN ARN names; an ARN that names NONE — the
+    // partition-global form an Amazon S3 bucket's ARN takes — is reached where the stream
+    // is. A Region the ARN does state is held to the Region LABEL grammar every model's ARN
+    // pattern states for the field ([`::service_common::arn::region_label`]), because this
+    // is the one part of the destination that reaches the ADDRESS of the hop the write
+    // travels over: a value carrying a separator would re-point or truncate that address, so
+    // it names no Region any endpoint has and the record is reported as one that was not
+    // written rather than written to a Region the destination does not name.
     let region = if parsed.region.is_empty() {
-        stream_region
+        batch.run.region.as_str()
     } else {
-        parsed.region
+        let Some(stated) = ::service_common::arn::region_label(parsed.region) else {
+            return Err(format!(
+                "{destination} names no Region any endpoint has, so nothing was written to it"
+            ));
+        };
+        stated
     };
     match parsed.vendor {
-        "sqs" => send_to_queue(callback, clients, region, parsed.resource, body).await,
-        "sns" => publish_to_topic(callback, clients, region, destination, body).await,
+        "sqs" => {
+            send_to_queue(
+                callback,
+                clients,
+                region,
+                parsed.resource,
+                &record.to_string(),
+            )
+            .await
+        }
+        "sns" => {
+            publish_to_topic(callback, clients, region, destination, &record.to_string()).await
+        }
+        "s3" => {
+            put_record_object(
+                callback,
+                clients,
+                region,
+                parsed.resource,
+                &record_object_key_suffix(batch, at),
+                &object_record(record, batch).to_string(),
+            )
+            .await
+        }
         other => Err(format!(
             "this emulator writes no record to {other} for a failure destination, so nothing \
              was written to {destination}"
@@ -341,6 +391,116 @@ async fn send_to_queue(
             )
         })
         .map(|_accepted| ())
+}
+
+/// The bucket an Amazon S3 destination names, and the KEY PREFIX inside it that every record
+/// written to that destination sits under.
+///
+/// An S3 bucket's ARN has the bucket name as its whole resource field
+/// (`arn:aws:s3:::<bucket>`), so anything a caller writes after a `/` is a PLACE INSIDE the
+/// bucket rather than part of its name: `arn:aws:s3:::<bucket>/<prefix>` names the bucket and
+/// the prefix records of it are written under, and an ARN naming the bucket alone writes them
+/// at its root.
+///
+/// The prefix comes back ready for a key to be appended to it, with exactly one separator
+/// between every segment it names and one at its end, so two spellings of the same place name
+/// the same prefix and no key carries an empty segment.
+fn bucket_and_prefix(resource: &str) -> (&str, String) {
+    let (bucket, prefix) = resource.split_once('/').unwrap_or((resource, ""));
+    let segments: Vec<&str> = prefix
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let prefix = if segments.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", segments.join("/"))
+    };
+    (bucket, prefix)
+}
+
+/// The fixed path the key of every such object begins with, below the prefix the destination
+/// itself names: the records a bucket destination holds are Lambda's own, so they sit in a
+/// place of Lambda's own naming rather than loose among the caller's objects.
+const RECORD_KEY_ROOT: &str = "aws/lambda";
+
+/// What the key of the object recording ONE discarded batch carries BELOW the prefix its
+/// destination names ([`bucket_and_prefix`]).
+///
+/// AWS's own naming convention for these objects, which is what a client reading them lists
+/// by: `aws/lambda/<ESM-UUID>/<shardID>/YYYY/MM/DD/YYYY-MM-DDTHH.MM.SS-<uuid>`. Everything
+/// that varies in it is known about the batch — the mapping that gave up on it, the shard it
+/// was read from, and the instant the record was made, written once as the date path a reader
+/// asks a day of records for and once as the second the record was made at — and the last
+/// segment ends in an id of this object's own, so one key belongs to one write and two batches
+/// discarded in the same second of the same shard are two objects rather than one overwriting
+/// the other.
+fn record_object_key_suffix(batch: &FailedBatch<'_>, at: SystemTime) -> String {
+    let at = ::chrono::DateTime::<::chrono::Utc>::from(at);
+    format!(
+        "{RECORD_KEY_ROOT}/{uuid}/{shard}/{date}/{second}-{distinct}",
+        uuid = batch.uuid,
+        shard = batch.shard,
+        date = at.format("%Y/%m/%d"),
+        second = at.format("%Y-%m-%dT%H.%M.%S"),
+        distinct = ::uuid::Uuid::new_v4(),
+    )
+}
+
+/// The record the OBJECT of a bucket destination holds: the pointer to the batch every
+/// destination is told ([`batch_record`]), plus the whole event the invocation was made with.
+///
+/// An object is the one destination kind with no message-size limit to drop a payload against,
+/// so the record written there carries the event itself beside the pointer: the records as the
+/// function was handed them, which is what lets a client replay the discarded batch out of the
+/// object alone. A queue or a topic is told the pointer and nothing more.
+fn object_record(record: &Value, batch: &FailedBatch<'_>) -> Value {
+    let mut object = record.clone();
+    if let Some(members) = object.as_object_mut() {
+        members.insert(RECORD_PAYLOAD.to_string(), batch.event.clone());
+    }
+    object
+}
+
+/// The media type the record of a discarded batch is stored under, which is what a later read
+/// of the object reports: the record is a JSON document.
+const RECORD_MEDIA_TYPE: &str = "application/json";
+
+/// `PutObject` the record as one object of the bucket the destination names, under the prefix
+/// that destination states ([`bucket_and_prefix`]) and at the key this batch takes
+/// ([`record_object_key_suffix`]).
+///
+/// The write travels over the same in-process hop every other call of this poller does, built
+/// by the workspace's one construction of the Amazon S3 client an emulated service writes an
+/// object through ([`::service_common::s3_client`]).
+async fn put_record_object(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    clients: &mut Clients,
+    region: &str,
+    resource: &str,
+    key_suffix: &str,
+    body: &str,
+) -> Result<(), String> {
+    let (bucket, prefix) = bucket_and_prefix(resource);
+    let key = format!("{prefix}{key_suffix}");
+    clients
+        .s3(callback, region)
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .content_type(RECORD_MEDIA_TYPE)
+        .body(::aws_sdk_s3::primitives::ByteStream::from(
+            body.as_bytes().to_vec(),
+        ))
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "s3:PutObject of {key} was not accepted ({})",
+                ::aws_smithy_types::error::display::DisplayErrorContext(&error)
+            )
+        })
+        .map(|_stored| ())
 }
 
 /// `Publish` the record to the topic the destination names.
@@ -490,12 +650,15 @@ mod tests {
                 last,
             } = row;
             let run = run(source);
+            let event = json!({ "Records": [] });
             let batch = FailedBatch {
+                uuid: MAPPING_UUID,
                 run: &run,
                 shard: "shardId-000000000000",
                 records: &records,
                 attempts,
                 answered: last.as_ref(),
+                event: &event,
             };
             let written = batch_record(&batch, arrived_at + Duration::from_secs(10));
             let member = match source {
@@ -555,10 +718,12 @@ mod tests {
                 "case {case:?}: an arrival instant is reported exactly where the source \
                  stamped one, got {written}"
             );
-            // The record describes the batch and carries no payload of it.
+            // The pointer every destination is told describes the batch and carries no event
+            // of it; the event is the bucket destination's own addition
+            // ([`a_bucket_destinations_record_carries_the_event_whole`]).
             let rendered = written.to_string();
             assert!(
-                !rendered.contains("Records") && !rendered.contains("payload"),
+                !rendered.contains("Records") && !rendered.contains(RECORD_PAYLOAD),
                 "case {case:?}: the record must carry no record payload, got {rendered}"
             );
             match last.as_ref() {
@@ -588,6 +753,252 @@ mod tests {
         }
     }
 
+    /// The `UUID` of the mapping whose discarded batches the rows above record — a well-formed
+    /// mapping id, which the key of a bucket destination's object carries.
+    const MAPPING_UUID: &str = "6c9a0e3b-9f3d-4a1e-8f27-1b2c3d4e5f60";
+
+    /// RULE: an Amazon S3 destination's ARN names the bucket in its resource field, and
+    /// everything after a `/` is the key PREFIX inside that bucket records are written under.
+    ///
+    /// The rows differ along what the rule generalises over: whether the ARN states a prefix at
+    /// all, how deep that prefix is, and how its separators are spelled.
+    #[test]
+    fn a_bucket_destination_names_a_bucket_and_the_prefix_inside_it() {
+        // (case, the ARN's resource field, the bucket, the prefix a key is written under)
+        let rows: [(&str, &str, &str, &str); 7] = [
+            ("the-bucket-alone", "failed-batches", "failed-batches", ""),
+            (
+                "a-one-segment-prefix",
+                "failed-batches/esm",
+                "failed-batches",
+                "esm/",
+            ),
+            (
+                "a-nested-prefix",
+                "failed-batches/esm/orders",
+                "failed-batches",
+                "esm/orders/",
+            ),
+            (
+                "a-prefix-spelled-with-a-trailing-separator",
+                "failed-batches/esm/",
+                "failed-batches",
+                "esm/",
+            ),
+            (
+                "a-prefix-spelled-with-doubled-separators",
+                "failed-batches//esm//",
+                "failed-batches",
+                "esm/",
+            ),
+            (
+                "a-nested-prefix-with-a-doubled-separator-inside-it",
+                "failed-batches/esm//orders",
+                "failed-batches",
+                "esm/orders/",
+            ),
+            (
+                "a-bucket-written-with-a-trailing-separator",
+                "failed-batches/",
+                "failed-batches",
+                "",
+            ),
+        ];
+        for (case, resource, bucket, prefix) in rows {
+            let (named, under) = bucket_and_prefix(resource);
+            assert_eq!(
+                (named, under.as_str()),
+                (bucket, prefix),
+                "case {case:?}: expected {bucket:?} under {prefix:?}, got {named:?} under \
+                 {under:?}"
+            );
+        }
+    }
+
+    /// RULE: the key of the object a bucket destination takes for ONE discarded batch follows
+    /// the published naming convention for these records —
+    /// `aws/lambda/<ESM-UUID>/<shardID>/YYYY/MM/DD/YYYY-MM-DDTHH.MM.SS-<uuid>` below whatever
+    /// prefix the destination itself states — so a reader lists one mapping's records under
+    /// `aws/lambda/<UUID>/`, one shard's below that and one day's below the date path, and no
+    /// two writes land on one key.
+    ///
+    /// The rows differ along what the rule generalises over: which shard the batch was read
+    /// from, how many records it held and the instant the record was made at.
+    #[test]
+    fn the_key_of_a_recorded_batch_follows_the_published_naming_convention() {
+        let run = run(ShardSource::Kinesis);
+        let first = record("49590338271490256608559692538361571095921575989136588898", None);
+        let second = record("49590338271490256608559692538361571095921575989136588899", None);
+        let one = [first.clone()];
+        let both = [first.clone(), second.clone()];
+        let event = json!({ "Records": [] });
+        // (case, the batch, the instant the record was made, the date path and the second the
+        // key carries for it)
+        let rows: [(&str, FailedBatch<'_>, &str, &str, &str); 4] = [
+            (
+                "a-batch-of-one-record",
+                discarded(&run, "shardId-000000000000", &one, &event),
+                "2026-10-26T07:44:05Z",
+                "2026/10/26",
+                "2026-10-26T07.44.05",
+            ),
+            (
+                "a-batch-spanning-a-window",
+                discarded(&run, "shardId-000000000000", &both, &event),
+                "2026-10-26T07:44:05Z",
+                "2026/10/26",
+                "2026-10-26T07.44.05",
+            ),
+            (
+                "another-shard-of-the-same-mapping",
+                discarded(&run, "shardId-000000000001", &one, &event),
+                "2026-10-26T07:44:05Z",
+                "2026/10/26",
+                "2026-10-26T07.44.05",
+            ),
+            (
+                "a-record-made-on-another-day",
+                discarded(&run, "shardId-000000000000", &one, &event),
+                "2027-01-01T23:59:59Z",
+                "2027/01/01",
+                "2027-01-01T23.59.59",
+            ),
+        ];
+        let mut keys: Vec<String> = Vec::new();
+        for (case, batch, instant, date, second) in rows {
+            let at: SystemTime = ::chrono::DateTime::parse_from_rfc3339(instant)
+                .expect("the fixture instant is a well-formed timestamp")
+                .into();
+            let expected = format!(
+                "{RECORD_KEY_ROOT}/{MAPPING_UUID}/{}/{date}/{second}-",
+                batch.shard
+            );
+            let key = record_object_key_suffix(&batch, at);
+            assert!(
+                key.starts_with(&expected),
+                "case {case:?}: expected a key under {expected:?}, got {key:?}"
+            );
+            let distinct = key.strip_prefix(&expected).unwrap_or_default();
+            assert!(
+                ::uuid::Uuid::parse_str(distinct).is_ok(),
+                "case {case:?}: the key must end in an id of the object's own, got {distinct:?} \
+                 in {key:?}"
+            );
+            // One key belongs to one write: the same batch recorded twice takes two objects
+            // rather than one overwriting the other.
+            let again = record_object_key_suffix(&batch, at);
+            assert_ne!(
+                again, key,
+                "case {case:?}: two writes must not share a key, got {again:?} twice"
+            );
+            for written in [key, again] {
+                assert!(
+                    !keys.contains(&written),
+                    "case {case:?}: every write must take its own key, but {written:?} is \
+                     already taken among {keys:?}"
+                );
+                keys.push(written);
+            }
+        }
+    }
+
+    /// RULE: the record written to a BUCKET destination carries the WHOLE event the invocation
+    /// was made with, beside the pointer to the batch every destination is told; the record a
+    /// queue or a topic is sent carries that pointer alone.
+    ///
+    /// The rows differ along what the rule generalises over: the shape of the event the
+    /// invocation was made with.
+    #[test]
+    fn a_bucket_destinations_record_carries_the_event_whole() {
+        let at: SystemTime = ::chrono::DateTime::parse_from_rfc3339("2026-10-26T07:44:05Z")
+            .expect("the fixture instant is a well-formed timestamp")
+            .into();
+        let run = run(ShardSource::Kinesis);
+        let records = [record(
+            "49590338271490256608559692538361571095921575989136588898",
+            Some(at),
+        )];
+        // (case, the event the invocation was made with)
+        let rows: [(&str, Value); 3] = [
+            (
+                "an-event-of-one-record",
+                json!({
+                    "Records": [{
+                        "eventSource": "aws:kinesis",
+                        "kinesis": {
+                            "sequenceNumber": records[0].sequence_number,
+                            "data": "b3JkZXI=",
+                        },
+                    }],
+                }),
+            ),
+            (
+                "an-event-of-several-records",
+                json!({
+                    "Records": [
+                        { "kinesis": { "sequenceNumber": "1", "data": "b25l" } },
+                        { "kinesis": { "sequenceNumber": "2", "data": "dHdv" } },
+                    ],
+                }),
+            ),
+            (
+                "an-event-carrying-a-tumbling-window-beside-its-records",
+                json!({
+                    "Records": [{ "kinesis": { "sequenceNumber": "1", "data": "b25l" } }],
+                    "window": { "start": "2026-10-26T07:44:00Z" },
+                    "isFinalInvokeForWindow": false,
+                }),
+            ),
+        ];
+        for (case, event) in rows {
+            let batch = discarded(&run, "shardId-000000000000", &records, &event);
+            let pointer = batch_record(&batch, at);
+            let object = object_record(&pointer, &batch);
+            assert_eq!(
+                object[RECORD_PAYLOAD], event,
+                "case {case:?}: the object must carry the event whole, got {object}"
+            );
+            for member in [
+                "version",
+                "timestamp",
+                "requestContext",
+                KINESIS_BATCH_INFO,
+            ] {
+                assert_eq!(
+                    object[member], pointer[member],
+                    "case {case:?}: the object must still say what every destination is told \
+                     about {member}, got {object}"
+                );
+            }
+            assert_eq!(
+                pointer.get(RECORD_PAYLOAD),
+                None,
+                "case {case:?}: the record a queue or a topic is sent carries no event, got \
+                 {pointer}"
+            );
+        }
+    }
+
+    /// One batch the mapping `run` names gave up on: the `records` it handed over, read from
+    /// `shard`, with `event` as what the invocation was made with and the attempts and the
+    /// answer left at one row's worth.
+    fn discarded<'batch>(
+        run: &'batch ShardSourcedMapping,
+        shard: &'batch str,
+        records: &'batch [ShardRecord],
+        event: &'batch Value,
+    ) -> FailedBatch<'batch> {
+        FailedBatch {
+            uuid: MAPPING_UUID,
+            run,
+            shard,
+            records,
+            attempts: 1,
+            answered: None,
+            event,
+        }
+    }
+
     /// A `DestinationConfig` stating the two slots, each with the destination given.
     fn destination_config(
         on_success: Option<&str>,
@@ -603,11 +1014,14 @@ mod tests {
         }
     }
 
-    /// One record of a batch, by the sequence number the shard names it by.
+    /// One record of a batch, by the sequence number the shard names it by. What the record is
+    /// REPORTED with is the stamp its source published, which is what this module writes; the
+    /// write instant it is also stamped with decides its age and nothing here.
     fn record(sequence_number: &str, arrived_at: Option<SystemTime>) -> ShardRecord {
         ShardRecord {
             sequence_number: sequence_number.to_string(),
             arrived_at: arrived_at.map(::aws_smithy_types::DateTime::from),
+            written_at: arrived_at.map(::aws_smithy_types::DateTime::from),
             envelope: json!({ "eventID": sequence_number }),
         }
     }
@@ -639,6 +1053,7 @@ mod tests {
             function_name: "consume".to_string(),
             invoke_identity_arn: None,
             batch_size: MAX_RECORDS_PER_BATCH,
+            batching_window: Duration::ZERO,
             in_flight_batches: 1,
             filters: Vec::new(),
             reports_batch_item_failures: false,
@@ -647,6 +1062,9 @@ mod tests {
             on_failure_destination: Some(
                 "arn:aws:sqs:us-east-1:000000000000:failed-batches".to_string(),
             ),
+            maximum_record_age: None,
+            tumbling_window: None,
+            meters_event_counts: false,
             cursors: BTreeMap::new(),
             initial_cursor: ShardCursor::TrimHorizon,
         }

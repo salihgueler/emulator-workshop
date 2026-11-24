@@ -29,22 +29,33 @@
 //! what one read of it from there delivers ([`shard_reading`]), the destination streaming
 //! table a channel's create provisions in S3 Tables ([`streaming_table`]), and the delivery
 //! of a channel's source records to its general purpose bucket destination
-//! ([`channel_delivery`]).
+//! ([`channel_delivery`]), the layout an expiry refusal spells the instant it names in
+//! ([`expiry_instant`]), and the `AWS/Kinesis` series a stream's data plane publishes about
+//! itself ([`stream_metrics`]), and the resolution every instant it reports and every
+//! instant a request hands it are taken at ([`reported_instants`]).
 
 pub mod channel_delivery;
 mod channel_key_access;
 mod channels;
+mod expiry_instant;
 mod kms_key;
+mod reported_instants;
+mod reserved_tag_keys;
 mod service_execution_role;
 mod shard_reading;
+mod stream_metrics;
 mod streaming_table;
 mod write_quota;
 
 pub use channel_key_access::*;
 pub use channels::*;
+pub use expiry_instant::*;
 pub use kms_key::*;
+pub use reported_instants::*;
+pub use reserved_tag_keys::*;
 pub use service_execution_role::*;
 pub use shard_reading::*;
+pub use stream_metrics::*;
 pub use streaming_table::*;
 pub use write_quota::*;
 
@@ -178,13 +189,16 @@ pub const CONSUMER_ACTIVE: &str = "ACTIVE";
 /// never slept on.
 pub const CONSUMER_ACTIVATION_DELAY: Duration = ACTIVATION_DELAY;
 
-/// How long one consumer's subscription to one shard holds that shard: "If you call
-/// SubscribeToShard again with the same ConsumerARN and ShardId within 5 seconds of a
-/// successful call, you'll get a ResourceInUseException. If you call SubscribeToShard 5
-/// seconds or more after a successful call, the second call takes over the subscription and
-/// the previous connection expires or fails with a ResourceInUseException"
-/// (`SubscribeToShard`) — an AWS-documented duration, counted from the instant the stored
-/// subscription was established ([`ConsumerRecord::holds_subscription`]).
+/// How long at most one consumer's subscription to one shard goes on holding that shard
+/// while its event stream has not ended: "If you call SubscribeToShard again with the same
+/// ConsumerARN and ShardId within 5 seconds of a successful call, you'll get a
+/// ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a successful
+/// call, the second call takes over the subscription and the previous connection expires or
+/// fails with a ResourceInUseException" (`SubscribeToShard`) — an AWS-documented duration,
+/// counted from the instant the stored subscription was established
+/// ([`ConsumerRecord::holds_subscription`]), and a CEILING on a marker whose stream ended
+/// without releasing it rather than a quiet period after a subscription that is over
+/// ([`ConsumerRecord::subscription_ended`]).
 pub const SUBSCRIPTION_TAKEOVER_WINDOW: Duration = Duration::from_secs(5);
 
 /// The most consumers one stream carries: "With On-demand Standard and Provisioned
@@ -924,11 +938,12 @@ pub struct ConsumerRecord {
     /// "attached to the specified data stream or consumer" (`GetResourcePolicy`), so the
     /// consumer it governs is where it is stored, and it is gone when the consumer is.
     pub policy: Option<String>,
-    /// When a `SubscribeToShard` last established a subscription of this consumer to a
-    /// shard, keyed by that shard's id — the instant a later subscription to the same shard
-    /// is judged against ([`SUBSCRIPTION_TAKEOVER_WINDOW`]). An entry the window has rolled
-    /// past is dropped as the next one is recorded ([`Self::subscribed_at`]), so what the
-    /// record holds is bounded by the shards being subscribed to right now.
+    /// The subscriptions of this consumer whose event stream is STILL LIVE, keyed by the
+    /// shard each one holds and carrying the instant it was established — what a later
+    /// subscription to the same shard is judged against. An entry is written as a
+    /// subscription is established ([`Self::subscribed_at`]) and dropped as its event stream
+    /// ends ([`Self::subscription_ended`]), so a consumer whose last subscription is over
+    /// holds no shard here and the shards this map names are the ones being read right now.
     pub subscriptions: HashMap<String, SystemTime>,
 }
 
@@ -958,12 +973,14 @@ impl ConsumerRecord {
         }
     }
 
-    /// Whether this consumer still holds a subscription to `shard_id` at `now`, so a second
-    /// one is refused rather than taking it over: "If you call SubscribeToShard again with
-    /// the same ConsumerARN and ShardId within 5 seconds of a successful call, you'll get a
-    /// ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a
-    /// successful call, the second call takes over the subscription"
-    /// (`SubscribeToShard`). Decided from the stored instant, so two reads at the same
+    /// Whether a subscription of this consumer to `shard_id` is still LIVE at `now`, so a
+    /// second one is refused rather than taking it over: "If you call SubscribeToShard again
+    /// with the same ConsumerARN and ShardId within 5 seconds of a successful call, you'll
+    /// get a ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a
+    /// successful call, the second call takes over the subscription" (`SubscribeToShard`).
+    /// Only a subscription that has not ended is recorded at all, and the window above
+    /// bounds even that one, so a renewal of a subscription whose event stream is over
+    /// contends with nothing. Decided from the stored instant, so two reads at the same
     /// instant agree.
     pub fn holds_subscription(&self, shard_id: &str, now: SystemTime) -> bool {
         self.subscriptions.get(shard_id).is_some_and(|established| {
@@ -974,16 +991,27 @@ impl ConsumerRecord {
         })
     }
 
-    /// Record that a subscription of this consumer to `shard_id` was established at `at`,
-    /// which is what the window above is then counted from. The entries the window has
-    /// rolled past are dropped with it, so the record holds at most the subscriptions that
-    /// are live.
+    /// Record that a subscription of this consumer to `shard_id` was established at `at` and
+    /// is now live, which is what the window above is then counted from. The entries the
+    /// window has rolled past are dropped with it, so the record holds at most the
+    /// subscriptions that are live.
     pub fn subscribed_at(&mut self, shard_id: &str, at: SystemTime) {
         self.subscriptions.retain(|_, established| {
             !at.duration_since(*established)
                 .is_ok_and(|since| since >= SUBSCRIPTION_TAKEOVER_WINDOW)
         });
         self.subscriptions.insert(shard_id.to_string(), at);
+    }
+
+    /// Release the shard a subscription of this consumer to `shard_id` held: its event
+    /// stream has ENDED, so the subscription is no longer one a later call contends with.
+    /// "Your consumer starts receiving events of type SubscribeToShardEvent over the HTTP/2
+    /// connection for up to 5 minutes, after which time you need to call SubscribeToShard
+    /// again to renew the subscription if you want to continue to receive records"
+    /// (`SubscribeToShard`) — that renewal is what this makes possible, because a stream
+    /// that is over holds nothing.
+    pub fn subscription_ended(&mut self, shard_id: &str) {
+        self.subscriptions.remove(shard_id);
     }
 
     /// The consumer's status at `now`: `CREATING` until the transition its registration
@@ -995,6 +1023,13 @@ impl ConsumerRecord {
         } else {
             CONSUMER_ACTIVE
         }
+    }
+
+    /// The consumer's tags as the modelled `Tag` list, ordered by key, through the one
+    /// projection every tagged resource of this service is reported through
+    /// ([`tags_ordered`]).
+    pub fn tags_ordered(&self) -> Vec<Tag> {
+        tags_ordered(&self.tags)
     }
 
     /// This record as the modelled `Consumer`, which is what a registration answers with.
@@ -2378,18 +2413,29 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// when this account and region hold no resource under that ARN.
     ///
     /// A `ResourceARN` addresses "the Kinesis resource" rather than one kind of it
-    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`), and a stream and a channel
-    /// each carry ONE stored tag set, so ONE lookup spans both kinds: whichever kind the ARN
-    /// names, the tags answered are the stored set every tag write of that resource wrote.
+    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`, which the ARN of a consumer
+    /// registered with a stream satisfies too), and a stream, a channel and a stream consumer
+    /// each carry ONE stored tag set, so ONE lookup spans every kind this service holds:
+    /// whichever kind the ARN names, the tags answered are the stored set every tag write of
+    /// that resource wrote.
     pub fn resource_tags_by_arn(
         &self,
         now: SystemTime,
         region: &str,
         arn: &str,
     ) -> Option<Vec<Tag>> {
-        self.stream_by_arn(now, region, arn)
-            .map(Stream::tags_ordered)
-            .or_else(|| self.channel_by_arn(region, arn).map(Channel::tags_ordered))
+        if let Some(channel) = self.channel_by_arn(region, arn) {
+            return Some(channel.tags_ordered());
+        }
+        // A consumer's ARN is its stream's ARN extended, so the stream holding the resource
+        // is resolved first and the kind decided from which record inside it the ARN names —
+        // the very walk the resource-policy lookups of this service resolve through.
+        let stream = self.stream_holding_resource(now, region, arn)?;
+        if stream.arn == arn {
+            Some(stream.tags_ordered())
+        } else {
+            stream.consumer_by_arn(arn).map(ConsumerRecord::tags_ordered)
+        }
     }
 
     /// The resource-policy slot of the Kinesis resource `arn` names at `now` — `Some(None)`
@@ -2511,9 +2557,9 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// [`Self::resource_tags_by_arn`] for a caller that WRITES the set it finds: one rule,
     /// one lookup, so the stored set a tag write changes is the very set a read reports.
     ///
-    /// It spans exactly the resource kinds that read spans, because a stream and a channel
-    /// each carry ONE stored tag set: whichever kind the ARN names, an assignment and an
-    /// unassignment reach that very set.
+    /// It spans exactly the resource kinds that read spans, because a stream, a channel and a
+    /// stream consumer each carry ONE stored tag set: whichever kind the ARN names, an
+    /// assignment and an unassignment reach that very set.
     pub fn resource_tags_by_arn_mut(
         &mut self,
         now: SystemTime,
@@ -2531,8 +2577,17 @@ impl ComAmazonawsKinesisKinesis20131202State {
         self.streams
             .values_mut()
             .filter(|stream| stream.region == region && stream.is_held(now))
-            .find(|stream| stream.arn == arn)
-            .map(|stream| &mut stream.tags)
+            .find_map(|stream| {
+                if stream.arn == arn {
+                    Some(&mut stream.tags)
+                } else {
+                    // A consumer's ARN extends its stream's, so such an ARN names a consumer
+                    // of this stream, and that consumer's own set is what the write reaches.
+                    stream
+                        .consumer_by_arn_mut(arn)
+                        .map(|consumer| &mut consumer.tags)
+                }
+            })
     }
 }
 
@@ -3237,7 +3292,7 @@ pub fn stream_has_consumers_message(stream_name: &str) -> String {
         "DeleteStream can\u{2019}t delete {}:{stream_name} because there are consumers \
          associated with this data stream. To delete {stream_name} anyway, set the \
          EnforceConsumerDeletion parameter to true to force the deletion of all the \
-         consumers associated with this data stream.",
+         consumers that are associated with it.",
         ::engine::emulator_account_id()
     )
 }
@@ -3397,16 +3452,13 @@ pub fn policy_invalid_effect_message(effect: &str) -> String {
 /// the stored slot stays empty until an attach writes a document into it.
 pub const EMPTY_RESOURCE_POLICY: &str = "{}";
 
-/// How a delete states that the resource the request named carries no policy to
-/// remove, worded with the fixed tail this service states every not-found with
-/// ("... under account `<account>` not found."): the thing not found is the POLICY of that
-/// resource, and the resource is named the way the request addressed it — by its
-/// `ResourceARN`, the only identifier these operations have.
+/// How a delete states that the resource the request named carries no policy to remove: the
+/// thing not found is the POLICY of that resource, so the sentence names the policy and the
+/// RESOURCE ARN the request addressed it by — the only identifier these operations have — and
+/// nothing else. The account is not part of it: a `ResourceARN` carries the account the
+/// resource belongs to already.
 pub fn resource_policy_not_found_message(arn: &str) -> String {
-    format!(
-        "Policy for resource {arn} under account {} not found.",
-        ::engine::emulator_account_id()
-    )
+    format!("No resource policy found for resource ARN {arn}.")
 }
 
 /// Whether `arn`'s resource segment names a CHANNEL, which is the other resource kind a
@@ -3667,14 +3719,6 @@ pub fn unassign_tags<'keys>(
     }
 }
 
-/// The modelled timestamp for a stored instant.
-pub fn timestamp(at: SystemTime) -> ::aws_smithy_types::DateTime {
-    match at.duration_since(UNIX_EPOCH) {
-        Ok(since) => ::aws_smithy_types::DateTime::from_secs_f64(since.as_secs_f64()),
-        Err(_) => ::aws_smithy_types::DateTime::from_secs(0),
-    }
-}
-
 /// The ARN a stream named `name` in `region` is addressed by, built through the shared
 /// `engine` helper so the account segment is the one canonical placeholder account.
 pub fn stream_arn(region: &str, name: &str) -> String {
@@ -3907,6 +3951,26 @@ pub fn record_sequence_number(shard_starting_sequence_number: &str, written: u64
     )
 }
 
+/// Whether `sequence_number` is one of the SHARD whose own numbers start at
+/// `shard_starting_sequence_number`.
+///
+/// A sequence number is shard-scoped: "the unique identifier of the record within its shard"
+/// (`Record$SequenceNumber`), minted from the shard's own starting number and its write
+/// counter ([`record_sequence_number`]), so the shard a value names is read back off the high
+/// digits it carries. The shard's PUBLISHED starting number is one of its own too — it is what
+/// a read of the shard reports as the beginning of its range
+/// (`SequenceNumberRange$StartingSequenceNumber`) — and a value of any other shard of the
+/// stream, or of none, is a position in this shard no more than a value outside its range is.
+pub fn sequence_number_of_shard(
+    shard_starting_sequence_number: &str,
+    sequence_number: &str,
+) -> bool {
+    sequence_number == shard_starting_sequence_number
+        || (sequence_number.len()
+            == shard_starting_sequence_number.len() + RECORD_SEQUENCE_NUMBER_DIGITS
+            && sequence_number.starts_with(shard_starting_sequence_number))
+}
+
 /// Whether `left` is a sequence number no larger than `right`.
 ///
 /// `SequenceNumber` is a decimal integer without leading zeros (`^(0|([1-9]\d{0,128}))$`),
@@ -4128,8 +4192,14 @@ pub enum NextTokenRefusal {
     /// Not a token this service issued for this listing: it does not decode, its digest does
     /// not verify it, it is tagged for another listing, or it names another region.
     NotIssued,
-    /// A token this service issued whose lifetime has elapsed ([`PAGE_TOKEN_TTL`]).
-    Expired,
+    /// A token this service issued whose lifetime has elapsed ([`PAGE_TOKEN_TTL`]), carrying
+    /// the instant it was minted at — the instant it lapsed is that one plus the lifetime, and
+    /// the refusal names it ([`next_token_expired_message`]).
+    Expired {
+        /// When the page that handed this token out was served, in milliseconds since the
+        /// epoch.
+        issued_at_millis: u128,
+    },
 }
 
 /// How a listing refuses a `NextToken` that is not one it issued: the sentence Kinesis
@@ -4300,7 +4370,9 @@ impl ShardPageToken {
     pub fn resume(token: &str, now: SystemTime) -> Result<Self, NextTokenRefusal> {
         let decoded = Self::decode(token).ok_or(NextTokenRefusal::NotIssued)?;
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4393,7 +4465,9 @@ impl ConsumerPageToken {
     pub fn resume(token: &str, now: SystemTime) -> Result<Self, NextTokenRefusal> {
         let decoded = Self::decode(token).ok_or(NextTokenRefusal::NotIssued)?;
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4520,7 +4594,9 @@ impl RegionalPageToken {
             return Err(NextTokenRefusal::NotIssued);
         }
         if decoded.is_expired(now) {
-            return Err(NextTokenRefusal::Expired);
+            return Err(NextTokenRefusal::Expired {
+                issued_at_millis: decoded.issued_at_millis,
+            });
         }
         Ok(decoded)
     }
@@ -4810,24 +4886,22 @@ pub const NEXT_TOKEN_STREAM_MISMATCH_MESSAGE: &str =
 /// used at, and the lifetime `GetShardIterator` documents ("A shard iterator expires 5
 /// minutes after it is returned to the requester"), all taken from the iterator and the
 /// clock.
+///
+/// Both instants are spelled in the layout this service's expiry refusals name an instant in
+/// ([`expiry_instant_text`]) rather than in the date-time form the wire carries a modelled
+/// `Timestamp` in: the sentence is read by a client, not deserialized into a member.
 pub fn iterator_expired_message(issued_at_millis: u128, now_millis: u128) -> String {
     format!(
         "Iterator expired. The iterator was created at time {} while right now it is {} \
-         which is further in the past than the tolerated delay of {} milliseconds.",
-        instant_text(issued_at_millis),
-        instant_text(now_millis),
+         which is further in the future than the tolerated delay of {} milliseconds.",
+        expiry_instant_text(issued_at_millis),
+        expiry_instant_text(now_millis),
         SHARD_ITERATOR_TTL.as_millis()
     )
 }
 
-/// An instant as a refusal spells one out, in the date-time form the wire carries a
-/// modelled `Timestamp` in.
-fn instant_text(millis: u128) -> String {
-    instant_at(i64::try_from(millis).unwrap_or(i64::MAX))
-}
-
-/// [`instant_text`] for an instant a REQUEST carried, which the wire admits on either side
-/// of the epoch.
+/// An instant a REQUEST carried as a refusal spells one out, in the date-time form the wire
+/// carries a modelled `Timestamp` in, which the wire admits on either side of the epoch.
 fn instant_at(millis: i64) -> String {
     ::aws_smithy_types::DateTime::from_millis(millis)
         .fmt(::aws_smithy_types::date_time::Format::DateTime)
@@ -4846,15 +4920,30 @@ pub fn next_token_conflict_message(member: &str) -> String {
     )
 }
 
-/// How a read refuses a `NextToken` that is past its lifetime: the rule
-/// `ExpiredNextTokenException` publishes ("The pagination token passed to the operation is
-/// expired") together with the lifetime a cursor of this service carries
-/// ([`PAGE_TOKEN_TTL`]). A token this service never issued is NOT this refusal — it is
-/// [`INVALID_NEXT_TOKEN_MESSAGE`].
-pub fn next_token_expired_message() -> String {
+/// How a listing refuses a `NextToken` that is past its lifetime: the sentence Kinesis
+/// answers for `ExpiredNextTokenException` ("The pagination token passed to the operation is
+/// expired"), which names the instant the token LAPSED and the listing to invoke again for a
+/// new one — never the lifetime itself.
+///
+/// Both variable parts are taken from the request and from the token it carried: `operation`
+/// is the listing that was invoked, and the instant is the mint instant sealed inside the
+/// token plus the one lifetime every cursor of this service carries
+/// ([`page_token_expiry_millis`]), spelled in the layout this service's expiry refusals name
+/// an instant in ([`expiry_instant_text`]).
+///
+/// A token this service never issued is NOT this refusal — it is
+/// [`INVALID_NEXT_TOKEN_MESSAGE`], and it names no instant because it names no page.
+pub fn next_token_expired_message(operation: &str, token_issued_at_millis: u128) -> String {
     format!(
-        "the pagination token passed to the operation is expired; a NextToken is usable for \
-         {} seconds after the page that returned it",
-        PAGE_TOKEN_TTL.as_secs()
+        "NextToken expired at time {}. Invoke {operation} again to get a new pagination \
+         token.",
+        expiry_instant_text(page_token_expiry_millis(token_issued_at_millis))
     )
+}
+
+/// The instant a cursor minted at `issued_at_millis` lapses at: its mint instant plus
+/// [`PAGE_TOKEN_TTL`], the one lifetime every cursor of this service is judged by
+/// ([`is_past_token_lifetime`]).
+pub fn page_token_expiry_millis(issued_at_millis: u128) -> u128 {
+    issued_at_millis.saturating_add(PAGE_TOKEN_TTL.as_millis())
 }

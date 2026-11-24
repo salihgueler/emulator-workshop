@@ -2,10 +2,13 @@
 
 //! @op TransactGetItems
 //! IMPLEMENTED: reports one `ItemResponse` per `TransactItems` entry, in request order,
-//! each carrying the stored item behind that `Get`'s `Key` — "if a requested item could not
-//! be retrieved, the corresponding ItemResponse object is Null, or if the requested item has
-//! no projected attributes, the corresponding ItemResponse object is an empty Map". A key
-//! that holds no item therefore reports an `ItemResponse` with no `Item`.
+//! each carrying the projected attributes of the stored item behind that `Get`'s `Key` —
+//! "if a requested item could not be retrieved, the corresponding ItemResponse object is
+//! Null, or if the requested item has no projected attributes, the corresponding
+//! ItemResponse object is an empty Map". An `ItemResponse` therefore carries an `Item` only
+//! where the get came to at least one projected pair: a key that holds no item and a
+//! projection that matched no location of the item it FOUND both report the empty
+//! `ItemResponse` ([`crate::state::item_response_item`]).
 //!
 //! The items are read against the SAME stored items `GetItem` reads, so a transactional
 //! read sees what any earlier write left. An unknown — or not yet `ACTIVE` — table is
@@ -248,6 +251,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut keyed: std::collections::BTreeSet<(String, crate::state::ItemKey)> =
             std::collections::BTreeSet::new();
         let mut ledger = crate::state::ReadLedger::default();
+        // "The aggregate size of the items in the transaction cannot exceed 4 MB"
+        // ([`crate::state::MAX_TRANSACTION_SIZE_BYTES`]), and "DynamoDB rejects the entire
+        // TransactGetItems request if [...] the aggregate size of the items in the
+        // transaction exceeded 4 MB" (this operation's doc): what the transaction reads is
+        // totalled as the walk finds each item, and the whole call is refused BELOW, before
+        // any table is debited — a refused transaction read nothing and consumed nothing.
+        let mut aggregate: i64 = 0;
         // What each table the transaction reads would consume, totalled: the read is
         // admitted all-or-nothing BELOW, once every table's share is known, because a
         // transaction that is refused consumed nothing anywhere.
@@ -271,10 +281,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .map_err(lift)?;
             }
             let table = store.active_table(&region, &name, now).map_err(lift)?;
+            // The one rule about this element's PROJECTION that the table settles: a key
+            // attribute is declared as a scalar, so a path that reaches inside one
+            // addresses no location this table can hold
+            // ([`crate::state::check_scalar_key_paths`]). Every rule about the
+            // projection's own text was settled above, before any table was looked up.
+            crate::state::check_scalar_key_paths(table, projected.iter().flatten())
+                .map_err(lift)?;
             // A table the policies in force do not let this caller read answers the
             // denial, not its items: a transactional get performs `dynamodb:GetItem`,
             // decided against the partition this get addresses and the attributes it asks
-            // for.
+            // for, INSIDE this operation
+            // ([`crate::state::authorization::EnclosingOperation`]).
             if let Some(denial) = crate::state::authorization::denial_keys(
                 &caller,
                 table,
@@ -286,7 +304,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         [&requested.get.key],
                     ),
                     projected.as_deref(),
-                ),
+                )
+                .within(crate::state::authorization::EnclosingOperation::TransactGetItems),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
             }
@@ -310,10 +329,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ));
             }
             let item = table.items.get(&key).cloned();
+            // What this `Get` contributes to the transaction's aggregate: the bytes the
+            // item it found stores, and nothing for a key that held none.
+            aggregate = aggregate.saturating_add(
+                item.as_ref().map_or(0, crate::state::item_size),
+            );
             // A key that holds no item still consumed the read it asked for, which is why
             // the capacity is charged for every `Get` and only the ones that were there
             // report an `Item`.
-            let size = item.as_ref().map_or(0, crate::state::item_size);
+            let size = item
+                .as_ref()
+                .map_or(0, |item| table.metered_item_size(item));
             let units = crate::state::read_capacity_units(size, true)
                 * crate::state::TRANSACTIONAL_CAPACITY_FACTOR;
             // One `Get` is one access of that item's key, charged the units this element
@@ -329,10 +355,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // "ProjectionExpression - One or more attributes of the specified item to
             // retrieve from the table. [...] If no attribute names are specified, then
             // all attributes of the specified item are returned" (`Get`): what this
-            // element asked for of the item it found.
+            // element asked for of the item it found. What this element REPORTS is the
+            // `ItemResponse` object, which carries the projected pairs it came to and
+            // states both of the facts that leave it with none as the object with nothing
+            // in it — "if a requested item could not be retrieved, the corresponding
+            // ItemResponse object is Null, or if the requested item has no projected
+            // attributes, the corresponding ItemResponse object is an empty Map"
+            // (`TransactGetItems$Responses`) — so the `Item` member is carried only where
+            // there is a pair to report ([`crate::state::item_response_item`]).
             responses.push(ItemResponse {
-                item: crate::state::reported_item(item, projected.as_deref()),
+                item: crate::state::item_response_item(crate::state::reported_item(
+                    item,
+                    projected.as_deref(),
+                )),
             });
+        }
+
+        // The aggregate the reads above came to, held to the documented transaction quota:
+        // "the aggregate size of the items in the transaction cannot exceed 4 MB" — a
+        // hundred items each inside the 400 KB item ceiling can still ask for more than one
+        // transaction may carry. Asked before any budget is touched, so a request this quota
+        // refuses debits nothing and reports no item.
+        //
+        // On THIS side the quota is a ceiling on what the call would ANSWER — the items the
+        // store holds for the keys it named — so the refusal states the response-side
+        // sentence, fixed text with nothing of the run interpolated
+        // ([`crate::state::RESPONSE_PAYLOAD_TOO_LARGE_MESSAGE`]); the request-payload
+        // sentence, which names the payload a caller handed over, is the transactional
+        // WRITE's ([`crate::state::transaction_size_exceeded_message`]).
+        if aggregate > crate::state::MAX_TRANSACTION_SIZE_BYTES {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::RESPONSE_PAYLOAD_TOO_LARGE_MESSAGE,
+            ));
         }
 
         // "The entire transaction is rejected" when any part of it cannot be served, so
@@ -367,7 +421,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         record_key_activity(&*self.engine, &store, &region, &key_activity, false, now);
 
         Ok(TransactGetItemsOutput {
-            consumed_capacity: ledger.consumed_capacity(input.return_consumed_capacity.as_deref()),
+            consumed_capacity: ledger.consumed_capacity(
+                input.return_consumed_capacity.as_deref(),
+                crate::state::KindReport::Named,
+            ),
             responses: Some(responses),
         })
     }

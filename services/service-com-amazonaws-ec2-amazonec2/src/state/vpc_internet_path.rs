@@ -23,8 +23,8 @@
 //! like every other primitive there.
 
 use super::{tag_list_bytes, ComAmazonawsEc2Amazonec2State, MAX_STORED_RECORDS_PER_STORE};
-use crate::ops::types::{InternetGateway, InternetGatewayAttachment, Route, RouteTable,
-    RouteTableAssociation, RouteTableAssociationState, Tag};
+use crate::ops::types::{InternetGateway, InternetGatewayAttachment, Route,
+    RouteTable, RouteTableAssociation, RouteTableAssociationState, Tag};
 use crate::scaffolded::Scaffolded;
 
 /// The id prefix of a route table (`RouteTable$RouteTableId`), which EC2 spells `rtb-<hex>`.
@@ -75,6 +75,11 @@ pub const LOCAL_ROUTE_GATEWAY_ID: &str = "local";
 /// (`smithy_query(query="shape",shape="RouteTableAssociationStateCode"`)).
 pub const ROUTE_TABLE_ASSOCIATION_STATE_ASSOCIATED: &str = "associated";
 
+/// The state a route table association is reported in by the call that takes it away: the
+/// `RouteTableAssociationStateCode` enum's `disassociating` member
+/// (`smithy_query(query="shape",shape="RouteTableAssociationStateCode"`)).
+pub const ROUTE_TABLE_ASSOCIATION_STATE_DISASSOCIATING: &str = "disassociating";
+
 /// How many routes one route table holds before a create must refuse.
 ///
 /// "Routes per route table (non-propagated routes)" is 50 by default, adjustable to 1,000
@@ -115,6 +120,64 @@ pub fn invalid_gateway_id_not_found<E>(gateway_id: &str) -> Scaffolded<E> {
     super::id_not_found(INVALID_GATEWAY_ID_NOT_FOUND, "gateway ID", gateway_id)
 }
 
+/// How the route operations name a VPC ENDPOINT target in a refusal: the request member's own
+/// name followed by ` ID`, beside [`invalid_gateway_id_not_found`]'s "gateway ID" and
+/// [`invalid_route_table_id_not_found`]'s "routeTable ID".
+///
+/// The ONE spelling of that noun, so the two sentences a target the route operations cannot
+/// resolve carries — one for a value that is no endpoint id, one for an id no endpoint of the
+/// account answers to — name the same thing. NOT [`super::VPC_ENDPOINT_ID_KIND`], which is how
+/// the operations that resolve a `VpcEndpointId` as the SUBJECT of the call name the resource.
+const VPC_ENDPOINT_ROUTE_TARGET_KIND: &str = "vpcEndpoint ID";
+
+/// Refuse a ROUTE TARGET that names a VPC endpoint id this account holds no endpoint for:
+/// HTTP 400 [`super::INVALID_VPC_ENDPOINT_ID_NOT_FOUND`], the endpoint's OWN not-found code —
+/// a target is a resource, and an unknown one is refused with that resource's code rather
+/// than with the gateway's.
+///
+/// Worded the way the route operations word an unknown target
+/// ([`VPC_ENDPOINT_ROUTE_TARGET_KIND`]). NOT [`super::invalid_vpc_endpoint_id_not_found`],
+/// which is the refusal of the operations that resolve a `VpcEndpointId` as the SUBJECT of the
+/// call.
+pub fn invalid_vpc_endpoint_route_target_not_found<E>(vpc_endpoint_id: &str) -> Scaffolded<E> {
+    super::id_not_found(
+        super::INVALID_VPC_ENDPOINT_ID_NOT_FOUND,
+        VPC_ENDPOINT_ROUTE_TARGET_KIND,
+        vpc_endpoint_id,
+    )
+}
+
+/// Refuse a ROUTE TARGET whose value is no VPC endpoint id at all: HTTP 400
+/// [`super::INVALID_VPC_ENDPOINT_ID_MALFORMED`], the endpoint id's own `Malformed` code, in the
+/// sentence the route operations' own recorded refusal carries — `The <kind> ID '<value>' is
+/// malformed`, around the value the REQUEST sent (bounded by [`super::echoed_resource_id`]).
+///
+/// NOT [`super::invalid_id_message`]'s `Invalid id: "<value>"`, which is what the operations
+/// resolving a `VpcEndpointId` as the SUBJECT of the call were recorded answering and keep. The
+/// sentence an operation answers is a fact of THAT operation's validator, read off its own
+/// recorded refusal — the same split this crate already carries for a local gateway route table
+/// ([`invalid_local_gateway_route_table_id_malformed`] beside
+/// [`invalid_route_table_id_for_create`], whose doc states the rule) and, under one code, for an
+/// AMI id ([`super::invalid_ami_id_malformed`] beside
+/// [`super::invalid_ami_id_malformed_expecting_ami`]). Replaying the route-target step with
+/// `Invalid id: "<value>"` leaves the recorded message diverging; this sentence is what makes it
+/// match, so it is the route operations' own.
+///
+/// The not-found sentence's own noun ([`VPC_ENDPOINT_ROUTE_TARGET_KIND`]) and its own quoting,
+/// so the two answers about one target read as one pair. Asked BEFORE the account is looked
+/// at, so "this is not an endpoint id" is never reported as "this account holds no such
+/// endpoint" ([`invalid_vpc_endpoint_route_target_not_found`]).
+pub fn invalid_vpc_endpoint_route_target_malformed<E>(value: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        super::INVALID_VPC_ENDPOINT_ID_MALFORMED,
+        400,
+        format!(
+            "The {VPC_ENDPOINT_ROUTE_TARGET_KIND} '{}' is malformed",
+            super::echoed_resource_id(value)
+        ),
+    )
+}
+
 /// Refuse a create the store has no room for: HTTP 400 [`ROUTE_TABLE_LIMIT_EXCEEDED`], the
 /// answer for an [`ComAmazonawsEc2Amazonec2State::insert_route_table`] that stored nothing.
 pub fn route_table_limit_exceeded<E>(message: impl Into<String>) -> Scaffolded<E> {
@@ -131,6 +194,34 @@ pub fn route_already_exists<E>(destination: &str) -> Scaffolded<E> {
         super::ROUTE_ALREADY_EXISTS,
         400,
         format!("The route identified by {destination} already exists."),
+    )
+}
+
+/// Refuse associating a GATEWAY VPC endpoint with a route table that already routes the
+/// endpoint service's prefix list: HTTP 400 [`super::ROUTE_ALREADY_EXISTS`], the same code a
+/// duplicate route carries, worded the way the VPC-endpoint operations word it.
+///
+/// A gateway endpoint's association adds one route per table, destined for the service's
+/// managed prefix list ("the route … uses the prefix list for the service as the
+/// destination", Amazon Web Services PrivateLink User Guide, "Gateway endpoints"), so the
+/// conflict is about a NAMED table rather than about the destination alone: the sentence
+/// names the table the request asked for and the destination member — the
+/// `destination-prefix-list-id` the route is keyed by, the spelling
+/// [`invalid_route_not_found`] reports a prefix-list route by — so a caller that named
+/// several tables learns WHICH one is occupied. [`route_already_exists`] is the
+/// destination-only sentence the route operations themselves answer, where the table is
+/// the subject of the call and so already known to the caller.
+pub fn vpc_endpoint_route_already_exists<E>(
+    route_table_id: &str,
+    prefix_list_id: &str,
+) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        super::ROUTE_ALREADY_EXISTS,
+        400,
+        format!(
+            "route table {route_table_id} already has a route with \
+             destination-prefix-list-id {prefix_list_id}"
+        ),
     )
 }
 
@@ -195,21 +286,40 @@ pub fn route_is_local(route: &Route) -> bool {
     route.gateway_id.as_deref() == Some(LOCAL_ROUTE_GATEWAY_ID)
 }
 
-/// Refuse an attachment the resource already has: HTTP 400
-/// [`super::RESOURCE_ALREADY_ASSOCIATED`], the code EC2's error list gives for exactly this
-/// — "the resource is already associated. For example, you might be trying to attach more
-/// than one internet gateway to a VPC".
+/// Refuse an attachment the GATEWAY the request named already has: HTTP 400
+/// [`super::RESOURCE_ALREADY_ASSOCIATED`], the code EC2's error list gives for a resource
+/// that "is already associated".
 ///
-/// The message names the PAIR that already holds, whichever side of it the request
-/// collided with: the gateway the request named when that gateway is attached somewhere,
-/// and the gateway the VPC already has when the VPC is the side that is taken. A caller
-/// cannot act on the refusal without being told which association is in the way.
+/// This is the GATEWAY's side of the pair, and only that side: the gateway the request named
+/// is already attached to a network, so there is no second attachment for it to take. The
+/// message names the pair that is in the way — a caller cannot act on the refusal without
+/// being told which association holds. The VPC's side is a different refusal with a
+/// different code ([`network_already_has_internet_gateway`]), because the two conditions are
+/// not the same thing to a caller: one says "this gateway is spoken for", the other says
+/// "this network already has one".
 pub fn resource_already_attached<E>(internet_gateway_id: &str, vpc_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         super::RESOURCE_ALREADY_ASSOCIATED,
         400,
         format!("resource {internet_gateway_id} is already attached to network {vpc_id}"),
     )
+}
+
+/// Refuse a second internet gateway for a network that already has one: HTTP 400
+/// `InvalidParameterValue` with the sentence EC2 words it in — the fixed `Network ` and
+/// ` already has an internet gateway attached` around the VPC id the REQUEST named.
+///
+/// "You can attach only one internet gateway to a VPC at a time" (Amazon VPC User Guide,
+/// "Connect to the internet using an internet gateway"), and EC2 reports the VPC's side of
+/// that ceiling as a bad PARAMETER VALUE rather than as the association conflict
+/// [`resource_already_attached`] answers for the gateway's side: what the caller got wrong
+/// is the `VpcId` it passed, and the gateway it named is free to attach another network. The
+/// gateway already attached is NOT named — the refusal is about the network the request
+/// chose.
+pub fn network_already_has_internet_gateway<E>(vpc_id: &str) -> Scaffolded<E> {
+    super::invalid_parameter_value(format!(
+        "Network {vpc_id} already has an internet gateway attached"
+    ))
 }
 
 /// Refuse a detach of a pair that is not attached: HTTP 400 [`GATEWAY_NOT_ATTACHED`], the
@@ -243,6 +353,29 @@ pub fn gateway_not_attached_to_vpc<E>(vpc_id: &str) -> Scaffolded<E> {
 /// no association for (EC2 API "Error codes": `InvalidAssociationID.NotFound`).
 pub const INVALID_ASSOCIATION_ID_NOT_FOUND: &str = "InvalidAssociationID.NotFound";
 
+/// EC2's error code for a value the service cannot READ as a route table association id — one
+/// no issue of that kind could have produced
+/// ([`ComAmazonawsEc2Amazonec2State::id_was_issued`]): the `.Malformed` half of the pair whose
+/// not-found half is [`INVALID_ASSOCIATION_ID_NOT_FOUND`], spelled for the association's own
+/// id kind (`RouteTableAssociationId`) rather than for the route table it is an association of.
+pub const INVALID_ROUTE_TABLE_ASSOCIATION_ID_MALFORMED: &str =
+    "InvalidRouteTableAssociationId.Malformed";
+
+/// Refuse a value this service could not have issued as a route table association id: HTTP
+/// 400 [`INVALID_ROUTE_TABLE_ASSOCIATION_ID_MALFORMED`], BEFORE any association is looked up,
+/// so a value the service cannot read is never reported as "no such association".
+///
+/// The message is the resource-agnostic [`super::invalid_id_message`] template — `Invalid id:
+/// "<value>"` — the wording this crate carries for every id kind with no sentence of its own,
+/// with the value from the REQUEST bounded by that template's own echo ceiling.
+pub fn invalid_route_table_association_id_malformed<E>(association_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_ROUTE_TABLE_ASSOCIATION_ID_MALFORMED,
+        400,
+        super::invalid_id_message(association_id),
+    )
+}
+
 /// Refuse a request that named an association id no association of a stored route table
 /// carries: HTTP 400 [`INVALID_ASSOCIATION_ID_NOT_FOUND`], worded the way every other
 /// not-found id of this crate is ([`super::id_not_found`]).
@@ -252,6 +385,27 @@ pub fn invalid_association_id_not_found<E>(association_id: &str) -> Scaffolded<E
         "association ID",
         association_id,
     )
+}
+
+/// Refuse taking away the IMPLICIT association of a VPC's main route table: HTTP 400
+/// `InvalidParameterValue`, naming the association id the REQUEST carried.
+///
+/// "Your VPC automatically comes with a main route table", and every subnet with no
+/// association of its own uses it, so that association is not one a caller made and not one a
+/// caller can take away — a subnet would then be governed by no route table at all. The id
+/// RESOLVES (`DescribeRouteTables` reports it with `Main` set), so this is a refusal about
+/// WHICH association was named and not about an id nothing carries
+/// ([`invalid_association_id_not_found`] is that one).
+///
+/// EC2's model declares no error for `DisassociateRouteTable`, so the code is a wire value:
+/// the request named a value the parameter cannot take, which is what `InvalidParameterValue`
+/// is. The sentence is fixed but for the id, which the caller sent and a stored main
+/// association carries.
+pub fn main_route_table_association_not_disassociable<E>(association_id: &str) -> Scaffolded<E> {
+    super::invalid_parameter_value(format!(
+        "cannot disassociate the main route table association {echoed}",
+        echoed = super::echoed_resource_id(association_id),
+    ))
 }
 
 /// Refuse an association the subnet already has: HTTP 400
@@ -481,7 +635,45 @@ impl RouteSpec {
     }
 }
 
+/// Does the stored route `route` point at `target`?
+///
+/// Read through the one mapping of a target onto the member its kind belongs in
+/// ([`RouteSpec::into_route`]): a stored route carries its target in exactly one member, so two
+/// are the same target when that member holds the same id. What a create asks to tell a route it
+/// is being asked for AGAIN from one that would re-point a destination somewhere else.
+pub fn route_points_at(route: &Route, target: &RouteTarget) -> bool {
+    let (stored, named) = match target {
+        RouteTarget::Gateway(id) => (route.gateway_id.as_deref(), id),
+        RouteTarget::NatGateway(id) => (route.nat_gateway_id.as_deref(), id),
+        RouteTarget::Instance(id) => (route.instance_id.as_deref(), id),
+        RouteTarget::NetworkInterface(id) => (route.network_interface_id.as_deref(), id),
+        RouteTarget::TransitGateway(id) => (route.transit_gateway_id.as_deref(), id),
+        RouteTarget::CarrierGateway(id) => (route.carrier_gateway_id.as_deref(), id),
+        RouteTarget::LocalGateway(id) => (route.local_gateway_id.as_deref(), id),
+        RouteTarget::VpcPeeringConnection(id) => (route.vpc_peering_connection_id.as_deref(), id),
+        RouteTarget::EgressOnlyInternetGateway(id) => {
+            (route.egress_only_internet_gateway_id.as_deref(), id)
+        }
+    };
+    stored == Some(named.as_str())
+}
+
 impl ComAmazonawsEc2Amazonec2State {
+    /// The route the table `route_table_id` holds for `destination`, if it holds one.
+    ///
+    /// The same question [`Self::route_table_holds_destination`] answers, with the route
+    /// itself: a create that finds the destination already routed has to know WHAT it is
+    /// routed to, since re-asserting the same destination toward the same target asks for
+    /// nothing that is not already there ([`route_points_at`]).
+    pub fn route_for_destination(&self, route_table_id: &str, destination: &str) -> Option<&Route> {
+        self.route_tables
+            .get(route_table_id)?
+            .routes
+            .as_deref()?
+            .iter()
+            .find(|route| route_matches_destination(route, destination))
+    }
+
     /// The VPC the internet gateway `internet_gateway_id` is attached to, if it is attached
     /// to one.
     ///
@@ -623,27 +815,11 @@ impl ComAmazonawsEc2Amazonec2State {
             return None;
         }
         let route_table_id = self.next_id(ROUTE_TABLE_ID_PREFIX);
-        // "Indicates whether this is the main route table"
-        // (`RouteTableAssociation$Main`): the main table is reported with one association
-        // that names no subnet — the implicit association every subnet without one of its
-        // own uses ("a subnet ID is not returned for an implicit association" —
-        // `RouteTableAssociation$SubnetId`).
-        let associations = if spec.main {
-            let association_id = self.next_id(ROUTE_TABLE_ASSOCIATION_ID_PREFIX);
-            vec![RouteTableAssociation {
-                main: Some(true),
-                route_table_association_id: Some(association_id),
-                route_table_id: Some(route_table_id.clone()),
-                subnet_id: None,
-                gateway_id: None,
-                public_ipv4_pool: None,
-                association_state: Some(associated_state()),
-            }]
-        } else {
-            Vec::new()
-        };
         let route_table = RouteTable {
-            associations: Some(associations),
+            // The implicit association a MAIN table is reported with is written below,
+            // through the one writer of such a record, so a table that is main from birth
+            // and one made main later cannot be reported differently.
+            associations: Some(Vec::new()),
             // "Any virtual private gateway (VGW) propagating routes"
             // (`RouteTable$PropagatingVgws`): none until `EnableVgwRoutePropagation` says
             // so.
@@ -659,6 +835,9 @@ impl ComAmazonawsEc2Amazonec2State {
         self.add_stored_bytes(charged_bytes);
         self.route_tables
             .insert(route_table_id.clone(), route_table);
+        if spec.main {
+            self.record_main_route_table_association(&route_table_id);
+        }
         for cidr_block in spec.local_cidr_blocks {
             self.insert_route(&route_table_id, RouteSpec::local(&cidr_block));
         }
@@ -691,18 +870,13 @@ impl ComAmazonawsEc2Amazonec2State {
 
     /// Whether the route table `route_table_id` already holds a route for `destination`.
     ///
-    /// One destination has one target, so this is what a create asks before storing a
-    /// second route for it — read through [`RouteSpec::destination`] on one side and the
-    /// stored route's own members on the other, so the two readings cannot differ.
+    /// One destination has one target, so this is what a writer asks before storing a second
+    /// route for it — answered by the one matcher that finds such a route
+    /// ([`Self::route_for_destination`]), so the question and the route it names cannot be
+    /// decided two ways.
     pub fn route_table_holds_destination(&self, route_table_id: &str, destination: &str) -> bool {
-        self.route_tables
-            .get(route_table_id)
-            .and_then(|route_table| route_table.routes.as_deref())
-            .is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|route| route_matches_destination(route, destination))
-            })
+        self.route_for_destination(route_table_id, destination)
+            .is_some()
     }
 
     /// How many routes the route table `route_table_id` holds, which is what
@@ -723,8 +897,9 @@ impl ComAmazonawsEc2Amazonec2State {
     /// kept in the order they were added, which puts the local route a table comes with
     /// first — the order `DescribeRouteTables` reports them in.
     ///
-    /// The route is stored [`ROUTE_STATE_ACTIVE`]: a writer resolves the target first and
-    /// refuses a target that is not there, so no route is stored pointing at nothing.
+    /// The route is stored in the state its TARGET's availability decides
+    /// ([`Self::route_target_state`]): a writer resolves the target first and refuses a target
+    /// that is not there, so no route is stored pointing at nothing.
     ///
     /// `false`, with NOTHING written, for a table the store does not hold or one already at
     /// [`MAX_ROUTES_PER_ROUTE_TABLE`] routes — the bound a caller must map onto the refusal
@@ -735,12 +910,52 @@ impl ComAmazonawsEc2Amazonec2State {
         {
             return false;
         }
-        let route = spec.into_route(ROUTE_STATE_ACTIVE);
+        let state = self.route_target_state(&spec.target);
+        let route = spec.into_route(state);
         let Some(route_table) = self.route_tables.get_mut(route_table_id) else {
             return false;
         };
         route_table.routes.get_or_insert_with(Vec::new).push(route);
         true
+    }
+
+    /// The state a route pointing at `target` is reported in AS IT IS WRITTEN: `active` where
+    /// that target is available then, and [`ROUTE_STATE_BLACKHOLE`] where it is not — "the
+    /// `blackhole` state indicates that the route's target isn't available (for example, the
+    /// specified gateway isn't attached to the VPC, or the specified NAT instance has been
+    /// terminated)" (`Route$State`).
+    ///
+    /// The ONE place a stored route's state is decided, so a route a create wrote and one a
+    /// replacement re-pointed cannot be reported differently. Two targets are read: an elastic
+    /// network interface carries traffic only while it is ATTACHED to something, and an
+    /// instance only while it RUNS — the very example that sentence gives. Every other target a
+    /// route can be stored with was resolved against this store as the route was written (a
+    /// gateway target is refused unless it is attached to the table's own VPC), so a route to
+    /// one is active.
+    ///
+    /// The state a route CARRIES is therefore the one its target's availability made it when
+    /// the route was written, which is what the writers that re-read a route's state on a
+    /// change to its target are for (a detach blackholes the routes through the gateway it
+    /// detached); nothing here re-reads it as a route is reported.
+    pub fn route_target_state(&self, target: &RouteTarget) -> &'static str {
+        let available = match target {
+            RouteTarget::NetworkInterface(network_interface_id) => self
+                .network_interfaces
+                .get(network_interface_id)
+                .is_some_and(|interface| interface.attachment.is_some()),
+            RouteTarget::Instance(instance_id) => self
+                .instances
+                .get(instance_id)
+                .is_some_and(|instance| {
+                    instance.state == crate::state::InstanceStateName::Running
+                }),
+            _ => true,
+        };
+        if available {
+            ROUTE_STATE_ACTIVE
+        } else {
+            ROUTE_STATE_BLACKHOLE
+        }
     }
 
     /// Remove the route the route table `route_table_id` holds for `destination`, and answer
@@ -764,6 +979,75 @@ impl ComAmazonawsEc2Amazonec2State {
         let held = routes.len();
         routes.retain(|route| !route_matches_destination(route, destination));
         held != routes.len()
+    }
+
+    /// Record that the route table `route_table_id` is the MAIN table of its VPC, and answer
+    /// the `RouteTableAssociationId` that implicit association was given.
+    ///
+    /// "Indicates whether this is the main route table" (`RouteTableAssociation$Main`): the
+    /// main table is reported with one association that names no subnet — the implicit
+    /// association every subnet without one of its own uses ("a subnet ID is not returned for
+    /// an implicit association" — `RouteTableAssociation$SubnetId`). The ONE writer of such a
+    /// record, so the table a VPC comes with and a table made main later
+    /// ([`Self::replace_route_table_association`]) are reported identically, and
+    /// [`Self::main_route_table_of_vpc`] reads one member either way. The id is minted out of
+    /// the store's own counter and the record holds no caller-chosen bytes, so there is
+    /// nothing to charge against the byte budget.
+    ///
+    /// A VPC has exactly one main table, so a caller that moves the main association takes
+    /// the old record away before this writes the new one.
+    ///
+    /// `None`, with nothing written, for a table the store does not hold.
+    pub fn record_main_route_table_association(&mut self, route_table_id: &str) -> Option<String> {
+        if !self.route_tables.contains_key(route_table_id) {
+            return None;
+        }
+        let association_id = self.next_id(ROUTE_TABLE_ASSOCIATION_ID_PREFIX);
+        let route_table = self.route_tables.get_mut(route_table_id)?;
+        route_table
+            .associations
+            .get_or_insert_with(Vec::new)
+            .push(RouteTableAssociation {
+                main: Some(true),
+                route_table_association_id: Some(association_id.clone()),
+                route_table_id: Some(route_table_id.to_string()),
+                subnet_id: None,
+                gateway_id: None,
+                public_ipv4_pool: None,
+                association_state: Some(associated_state()),
+            });
+        Some(association_id)
+    }
+
+    /// Point the route the route table `route_table_id` holds for `spec`'s destination at
+    /// what `spec` names instead, and answer whether one was re-pointed.
+    ///
+    /// "Replaces an existing route within a route table in a VPC" (`ReplaceRoute`): the route
+    /// is addressed by its DESTINATION — the one value that identifies a route inside its
+    /// table, read the one way [`Self::route_table_holds_destination`] reads it — and what
+    /// replaces it is a whole route built the one way [`Self::insert_route`] builds one, so a
+    /// re-pointed route carries no member of the target it used to have. It keeps its POSITION
+    /// in the table, a replacement being a change to the route that is there rather than a new
+    /// route added at the end.
+    ///
+    /// `false`, with nothing written, for a table the store does not hold or one that holds no
+    /// route for that destination.
+    pub fn replace_route(&mut self, route_table_id: &str, spec: RouteSpec) -> bool {
+        let state = self.route_target_state(&spec.target);
+        let Some(route_table) = self.route_tables.get_mut(route_table_id) else {
+            return false;
+        };
+        let Some(routes) = route_table.routes.as_mut() else {
+            return false;
+        };
+        let Some(position) = routes
+            .iter()
+            .position(|route| route_matches_destination(route, spec.destination()))
+        else {
+            return false;
+        };
+        routes[position] = spec.into_route(state);
+        true
     }
 
     /// Record that the subnet `subnet_id` is associated with the route table
@@ -961,34 +1245,21 @@ impl ComAmazonawsEc2Amazonec2State {
             .collect()
     }
 
-    /// The explicit association `association_id` names, whichever table holds it.
-    ///
-    /// A READ, so a disassociate can refuse an id that names no association before it
-    /// changes anything. The implicit association of a main table is not one a caller can
-    /// name: "the ID of the association representing the CURRENT association between the
-    /// route table and subnet or gateway" (`DisassociateRouteTableRequest$AssociationId`)
-    /// is an association a caller made.
-    pub fn explicit_route_table_association(
-        &self,
-        association_id: &str,
-    ) -> Option<RouteTableAssociation> {
-        self.route_tables
-            .values()
-            .flat_map(|route_table| route_table.associations.iter().flatten())
-            .find(|association| {
-                association.main != Some(true)
-                    && association.route_table_association_id.as_deref() == Some(association_id)
-            })
-            .cloned()
-    }
-
     /// Drop the explicit association `association_id`, and answer whether one was dropped.
     ///
     /// The reverse of [`Self::associate_subnet_with_route_table`]: "after you perform this
     /// action, the subnet no longer uses the routes in the route table" — the association is
     /// the pair, so taking it away is removing the record of it. The records hold no
     /// caller-supplied bytes, so there is nothing to give back to the budget.
-    pub fn disassociate_route_table(&mut self, association_id: &str) -> bool {
+    ///
+    /// The answer is the state the association moved INTO
+    /// (`disassociating_route_table_association_state`), or `None` when no explicit
+    /// association carried that id and nothing was taken away — so a caller can report the
+    /// move it made and tell it from the one it did not.
+    pub fn disassociate_route_table(
+        &mut self,
+        association_id: &str,
+    ) -> Option<RouteTableAssociationState> {
         let mut dropped = false;
         for route_table in self.route_tables.values_mut() {
             if let Some(associations) = route_table.associations.as_mut() {
@@ -1001,7 +1272,74 @@ impl ComAmazonawsEc2Amazonec2State {
                 });
             }
         }
-        dropped
+        dropped.then(disassociating_route_table_association_state)
+    }
+
+    /// The association `association_id` names, whichever stored table holds it — the implicit
+    /// association of a MAIN table as well as an explicit one a caller made.
+    ///
+    /// A READ, and the resolver for an operation that may name either: "you can also use this
+    /// operation to change which table is the main route table in the VPC. Specify the main
+    /// route table's association ID and the route table ID of the new main route table"
+    /// (`ReplaceRouteTableAssociation`), and for the one that may name only an association a
+    /// caller MADE (`DisassociateRouteTable`), which reads the record's own `Main` member to
+    /// refuse the implicit one — so an id that resolves is never reported as unknown.
+    pub fn route_table_association(&self, association_id: &str) -> Option<RouteTableAssociation> {
+        self.route_tables
+            .values()
+            .flat_map(|route_table| route_table.associations.iter().flatten())
+            .find(|association| {
+                association.route_table_association_id.as_deref() == Some(association_id)
+            })
+            .cloned()
+    }
+
+    /// Put the route table `route_table_id` in the place of the one the association
+    /// `association_id` names, and answer the `RouteTableAssociationId` of the association
+    /// that replaces it.
+    ///
+    /// "After the operation completes, the subnet or gateway uses the routes in the new route
+    /// table" (`ReplaceRouteTableAssociation`): what the displaced association bound stays
+    /// bound, to the named table instead — so the old record goes and a new one takes its
+    /// place, with an id of its own, through the one writer of the kind of association it is
+    /// ([`Self::associate_subnet_with_route_table`] for a subnet's explicit association,
+    /// [`Self::record_main_route_table_association`] for the VPC's implicit one). A subnet is
+    /// therefore left associated with exactly one table and a VPC with exactly one main
+    /// table, which is what every reader of those records depends on.
+    ///
+    /// `None`, with NOTHING written, when no stored table holds that association, the store
+    /// holds no table with that id, or the association binds an endpoint this store keeps no
+    /// record of.
+    pub fn replace_route_table_association(
+        &mut self,
+        association_id: &str,
+        route_table_id: &str,
+    ) -> Option<String> {
+        let association = self.route_table_association(association_id)?;
+        if !self.route_tables.contains_key(route_table_id) {
+            return None;
+        }
+        // What the displaced association binds — the VPC's implicit endpoint, or the one
+        // subnet it names — read BEFORE anything is written, so an association with an
+        // endpoint this store cannot rebind leaves the store exactly as it was.
+        let main = association.main == Some(true);
+        let subnet_id = association.subnet_id.clone();
+        if !main && subnet_id.is_none() {
+            return None;
+        }
+        for route_table in self.route_tables.values_mut() {
+            if let Some(associations) = route_table.associations.as_mut() {
+                associations.retain(|held| {
+                    held.route_table_association_id.as_deref() != Some(association_id)
+                });
+            }
+        }
+        match subnet_id {
+            Some(subnet_id) if !main => {
+                self.associate_subnet_with_route_table(route_table_id, &subnet_id)
+            }
+            _ => self.record_main_route_table_association(route_table_id),
+        }
     }
 
     /// Drop the routes of ONE table whose GATEWAY target is `gateway_id`, and answer how many
@@ -1103,6 +1441,17 @@ impl ComAmazonawsEc2Amazonec2State {
 fn associated_state() -> RouteTableAssociationState {
     RouteTableAssociationState {
         state: Some(ROUTE_TABLE_ASSOCIATION_STATE_ASSOCIATED.to_string()),
+        status_message: None,
+    }
+}
+
+/// The state an association that has just been taken away is reported in:
+/// [`ROUTE_TABLE_ASSOCIATION_STATE_DISASSOCIATING`], the move the disassociating call
+/// started. The record itself is gone with the call, so this is the only place the state is
+/// reported from, and the ONE place it is built.
+fn disassociating_route_table_association_state() -> RouteTableAssociationState {
+    RouteTableAssociationState {
+        state: Some(ROUTE_TABLE_ASSOCIATION_STATE_DISASSOCIATING.to_string()),
         status_message: None,
     }
 }

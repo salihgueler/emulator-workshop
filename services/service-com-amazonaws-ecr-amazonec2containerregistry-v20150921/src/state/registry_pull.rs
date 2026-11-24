@@ -35,11 +35,15 @@
 //! while the rule could have cached it.
 //!
 //! What an import stores is the registry's own record of the cached image: a manifest this
-//! registry writes, describing one configuration blob it also stores, with the digest of
-//! each computed over the bytes held ([`content_digest`]). No upstream registry is
-//! contacted — this emulator makes no outbound connection — so no layer of the upstream
-//! image is claimed to be here: the imported manifest references the configuration blob
-//! alone, and the image's size is the size of what the repository really holds.
+//! registry writes, describing one configuration blob and ONE filesystem layer it also
+//! stores, with the digest and the size of each computed over the bytes held
+//! ([`content_digest`]). No upstream registry is contacted — this emulator makes no
+//! outbound connection — so the layer is not the upstream image's own bytes but a root
+//! filesystem this registry writes and keeps ([`cached_image_filesystem_layer`]). Every
+//! blob the cached manifest references is therefore really in the repository, which is what
+//! lets every read of a cached image report the content this registry has: its manifest, the
+//! availability and the download of its layers, its size, and the filesystem a basic scan
+//! of it reads.
 //!
 //! Nothing is withheld on evidence this emulator does not have. An engine carrying no IAM
 //! store, a role that store holds no record for, and a role carrying an attachment whose
@@ -48,6 +52,16 @@
 //! role's documents in this tree keeps. A pull made with no principal at all is not
 //! decided either: a caller that names no role states nothing for a policy to be read
 //! against.
+//!
+//! WHOSE registry a reference addresses is decided before any of that, for the caller that
+//! holds a reference rather than a resolved one ([`serve_reference_pull`]): a registry
+//! belongs to ONE account ("the Amazon Web Services account ID associated with the
+//! registry"), its contents are shared only through its own resource-based policy, and this
+//! emulator serves exactly one account's registry — so a reference into another account's is
+//! served by nothing here and is refused as the cross-account call it is
+//! ([`cross_account_refusal`]), never resolved against the same-named repository of this
+//! registry. That question is about the reference and not about who is pulling, so it is
+//! answered for a pull that names no principal too.
 //!
 //! LOCK ORDER: the authorization decision is taken BEFORE this service's store is locked
 //! (it reads the IAM store), and the resolution and the import hold this store's lock
@@ -82,12 +96,20 @@ pub const DEFAULT_IMAGE_TAG: &str = "latest";
 /// spelling that goes with [`OCI_IMAGE_MANIFEST_MEDIA_TYPE`].
 const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 
+/// The media type of the gzip compressed filesystem layer an imported manifest declares, in
+/// the same OCI spelling as [`OCI_IMAGE_CONFIG_MEDIA_TYPE`].
+const OCI_IMAGE_LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+
 /// How many blobs a repository may hold before an IMPORT adds none.
 ///
 /// See [`MAX_IMAGES_PER_REPOSITORY`]: the same reasoning for the blob map, which an import
-/// grows by one entry per cached image, and which no other cap bounds the entry COUNT of.
-/// It is set at the image cap because an import stores one configuration blob per image it
-/// caches, so a repository at this bound is one whose images are capped too. Without it a
+/// grows by one configuration blob per cached image — every cached image of a repository
+/// shares the one filesystem layer, which is content-addressed like any other blob — and
+/// which no other cap bounds the entry COUNT of. It is set at the image cap because a
+/// repository at this bound is one whose images are capped too. The bound is read BEFORE an
+/// import, which then adds the one configuration blob (and, for the first cached image of
+/// the repository, the shared filesystem layer), so a repository one entry below it ends at
+/// most one entry above it — the heap this bounds is the entries themselves. Without it a
 /// client pulling one tag after another under a cache rule would grow this process's heap
 /// without end.
 const MAX_IMPORTED_BLOBS_PER_REPOSITORY: usize = MAX_IMAGES_PER_REPOSITORY;
@@ -147,54 +169,223 @@ pub enum PullRefusal {
 /// image when a pull through cache rule covers the repository and the registry does not
 /// hold it yet.
 ///
-/// `principal` is the ARN of the ROLE the pull is made as — a task's execution role — and
-/// `None` for a pull whose caller names none, which states nothing for a policy to be read
-/// against. `now` is the instant the pull is made at, which is what an imported image
-/// records as its push instant.
+/// `principal` is the ROLE the pull is made as — a task's execution role, with the session
+/// the pulling service assumed it in ([`PullPrincipal`]) — and `None` for a pull whose caller
+/// names none, which states nothing for a policy to be read against. `now` is the instant the
+/// pull is made at, which is what an imported image records as its push instant.
 ///
-/// What the pull SERVED — the manifest and its digest — stays in this registry, where every
-/// read of the repository reports it; the caller is told only whether it was served, because
-/// that is what decides whether the container it is pulling for can start.
+/// What the pull SERVED — the manifest the registry resolved the reference to, reported as
+/// its DIGEST, which is the image's identity in this registry and what a compute service
+/// pulling for a container reports for it (`Container$imageDigest` in Amazon ECS is "The
+/// container image manifest digest"). `None` comes back where no store of this service is
+/// there to resolve one. The manifest itself stays in this registry, where every read of the
+/// repository reports it.
 ///
 /// A WRITE, and only through the import: a pull of an image this registry already holds
 /// changes nothing a later caller sees.
 pub fn serve_pull<Eng: Send + Sync + 'static>(
     engine: &Eng,
     reference: &RegistryReference,
-    principal: Option<&str>,
+    principal: Option<PullPrincipal<'_>>,
     now: SystemTime,
-) -> Result<(), PullRefusal> {
-    if let Some(refusal) = withheld_pull(engine, reference, principal) {
-        return Err(refusal);
+) -> Result<Option<String>, PullRefusal> {
+    PullPlane::of(engine).serve_pull(reference, principal, now)
+}
+
+/// The stores a pull is decided from, as HANDLES: this registry's own and the IAM store the
+/// pulling principal's documents are held in.
+///
+/// A compute service that stands in for a container runtime does not always hold the engine
+/// when the pull happens — a pull a workload's own clock owes is decided from a plane that
+/// service opened earlier — so the two stores a pull reads are taken once
+/// ([`PullPlane::of`], with a handler's `&*self.engine`) and kept. They are the SAME stores
+/// the engine-borne entry points resolve, so a pull decided through either answers alike.
+#[derive(Clone)]
+pub struct PullPlane {
+    /// This registry's store, and `None` for an engine that carries none.
+    registry: Option<::engine::ServiceState<ComAmazonawsEcrAmazonec2containerregistryV20150921State>>,
+    /// The IAM store the principal's identity documents are read from, and `None` for an
+    /// engine with no IAM — which shows nothing about the role, so nothing is withheld on it.
+    identities: Option<
+        ::engine::ServiceState<
+            iam_store::ComAmazonawsIamAwsidentitymanagementv20100508State,
+        >,
+    >,
+}
+
+/// Written by hand rather than derived: what is diagnosable is whether the stores are there
+/// at all, not what they hold.
+impl ::std::fmt::Debug for PullPlane {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("PullPlane")
+            .field("registry", &self.registry.is_some())
+            .field("identities", &self.identities.is_some())
+            .finish()
     }
-    let Some(state) = service_state(engine) else {
-        // No store of this service to ask: nothing is known about the image, so the pull
-        // is not refused on it.
-        return Ok(());
+}
+
+impl PullPlane {
+    /// The stores in `engine`.
+    #[must_use]
+    pub fn of<Eng: Send + Sync + 'static>(engine: &Eng) -> Self {
+        Self {
+            registry: service_state(engine),
+            identities: iam_store::service_state(engine),
+        }
+    }
+
+    /// [`serve_reference_pull`], decided from these stores.
+    pub fn serve_reference_pull(
+        &self,
+        image: &str,
+        principal: Option<PullPrincipal<'_>>,
+        now: SystemTime,
+    ) -> Option<Result<Option<String>, PullRefusal>> {
+        let (addressed_registry, reference) = parse_registry_reference(image)?;
+        if addressed_registry != registry_id() {
+            return Some(Err(cross_account_refusal(
+                &addressed_registry,
+                &reference,
+                principal,
+            )));
+        }
+        Some(self.serve_pull(&reference, principal, now))
+    }
+
+    /// [`withheld_registry_authorization`], decided from these stores.
+    pub fn withheld_registry_authorization(
+        &self,
+        principal: Option<PullPrincipal<'_>>,
+    ) -> Option<String> {
+        match PreparedPrincipal::prepare(self, principal)?
+            .withheld(GET_AUTHORIZATION_TOKEN_ACTION, ANY_RESOURCE, None)?
+        {
+            PullRefusal::NotAuthorized { message, .. } => Some(message),
+            // [`PreparedPrincipal::withheld`] words every refusal it takes as the withheld
+            // call it is; nothing there answers about the contents of a repository.
+            PullRefusal::NotFound { .. } => None,
+        }
+    }
+
+    /// [`serve_pull`], decided from these stores.
+    pub fn serve_pull(
+        &self,
+        reference: &RegistryReference,
+        principal: Option<PullPrincipal<'_>>,
+        now: SystemTime,
+    ) -> Result<Option<String>, PullRefusal> {
+        if let Some(refusal) = self.withheld_pull(reference, principal) {
+            return Err(refusal);
+        }
+        let Some(state) = self.registry.clone() else {
+            // No store of this service to ask: nothing is known about the image, so the pull
+            // is not refused on it.
+            return Ok(None);
+        };
+        let mut store = state.lock();
+        let identifier = reference.identifier();
+        if let Ok(repository) = store.repository(&reference.region, &reference.repository_name) {
+            if let Ok(image) = repository.lookup_image(&identifier) {
+                return Ok(Some(image.digest.clone()));
+            }
+        }
+        match import_covered_image(
+            &mut store,
+            &reference.region,
+            &reference.repository_name,
+            reference.tag.as_deref(),
+            now,
+        ) {
+            CacheImport::Imported(digest) => Ok(Some(digest)),
+            // A rule covers the repository and nothing was cached through it: the container
+            // cannot start either way, and what it is told is why.
+            CacheImport::Unavailable(message) | CacheImport::AtCapacity(message) => {
+                Err(PullRefusal::NotFound { message })
+            }
+            CacheImport::NotCovered => Err(PullRefusal::NotFound {
+                message: not_found_message(&store, reference),
+            }),
+        }
+    }
+}
+
+/// Serve the pull of the reference `image` spells, whichever Amazon ECR registry it
+/// addresses — the one entry point a compute service standing in for a container runtime
+/// reaches a pull through, so the registry rather than the caller decides whose registry a
+/// reference names.
+///
+/// `None` is a reference this registry does not answer for at all: a path that addresses no
+/// Amazon ECR registry (another registry altogether, or a bare name a container runtime
+/// resolves against a public registry). Otherwise the answer is the pull's: the manifest
+/// digest it served the reference under ([`serve_pull`]), or the refusal it was withheld by.
+///
+/// A reference into another account's registry is never served here: "The Amazon Web Services
+/// account ID associated with the registry" is one account's (`registryId`), the contents of
+/// that registry are shared only through ITS own resource-based policy, and this emulator
+/// serves exactly one account's registry — so no policy that could allow the pull is here to
+/// read, and the repository the reference names in that registry is not the same-named
+/// repository of this one ([`cross_account_refusal`]). WHOSE registry a host names does not
+/// depend on who is pulling, so that refusal is answered for a pull made with no principal
+/// too.
+///
+/// `principal` is the ARN of the ROLE the pull is made as and `now` the instant it is made
+/// at, exactly as [`serve_pull`] takes them.
+pub fn serve_reference_pull<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    image: &str,
+    principal: Option<PullPrincipal<'_>>,
+    now: SystemTime,
+) -> Option<Result<Option<String>, PullRefusal>> {
+    PullPlane::of(engine).serve_reference_pull(image, principal, now)
+}
+
+/// The refusal a pull of `reference` into the registry of the account `registry_id` earns,
+/// made as `principal`.
+///
+/// For a pull made AS a role: the manifest call the pull makes ([`BATCH_GET_IMAGE_ACTION`]) on
+/// the repository the reference names IN THAT registry, withheld because only that account's
+/// own resource-based policy could allow it and this emulator holds no such registry. The
+/// sentence is the tree's one wording of a grant no resource-based policy gives
+/// ([`iam::not_authorized_by_resource_policy`]), which is the document AWS names when it
+/// refuses a cross-account call — the same reading `super::authorization::registry_account`
+/// takes for a signed request that addresses another account's registry.
+///
+/// For a pull that names NO principal there is nobody for an authorization sentence to blame,
+/// and what is left is that no repository of that registry is here at all — this registry's
+/// own wording for a repository a registry does not hold
+/// ([`repository_not_found_in_message`]). Either way the pull is refused: a reference into a
+/// registry this emulator does not serve is served by nothing, whoever asks.
+fn cross_account_refusal(
+    registry_id: &str,
+    reference: &RegistryReference,
+    principal: Option<PullPrincipal<'_>>,
+) -> PullRefusal {
+    let Some(principal) = principal else {
+        return PullRefusal::NotFound {
+            message: repository_not_found_in_message(&reference.repository_name, registry_id),
+        };
     };
-    let mut store = state.lock();
-    let identifier = reference.identifier();
-    if let Ok(repository) = store.repository(&reference.region, &reference.repository_name) {
-        if repository.lookup_image(&identifier).is_ok() {
-            return Ok(());
-        }
-    }
-    match import_covered_image(
-        &mut store,
-        &reference.region,
-        &reference.repository_name,
-        reference.tag.as_deref(),
-        now,
-    ) {
-        CacheImport::Imported(_) => Ok(()),
-        // A rule covers the repository and nothing was cached through it: the container
-        // cannot start either way, and what it is told is why.
-        CacheImport::Unavailable(message) | CacheImport::AtCapacity(message) => {
-            Err(PullRefusal::NotFound { message })
-        }
-        CacheImport::NotCovered => Err(PullRefusal::NotFound {
-            message: not_found_message(&store, reference),
-        }),
+    let role_arn = principal.reported_arn();
+    let action = super::authorization::action_for(BATCH_GET_IMAGE_ACTION);
+    let resource = repository_arn_in(&reference.region, registry_id, &reference.repository_name);
+    // The refusal is the security-relevant event of this pull, so it is attributable the way
+    // every other withheld pull of this gate is: who the pull was made as, what it asked for,
+    // and the outcome.
+    ::tracing::info!(
+        target: "emulator::audit",
+        audit = true,
+        operation = "ServeImagePull",
+        outcome = "refused_access_denied",
+        principal = %role_arn,
+        action = %action,
+        resource = %resource,
+        "the registry this pull addresses belongs to another account, which shares none of \
+         it with this principal"
+    );
+    PullRefusal::NotAuthorized {
+        message: iam::not_authorized_by_resource_policy(role_arn, &action, &resource),
+        action,
     }
 }
 
@@ -226,14 +417,18 @@ pub fn parse_reference(image: &str) -> Option<RegistryReference> {
 /// The form is the one the Amazon ECR User Guide gives for a pull:
 /// `<account>.dkr.ecr.<region>.amazonaws.com/<repository>[:<tag>|@<digest>]`, so the account,
 /// the Region and the repository are read out of the reference itself
-/// ([`ecr_registry_host_parts`] for the host). A reference naming no tag and no digest asks
-/// for [`DEFAULT_IMAGE_TAG`].
+/// ([`registry_host_parts`] for the host). A reference carrying the ADDRESS this registry
+/// announced instead (`super::registry_address`) names no Region of its own — one endpoint
+/// serves every Region's registry — so a caller that holds one brings it into this form for
+/// the Region it is resolving in before asking (the compute services'
+/// `reference_into_this_registry`). A reference naming no tag and no digest asks for
+/// [`DEFAULT_IMAGE_TAG`].
 #[must_use]
 pub fn parse_registry_reference(image: &str) -> Option<(String, RegistryReference)> {
     let (host, path) = image.trim().split_once('/')?;
     let lowercased = host.to_ascii_lowercase();
-    let (addressed_registry, region) = ecr_registry_host_parts(&lowercased)
-        .map(|(account, region)| (account.to_string(), region.to_string()))?;
+    let (addressed_registry, region) = registry_host_parts(&lowercased)
+        .map(|parts| (parts.registry_id.to_string(), parts.region.to_string()))?;
     let reference = reference_into(region, path)?;
     Some((addressed_registry, reference))
 }
@@ -274,17 +469,17 @@ fn reference_into(region: String, path: &str) -> Option<RegistryReference> {
 }
 
 /// The Region the registry host `host` names, when `host` is THIS registry's host: this
-/// account's id, the two fixed labels, one Region label and the partition suffix. `host` is
-/// already lowercased.
+/// account's id, the two fixed labels, one Region label and the zone the registry is served
+/// in — AWS's own partition suffix, or a name an operator points a client at.
 ///
 /// The host layout itself is read by the one walk of it this service states
-/// ([`ecr_registry_host_parts`]); what this adds is that the account has to be the account
-/// this registry serves — a repository of another account's registry is not ours to pull
-/// from. It is the one reading of "which Region did this client dial" every plane of this
-/// registry takes, the data plane included (`crate::service`'s registry endpoint).
+/// ([`registry_host_parts`]); what this adds is that the account has to be the account this
+/// registry serves — a repository of another account's registry is not ours to pull from. It
+/// is the one reading of "which Region did this client dial" every plane of this registry
+/// takes, the data plane included (`crate::service`'s registry endpoint).
 pub fn host_region(host: &str) -> Option<String> {
-    let (account, region) = ecr_registry_host_parts(host)?;
-    (account == registry_id()).then(|| region.to_string())
+    let parts = registry_host_parts(host)?;
+    (parts.registry_id == registry_id()).then(|| parts.region.to_ascii_lowercase())
 }
 
 /// Why no image in this registry answers to `reference`: the repository is not here at all,
@@ -309,65 +504,161 @@ fn not_found_message(
     }
 }
 
-/// The first of the calls a pull makes that no policy in force on `principal` permits, or
-/// `None` when every one of them is permitted — or when nothing of the kind can be shown
-/// (see the module docs).
-fn withheld_pull<Eng: Send + Sync + 'static>(
+impl PullPlane {
+    /// The first of the calls a pull makes that no policy in force on `principal`
+    /// permits, decided from these stores — and `None` when every one of them is
+    /// permitted, or when nothing of the kind can be shown (see the module docs).
+    fn withheld_pull(
+        &self,
+        reference: &RegistryReference,
+        principal: Option<PullPrincipal<'_>>,
+    ) -> Option<PullRefusal> {
+        let decided = PreparedPrincipal::prepare(self, principal)?;
+        // The document the repository SHARES itself with, which is the other way a pull is
+        // allowed: a repository policy naming the role grants it with no identity-based grant
+        // at all.
+        let shared = self.registry.as_ref().and_then(|state| {
+            let store = state.lock();
+            store
+                .repository(&reference.region, &reference.repository_name)
+                .ok()
+                .and_then(|repository| repository.policy_text.clone())
+        });
+        let repository = repository_arn(&reference.region, &reference.repository_name);
+        // The registry-level call first, the way the agent makes them: a role that cannot
+        // obtain a token never reaches a manifest. A registry-level action is granted on the
+        // registry, which no repository policy is the document for.
+        decided
+            .withheld(GET_AUTHORIZATION_TOKEN_ACTION, ANY_RESOURCE, None)
+            .or_else(|| decided.withheld(BATCH_GET_IMAGE_ACTION, &repository, shared.as_deref()))
+    }
+}
+
+/// Why no policy in force on `principal` permits it the REGISTRY-level authorization token
+/// a pull begins with ([`GET_AUTHORIZATION_TOKEN_ACTION`]), in AWS's own words, and `None`
+/// when it is permitted — or when nothing of the kind can be shown (see the module docs).
+///
+/// This is the one call of a pull that addresses no repository: "A client can use the
+/// returned token to access any Amazon ECR registry that the IAM principal has access to"
+/// (`GetAuthorizationToken`), decided on [`ANY_RESOURCE`] and on the identity documents
+/// alone. A compute service's agent obtains ONE token for the registry before it fetches any
+/// manifest, so it asks this question once for a task however many of that task's images
+/// come from this registry, and a principal that is refused the token has not reached an
+/// image at all.
+///
+/// A READ: the stores are only consulted, so asking changes nothing a later caller sees.
+pub fn withheld_registry_authorization<Eng: Send + Sync + 'static>(
     engine: &Eng,
-    reference: &RegistryReference,
-    principal: Option<&str>,
-) -> Option<PullRefusal> {
-    let role_arn = principal?;
-    let iam = iam_store::service_state(engine)?;
-    let (statements, boundary) = {
-        let store = iam.lock();
-        // A role this account's IAM holds no record for may belong to another account, so
-        // its documents are not this store's to read.
-        store.roles.values().find(|role| role.arn == role_arn)?;
-        let policies = store.principal_policies(role_arn)?;
-        // An attachment whose document this account does not hold — an entry of AWS's own
-        // catalog — may be the very policy that carries the grant, so nothing is withheld
-        // on it.
-        if !policies.uncarried.is_empty() {
-            return None;
+    principal: Option<PullPrincipal<'_>>,
+) -> Option<String> {
+    PullPlane::of(engine).withheld_registry_authorization(principal)
+}
+
+/// The principal a pull is made as.
+///
+/// A compute service pulls as a ROLE it ASSUMED for the workload — "the task execution role
+/// that grants the Amazon ECS container agent permission to make Amazon Web Services API
+/// calls on your behalf" (`TaskDefinition$executionRoleArn`) — so the documents in force are
+/// the role's while the caller AWS reports is the session, which is the same split every
+/// other gate over an assumed role in this tree takes.
+#[derive(Debug, Clone, Copy)]
+pub struct PullPrincipal<'a> {
+    /// The IAM ROLE whose identity-based documents are in force on the pull, and which a
+    /// repository policy grants the pull by naming.
+    pub role_arn: &'a str,
+    /// What a refusal NAMES as the principal: the ARN of the SESSION the pulling service
+    /// assumed that role in, which is what AWS reports for a call made under one. `None`
+    /// names the role itself, for a caller that holds no session of its own.
+    pub session_arn: Option<&'a str>,
+}
+
+impl<'a> PullPrincipal<'a> {
+    /// The pull made as the role `role_arn` itself, with no session of its own to name.
+    #[must_use]
+    pub fn of_role(role_arn: &'a str) -> Self {
+        Self {
+            role_arn,
+            session_arn: None,
         }
-        (
-            policies.documents,
-            store.permissions_boundary_document(role_arn),
-        )
-    };
-    let prepared = iam::prepare_documents(&statements);
-    let capped = boundary.map(|document| iam::prepare_documents(::std::slice::from_ref(&document)));
-    // The document the repository SHARES itself with, which is the other way a pull is
-    // allowed: a repository policy naming the role grants it with no identity-based grant
-    // at all.
-    let shared = service_state(engine).and_then(|state| {
-        let store = state.lock();
-        store
-            .repository(&reference.region, &reference.repository_name)
-            .ok()
-            .and_then(|repository| repository.policy_text.clone())
-    });
-    // Every spelling a repository policy may name this role by: the role itself and the
-    // account it belongs to, read the way every other service in this tree reads them.
-    let mut principals = vec![role_arn.to_string()];
-    principals.extend(iam::account_principals(role_arn));
-    let repository = repository_arn(&reference.region, &reference.repository_name);
-    // The registry-level call first, the way the agent makes them: a role that cannot
-    // obtain a token never reaches a manifest.
-    for (action, resource, repository_scoped) in [
-        (GET_AUTHORIZATION_TOKEN_ACTION, ANY_RESOURCE, false),
-        (BATCH_GET_IMAGE_ACTION, repository.as_str(), true),
-    ] {
-        let action = super::authorization::action_for(action);
-        let request = iam::Request::new(&action, resource, &principals);
-        let identity = iam::identity_decision_prepared(&prepared, &request);
-        // A registry-level action is granted on the registry, which no repository policy
-        // is the document for.
-        let stated = match (repository_scoped, shared.as_deref()) {
-            (true, Some(document)) => iam::resource_decision(document, &request),
-            _ => Decision::NotStated,
+    }
+
+    /// The ARN a refusal names as the principal (see [`Self::session_arn`]).
+    fn reported_arn(&self) -> &'a str {
+        self.session_arn.unwrap_or(self.role_arn)
+    }
+}
+
+/// Everything the authorization of a pull is decided from about the PRINCIPAL it is made as:
+/// the role, the identity documents in force on it, the ceiling its permissions boundary
+/// sets, and every spelling a resource-based policy may name it by.
+///
+/// Prepared ONCE ([`PreparedPrincipal::prepare`]) and then asked about each call the pull
+/// makes ([`PreparedPrincipal::withheld`]), so the IAM store is read one time however many of
+/// them there are.
+struct PreparedPrincipal<'role> {
+    /// The principal the pull is made as, which a refusal names ([`PullPrincipal`]).
+    principal: PullPrincipal<'role>,
+    /// The identity documents in force on it, prepared for the decisions below.
+    prepared: Vec<iam::PreparedDocument>,
+    /// The permissions boundary's document, prepared the same way, and `None` for a role
+    /// carrying none.
+    capped: Option<Vec<iam::PreparedDocument>>,
+    /// Every spelling a resource-based policy may name this pull's principal by: the session
+    /// it is made in, the role whose permissions are in force, and the account each belongs to
+    /// — read the way every other service in this tree reads them.
+    principals: Vec<String>,
+}
+
+impl<'role> PreparedPrincipal<'role> {
+    /// What the documents in force on `principal` decide a pull by, and `None` where nothing
+    /// of the kind can be shown: a pull made with no principal, an engine carrying no IAM
+    /// store, a role that store holds no record for, or one carrying an attachment whose
+    /// document this account does not hold (see the module docs).
+    fn prepare(plane: &PullPlane, principal: Option<PullPrincipal<'role>>) -> Option<Self> {
+        let principal = principal?;
+        let role_arn = principal.role_arn;
+        let iam = plane.identities.clone()?;
+        let (statements, boundary) = {
+            let store = iam.lock();
+            // A role this account's IAM holds no record for may belong to another account, so
+            // its documents are not this store's to read.
+            store.roles.values().find(|role| role.arn == role_arn)?;
+            let policies = store.principal_policies(role_arn)?;
+            // An attachment whose document this account does not hold — an entry of AWS's own
+            // catalog — may be the very policy that carries the grant, so nothing is withheld
+            // on it.
+            if !policies.uncarried.is_empty() {
+                return None;
+            }
+            (
+                policies.documents,
+                store.permissions_boundary_document(role_arn),
+            )
         };
+        let mut principals = vec![role_arn.to_string()];
+        if let Some(session_arn) = principal.session_arn {
+            principals.push(session_arn.to_string());
+        }
+        principals.extend(iam::account_principals(role_arn));
+        Some(Self {
+            principal,
+            prepared: iam::prepare_documents(&statements),
+            capped: boundary
+                .map(|document| iam::prepare_documents(::std::slice::from_ref(&document))),
+            principals,
+        })
+    }
+
+    /// The refusal ONE call of a pull earns — `action` on `resource`, with `shared` the
+    /// resource-based policy of the repository it addresses and `None` for a registry-level
+    /// call no repository policy is the document for — and `None` when it is permitted.
+    fn withheld(&self, action: &str, resource: &str, shared: Option<&str>) -> Option<PullRefusal> {
+        let action = super::authorization::action_for(action);
+        let request = iam::Request::new(&action, resource, &self.principals);
+        let identity = iam::identity_decision_prepared(&self.prepared, &request);
+        let stated = shared.map_or(Decision::NotStated, |document| {
+            iam::resource_decision(document, &request)
+        });
         let granted = iam::is_allowed(identity, stated);
         // A permissions boundary CAPS what the documents grant; it grants nothing itself,
         // and a call an explicit deny already refuses reads no ceiling.
@@ -375,12 +666,12 @@ fn withheld_pull<Eng: Send + Sync + 'static>(
         let ceiling = if refused_outright {
             Decision::Allowed
         } else {
-            capped.as_deref().map_or(Decision::Allowed, |boundary| {
+            self.capped.as_deref().map_or(Decision::Allowed, |boundary| {
                 iam::identity_decision_prepared(boundary, &request)
             })
         };
         if granted && ceiling == Decision::Allowed {
-            continue;
+            return None;
         }
         // Why the grant was withheld: the two documents' own clauses are this service's one
         // wording of them ([`super::authorization::withheld_because`]), and the ceiling's are
@@ -402,18 +693,22 @@ fn withheld_pull<Eng: Send + Sync + 'static>(
             audit = true,
             operation = "ServeImagePull",
             outcome = "refused_access_denied",
-            principal = %role_arn,
+            principal = %self.principal.reported_arn(),
             action = %action,
             resource = %resource,
             explicit_deny = refused_outright || ceiling == Decision::Denied,
             "no policy in force permits this role to pull this image"
         );
-        return Some(PullRefusal::NotAuthorized {
-            message: iam::not_authorized_by_identity_policy(role_arn, &action, resource, &reason),
+        Some(PullRefusal::NotAuthorized {
+            message: iam::not_authorized_by_identity_policy(
+                self.principal.reported_arn(),
+                &action,
+                resource,
+                &reason,
+            ),
             action,
-        });
+        })
     }
-    None
 }
 
 /// The call a pull makes against the LAYERS of the image it resolved: "Retrieves the
@@ -517,7 +812,7 @@ pub enum CacheImport {
 /// [`CacheImport::Unavailable`] for a rule the upstream cannot be reached THROUGH
 /// ([`pull_through_cache_upstream_failure`]), and [`CacheImport::AtCapacity`] for a registry
 /// at a bound a cached copy would push it past: an import stores a repository, an image, a
-/// tag and the one blob that image references, so it is held to the cap on each of them.
+/// tag and the blobs that image references, so it is held to the cap on each of them.
 /// EVERY bound is checked before ANYTHING is written, so a refused import leaves the store
 /// exactly as it found it — a client pulling tag after tag under a cache rule is bounded by
 /// those caps rather than growing this process without end.
@@ -544,8 +839,8 @@ pub fn import_covered_image(
     // with the Secrets Manager secret containing the credentials for the upstream registry"
     // (`UnableToGetUpstreamImageException`), read off the rule by the one walk of it this
     // service states ([`pull_through_cache_upstream_failure`]).
-    if let Some(reason) = pull_through_cache_upstream_failure(&rule) {
-        return CacheImport::Unavailable(reason);
+    if let Some(failure) = pull_through_cache_upstream_failure(&rule) {
+        return CacheImport::Unavailable(failure.reason);
     }
     let upstream = upstream_reference(&rule, repository_name, tag);
     match store.repository(region, repository_name) {
@@ -568,13 +863,17 @@ pub fn import_covered_image(
         }
         _ => {}
     }
-    let (manifest, config) = imported_manifest(&upstream);
-    let digest = manifest_digest(&manifest);
-    let config_digest = content_digest(config.as_bytes());
+    let imported = imported_image(&upstream);
+    let digest = manifest_digest(&imported.manifest);
+    let config_digest = content_digest(imported.config.as_bytes());
+    let layer_digest = content_digest(&imported.layer);
     let repository = store
         .repositories
         .entry(repository_key(region, repository_name))
-        .or_insert_with(|| cache_repository(region, repository_name, now));
+        // The repository a first pull through the cache creates, with the settings a
+        // repository this registry creates without a request carries: tags mutable, nothing
+        // scanned on push, and the service-default encryption ([`Repo::created`]).
+        .or_insert_with(|| Repo::created(region, repository_name, now));
     // The configuration document the imported manifest describes is held as the blob it
     // describes, under the digest of its own bytes, so the manifest references nothing the
     // repository does not have.
@@ -582,16 +881,31 @@ pub fn import_covered_image(
         config_digest.clone(),
         LayerBlob {
             digest: config_digest,
-            size: i64::try_from(config.len()).ok(),
+            size: i64::try_from(imported.config.len()).ok(),
             media_type: Some(OCI_IMAGE_CONFIG_MEDIA_TYPE.to_string()),
             filesystem: LayerFilesystem::default(),
-            content: config.into_bytes(),
+            content: imported.config.into_bytes(),
+        },
+    );
+    // The FILESYSTEM LAYER the imported manifest declares is held the same way, under the
+    // digest of its own bytes and with what READING those bytes identified — the record
+    // `CompleteLayerUpload` writes for a layer a client pushed ([`scan_layer_filesystem`]) —
+    // so a reader of the cached image, a basic scan included, sees the filesystem this
+    // repository really holds rather than a claim about one.
+    repository.layer_blobs.insert(
+        layer_digest.clone(),
+        LayerBlob {
+            digest: layer_digest,
+            size: i64::try_from(imported.layer.len()).ok(),
+            media_type: Some(OCI_IMAGE_LAYER_MEDIA_TYPE.to_string()),
+            filesystem: scan_layer_filesystem(&imported.layer),
+            content: imported.layer,
         },
     );
     repository.images.entry(digest.clone()).or_insert_with(|| {
         ImageRecord::pushed(
             digest.clone(),
-            manifest,
+            imported.manifest,
             Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string()),
             now,
         )
@@ -650,47 +964,65 @@ fn upstream_reference(rule: &PullThroughCacheRule, repository_name: &str, tag: &
     format!("{host}/{upstream_prefix}{path}:{tag}")
 }
 
-/// The repository a first pull through the cache creates, with the settings a repository
-/// this registry creates without a request carries: tags mutable, nothing scanned on push,
-/// and the service-default encryption.
-fn cache_repository(region: &str, name: &str, now: SystemTime) -> Repo {
-    Repo {
-        arn: repository_arn(region, name),
-        region: region.to_string(),
-        registry_id: registry_id().to_string(),
-        name: name.to_string(),
-        created_at: now,
-        image_tag_mutability: DEFAULT_IMAGE_TAG_MUTABILITY.to_string(),
-        image_tag_mutability_exclusion_filters: Vec::new(),
-        image_scanning_config: ImageScanningConfiguration::default(),
-        encryption_config: EncryptionConfiguration {
-            encryption_type: DEFAULT_ENCRYPTION_TYPE.to_string(),
-            kms_key: None,
-        },
-        tags: Vec::new(),
-        policy_text: None,
-        images: BTreeMap::new(),
-        tag_index: BTreeMap::new(),
-        layer_blobs: BTreeMap::new(),
-        lifecycle_policy: None,
-        lifecycle_preview: None,
-    }
+/// The UPSTREAM reference a pull of `reference` is served from, for a reference into a
+/// repository of this registry that a pull through cache rule covers — and `None` for every
+/// other reference, which names an image this registry holds as its own.
+///
+/// "A pull through cache rule provides a way to cache images from an upstream registry source
+/// in your Amazon ECR private registry" (`CreatePullThroughCacheRule`), so the cache
+/// repository under a rule's `ecrRepositoryPrefix` holds the upstream image itself: a
+/// reference into it NAMES that image. A caller that reads anything off the image it pulled —
+/// a container runtime reading the command the image declares for a container whose definition
+/// names none — therefore has to read it off the upstream reference, which is what this
+/// answers. The walk is the one the import itself resolves the upstream with
+/// ([`import_covered_image`]), so one reference resolves to one upstream however it is asked
+/// for.
+///
+/// A reference addressing a DIGEST is not answered: only a tag is cached, so a digest names
+/// content of this registry rather than a release of an upstream repository.
+///
+/// A READ: the rules and nothing else decide it, and nothing is written — asking cannot change
+/// what a later caller sees. Called with no guard of this store held: it takes the lock itself.
+#[must_use]
+pub fn cached_upstream_reference<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    reference: &RegistryReference,
+) -> Option<String> {
+    let tag = reference.tag.as_deref()?;
+    let state = service_state(engine)?;
+    let store = state.lock();
+    let rule = covering_cache_rule(&store, &reference.repository_name)?;
+    Some(upstream_reference(&rule, &reference.repository_name, tag))
 }
 
-/// The manifest an import stores for the cached image, with the configuration document it
-/// describes: `(manifest, configuration)`.
+/// What an import stores for the cached image: the manifest this registry writes for it and
+/// the bytes of each blob that manifest references.
+struct ImportedImage {
+    /// The image manifest, which the cached image is stored under the digest of.
+    manifest: String,
+    /// The configuration document the manifest's `config` descriptor addresses.
+    config: String,
+    /// The archive the manifest's one `layers` entry addresses.
+    layer: Vec<u8>,
+}
+
+/// The image an import stores for the upstream reference `upstream`.
 ///
-/// An OCI image manifest describing ONE configuration blob and no layer, because no layer
-/// of the upstream image is here: this emulator makes no outbound connection, so what the
-/// registry holds for a cached image is its own record of what was cached — the upstream
-/// reference it came from, in the configuration document's annotation — and every digest
-/// and size in the manifest is computed over the bytes beside it.
-fn imported_manifest(upstream: &str) -> (String, String) {
+/// An OCI image manifest over ONE configuration document and ONE filesystem layer, each
+/// descriptor's digest and size computed over the bytes beside it, so the cached image
+/// references nothing the repository does not hold. The upstream image's own bytes are not
+/// reachable from this process — this emulator makes no outbound connection — so what is
+/// cached is this registry's own copy: the layer is the root filesystem it writes for a
+/// cached image ([`cached_image_filesystem_layer`]), and the configuration document records
+/// WHICH upstream reference was cached, in the annotation an OCI image carries its reference
+/// name in.
+fn imported_image(upstream: &str) -> ImportedImage {
     let config = serde_json::json!({
         "mediaType": OCI_IMAGE_CONFIG_MEDIA_TYPE,
         "annotations": { "org.opencontainers.image.ref.name": upstream },
     })
     .to_string();
+    let layer = cached_image_filesystem_layer();
     let manifest = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
@@ -699,10 +1031,18 @@ fn imported_manifest(upstream: &str) -> (String, String) {
             "digest": content_digest(config.as_bytes()),
             "size": config.len(),
         },
-        "layers": [],
+        "layers": [{
+            "mediaType": OCI_IMAGE_LAYER_MEDIA_TYPE,
+            "digest": content_digest(&layer),
+            "size": layer.len(),
+        }],
     })
     .to_string();
-    (manifest, config)
+    ImportedImage {
+        manifest,
+        config,
+        layer,
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +1112,17 @@ mod tests {
                 names: None,
             },
             Row {
+                // A registry-shaped host in ANOTHER partition's zone: AWS serves a Region's
+                // registries only under its own partition's suffix, so no registry answers
+                // there and the reference names none of this account's repositories.
+                case: "this account and Region under another partition's zone",
+                image: format!(
+                    "{}.dkr.ecr.us-east-1.amazonaws.com.cn/app:1",
+                    registry_id()
+                ),
+                names: None,
+            },
+            Row {
                 case: "a public registry",
                 image: "public.ecr.aws/nginx/nginx:latest".to_string(),
                 names: None,
@@ -821,26 +1172,60 @@ mod tests {
     }
 
     #[test]
-    fn an_imported_manifest_states_the_digest_and_size_of_the_blob_it_holds() {
-        let (manifest, config) = imported_manifest("registry-1.docker.io/library/busybox:latest");
+    fn an_imported_image_states_the_digest_and_size_of_every_blob_it_holds() {
+        let imported = imported_image("registry-1.docker.io/library/busybox:latest");
         let document: serde_json::Value =
-            serde_json::from_str(&manifest).expect("the imported manifest is JSON");
+            serde_json::from_str(&imported.manifest).expect("the imported manifest is JSON");
         assert_eq!(
             document["config"]["digest"].as_str(),
-            Some(content_digest(config.as_bytes()).as_str()),
+            Some(content_digest(imported.config.as_bytes()).as_str()),
             "case \"the configuration descriptor\": expected the digest of the stored bytes, \
-             got {manifest}"
+             got {}",
+            imported.manifest
         );
         assert_eq!(
             document["config"]["size"].as_u64(),
-            u64::try_from(config.len()).ok(),
+            u64::try_from(imported.config.len()).ok(),
             "case \"the configuration descriptor\": expected the length of the stored bytes, \
-             got {manifest}"
+             got {}",
+            imported.manifest
+        );
+        assert_eq!(
+            document["layers"][0]["digest"].as_str(),
+            Some(content_digest(&imported.layer).as_str()),
+            "case \"the layer descriptor\": expected the digest of the stored bytes, got {}",
+            imported.manifest
+        );
+        assert_eq!(
+            document["layers"][0]["size"].as_u64(),
+            u64::try_from(imported.layer.len()).ok(),
+            "case \"the layer descriptor\": expected the length of the stored bytes, got {}",
+            imported.manifest
         );
         assert!(
-            config.contains("registry-1.docker.io/library/busybox:latest"),
+            imported
+                .config
+                .contains("registry-1.docker.io/library/busybox:latest"),
             "case \"the configuration document\": expected it to name the upstream reference, \
-             got {config}"
+             got {}",
+            imported.config
+        );
+    }
+
+    #[test]
+    fn the_layer_an_import_stores_is_a_filesystem_a_basic_scan_reads() {
+        let imported = imported_image("public.ecr.aws/amazonlinux/amazonlinux:latest");
+        let case = "the cached image's layer";
+        assert!(
+            is_scannable_image_manifest(&imported.manifest),
+            "case {case:?}: expected the cached manifest to declare a filesystem layer, got {}",
+            imported.manifest
+        );
+        let identified = scan_layer_filesystem(&imported.layer);
+        assert!(
+            identified.operating_system.is_some() && identified.package_manager.is_some(),
+            "case {case:?}: expected the stored bytes to carry an operating-system release \
+             file and a package database, got {identified:?}"
         );
     }
 

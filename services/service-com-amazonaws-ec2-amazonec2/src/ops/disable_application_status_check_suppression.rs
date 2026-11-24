@@ -140,15 +140,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::scaffolded::Scaffolded;
         use crate::state::{
-            deduplicate_ids, instance_id_is_well_formed, require_service_state,
-            system_time_to_date_time,
+            deduplicate_ids, instance_id_is_well_formed, instance_record_in_region, request_region,
+            require_service_state, system_time_to_date_time,
         };
 
-        // `ctx` carries request metadata only; this operation reads none of it — a
-        // suppression is a fact of the instance rather than of the Region the request was
-        // signed for, exactly as `DescribeApplicationStatus` reads it. The store is reached
-        // through the engine held on `self`.
-        let _ = ctx;
+        // The Region this request was signed for: a suppression is a fact of the instance,
+        // and the instances this call may name are the ones of THIS Region — EC2 is reached
+        // through a regional endpoint, exactly as `DescribeApplicationStatus` reads it. The
+        // store is reached through the engine held on `self`.
+        let region = request_region(ctx.parts());
 
         // "Checks whether you have the required permissions for the operation, WITHOUT
         // ACTUALLY MAKING THE REQUEST, and provides an error response. If you have the
@@ -197,16 +197,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The whole batch is resolved before the first suppression is lifted, so a request
         // naming one id this service cannot resolve lifts nothing at all — which is also
-        // what makes this loop the last thing that can refuse the call. Malformed before
-        // unknown, the order this service asks the two questions in; the malformed half is
+        // what makes this loop the last thing that can refuse the call. The FORM of every id
+        // is read before ANY of them is looked up, so a batch carrying both an id that is no
+        // instance id and one that merely names no instance of the account is refused as
+        // malformed whichever order it names them in: the form of a value is a fact of the
+        // value alone, while a lookup is a fact of the account's state. The malformed half is
         // worded the way THIS operation's validator words it — "The instance ID '<id>' is
-        // malformed", which is what its recorded refusal carries — rather than the bare
-        // "Invalid id" of the operations that answer `require_known_instance`.
+        // malformed", which is what its recorded refusal carries, and the sentence
+        // `require_known_instance` answers for the same half.
         for instance_id in &instance_ids {
             if !instance_id_is_well_formed(instance_id) {
                 return Err(Scaffolded::instance_id_is_malformed(instance_id));
             }
-            if !store.instances.contains_key(instance_id) {
+        }
+        for instance_id in &instance_ids {
+            if instance_record_in_region(&store, &region, instance_id).is_none() {
                 return Err(Scaffolded::invalid_instance_id_not_found(instance_id));
             }
         }

@@ -19,9 +19,10 @@ pub const STORE_TASK_STATE_IN_PROGRESS: &str = "InProgress";
 /// (`CreateStoreImageTaskRequest$Bucket`).
 pub const STORE_TASK_STATE_COMPLETED: &str = "Completed";
 
-/// `StoreImageTaskResult$StoreTaskState`'s `Failed`: the state of a task that did not
-/// finish, which is the one state this emulator never puts a task into — nothing here can
-/// fail an upload, and a state no work reached is not one to report.
+/// `StoreImageTaskResult$StoreTaskState`'s `Failed`: the state of a task whose upload did
+/// not store the AMI object — the state a task reaches when the object store ANSWERED the
+/// write with a refusal ([`write_stored_ami_object`]), carrying that answer as the task's
+/// `StoreTaskFailureReason`.
 pub const STORE_TASK_STATE_FAILED: &str = "Failed";
 
 /// The percentage `StoreImageTaskResult$ProgressPercentage` reports for an upload that has
@@ -40,6 +41,15 @@ pub const STORE_IMAGE_TASK_MAX_IN_PROGRESS_PERCENTAGE: i32 =
 /// `StoreImageTaskResult$S3objectKey` report. Derived from the AMI's id, never taken from a
 /// request.
 pub const STORE_IMAGE_OBJECT_KEY_SUFFIX: &str = ".bin";
+
+/// The key the object holding the AMI `ami_id` is written under: `<ami-id>.bin`.
+///
+/// The ONE derivation of that key, so the object a task WRITES, the key its create answers
+/// (`CreateStoreImageTaskResult$ObjectKey`) and the key a later describe reports
+/// (`StoreImageTaskResult$S3objectKey`) are the same string by construction.
+pub fn store_image_object_key(ami_id: &str) -> String {
+    format!("{ami_id}{STORE_IMAGE_OBJECT_KEY_SUFFIX}")
+}
 
 /// How long a store task stays in the account's view: "Currently, only tasks from the past
 /// 31 days can be viewed" (`DescribeStoreImageTasks`). A documented duration, so it keeps
@@ -115,32 +125,47 @@ pub struct StoreImageTaskRecord {
     /// ([`STORE_IMAGE_TASK_VISIBILITY`] after it started), at which
     /// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`] drops it.
     pub leaves_view_at: Instant,
+    /// Why this task's upload did not store the AMI object
+    /// (`StoreImageTaskResult$StoreTaskFailureReason`), or `None` for one whose object the
+    /// bucket now holds.
+    ///
+    /// The object store ANSWERED the write, so this records what it answered: the upload is
+    /// the one part of a store task that can really fail here, and a task whose object was
+    /// not written reaches [`STORE_TASK_STATE_FAILED`] rather than reporting a store that
+    /// nothing performed.
+    pub failure_reason: Option<String>,
 }
 
 impl StoreImageTaskRecord {
     /// A task storing `ami_id` into `bucket`, started now: `InProgress`, with its upload
     /// due [`TRANSITION_DELAY`] later — the span this crate gives every clock-owed
-    /// transition, recorded rather than slept for.
+    /// transition, recorded rather than slept for. It carries no failure: the upload the
+    /// create then makes is what records one
+    /// ([`ComAmazonawsEc2Amazonec2State::fail_store_image_task`]).
     pub fn starting_now(ami_id: &str, bucket: &str) -> Self {
         let started_at_monotonic = Instant::now();
         Self {
             ami_id: ami_id.to_string(),
             bucket: bucket.to_string(),
-            object_key: format!("{ami_id}{STORE_IMAGE_OBJECT_KEY_SUFFIX}"),
+            object_key: store_image_object_key(ami_id),
             started_at: SystemTime::now(),
             started_at_monotonic,
             completes_at: started_at_monotonic + TRANSITION_DELAY,
             leaves_view_at: started_at_monotonic + STORE_IMAGE_TASK_VISIBILITY,
+            failure_reason: None,
         }
     }
 
     /// The task's `StoreTaskState` at `now`.
     ///
-    /// [`STORE_TASK_STATE_FAILED`] is never answered: nothing in this emulator fails an
-    /// upload, and a state no work reached is not one to report.
+    /// [`STORE_TASK_STATE_FAILED`] is the state of a task whose upload the object store did
+    /// not take ([`Self::failure_reason`]), reached at the same instant a stored one reaches
+    /// `Completed` — the span being how long the upload takes either way.
     pub fn state_at(&self, now: Instant) -> &'static str {
         if now < self.completes_at {
             STORE_TASK_STATE_IN_PROGRESS
+        } else if self.failure_reason.is_some() {
+            STORE_TASK_STATE_FAILED
         } else {
             STORE_TASK_STATE_COMPLETED
         }
@@ -174,8 +199,10 @@ impl StoreImageTaskRecord {
 
     /// This task as of `now`, as the model shapes it.
     ///
-    /// `StoreTaskFailureReason` stays absent: "If the task succeeds, `null` is returned"
-    /// (`StoreImageTaskResult$StoreTaskFailureReason`), and no task here fails.
+    /// `StoreTaskFailureReason` carries what the object store answered the upload with, and
+    /// only from the instant the task has reached its own state: "If the task succeeds,
+    /// `null` is returned" (`StoreImageTaskResult$StoreTaskFailureReason`), so a task still
+    /// `InProgress` reports no reason either.
     pub fn view_at(&self, now: Instant) -> StoreImageTaskResult {
         StoreImageTaskResult {
             ami_id: Some(self.ami_id.clone()),
@@ -184,9 +211,121 @@ impl StoreImageTaskRecord {
             s3object_key: Some(self.object_key.clone()),
             progress_percentage: Some(self.progress_at(now)),
             store_task_state: Some(self.state_at(now).to_string()),
-            store_task_failure_reason: None,
+            store_task_failure_reason: self
+                .failure_reason
+                .clone()
+                .filter(|_| now >= self.completes_at),
         }
     }
+}
+
+/// The object one store task writes: the AMI's own stored definition.
+///
+/// AWS stores an AMI "as a single object" in the bucket, and what that object has to hold is
+/// what a restore would need to bring the AMI back — so it is the image's own definition as
+/// this account holds it (the members `DescribeImages` reports for it), written as one JSON
+/// document rather than as filler of the right length. Every value is read off the image
+/// record; nothing here comes from a request.
+pub fn stored_ami_object(image: &Image) -> Vec<u8> {
+    let mappings: Vec<::serde_json::Value> = image
+        .block_device_mappings
+        .iter()
+        .flatten()
+        .map(|mapping| {
+            let ebs = mapping.ebs.as_ref();
+            ::serde_json::json!({
+                "deviceName": mapping.device_name,
+                "virtualName": mapping.virtual_name,
+                "snapshotId": ebs.and_then(|ebs| ebs.snapshot_id.clone()),
+                "volumeSize": ebs.and_then(|ebs| ebs.volume_size),
+                "volumeType": ebs.and_then(|ebs| ebs.volume_type.clone()),
+                "encrypted": ebs.and_then(|ebs| ebs.encrypted),
+            })
+        })
+        .collect();
+    ::serde_json::json!({
+        "imageId": image.image_id,
+        "name": image.name,
+        "description": image.description,
+        "ownerId": image.owner_id,
+        "architecture": image.architecture,
+        "imageType": image.image_type,
+        "platformDetails": image.platform_details,
+        "rootDeviceName": image.root_device_name,
+        "rootDeviceType": image.root_device_type,
+        "virtualizationType": image.virtualization_type,
+        "bootMode": image.boot_mode,
+        "enaSupport": image.ena_support,
+        "kernelId": image.kernel_id,
+        "ramdiskId": image.ramdisk_id,
+        "blockDeviceMappings": mappings,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Write the stored AMI object `body` into `bucket` under `object_key`, and answer the
+/// reason the upload did not store it — `None` when the object store took it.
+///
+/// "The AMI object appears in the bucket" (`CreateStoreImageTaskRequest$Bucket`) once the
+/// task has stored it, and that bucket is Amazon S3's resource rather than this service's: so
+/// the upload is made WHERE the object lives, through the tree's one construction of the
+/// in-process Amazon S3 client (`service_common::s3_client`), and a caller handed an object
+/// key reads the object back through Amazon S3's own `HeadObject` and `GetObject`. Nothing
+/// here opens a socket or names another service crate.
+///
+/// A refusal the object store ANSWERED — a bucket the account does not hold, a policy denying
+/// the write — is the upload FAILING, which the task REPORTS
+/// (`StoreImageTaskResult$StoreTaskFailureReason`) rather than something the create hides:
+/// the reason carries the answer the service that owns the bucket gave. A failure carrying no
+/// error code is not an answer about the bucket at all — there was no object store to ask —
+/// so it establishes nothing and fails no task, the rule every cross-service hop of this
+/// crate follows ([`crate::state::flow_log_destination_existence`]).
+///
+/// Call it with NO state guard held — it awaits.
+pub async fn write_stored_ami_object(
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    bucket: &str,
+    object_key: &str,
+    body: Vec<u8>,
+) -> Option<String> {
+    use ::aws_smithy_types::error::metadata::ProvideErrorMetadata;
+
+    let answered = ::service_common::s3_client::s3_client(ctx.callback(), region)
+        .put_object()
+        .bucket(bucket)
+        .key(object_key)
+        .body(::aws_sdk_s3::primitives::ByteStream::from(body))
+        .send()
+        .await;
+    let error = match answered {
+        Ok(_) => return None,
+        Err(error) => error,
+    };
+    let Some(code) = error.code().map(str::to_string) else {
+        ::tracing::warn!(
+            bucket = %bucket,
+            key = %object_key,
+            error = ?error,
+            "nothing answered the write of an AMI object: this emulator has no Amazon S3 to \
+             store it in"
+        );
+        return None;
+    };
+    let answer = match error.message() {
+        Some(message) => format!("{code}: {message}"),
+        None => code,
+    };
+    ::tracing::warn!(
+        bucket = %bucket,
+        key = %object_key,
+        answer = %answer,
+        "the emulator's Amazon S3 refused the write of a store task's AMI object"
+    );
+    Some(format!(
+        "The AMI object could not be stored in the bucket {bucket}: {answer}"
+    ))
 }
 
 impl ComAmazonawsEc2Amazonec2State {
@@ -586,6 +725,25 @@ impl ComAmazonawsEc2Amazonec2State {
         self.capacity_manager.view_at(now)
     }
 
+    /// Set the account's `OrganizationsAccess` — the scope Capacity Manager aggregates data
+    /// over — and answer the settings as they now stand as of `now`.
+    ///
+    /// The one writer of that flag on its own, leaving the status and the ingestion an
+    /// earlier enable started exactly where they are: changing the scope of the aggregation
+    /// neither turns Capacity Manager on nor restarts its ingestion.
+    ///
+    /// Whether the account MAY aggregate across its organization is not a fact of this store
+    /// ([`account_is_in_an_organization`] asks the component that owns it); this writes what
+    /// it is given, so one flag is written in one place.
+    pub fn set_capacity_manager_organizations_access(
+        &mut self,
+        organizations_access: bool,
+        now: Instant,
+    ) -> CapacityManagerView {
+        self.capacity_manager.organizations_access = organizations_access;
+        self.capacity_manager.view_at(now)
+    }
+
     /// Turn Capacity Manager OFF for the account, and answer the settings as they now stand
     /// as of `now`.
     ///
@@ -632,6 +790,46 @@ pub fn capacity_manager_disabled<E>() -> Scaffolded<E> {
         400,
         "Capacity Manager isn't enabled for this account.",
     )
+}
+
+/// `CapacityManager.OrganizationTrustedAccessDisabled` (HTTP 400): the account's organization
+/// has no trusted access for Capacity Manager, so there is no organization for it to aggregate
+/// data over.
+///
+/// EC2's own code for that condition, in the same `<Feature>.<Condition>` form as
+/// [`CAPACITY_MANAGER_DISABLED_ERROR`]: the recorded contract for
+/// `UpdateCapacityManagerOrganizationsAccess` answers it for a request asking for cross-account
+/// aggregation from an account that cannot reach Capacity Manager through Organizations
+/// ([`account_is_in_an_organization`] is where this crate reads that from).
+pub const CAPACITY_MANAGER_ORGANIZATION_TRUSTED_ACCESS_DISABLED_ERROR: &str =
+    "CapacityManager.OrganizationTrustedAccessDisabled";
+
+/// Refuse a request asking Capacity Manager to aggregate across the organization while the
+/// organization has no trusted access for it: HTTP 400
+/// [`CAPACITY_MANAGER_ORGANIZATION_TRUSTED_ACCESS_DISABLED_ERROR`].
+///
+/// One place the sentence is worded, so every operation that has to report that condition
+/// reports it the same way.
+pub fn capacity_manager_organization_trusted_access_disabled<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        CAPACITY_MANAGER_ORGANIZATION_TRUSTED_ACCESS_DISABLED_ERROR,
+        400,
+        "This account can't access Capacity Manager with AWS Organizations. Enable trusted \
+         access or use account mode.",
+    )
+}
+
+/// Refuse a request that asks Capacity Manager to stop aggregating across the organization
+/// while the account is not aggregating across it at all: HTTP 400 `InvalidParameterValue`,
+/// the code EC2 answers for a parameter value it cannot act on.
+///
+/// There is nothing to turn off, so the value the request named is not one the account can be
+/// moved to — the same reading `DisableCapacityManager` gives a disable of an account that
+/// never enabled Capacity Manager ([`capacity_manager_disabled`]). The sentence is EC2's own
+/// for this condition, in the wording its recorded refusal of
+/// `UpdateCapacityManagerOrganizationsAccess` carries, and echoes no part of the request.
+pub fn capacity_manager_organizations_access_not_enabled<E>() -> Scaffolded<E> {
+    invalid_parameter_value("Capacity Manager doesn't have organizations access enabled.")
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,6 +1449,48 @@ pub fn route_server_peer_incorrect_state<E>(peer_id: &str) -> Scaffolded<E> {
     route_server_surface_incorrect_state(ROUTE_SERVER_PEER_REFUSAL_NAME, peer_id)
 }
 
+/// Refuse the deletion of a route server endpoint a PEER still holds: HTTP 400
+/// [`INCORRECT_STATE`], naming the peer that holds it.
+///
+/// A peer is "a BGP peer configured to exchange routes with a route server endpoint"
+/// (`CreateRouteServerPeer`), so it is reached THROUGH the endpoint and cannot outlive it: the
+/// peers come down first, and the refusal names the one still there so a caller knows what to
+/// delete. One wording, in the one place, so the operation and the suite that asserts it cannot
+/// drift apart.
+pub fn route_server_endpoint_has_peer<E>(peer_id: &str) -> Scaffolded<E> {
+    incorrect_state(format!(
+        "{ROUTE_SERVER_ENDPOINT_REFUSAL_NAME} has non-deleted {ROUTE_SERVER_PEER_REFUSAL_NAME}: \
+         {peer_id}."
+    ))
+}
+
+impl ComAmazonawsEc2Amazonec2State {
+    /// A route server peer of the endpoint `route_server_endpoint_id` that still holds it, if
+    /// the endpoint has one.
+    ///
+    /// A peer the lifecycle has finished with holds nothing — the same reading
+    /// [`Self::begin_route_server_deletion`] takes of which peers a route server still has — so
+    /// a `deleting` or `deleted` peer is not one. The ONE place that question is answered, so
+    /// the delete that is refused for it and anything else that has to know whether an endpoint
+    /// is still in use cannot disagree.
+    pub fn route_server_peer_holding_endpoint(
+        &self,
+        route_server_endpoint_id: &str,
+    ) -> Option<String> {
+        self.route_server_peers
+            .iter()
+            .find(|(_, peer)| {
+                peer.route_server_endpoint_id.as_deref() == Some(route_server_endpoint_id)
+                    && !matches!(
+                        peer.state.as_deref(),
+                        Some(ROUTE_SERVER_PEER_STATE_DELETING)
+                            | Some(ROUTE_SERVER_PEER_STATE_DELETED)
+                    )
+            })
+            .map(|(peer_id, _)| peer_id.clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Route server associations
 // ---------------------------------------------------------------------------
@@ -1263,8 +1503,17 @@ pub const ROUTE_SERVER_ASSOCIATION_STATE_ASSOCIATING: &str = "associating";
 /// An association that is established: that same enum's `associated` member.
 pub const ROUTE_SERVER_ASSOCIATION_STATE_ASSOCIATED: &str = "associated";
 
-/// One stored route server association: the instant the clock owes it its `associating` ->
-/// `associated` move, and nothing else.
+/// An association that is being taken down: that same enum's `disassociating` member, the
+/// state `DisassociateRouteServer` starts.
+pub const ROUTE_SERVER_ASSOCIATION_STATE_DISASSOCIATING: &str = "disassociating";
+
+/// An association that is no longer in force: that same enum's `disassociated` member, the
+/// terminal state of a disassociation.
+pub const ROUTE_SERVER_ASSOCIATION_STATE_DISASSOCIATED: &str = "disassociated";
+
+/// One stored route server association: the instants the clock owes it its `associating` ->
+/// `associated` move and, once a disassociation has been asked for, its `disassociating` ->
+/// `disassociated` one.
 ///
 /// The (route server, VPC) PAIR is the whole identity of an association — "A route server
 /// association is the connection established between a route server and a VPC"
@@ -1285,6 +1534,10 @@ pub struct RouteServerAssociationRecord {
     /// it is only ever compared against the clock, never reported, so a wall-clock
     /// adjustment cannot move an association back to `associating`.
     pub associated_at: Instant,
+    /// The instant from which this association's `disassociating` -> `disassociated` move is
+    /// due, once `DisassociateRouteServer` has started one; `None` on an association nothing
+    /// has asked to take down. Monotonic for the same reason the instant above is.
+    pub disassociated_at: Option<Instant>,
 }
 
 impl RouteServerAssociationRecord {
@@ -1305,12 +1558,45 @@ impl RouteServerAssociationRecord {
     }
 
     /// The association's `RouteServerAssociationState` at `now`.
+    ///
+    /// A disassociation overrides the association's own lifecycle: the pair is
+    /// `disassociating` until that move falls due and `disassociated` from then on, whichever
+    /// word the association had reached.
     pub fn state_at(&self, now: Instant) -> &'static str {
+        if let Some(disassociated_at) = self.disassociated_at {
+            return if now < disassociated_at {
+                ROUTE_SERVER_ASSOCIATION_STATE_DISASSOCIATING
+            } else {
+                ROUTE_SERVER_ASSOCIATION_STATE_DISASSOCIATED
+            };
+        }
         if now < self.associated_at {
             ROUTE_SERVER_ASSOCIATION_STATE_ASSOCIATING
         } else {
             ROUTE_SERVER_ASSOCIATION_STATE_ASSOCIATED
         }
+    }
+
+    /// Whether this association still joins its pair.
+    ///
+    /// An association a disassociation has started is on its way out whatever the clock has
+    /// reached: it holds the VPC no longer, so the VPC may be served by another route server
+    /// and the route server it was holding may be deleted. The ONE reading of that question,
+    /// so the lookups that ask whether a pair is joined cannot disagree.
+    pub fn joins_its_pair(&self) -> bool {
+        self.disassociated_at.is_none()
+    }
+
+    /// Whether the disassociation of this association has been CARRIED OUT by `now`.
+    ///
+    /// A pair a disassociation has taken apart is no longer an association of the account:
+    /// nothing reports the record from that instant on and the clock takes it out of the
+    /// store ([`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]), which is also
+    /// what gives its slot in the store's record ceiling back. The reporting path asks it
+    /// too, so a read observes that removal whether or not a writer has swept it yet.
+    pub fn disassociation_settled_at(&self, now: Instant) -> bool {
+        self.disassociated_at
+            .is_some_and(|disassociated_at| now >= disassociated_at)
     }
 }
 
@@ -1319,8 +1605,20 @@ impl ComAmazonawsEc2Amazonec2State {
     /// ([`MAX_ROUTE_SERVER_RECORDS`]) — the same contract as
     /// [`Self::has_route_server_endpoint_capacity`], asked of its own store so a full
     /// store of one kind cannot refuse a write of another.
+    ///
+    /// Only the associations that still JOIN their pair are counted: one a disassociation has
+    /// taken apart holds nothing and is on its way out of the store, so a client that
+    /// associates and disassociates repeatedly cannot fill the ceiling with pairs that are no
+    /// longer associations ([`RouteServerAssociationRecord::joins_its_pair`]). The MAP's
+    /// length is therefore not the ceiling: a record stays keyed until the clock sweeps it,
+    /// so the store may briefly hold a few more entries than [`MAX_ROUTE_SERVER_RECORDS`] —
+    /// bounded by what one transition span's worth of disassociations can leave behind.
     pub fn has_route_server_association_capacity(&self) -> bool {
-        self.route_server_associations.len() < MAX_ROUTE_SERVER_RECORDS
+        self.route_server_associations
+            .values()
+            .filter(|record| record.joins_its_pair())
+            .count()
+            < MAX_ROUTE_SERVER_RECORDS
     }
 
     /// The route server the VPC `vpc_id` is already associated with, or `None` when it has
@@ -1330,9 +1628,11 @@ impl ComAmazonawsEc2Amazonec2State {
     /// to know whether a VPC is already served by a route server cannot disagree about it.
     pub fn route_server_association_of_vpc(&self, vpc_id: &str) -> Option<&str> {
         self.route_server_associations
-            .keys()
-            .find(|(_, associated_vpc)| associated_vpc == vpc_id)
-            .map(|(route_server_id, _)| route_server_id.as_str())
+            .iter()
+            .find(|((_, associated_vpc), record)| {
+                associated_vpc == vpc_id && record.joins_its_pair()
+            })
+            .map(|((route_server_id, _), _)| route_server_id.as_str())
     }
 
     /// The VPC the route server `route_server_id` is already associated with, or `None` when
@@ -1345,9 +1645,11 @@ impl ComAmazonawsEc2Amazonec2State {
     /// itself.
     pub fn vpc_route_server_is_associated_with(&self, route_server_id: &str) -> Option<&str> {
         self.route_server_associations
-            .keys()
-            .find(|(associated_server, _)| associated_server == route_server_id)
-            .map(|(_, vpc_id)| vpc_id.as_str())
+            .iter()
+            .find(|((associated_server, _), record)| {
+                associated_server == route_server_id && record.joins_its_pair()
+            })
+            .map(|((_, vpc_id), _)| vpc_id.as_str())
     }
 
     /// Associate `route_server_id` with `vpc_id` from `now`, and answer the association as
@@ -1365,6 +1667,7 @@ impl ComAmazonawsEc2Amazonec2State {
     ) -> RouteServerAssociation {
         let record = RouteServerAssociationRecord {
             associated_at: now + TRANSITION_DELAY,
+            disassociated_at: None,
         };
         let view = record.view_at(route_server_id, vpc_id, now);
         self.route_server_associations
@@ -1372,8 +1675,14 @@ impl ComAmazonawsEc2Amazonec2State {
         view
     }
 
-    /// Every association of the route server `route_server_id` as of `now`, in `VpcId`
-    /// order — the order the store itself is kept in.
+    /// Every association of the route server `route_server_id` this store reports as of
+    /// `now`, in `VpcId` order — the order the store itself is kept in.
+    ///
+    /// An association whose disassociation the clock has CARRIED OUT is not one of them: the
+    /// pair it joined has been taken apart, so it is reported no longer
+    /// ([`RouteServerAssociationRecord::disassociation_settled_at`]) — the same reading the
+    /// removal this store makes at that instant takes, so a read never reports a pair a
+    /// writer would already have swept.
     pub fn route_server_associations_at(
         &self,
         route_server_id: &str,
@@ -1381,11 +1690,63 @@ impl ComAmazonawsEc2Amazonec2State {
     ) -> Vec<RouteServerAssociation> {
         self.route_server_associations
             .iter()
-            .filter(|((associated_server, _), _)| associated_server == route_server_id)
+            .filter(|((associated_server, _), record)| {
+                associated_server == route_server_id && !record.disassociation_settled_at(now)
+            })
             .map(|((associated_server, vpc_id), record)| {
                 record.view_at(associated_server, vpc_id, now)
             })
             .collect()
+    }
+
+    /// Every association of the route server `route_server_id` that still JOINS its pair, as
+    /// of `now`.
+    ///
+    /// What [`Self::route_server_associations_at`] reports, narrowed to the associations whose
+    /// disassociation has not been started ([`RouteServerAssociationRecord::joins_its_pair`]):
+    /// an operation refused for the VPCs a route server still serves asks this, so a pair
+    /// already on its way out does not hold the route server back.
+    pub fn route_server_associations_in_force_at(
+        &self,
+        route_server_id: &str,
+        now: Instant,
+    ) -> Vec<RouteServerAssociation> {
+        self.route_server_associations
+            .iter()
+            .filter(|((associated_server, _), record)| {
+                associated_server == route_server_id && record.joins_its_pair()
+            })
+            .map(|((associated_server, vpc_id), record)| {
+                record.view_at(associated_server, vpc_id, now)
+            })
+            .collect()
+    }
+
+    /// Start the disassociation of `route_server_id` from `vpc_id` at `now`, and answer the
+    /// association as of that instant — `None` when the store holds no association that still
+    /// joins the pair, there being nothing to take down.
+    ///
+    /// The association is answered in the non-terminal `disassociating` state with the clock
+    /// owing it `disassociated` one [`TRANSITION_DELAY`] later, the same span the
+    /// `associating` -> `associated` move of [`Self::insert_route_server_association`] takes:
+    /// the transitional word is what tells a caller to start polling, so a caller reading
+    /// straight after the call still sees `disassociating`. The record holds the pair no
+    /// longer from this instant on, and the clock takes it out of the store once that move
+    /// falls due: a pair a disassociation has taken apart is not an association the account
+    /// holds.
+    pub fn begin_route_server_disassociation(
+        &mut self,
+        route_server_id: &str,
+        vpc_id: &str,
+        now: Instant,
+    ) -> Option<RouteServerAssociation> {
+        let key = (route_server_id.to_string(), vpc_id.to_string());
+        let record = self.route_server_associations.get_mut(&key)?;
+        if !record.joins_its_pair() {
+            return None;
+        }
+        record.disassociated_at = Some(now + TRANSITION_DELAY);
+        Some(record.view_at(route_server_id, vpc_id, now))
     }
 }
 

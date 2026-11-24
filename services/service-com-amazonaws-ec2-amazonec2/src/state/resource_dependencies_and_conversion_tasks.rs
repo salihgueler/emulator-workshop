@@ -269,8 +269,20 @@ impl ComAmazonawsEc2Amazonec2State {
     /// Instance Connect Endpoint ([`Self::instance_connect_endpoints_in_subnet`]) — needs no
     /// entry of its own: its subnet is a dependency of the VPC here, and that subnet cannot
     /// be deleted while the record is in it, so the VPC is held for as long as it is.
+    ///
+    /// A VPC ENDPOINT of the VPC is one, whatever type it is of: it is a resource
+    /// "associated with the VPC" that `DeleteVpc` does not remove — only
+    /// `DeleteVpcEndpoints` does — so the caller takes it away first. A GATEWAY endpoint has
+    /// no network interface of its own to be found by the interface sweep above, and it holds
+    /// the VPC through its route-table routes rather than through a subnet, so it is only
+    /// reached here.
     pub fn vpc_dependencies(&self, vpc_id: &str) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
+        for (endpoint_id, endpoint) in &self.vpc_endpoints {
+            if endpoint.vpc_id.as_deref() == Some(vpc_id) {
+                found.push(endpoint_id.clone());
+            }
+        }
         for (subnet_id, subnet) in &self.subnets {
             if subnet.vpc_id.as_deref() == Some(vpc_id) {
                 found.push(subnet_id.clone());
@@ -343,6 +355,72 @@ impl ComAmazonawsEc2Amazonec2State {
         self.instance_vpc_id(instance).as_deref() == Some(vpc_id)
     }
 
+    /// Whether the VPC `vpc_id` still has a PUBLIC address mapped in it — the dependency a
+    /// detach of its internet gateway is held by.
+    ///
+    /// Such an address reaches the internet THROUGH that gateway, so the gateway cannot be
+    /// taken away while one is mapped: "the VPC must not contain any running instances with
+    /// Elastic IP addresses or public IPv4 addresses" (`DetachInternetGateway`). An INSTANCE
+    /// is not the only thing an address of this store is mapped onto, though — it is mapped
+    /// onto a NETWORK INTERFACE, on the interface's own `NetworkInterface$Association`, by the
+    /// two writers that hand one out ([`Self::assign_amazon_public_ipv4`] and
+    /// [`Self::associate_elastic_ip`]) — so whoever holds the interface, the address is in
+    /// this VPC: a node of another service's resource placed here (an interface marked
+    /// `NetworkInterface$RequesterManaged`) maps one exactly as an instance's interface does.
+    /// So the reading is over the interfaces of the VPC, with the instance's own report beside
+    /// it for an instance this store holds no interface for.
+    ///
+    /// What makes an address MAPPED rather than merely allocated is that the thing holding it
+    /// is up. An interface nothing holds ([`Self::network_interface_is_held`] — the
+    /// `available` of `NetworkInterface$Status`) carries traffic for nothing, and an instance
+    /// that is not running answers nothing at its address, which is what the operation's own
+    /// doc says by naming RUNNING instances. Both are released by the caller — a stop, a
+    /// disassociate, a delete of the resource whose node it is — never by the detach.
+    pub fn vpc_has_mapped_public_address(&self, vpc_id: &str) -> bool {
+        // An instance's public address is the one member either kind of address is reported
+        // in (`Instance$PublicIpAddress`), so one reading covers an Elastic IP and an
+        // Amazon-assigned address alike.
+        let mapped_onto_a_running_instance = self.instances.values().any(|instance| {
+            instance.state == InstanceStateName::Running
+                && instance.public_ip.is_some()
+                && self.instance_is_in_vpc(instance, vpc_id)
+        });
+        mapped_onto_a_running_instance
+            || self
+                .network_interfaces
+                .iter()
+                .any(|(network_interface_id, interface)| {
+                    interface.vpc_id.as_deref() == Some(vpc_id)
+                        && interface
+                            .association
+                            .as_ref()
+                            .is_some_and(|association| association.public_ip.is_some())
+                        && self.interface_maps_its_public_address(network_interface_id)
+                })
+    }
+
+    /// Whether the public address the interface `network_interface_id` holds is mapped onto
+    /// something that is USING it, which is what [`Self::vpc_has_mapped_public_address`] asks
+    /// of each interface of the VPC.
+    ///
+    /// An interface attached to an INSTANCE maps its address for as long as that instance is
+    /// running, which is the dependency `DetachInternetGateway` documents. Any other interface
+    /// something holds — one a service manages for a resource of the account
+    /// (`NetworkInterface$RequesterManaged`), one attached to nothing of this store — maps it
+    /// for as long as it is held, and one nothing holds maps it onto nothing at all.
+    fn interface_maps_its_public_address(&self, network_interface_id: &str) -> bool {
+        match self
+            .network_interface_attachment(network_interface_id)
+            .and_then(|attachment| attachment.instance_id.as_deref())
+        {
+            Some(instance_id) => self
+                .instances
+                .get(instance_id)
+                .is_some_and(|instance| instance.state == InstanceStateName::Running),
+            None => self.network_interface_is_held(network_interface_id),
+        }
+    }
+
     /// Remove the subnet `subnet_id` and answer it as it was last reported, or `None` when
     /// the store holds no such subnet. The bytes the record held go back to the store's
     /// budget, and every transition the clock may still owe it — its `available` move, its
@@ -388,7 +466,12 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// The group's RULES go with it — a rule of a group that no longer exists is a rule of
     /// nothing — and the bytes each of them retained go back to the budget they were taken
-    /// from when the rule was stored.
+    /// from when the rule was stored. Their TAGS do not: a security-group rule's tags are
+    /// held by the tagging surface under the rule's id, so a rule this removal ORPHANS
+    /// keeps its tag record ([`Self::orphaned_security_group_rule_tags`]), which
+    /// `DescribeTags` goes on reporting, while the group's own tags go with the group.
+    /// Deleting a rule — a revoke, or a modify that replaces one
+    /// ([`Self::remove_security_group_rules`]) — takes its tags with it.
     pub fn remove_security_group(&mut self, group_id: &str) -> Option<SecurityGroup> {
         let was_default = self.is_default_security_group(group_id);
         let group = self.security_groups.remove(group_id)?;
@@ -404,7 +487,39 @@ impl ComAmazonawsEc2Amazonec2State {
             .collect();
         for rule_id in rule_ids {
             if let Some(record) = self.security_group_rules.remove(&rule_id) {
+                // The bytes the record held go back to the budget whole: what outlives it is
+                // charged on its own terms below, so the two accountings cannot overlap.
                 self.release_stored_bytes(record.payload_bytes);
+                // The rule's TAGS are not the rule: they are held by the tagging surface
+                // under the rule's id, so removing the container the rule belongs to
+                // orphans the rule and leaves its tag record reported
+                // ([`Self::orphaned_security_group_rule_tags`]). A rule carrying no tag
+                // leaves nothing behind.
+                let tags: Vec<Tag> = record.rule.tags.clone().unwrap_or_default();
+                if tags.is_empty() {
+                    continue;
+                }
+                // What is retained costs the store a record of its own, so it is charged
+                // like one: the fixed per-record overhead every store of this crate charges
+                // plus the tags it holds. A rule the SERVICE wrote — a default group's —
+                // was charged nothing, and this charges it all the same, because the bytes
+                // are held either way.
+                //
+                // Nothing reclaims this store, so it is held to BOTH ceilings a store like
+                // that is held to: the per-store record count
+                // ([`MAX_STORED_RECORDS_PER_STORE`]) and the byte budget
+                // ([`MAX_STORED_BYTES`]). Past either, the tags go with the rule rather than
+                // growing this process without bound — repeated create/tag/delete cycles
+                // therefore stop retaining instead of accumulating.
+                let charge = STORED_RECORD_OVERHEAD_BYTES.saturating_add(tag_list_bytes(&tags));
+                if self.orphaned_security_group_rule_tags.len() >= MAX_STORED_RECORDS_PER_STORE
+                    || self.would_exceed_stored_bytes(charge)
+                {
+                    continue;
+                }
+                self.add_stored_bytes(charge);
+                self.orphaned_security_group_rule_tags
+                    .insert(rule_id.clone(), tags);
             }
         }
         if !was_default {

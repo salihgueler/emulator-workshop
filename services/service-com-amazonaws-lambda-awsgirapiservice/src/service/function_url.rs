@@ -45,8 +45,8 @@
 //! speaks for nobody, so the only `Principal` element that can name it is the wildcard — which
 //! is what makes such an endpoint PUBLIC exactly while the function's resource-based policy
 //! grants the invocation to everyone. A policy whose grants all name a principal, and a
-//! function with no policy at all, admit no anonymous caller and refuse it
-//! `403 {"Message":"Forbidden"}`.
+//! function with no policy at all, admit no anonymous caller and refuse it the URL
+//! authorizer's whole `403` document ([`AUTHORIZER_FORBIDDEN_MESSAGE`]).
 
 //! ## What this plane reads of the configuration, and what it does not
 //!
@@ -131,13 +131,33 @@ const UNREADABLE_BODY_MESSAGE: &str =
 /// The header a function URL response reports its request id in.
 const REQUEST_ID_HEADER: &str = "x-amzn-requestid";
 
-/// The address a request that names none came from: this emulator is reached in-process or
-/// over the loopback interface, which is where a request with no forwarded address came
-/// from.
+/// The address a request whose connection this emulator observed none for came from: the
+/// core hands a handler nothing about the peer of a connection it accepted, and every
+/// connection to a loopback listener comes from loopback, so that is the address such a
+/// request arrived from — the same reading every other plane of this emulator that reports
+/// the address a request came from uses.
 const LOOPBACK_SOURCE_IP: &str = "127.0.0.1";
 
-/// The header a proxy records the client's own address in, whose FIRST hop is the client.
-const FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
+/// The address the CONNECTION this request arrived on was opened from, as the end that
+/// accepted it knows it.
+///
+/// Read off the CONNECTION and never off the request: a client of this emulator states where
+/// it opens a connection from when it opens one
+/// ([`::service_common::dialable_data_planes`]), and [`LOOPBACK_SOURCE_IP`] is the address of
+/// a connection nothing stated one for. That is what makes the address a function URL
+/// attributes a call to unspoofable — a header the client wrote is the client's claim about
+/// the hops ahead of this one, not a statement about where this one came from.
+fn connection_address() -> String {
+    // WASM SPIKE: no client of this emulator dials a connection in the browser build, so no
+    // connection states an address.
+    #[cfg(target_family = "wasm")]
+    {
+        LOOPBACK_SOURCE_IP.to_string()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    ::service_common::dialable_data_planes::connected_from()
+        .map_or_else(|| LOOPBACK_SOURCE_IP.to_string(), |from| from.ip().to_string())
+}
 
 /// The function URL `addressed` names, out of the one shared store.
 ///
@@ -453,6 +473,14 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
                     admitted.concurrent_executions,
                     ::std::time::SystemTime::now(),
                 );
+                // An invocation of a qualifier with provisioned concurrency is metered on the
+                // provisioned-concurrency family for what the admission found, exactly as on
+                // `Invoke` (`crate::state::metrics`).
+                crate::state::publish_provisioned_concurrency(
+                    &*self.engine,
+                    &prepared.metered,
+                    &admitted.provisioned,
+                );
                 Some(admitted.slot)
             }
             Some(Err(throttled_by)) => {
@@ -465,24 +493,17 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
                 );
                 // Answered the throttle, so metered as one request the service throttled,
                 // exactly as on `Invoke` (`crate::state::metrics`).
-                crate::state::publish_throttle(
-                    &*self.engine,
-                    &prepared.invocation.function_name,
-                    &prepared.resource,
-                );
+                crate::state::publish_throttle(&*self.engine, &prepared.metered);
                 return throttle_response(throttled_by.reason, &throttled_by.message);
             }
             None => None,
         };
         // The invocation is admitted to the function at this point, so it is metered as one
-        // `Invocations` datapoint of the function and of the resource the URL addressed,
-        // before the run is attempted: the count is of invocation requests that reached the
-        // function, and says nothing about what the execution produced.
-        crate::state::publish_invocation(
-            &*self.engine,
-            &prepared.invocation.function_name,
-            &prepared.resource,
-        );
+        // `Invocations` datapoint of the function, of the resource the URL addressed and of the
+        // version that served it, before the run is attempted: the count is of invocation
+        // requests that reached the function, and says nothing about what the execution
+        // produced.
+        crate::state::publish_invocation(&*self.engine, &prepared.metered);
         // A function URL request starts no durable execution: the endpoint invokes the
         // function, so the run it makes is no execution's run and reports no step onto one.
         let invoked = match crate::state::run_invocation(prepared.invocation, None).await {
@@ -629,6 +650,19 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             .config_of(&executed_version)
             .cloned()
             .unwrap_or_else(|| record.config.clone());
+        // What every series about this invocation is reported for: the function, the resource
+        // the URL addressed and the version that served it (`crate::state::metrics`).
+        let metered = crate::state::InvokedTarget::new(&function_name, &version, &executed_version);
+        // The X-Ray trace context this invocation runs with: the chain the client named on its
+        // own request, under the rule the function's `TracingConfig` mode gives
+        // (`crate::state::execution::trace_context`). Resolved BEFORE the event is built,
+        // because the handler is told about that chain among the request's headers as well as
+        // in its environment, and the two are one value.
+        let trace = crate::state::invocation_trace_context(
+            crate::state::supplied_trace_header(ctx).as_deref(),
+            &resolved_config.tracing_mode,
+            ::std::time::SystemTime::now(),
+        );
         let invocation = crate::state::Invocation {
             function_name: function_name.clone(),
             executed_version: executed_version.clone(),
@@ -636,31 +670,29 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             region: record.region.clone(),
             runtime: resolved_config.runtime.clone(),
             handler: resolved_config.handler.clone(),
-            code_revision: resolved_config.revision_id.clone(),
+            code_revision: record
+                .serving_revision_of(&executed_version, &resolved_config.revision_id),
             variables: resolved_config.environment.clone(),
             memory_size: resolved_config.memory_size,
+            ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
             architecture: resolved_config
                 .architectures
                 .first()
                 .cloned()
                 .unwrap_or_default(),
-            zip_bytes: record.code_of(&executed_version).zip_bytes.clone(),
+            zip_bytes: record
+                .serving_code_of(&executed_version)
+                .zip_bytes
+                .clone(),
             layer_zips: crate::state::layer_archives(&resolved_config.layers),
-            payload: self.event_for(target, incoming, ctx),
+            payload: self.event_for(target, incoming, ctx, &trace.header),
             // A function URL request carries no `ClientContext` and no `TenantId`: both are
             // members of the `Invoke` API, which this plane is not.
             client_context: None,
             tenant_id: None,
             request_id: request_id.to_string(),
-            // The X-Ray trace context this invocation runs with: the chain the client
-            // named on its own request, under the rule the function's `TracingConfig` mode
-            // gives (`crate::state::execution::trace_context`).
-            trace: Some(crate::state::invocation_trace_context(
-                crate::state::supplied_trace_header(ctx).as_deref(),
-                &resolved_config.tracing_mode,
-                ::std::time::SystemTime::now(),
-            )),
+            trace: Some(trace),
             // Which kind of environment serves it is the admission's to decide, once this
             // store guard is released (`crate::state::execution_slot`).
             initialization_type: crate::state::execution_slot::INITIALIZATION_TYPE_ON_DEMAND,
@@ -668,12 +700,13 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             // emulator through the callback the framework handed THIS request, signing
             // every call the handler makes as the session of the function's own execution
             // role (`crate::state::execution_role_session`).
-            aws: crate::state::function_sdk_access(
+            aws: crate::state::function_sdk_access_in_vpc(
                 &*self.engine,
                 ctx,
                 &record.region,
                 &resolved_config.role,
                 &function_name,
+                &record.vpc_network_interface_ids,
             ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`): an invocation through a
@@ -686,35 +719,41 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             // What this invocation is metered by once it has run, exactly as on `Invoke`:
             // the time the run took and the failure it came to
             // (`crate::state::metrics`).
-            metrics: Some(crate::state::InvocationMetrics::new(
-                &*self.engine,
-                &function_name,
-                &crate::state::invoked_resource(&function_name, &version),
-            )),
+            metrics: Some(crate::state::InvocationMetrics::new(&*self.engine, &metered)),
+            // The DELIVERY this URL serves in, which is what the run's answer is bounded by:
+            // a `RESPONSE_STREAM` URL answers the bytes the handler wrote
+            // ([`served_as_a_stream`]), under the response-streaming quota rather than the
+            // buffered one.
+            streamed: served_as_a_stream(target),
         };
         Ok(Prepared {
-            resource: crate::state::invoked_resource(&function_name, &version),
+            metered,
             qualifier: version,
             kms_key_arn: resolved_config.kms_key_arn.clone(),
             invocation,
         })
     }
 
-    /// The payload-format-2.0 event this request becomes.
+    /// The payload-format-2.0 event this request becomes, for an invocation running under the
+    /// trace context `trace_header` names.
     fn event_for(
         &self,
         target: &crate::state::FunctionUrlTarget,
         incoming: &Incoming<'_>,
         ctx: &OperationContext<'_>,
+        trace_header: &str,
     ) -> Vec<u8> {
         let req = incoming.req;
-        // The host the handler is told about is the function URL's OWN — the host of the
-        // address this service PUBLISHED for it, which is the address a client was handed
-        // and the one `requestContext.domainName` names — rather than the authority the
-        // request happened to reach this process at. A handler reconstructs its own URL
-        // from that header, enforces a host allow-list with it and signs callbacks from it,
-        // so what it has to name is the endpoint and not the socket in between.
-        let domain_name = &target.endpoint_host;
+        // The endpoint the handler is told about is the function URL's OWN — the ADDRESS this
+        // service PUBLISHED for it, which is the address a client was handed and dialed and
+        // the one `requestContext.domainName` names — rather than the authority the request
+        // happened to reach this process at. A handler reconstructs its own URL from that
+        // header, enforces a host allow-list with it and signs callbacks from it, so what it
+        // has to name is the endpoint; and it is that address WHOLE, port included, because
+        // an endpoint of this emulator is published at the `host:port` it answers on and an
+        // address with the port dropped is one no client can reach
+        // (`crate::state::function_url`).
+        let domain_name = &target.announced_authority;
         let headers: Vec<(String, String)> = req
             .headers()
             .iter()
@@ -726,14 +765,10 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             })
             .collect();
         let content_type = req.headers().get("content-type").map(str::to_string);
-        let source_ip = req
-            .headers()
-            .get(FORWARDED_FOR_HEADER)
-            .and_then(|forwarded| forwarded.split(',').next())
-            .map(str::trim)
-            .filter(|hop| !hop.is_empty())
-            .unwrap_or(LOOPBACK_SOURCE_IP)
-            .to_string();
+        // The address the call is attributed to is the one its CONNECTION came from: a
+        // client's own `X-Forwarded-For` travels on to the handler verbatim among the
+        // headers, and decides nothing here.
+        let source_ip = connection_address();
         let request = UrlRequest {
             method: req.method(),
             raw_path: &target.request_path,
@@ -746,6 +781,7 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             account_id: ::engine::emulator_account_id(),
             request_id: incoming.request_id,
             source_ip: &source_ip,
+            trace_header,
             received: incoming.received,
             iam: self.caller(ctx),
         };
@@ -856,8 +892,9 @@ struct Incoming<'r> {
 struct Prepared {
     /// The invocation to run.
     invocation: crate::state::Invocation,
-    /// The resource this invocation is metered against.
-    resource: String,
+    /// What the series about this invocation are reported for: the function, the resource the
+    /// URL addressed and the version that served it.
+    metered: crate::state::InvokedTarget,
     /// The version label the URL addressed — the alias the URL is attached to, or the
     /// unpublished version — which the invocation is admitted against.
     qualifier: String,
@@ -1070,13 +1107,15 @@ fn refusal_document(body: ::serde_json::Value, error_type: &str) -> RtResponse {
     response
 }
 
-/// The refusal an endpoint gives a caller it does not admit: `403 {"Message":"Forbidden"}`,
-/// naming the class of the refusal and the request it refused.
+/// The refusal the URL's OWN AUTHORIZER gives a caller the authorization decision does not
+/// admit: the whole fixed document [`AUTHORIZER_FORBIDDEN_MESSAGE`], naming the class of the
+/// refusal and the request it refused.
 ///
 /// The member is spelled `Message` here and `message` on the failures above because that is
 /// how the two are answered — the authorization refusal of a Lambda front door carries the
-/// capitalised member and the fixed sentence [`FORBIDDEN_MESSAGE`], with nothing of the
-/// request or the policy named in it.
+/// capitalised member and a sentence that is fixed WHOLE, with nothing of the request, the
+/// caller or the policy named in it: the authorizer says that the request was not authorized
+/// and where an operator reads up on why, and never which grant was missing.
 ///
 /// Two headers name the refusal, exactly as a served answer names the request it answered
 /// ([`served`]): the CLASS of the failure, which for a caller no policy admits is the common
@@ -1086,14 +1125,28 @@ fn refusal_document(body: ::serde_json::Value, error_type: &str) -> RtResponse {
 /// plane minted for the request; a refusal taken before a request reached the plane names a
 /// fresh one, because a front door assigns one to every request it answers.
 ///
-/// It is the ONE wording of that refusal for every caller the endpoint turns away without
-/// saying more — the AUTHORIZATION this plane takes on the function's own policy
-/// ([`FunctionUrlPlane::admits_the_caller`]), and the AUTHENTICATION of a caller that
-/// presented no signature at all, through the seam that words a refusal taken before this
-/// plane could run ([`super::function_url_refusal`]). A caller whose SIGNATURE is what did
-/// not hold is told that much beside it ([`signature_refused`]).
+/// It is the ONE wording of every AUTHORIZATION refusal this plane takes on the function's
+/// own policy ([`FunctionUrlPlane::admits_the_caller`]). A caller the emulator did not
+/// AUTHENTICATE never reached an authorization decision at all, so it reads the front door's
+/// own shorter refusal instead ([`unauthenticated`]), and a caller whose SIGNATURE is what
+/// did not hold is told that much beside it ([`signature_refused`]).
 pub(super) fn forbidden(request_id: Option<&str>) -> RtResponse {
-    let mut response = refused(request_id);
+    access_denied(request_id, AUTHORIZER_FORBIDDEN_MESSAGE)
+}
+
+/// The refusal a caller the emulator did not AUTHENTICATE reads, through the seam that words
+/// a refusal taken before this plane could run ([`super::function_url_refusal`]): the front
+/// door's own [`FORBIDDEN_MESSAGE`], which names nothing of the request and, unlike the
+/// authorizer's above, points at no troubleshooting — no authorization decision was reached
+/// for a request that presented no credential the emulator could judge.
+pub(super) fn unauthenticated() -> RtResponse {
+    access_denied(None, FORBIDDEN_MESSAGE)
+}
+
+/// One `403` of this endpoint that is a decision about WHO the caller is: the sentence it
+/// carries, and the class every such refusal belongs to ([`FORBIDDEN_ERROR_TYPE`]).
+fn access_denied(request_id: Option<&str>, message: &str) -> RtResponse {
+    let mut response = refused(request_id, message);
     response
         .headers_mut()
         .insert(ERROR_TYPE_HEADER, FORBIDDEN_ERROR_TYPE);
@@ -1101,16 +1154,17 @@ pub(super) fn forbidden(request_id: Option<&str>) -> RtResponse {
 }
 
 /// The refusal the endpoint gives a PREFLIGHT whose origin or method the URL's own `Cors`
-/// settings do not admit ([`cors`]): the same `403` sentence, naming the request it refused
-/// and NOT the access error above — a preflight the configuration does not cover is the CORS
-/// layer's own answer rather than a decision about who the caller is.
+/// settings do not admit ([`cors`]): the front door's own `403` sentence, naming the request
+/// it refused and NOT the access error above — a preflight the configuration does not cover
+/// is the CORS layer's own answer rather than a decision about who the caller is, so it
+/// carries neither that class nor the authorizer's pointer at authorization troubleshooting.
 pub(super) fn refused_preflight() -> RtResponse {
-    refused(None)
+    refused(None, FORBIDDEN_MESSAGE)
 }
 
-/// The `403 {"Message":"Forbidden"}` body and the request id both refusals carry.
-fn refused(request_id: Option<&str>) -> RtResponse {
-    let body = ::serde_json::json!({ FORBIDDEN_MEMBER: FORBIDDEN_MESSAGE }).to_string();
+/// The `403` body `message` is answered in, and the request id every refusal carries.
+fn refused(request_id: Option<&str>, message: &str) -> RtResponse {
+    let body = ::serde_json::json!({ FORBIDDEN_MEMBER: message }).to_string();
     let mut response = RtResponse::new(plane_status(FORBIDDEN_STATUS), SdkBody::from(body));
     let named = request_id.map_or_else(crate::state::mint_request_id, str::to_string);
     response
@@ -1130,10 +1184,22 @@ const ERROR_TYPE_HEADER: &str = "x-amzn-errortype";
 /// error, which is the failure an authorization decision that admitted nobody is.
 const FORBIDDEN_ERROR_TYPE: &str = "AccessDeniedException";
 
-/// The status and the sentence a caller the endpoint does not admit is refused with.
+/// The status and the sentence a caller the endpoint's own front door turns away is refused
+/// with, before any authorization decision is reached for it.
 const FORBIDDEN_STATUS: u16 = 403;
 /// See [`FORBIDDEN_STATUS`].
 const FORBIDDEN_MESSAGE: &str = "Forbidden";
+
+/// The whole sentence the URL's own AUTHORIZER refuses a caller the authorization decision
+/// does not admit with: the word above and the fixed troubleshooting pointer AWS appends to
+/// it, which is where an operator reading a refused request's body is sent to find out why a
+/// function URL did not admit a caller
+/// (<https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html>, the page the sentence
+/// names). Fixed WHOLE: no part of it is taken from the request, the caller or the policy
+/// that did not admit it.
+const AUTHORIZER_FORBIDDEN_MESSAGE: &str =
+    "Forbidden. For troubleshooting Function URL authorization issues, see: \
+     https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html";
 
 /// A status this plane answers with. Every call site passes a constant or a status
 /// [`mapped_result`] already held to the HTTP range, so the conversion cannot fail.

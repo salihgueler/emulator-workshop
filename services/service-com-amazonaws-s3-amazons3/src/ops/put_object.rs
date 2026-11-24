@@ -393,12 +393,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // The KEY this write names, judged on its bytes alone before anything else about the
         // request: a name S3 cannot store is refused whatever the bucket or the payload is
         // ([`crate::service::object_write::key_refusal`] holds both published rules).
-        if let Some((code, message)) = crate::service::object_write::key_refusal(&input.key) {
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                code,
-                crate::service::object_write::KEY_REFUSAL_STATUS,
-                message,
-            ));
+        if let Some(refusal) = crate::service::object_write::key_refusal(&input.key) {
+            return Err(refusal.scaffolded());
         }
 
         // The canned ACL this write asks the object to be stored with has to be one the
@@ -414,6 +410,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             return Err(crate::scaffolded::Scaffolded::invalid_canned_acl(value));
         }
 
+        // The storage class it asks the object to be stored under has to be one the
+        // `StorageClass` member publishes, judged HERE for the same reason and through the
+        // same reading ([`crate::service::object_write::rejected_storage_class`]). A
+        // PUBLISHED class the addressed bucket cannot host is the same refusal, taken below
+        // once the bucket is known.
+        if let Some(refusal) = crate::service::object_write::rejected_storage_class(
+            ctx.parts(),
+            super::types::PUT_OBJECT_INPUT_SCHEMA,
+        ) {
+            return Err(refusal);
+        }
+
         let Some(state) = crate::state::service_state(&*self.engine) else {
             // Without the store the object cannot be recorded at all, and none of the
             // modelled errors says that, so the scaffold's 501 carries what is true:
@@ -426,16 +434,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // report, and answering 200 anyway would claim behaviour nothing performed, so
         // the request is refused rather than quietly stripped of its meaning:
         //
-        // * the Object Lock EVENT hold members start a period running from an event nothing
-        //   here raises, so no stored version can carry one.
-        //
         // `If-Match` and `If-None-Match` are NOT in this list: they make the write
         // conditional on what the key holds, which is judged below against the object the
         // store really holds and refused with the documented 412 when it does not hold.
         //
-        // The Object Lock MODE, RETAIN-UNTIL DATE and LEGAL HOLD are NOT in this list
-        // either: they are the lock the version this write stores is stored WITH, recorded
-        // on it below, which is what a later delete of that version is judged against.
+        // The Object Lock MODE, RETAIN-UNTIL DATE, LEGAL HOLD and EVENT HOLD are NOT in this
+        // list either: they are the lock the version this write stores is stored WITH,
+        // recorded on it below, which is what a later delete of that version is judged
+        // against and what every later read of it reports.
         //
         // `x-amz-tagging` is NOT in this list: it carries a tag set this emulator stores
         // on the object it writes (see below), exactly as `PutObjectTagging` would.
@@ -455,18 +461,39 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // is what this write computes the object's checksum WITH (see below), and a value
         // one of them carries is the client's own for the same bytes, which is neither
         // verified nor echoed.
-        if input.object_lock_event_hold.is_some() {
-            return Err(crate::scaffolded::Scaffolded::not_implemented(
-                "PutObject with x-amz-object-lock-event-hold",
-            ));
+
+        // The CUSTOMER-PROVIDED key this write asks the object to be encrypted under. WHETHER
+        // the bucket it addresses serves that encryption form at all comes first: a DIRECTORY
+        // bucket does not, so the ASK is refused with the restriction that kind of bucket
+        // publishes — before the key's own members are judged, since on such a bucket no value
+        // of them could be used — through the one place that rule lives for every write of this
+        // service ([`crate::service::object_write::directory_bucket_customer_key_refusal`]) and
+        // before anything is stored. A bucket this emulator does not hold is answered by the
+        // write below.
+        {
+            let store = state.lock();
+            if let Some(message) = store.bucket(&input.bucket).and_then(|bucket| {
+                crate::service::object_write::directory_bucket_customer_key_refusal(
+                    bucket,
+                    input.sse_customer_algorithm.as_deref(),
+                    input.sse_customer_key.as_deref(),
+                    input.sse_customer_key_md5.as_deref(),
+                )
+            }) {
+                return Err(crate::scaffolded::Scaffolded::unmodeled(
+                    crate::state::NOT_IMPLEMENTED_CODE,
+                    crate::state::NOT_IMPLEMENTED_STATUS,
+                    message,
+                ));
+            }
         }
 
-        // The CUSTOMER-PROVIDED key this write asks the object to be encrypted under, read
-        // off the three members that carry it through the one rule every call of this service
-        // reads them by ([`crate::state::requested_customer_key`]): the algorithm S3 serves,
-        // a key of the length it takes, and the client's own digest of that key, which is the
-        // integrity check the third member exists for. Any of the three that does not hold is
-        // a value the request carried that S3 cannot use, refused before anything is stored.
+        // And the key itself, read off the three members that carry it through the one rule
+        // every call of this service reads them by
+        // ([`crate::state::requested_customer_key`]): the algorithm S3 serves, a key of the
+        // length it takes, and the client's own digest of that key, which is the integrity check
+        // the third member exists for. Any of the three that does not hold is a value the
+        // request carried that S3 cannot use, refused before anything is stored.
         let customer_key = crate::state::requested_customer_key(
             input.sse_customer_algorithm.as_deref(),
             input.sse_customer_key.as_deref(),
@@ -476,25 +503,38 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         .map_err(crate::scaffolded::Scaffolded::customer_key)?;
 
         // The Object Lock this write asks for the version it stores to be locked under, read
-        // off the three members that carry it through the one rule every write in this
-        // service reads them by ([`crate::state::requested_object_lock`]). Half a retention
-        // describes no period and a date outside the range this platform holds names no
-        // instant: either is a parameter that is not valid for the request, which is what the
-        // modelled `InvalidRequest` reports. A date that is not in the FUTURE is a bad VALUE
-        // in a named field instead, so it is refused as that field's `InvalidArgument`.
+        // off the members that carry it through the one rule every write in this service
+        // reads them by ([`crate::state::requested_object_lock`]). Half a retention describes
+        // no period and a date outside the range this platform holds names no instant: either
+        // is a parameter that is not valid for the request, which is what the modelled
+        // `InvalidRequest` reports. A date that is not in the FUTURE, and one that does not
+        // cover the event hold beside it, are bad VALUES in a named field instead, and an
+        // event hold with no mode to run in or without exactly one duration is an
+        // `InvalidRequest` carrying the sentence S3 publishes for it — each built in the one
+        // place those refusals live
+        // ([`crate::scaffolded::Scaffolded::object_lock_rejection`]).
         let requested_lock = match crate::state::requested_object_lock(
-            input.object_lock_mode.as_deref(),
-            input.object_lock_retain_until_date.as_ref(),
-            input.object_lock_legal_hold_status.as_deref(),
+            crate::state::RequestedObjectLockMembers {
+                mode: input.object_lock_mode.as_deref(),
+                retain_until_date: input.object_lock_retain_until_date.as_ref(),
+                legal_hold_status: input.object_lock_legal_hold_status.as_deref(),
+                event_hold: input.object_lock_event_hold.as_deref(),
+                event_hold_duration_days: input.object_lock_event_hold_duration_days,
+                event_hold_duration_years: input.object_lock_event_hold_duration_years,
+            },
             ::std::time::SystemTime::now(),
         ) {
             Ok(requested) => requested,
-            Err(crate::state::ObjectLockRequestRejection::RetainUntilDateNotInFuture) => {
-                return Err(crate::scaffolded::Scaffolded::retain_until_date_not_in_future(
+            Err(rejection) => {
+                return Err(crate::scaffolded::Scaffolded::object_lock_rejection(
+                    rejection,
+                    crate::state::OBJECT_LOCK_RETAIN_UNTIL_DATE_HEADER,
                     input.object_lock_retain_until_date.as_ref(),
-                ))
+                )
+                .unwrap_or_else(|| {
+                    PutObjectErrorModeled::InvalidRequest(InvalidRequest {}).into()
+                }))
             }
-            Err(_) => return Err(PutObjectErrorModeled::InvalidRequest(InvalidRequest {}).into()),
         };
 
         // The integrity values this write DECLARED, judged before anything is stored:
@@ -516,11 +556,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // Which algorithm this write's checksum is computed under: the one an individual
         // `Checksum*` member named, else the `ChecksumAlgorithm` member — "if you provide an
         // individual checksum, Amazon S3 ignores any provided ChecksumAlgorithm parameter"
-        // (`PutObjectRequest$ChecksumAlgorithm`).
+        // (`PutObjectRequest$ChecksumAlgorithm`) — else the one the write's TRAILER declares:
+        // a framed body sends its checksum in the trailing header `x-amz-trailer` names
+        // ([`crate::service::chunked_upload::trailer_checksum_algorithm`]), which says the
+        // same thing about the object as the up-front member does, so the object is stored
+        // under that algorithm and every read of it reports that checksum.
         let algorithm = declared_checksums
             .named_algorithm()
             .map(str::to_string)
-            .or_else(|| input.checksum_algorithm.clone());
+            .or_else(|| input.checksum_algorithm.clone())
+            .or_else(|| {
+                crate::service::chunked_upload::trailer_checksum_algorithm(ctx.parts())
+            });
 
         // "The tag-set for the object. The tag-set must be encoded as URL Query
         // parameters. (For example, "Key1=Value1")" (`PutObjectRequest$Tagging`) — so the
@@ -795,24 +842,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             return Err(PutObjectErrorModeled::NoSuchBucket(NoSuchBucket {}).into());
         };
 
-        // A write addressed to a GENERAL PURPOSE bucket under a query parameter S3 serves
-        // only for directory buckets asks for functionality that bucket's endpoint does not
-        // implement, whatever the rest of the request carries: the refusal is the 501
-        // `NotImplemented` naming that parameter
-        // ([`crate::service::object_write::directory_bucket_only_query_parameter`] holds the
-        // catalog), answered before anything is stored so a rename a general purpose bucket
-        // cannot serve never lands as an ordinary write of the bytes it carried. The
-        // parameter is read off the request's own query string, because it is a
-        // discriminator this operation's members do not carry.
+        // A write addressed to a GENERAL PURPOSE bucket that asks, through a member S3 serves
+        // for directory buckets alone, for functionality that bucket's endpoint does not
+        // implement is refused whatever the rest of the request carries: the 501
+        // `NotImplemented` naming the element that asked — the header when the request carries
+        // one, otherwise the query parameter
+        // ([`crate::service::object_write::directory_bucket_only_refusal`] holds the rule) —
+        // answered before anything is stored, so a rename a general purpose bucket cannot
+        // serve never lands as an ordinary write of the bytes it carried. Both are read off
+        // the request itself, because they are discriminators this operation's members do not
+        // carry.
         if !bucket_record.is_directory() {
-            if let Some(parameter) =
-                crate::service::object_write::directory_bucket_only_query_parameter(
-                    ctx.parts().uri.query().unwrap_or_default(),
-                )
-            {
-                return Err(
-                    crate::scaffolded::Scaffolded::not_implemented_query_parameter(parameter),
-                );
+            if let Some(refusal) = crate::service::object_write::directory_bucket_only_refusal(
+                &ctx.parts().headers,
+                ctx.parts().uri.query().unwrap_or_default(),
+            ) {
+                return Err(refusal);
             }
         }
         let encryption = {
@@ -858,15 +903,44 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             server_side_encryption: input.server_side_encryption.as_deref(),
             kms_key_id: input.ssekms_key_id.as_deref(),
             sse_customer_algorithm: input.sse_customer_algorithm.as_deref(),
+            // The conditional-write preconditions this request carried, which a policy that
+            // makes overwrite protection mandatory is written over: such a clause is decided
+            // by whether THIS request carried the header, so a write naming neither answers
+            // both keys as absent.
+            if_match: input.if_match.as_deref(),
+            if_none_match: input.if_none_match.as_deref(),
             ..crate::service::authorization::ObjectWriteContext::default()
         };
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             bucket_record.policy.as_deref(),
-            &crate::service::request_authorization::AddressedBucketTags::of(bucket_record),
+            &crate::service::request_authorization::AddressedTags::of(bucket_record),
             PUT_OBJECT_ACTION,
             &crate::state::object_arn(&input.bucket, &input.key),
             &write_context.conditions(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                ACCESS_DENIED_CODE,
+                ACCESS_DENIED_STATUS,
+                message,
+            ));
+        }
+
+        // And whether the bucket SERVES the encryption type this write asks for at all: a
+        // bucket whose default encryption configuration blocks uploads that supply their own
+        // key refuses this one — "prevent[s] the upload of new objects encrypted with the
+        // specified server-side encryption type"
+        // (`ServerSideEncryptionRule$BlockedEncryptionTypes`) — through the one place that rule
+        // lives for every write of this service
+        // ([`crate::service::object_write::blocked_customer_key_denial`]), and nothing is
+        // stored.
+        if let Some(message) = crate::service::object_write::blocked_customer_key_denial(
+            bucket_record,
+            &caller.arn,
+            PUT_OBJECT_ACTION,
+            &input.bucket,
+            &input.key,
+            customer_key.as_ref(),
         ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 ACCESS_DENIED_CODE,
@@ -1092,8 +1166,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             encryption: encryption.clone(),
             // The Object Lock this write asked the version it stores to be locked under:
             // "the Object Lock mode that you want to apply to this object"
-            // (`PutObjectRequest$ObjectLockMode`) with the date it runs to, and "whether a
-            // legal hold will be applied to this object"
+            // (`PutObjectRequest$ObjectLockMode`) with the date it runs to, "the event hold
+            // status to apply to this object" (`$ObjectLockEventHold`) with the duration that
+            // hold runs for, and "whether a legal hold will be applied to this object"
             // (`$ObjectLockLegalHoldStatus`) — which is what a later delete of this version
             // is judged against. A write naming no retention leaves the store to apply the
             // bucket's own default retention, when its Object Lock configuration names one,
@@ -1145,12 +1220,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             // on the key's bytes alone, with the `KeyTooLongError` S3 answers it with. The
             // store's own ceiling is the same one, so this arm is the one that cannot be
             // reached from here; it carries the same answer rather than a different code.
-            crate::state::ObjectWrite::KeyTooLong { .. } => {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::service::object_write::KEY_TOO_LONG_CODE,
-                    crate::service::object_write::KEY_REFUSAL_STATUS,
-                    crate::service::object_write::KEY_TOO_LONG_MESSAGE,
-                ));
+            crate::state::ObjectWrite::KeyTooLong { bytes } => {
+                return Err(
+                    crate::service::object_write::KeyRefusal::TooLong { bytes }.scaffolded()
+                );
             }
             // "Within the PUT request header, the user-defined metadata is limited to 2 KB
             // in size" (Amazon S3 User Guide). Past it S3 answers the code it publishes for
@@ -1244,7 +1317,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             // the bucket default it inherited — never a configuration nothing applied.
             server_side_encryption: encryption.sse_algorithm.clone(),
             ssekms_key_id: encryption.kms_key_id.clone(),
-            ssekms_encryption_context: encryption.kms_encryption_context.clone(),
+            // The encryption context the object's data key is BOUND to, which is the entry
+            // S3 adds naming what it encrypted beside the pairs the write supplied
+            // ([`crate::state::sse_kms::reported_encryption_context`]) — the same context
+            // every read of the object is decrypted under, so a caller reproducing it out of
+            // band computes what S3 used rather than its own half of it.
+            ssekms_encryption_context: crate::state::sse_kms::reported_encryption_context(
+                &input.bucket,
+                &input.key,
+                &encryption,
+            ),
             bucket_key_enabled: encryption.reported_bucket_key_enabled(),
             // And for a write that supplied its OWN key: the algorithm it named and the
             // digest of that key — "the response headers … include the encryption algorithm

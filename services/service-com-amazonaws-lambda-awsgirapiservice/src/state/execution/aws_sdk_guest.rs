@@ -17,17 +17,34 @@
 //!   `SendMessage`) and its keyword arguments ARE the operation's input document, which is
 //!   what an AWS JSON protocol puts on the wire; the host builds, signs and dispatches the
 //!   request ([`super::aws_api`]) and the answer's document is what the method returns,
-//!   with the `ResponseMetadata` the answer itself carried.
+//!   with the `ResponseMetadata` the answer itself carried. WHICH operation of the called
+//!   service that name is, and how the service itself spells it, is the called service's own
+//!   MODEL's to say ([`super::sdk_model::operation_named`]) — a name carrying an acronym
+//!   (`GetOTelEnrichment`) is not recoverable from a method name word by word — and a method
+//!   naming no operation that model declares does not exist on the client at all, which is
+//!   the missing attribute an SDK reports for it.
 //! * A refusal is raised as `botocore.exceptions.ClientError`, carrying the service's own
 //!   error code and message under the `response` member and rendering the sentence botocore
 //!   renders, so a handler that catches one and reports `response["Error"]["Code"]` reads
-//!   the emulated service's own answer. For a service whose model carries the
+//!   the emulated service's own answer. Beside them stand the MEMBERS the refusal's own error
+//!   shape declares — an error shape is a structure like any other, so a handler reads
+//!   `response["CancellationReasons"]`, or whichever members its model gives that class, the
+//!   way it reads an answered call's own members. For a service whose model carries the
 //!   `awsQueryCompatible` modifier, this SDK's model keys the class by the LEGACY query code
 //!   the answer carries for it, so that code is what the refusal reports.
 //! * `client.exceptions.<ShapeName>` is the modelled error class for that name, a subclass
 //!   of `ClientError`, so `except client.exceptions.QueueDoesNotExist` catches exactly that
 //!   refusal and nothing else — the class for the legacy code of that same class and the
-//!   class named after the shape are ONE ([`Client`]'s exception table).
+//!   class named after the shape are ONE ([`Client`]'s exception table). A code the service's
+//!   model declares no error shape for — the AWS-common refusals, which no service's model
+//!   carries — has no class of its own in the SDK, so such a refusal is raised as the base
+//!   `ClientError` itself ([`error_shapes`]).
+//! * WHICH of those classes one call can be raised as is the CALLED OPERATION's own error
+//!   list: a refusal is raised as the modelled class for the error that operation declares
+//!   under the code the service answered, and as the base `ClientError` for every other code
+//!   — an authorization denial, a throttle, any refusal the operation models no shape for —
+//!   because an operation is answered with the errors it declares and the ones its service
+//!   declares for all of them, and nothing else ([`error_shapes`]).
 //! * DynamoDB's RESOURCE interface is supplied too ([`dynamodb`]), because it is the
 //!   interface an application stores from inside a function through:
 //!   `boto3.resource("dynamodb").Table(name)` carries the table name, its items are plain
@@ -41,6 +58,16 @@
 //!   sends a request with `urllib3.PoolManager()` — which is how AWS's own documented
 //!   custom-resource response code answers CloudFormation — reaches this emulator over the
 //!   same seam the standard library's own client rides.
+//! * The SDK reports the GENERATION it implements, under the names the SDK reports its own
+//!   version under (`boto3.__version__`, `botocore.__version__`), because a handler that logs
+//!   or branches on the SDK it was given reads them. No release of the published SDK is here
+//!   to name, so what they report is the generation and nothing finer.
+//! * A state one of the service's resources reaches has the waiter the SDK's own client
+//!   answers with: `client.get_waiter(...)` polls the operation that state's own waiter
+//!   definition names until an acceptor of it decides the wait ([`waiter`]), which is how a
+//!   handler that has just asked for a resource waits for it to be usable; a state the service
+//!   publishes no waiter for has none, which is what `waiter_names` reports and the
+//!   `ValueError` a lookup of it raises says.
 //! * A paginated operation has the paginator the SDK's own client answers with:
 //!   `client.get_paginator(...)` pages it through by driving the members its model states
 //!   ([`paginator`]), and an operation the model does not mark as paginated has none, which
@@ -80,14 +107,18 @@ mod dynamodb;
 /// The paginator a client answers with for a paginated operation.
 mod paginator;
 
+/// The waiter a client answers with for a state one of the service's resources reaches.
+mod waiter;
+
 /// The HTTP client the SDK is built on, which a managed runtime ships beside it.
 mod urllib3;
 
 /// The modules this runtime puts on a Python handler's import path, as the SDK it ships.
 ///
-/// Resolved AFTER the deployment package's own entries, so a package that ships its own
-/// `boto3` wins — which is the order a real runtime resolves them in, where the package
-/// directory precedes the runtime's own site-packages.
+/// Resolved AFTER the deployment package's own entries and after the content the function's
+/// LAYERS mount, so a package — or a layer — that ships its own `boto3` wins: that is the
+/// order a real runtime resolves them in, where the task root and the layer root's own
+/// directories precede the runtime's.
 #[must_use]
 pub fn runtime_modules() -> Vec<PackageModule> {
     [
@@ -105,6 +136,7 @@ pub fn runtime_modules() -> Vec<PackageModule> {
     ]
     .into_iter()
     .chain(paginator::modules())
+    .chain(waiter::modules())
     .chain(dynamodb::modules())
     .chain(urllib3::modules())
     .map(|(path, source)| PackageModule {
@@ -124,8 +156,9 @@ pub fn runtime_modules() -> Vec<PackageModule> {
 /// through.
 #[must_use]
 pub fn pagination_config(service: &str, operation: &str) -> String {
+    let operation = modelled_operation(service, operation);
     let held = super::sdk_model::client_exports(service);
-    let Some(paged) = held.pagination.get(operation) else {
+    let Some(paged) = held.pagination.get(operation.as_str()) else {
         return "{}".to_string();
     };
     ::serde_json::json!({
@@ -137,15 +170,78 @@ pub fn pagination_config(service: &str, operation: &str) -> String {
     .to_string()
 }
 
+/// The error SHAPES the service `service` declares, as the list a client reads its own
+/// exception classes off — or, for `Some(operation)`, the shapes THAT operation can be answered
+/// with. Empty for a service this emulator holds no model for, and for an operation it holds no
+/// model of.
+///
+/// An SDK has an exception class for each error its service's model declares and for nothing
+/// else, so the service's list is what decides whether a name has a class at all: a code the
+/// model declares no error shape for — the AWS-common refusals every service answers, which no
+/// service's model carries — has no class in the SDK and is handed over as the base
+/// [`ClientError`](BOTOCORE_EXCEPTIONS_SOURCE).
+///
+/// WHICH of those classes one answered call can be is narrower, and that is what the
+/// `operation` list answers: a call is answered with the errors the operation declares plus the
+/// ones its service declares for every operation, so a code outside that list is a refusal the
+/// operation models no shape for and is raised as the base class however many other operations
+/// of the service do model it.
+///
+/// Read from the same reading of that model every other question about the service is answered
+/// from ([`super::sdk_model`]), so the classes this SDK has are the ones the service really
+/// declares.
+#[must_use]
+pub fn error_shapes(service: &str, operation: Option<&str>) -> String {
+    let held = super::sdk_model::client_exports(service);
+    let Some(operation) = operation else {
+        return ::serde_json::json!(held.errors).to_string();
+    };
+    let operation = modelled_operation(service, operation);
+    ::serde_json::json!(held
+        .operation_errors
+        .get(operation.as_str())
+        .cloned()
+        .unwrap_or_default())
+    .to_string()
+}
+
+/// The operation `asked` names, under the spelling the service `service` names states for it
+/// ([`super::sdk_model::operation_named`]).
+///
+/// Every question answered out of a called service's model is a question about ONE of its
+/// operations, and the name asking it arrives from an SDK CLIENT, which derived it from the
+/// method a handler called: an operation whose name carries an acronym is asked about under
+/// that SDK's own casing of the method name rather than under the service's. So the name is
+/// resolved to the model's spelling first, and a name that model declares no operation of is
+/// asked exactly as it arrived — a question about an operation the service does not have,
+/// which its model answers nothing for.
+fn modelled_operation(service: &str, asked: &str) -> String {
+    super::sdk_model::operation_named(service, asked)
+        .modelled()
+        .unwrap_or(asked)
+        .to_string()
+}
+
 /// `botocore`: the package the client interface and the exceptions live under.
 ///
 /// `xform_name` lives here because that is where the SDK keeps it: it is the one rule that
 /// turns a model's own member or operation name into the Python one an SDK reports it under
 /// (`TableName` -> `table_name`, `LatestStreamARN` -> `latest_stream_arn`).
+///
+/// `search_path` lives here for the same reason: reading the value a path of member names
+/// reaches in one answer is what the SDK's own data-driven interfaces are written over — the
+/// paginator's continuation and result members ([`paginator`]) and a waiter's acceptors
+/// ([`waiter`]) — so the two drive ONE reader rather than a reading each.
 const BOTOCORE_SOURCE: &str = r#"
 """The AWS SDK for Python's lower half, as this runtime supplies it."""
 
 import re
+
+# The GENERATION of the SDK these modules implement, which is the one a managed `python3.x`
+# runtime ships: a handler reads it to report the SDK it was given. It is not a published
+# release of the SDK — no release of one is here to name — so it names the generation and
+# nothing finer.
+__version__ = "1.0.0"
 
 _first_cap_regex = re.compile("(.)([A-Z][a-z]+)")
 _number_cap_regex = re.compile("([a-z])([0-9]+)")
@@ -166,6 +262,37 @@ def xform_name(name, sep="_"):
     first = _first_cap_regex.sub(r"\1" + sep + r"\2", name)
     numbered = _number_cap_regex.sub(r"\1" + sep + r"\2", first)
     return _end_cap_regex.sub(r"\1" + sep + r"\2", numbered).lower()
+
+
+def _resolve(held, steps):
+    """The value the remaining `steps` of a path reach in `held`."""
+    if not steps:
+        return held
+    step = steps[0]
+    rest = steps[1:]
+    each = step.endswith("[]")
+    name = step[:-2] if each else step
+    if name:
+        if not isinstance(held, dict):
+            return None
+        held = held.get(name)
+    if not each:
+        return _resolve(held, rest)
+    if not isinstance(held, list):
+        return None
+    return [_resolve(element, rest) for element in held]
+
+
+def search_path(document, expression):
+    """The value `expression` names in `document`, or `None` where it holds none.
+
+    An expression is the member names from the root of an answer, separated by dots, so a
+    member of a nested structure is reached the way the model states it; `[]` after a list
+    member means every element of it, which is how the SDK's own data names a member of each
+    structure of a list. A path the answer does not carry reaches nothing.
+    """
+    return _resolve(document, [step for step in str(expression).split(".") if step])
+
 "#;
 
 /// `botocore.exceptions`: the exception types a handler catches.
@@ -211,6 +338,20 @@ class PaginationError(BotoCoreError):
 
 class OperationNotPageableError(BotoCoreError):
     fmt = "Operation cannot be paginated: {operation_name}"
+
+
+class WaiterError(BotoCoreError):
+    """A wait ended without the state it was waiting for, and why.
+
+    `last_response` is the answer the wait ended on, which is where a handler reads what the
+    resource's state really was.
+    """
+
+    fmt = "Waiter {name} failed: {reason}"
+
+    def __init__(self, name, reason, last_response):
+        BotoCoreError.__init__(self, name=name, reason=reason)
+        self.last_response = last_response
 
 
 class ReadTimeoutError(BotoCoreError):
@@ -603,6 +744,7 @@ const BOTOCORE_CLIENT_SOURCE: &str = r##"
 import base64
 import json
 
+from botocore import xform_name
 from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
@@ -621,20 +763,47 @@ _host = __import__("_lambda_host")
 # rather than to every client, because the token is a database login's, not an API call's.
 _DB_AUTH_TOKEN_SERVICES = ("rds",)
 
-# The input members a call carries BYTES in, by service. Every protocol this SDK speaks
-# carries a blob as base64 text, so the bytes a handler passes in one of these are encoded
-# before the call is made; a `str` is encoded as UTF-8 first, which is what a client does
-# with a text body. The members of the ANSWER that carry bytes are named by the answer
-# itself, so nothing about them is listed here.
+# The MANAGED-TRANSFER methods the SDK adds to the Amazon S3 client and to no other, by the
+# name a handler calls each of them under: "upload_fileobj", "download_fileobj",
+# "upload_file" and "download_file" are documented on that client beside its operations, so
+# a handler that moves an object through a buffer or through the function's own ephemeral
+# storage calls them rather than an operation. They are the client's and not the service's:
+# each is one `PutObject` or `GetObject` made through this same client.
+_S3_TRANSFER_SERVICES = ("s3",)
+_S3_TRANSFER_METHODS = (
+    "upload_fileobj",
+    "download_fileobj",
+    "upload_file",
+    "download_file",
+)
+
+# The input members a call carries BYTES in, by service, keyed by the service's token with
+# its hyphens dropped — the one spelling both of a two-word token's forms compact to, so a
+# client built with either reaches the same entry. Every protocol this SDK speaks carries a
+# blob as base64 text, so the bytes a handler passes in one of these are encoded before the
+# call is made; a `str` is encoded as UTF-8 first, which is what a client does with a text
+# body. The members of the ANSWER that carry bytes are named by the answer itself, so
+# nothing about them is listed here.
 _BLOB_PARAMETERS = {
     "s3": ("Body",),
     "appconfig": ("Content",),
     "apigatewaymanagementapi": ("Data",),
+    # The IoT data plane carries the MQTT message and the shadow state document it is given
+    # at one member name, whichever operation is called: `payload`.
+    "iotdata": ("payload",),
+    "iotdataplane": ("payload",),
 }
 
 
 def _operation_name(method):
-    """The operation a client method names: `send_message` -> `SendMessage`."""
+    """The operation a client method names: `send_message` -> `SendMessage`.
+
+    WHICH operation of the called service a name is, and how that service spells it, is that
+    service's own model's to say: the runtime resolves this name against the model before it
+    builds the request, so an operation whose name carries an acronym (`GetOTelEnrichment`) is
+    reached under the spelling the service itself gives it rather than under the one a method
+    name's words give.
+    """
     return "".join(part[:1].upper() + part[1:] for part in method.split("_") if part)
 
 
@@ -696,14 +865,72 @@ def _epoch_seconds(value):
     return int((value - datetime.datetime(1970, 1, 1)).total_seconds())
 
 
+def _file_like_bytes(value):
+    """The bytes a FILE-LIKE value carries, read from where it stands, or `None`.
+
+    An SDK takes a blob input member as "bytes or seekable file-like object" (Amazon S3
+    `PutObject$Body` is documented in exactly those words), so a buffer a handler built in
+    memory and a file it opened are both values a call carries. It is read from the position
+    the caller left it at, which is what the SDK reads one from: a buffer written and then
+    rewound carries all of it, and one that was not carries what is left of it. Text a
+    file-like value in text mode hands back is encoded as UTF-8, the way a text body is.
+
+    `None` for a value that is not file-like at all, which leaves the refusal to the caller.
+    A value that IS file-like and whose `read` hands back neither text nor bytes answers
+    `None` too, with that read already spent: there is no way to put back what a stream
+    yielded, so such a value is unrecoverable and the caller's refusal reports the value
+    rather than its contents.
+    """
+    read = getattr(value, "read", None)
+    if not callable(read):
+        return None
+    carried = read()
+    if isinstance(carried, str):
+        return carried.encode("utf-8")
+    if isinstance(carried, (bytes, bytearray)):
+        return bytes(carried)
+    return None
+
+
+def _blob_bytes(value):
+    """The bytes a blob input member carries, in each of the forms an SDK call takes one.
+
+    The three the SDK documents: the `bytes` themselves, text (encoded as UTF-8, which is
+    what a client does with a text body), and a file-like object ([`_file_like_bytes`]).
+    `None` for anything else — the value the caller then refuses ([`_blob_type_report`]).
+    """
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return _file_like_bytes(value)
+
+
+def _blob_type_report(member, value):
+    """The report a blob member given a value no call carries is refused with.
+
+    The SDK validates the parameter before it builds the request and names the member, what
+    it was given and the forms it takes. The value is rendered AS IT STANDS, the way the
+    SDK's own report renders it: `BotoCoreError` substitutes this report into its own
+    sentence with `str.format`, which parses only the sentence's own braces and emits a
+    substituted value verbatim, so a value whose rendering carries braces reads exactly as
+    the value does.
+    """
+    return (
+        "Invalid type for parameter %s, value: %s, type: %s, valid types: "
+        "<class 'bytes'>, <class 'bytearray'>, file-like object" % (member, value, type(value))
+    )
+
+
 def _encoded(value):
     """A value `json` does not write by itself.
 
     Every protocol this SDK speaks carries a blob as base64 text, so the `bytes` a handler
-    passes are encoded to it, and a timestamp as the seconds since the epoch, so a
-    `datetime` a handler passes for a timestamp member is converted to them
-    ([`_epoch_seconds`]) rather than refused: a native date-time is what an SDK takes for
-    such a member. Anything else is a value this SDK cannot send, and says so.
+    passes are encoded to it — as are the bytes a SEEKABLE file-like value carries, which is
+    the form an SDK takes a blob in ([`_file_like_bytes`]) — and a timestamp as the seconds
+    since the epoch, so a `datetime` a handler passes for a timestamp member is converted to
+    them ([`_epoch_seconds`]) rather than refused: a native date-time is what an SDK takes
+    for such a member. Anything else is a value this SDK cannot send, and says so.
     """
     import datetime
 
@@ -711,6 +938,14 @@ def _encoded(value):
         return base64.b64encode(bytes(value)).decode("ascii")
     if isinstance(value, datetime.datetime):
         return _epoch_seconds(value)
+    # A blob input member takes "a seekable file-like object", so the arm offered here is
+    # narrowed to one: this hook sees EVERY value a call's document carries, not only the
+    # members a model types as a blob, and a value that merely happens to carry a `read` is
+    # not one of them.
+    if callable(getattr(value, "read", None)) and callable(getattr(value, "seek", None)):
+        carried = _file_like_bytes(value)
+        if carried is not None:
+            return base64.b64encode(carried).decode("ascii")
     raise TypeError("%r is not a value an AWS SDK call can carry" % (value,))
 
 
@@ -790,11 +1025,39 @@ def _error_code(query_code, shape):
 
 
 def _error_message(document):
+    """The message a refusal carries, as the SDK reports it on `Error.Message`.
+
+    The member as the answer carried it, where that is a value a message can be: the TEXT of
+    a string, and `None` for a service that answers a refusal whose `message` is null, which
+    is what the SDK renders the sentence of such a refusal from. Anything else — a member
+    holding a document or a number, which no refusal of this wire carries — is reported the
+    way a document carrying no message at all is, because `Error.Message` is a string.
+    """
     for member in ("message", "Message", "errorMessage"):
-        text = document.get(member)
-        if isinstance(text, str):
-            return text
+        if member not in document:
+            continue
+        held = document[member]
+        if held is None or isinstance(held, str):
+            return held
     return ""
+
+
+def _member_of(document, carried):
+    """The value `document` holds for the member the wire carries under `carried`.
+
+    Answers the value and whether the document carried the member at all, so a member it
+    carried as null is reported as the null the service answered rather than as absent. The key
+    is the member's own on the wire; a protocol that spells one in a different CASE — the
+    message of an AWS JSON refusal, which travels as `message` — carries the same member, so a
+    key differing from it only in case answers too.
+    """
+    if carried in document:
+        return document[carried], True
+    folded = str(carried).lower()
+    for held in document:
+        if isinstance(held, str) and held.lower() == folded:
+            return document[held], True
+    return None, False
 
 
 class _ClientExceptions:
@@ -803,13 +1066,29 @@ class _ClientExceptions:
     def __init__(self, service_name):
         self._service_name = service_name
         self._classes = {"ClientError": ClientError}
+        self._declared = {}
 
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
         return self.from_code(name)
 
-    def from_code(self, code, shape=None):
+    def _modelled(self, operation=None):
+        """The error shapes DECLARED: the called service's own, or one operation's.
+
+        An SDK carries one exception class per error its service declares, so the service's
+        list is what says whether a name has a class of its own at all; an OPERATION's list is
+        what says which of those classes a call of it can be answered with. Read once per
+        client and per operation asked about, from the service's own model.
+        """
+        key = operation or ""
+        held = self._declared.get(key)
+        if held is None:
+            held = frozenset(json.loads(_host.error_shapes(self._service_name, key)))
+            self._declared[key] = held
+        return held
+
+    def from_code(self, code, shape=None, operation=None):
         """The class for one error code, which is the class the modelled SHAPE names too.
 
         This SDK's model keys a query-compatible service's error class by the LEGACY code,
@@ -817,15 +1096,25 @@ class _ClientExceptions:
         `except client.exceptions.<Shape>` catches the refusal whose reported code is the
         legacy one. `shape` is the shape the answer named, which is what ties the two
         together; a lookup by either name answers the same class however they are reached.
+
+        A name the service's model declares NO error shape for has no class of its own in the
+        SDK — the AWS-common refusals every service answers are the ones no model carries —
+        so the base class is what it answers and what such a refusal is raised as. `operation`
+        narrows that to the errors ONE call can be answered with: a code the operation it names
+        declares no shape for is the base class too.
         """
-        held = self._classes.get(code)
-        if held is None and shape:
-            held = self._classes.get(shape)
+        declared = self._modelled(operation)
+        named = None
+        for candidate in (shape, code):
+            if candidate and candidate in declared:
+                named = candidate
+                break
+        if named is None:
+            return ClientError
+        held = self._classes.get(named)
         if held is None:
-            held = type(str(shape or code), (ClientError,), {})
-        self._classes[code] = held
-        if shape:
-            self._classes[shape] = held
+            held = type(str(named), (ClientError,), {})
+            self._classes[named] = held
         return held
 
 
@@ -858,6 +1147,7 @@ class Client:
         aws_access_key_id=None,
         aws_secret_access_key=None,
         aws_session_token=None,
+        endpoint_url=None,
         **_ignored
     ):
         import os
@@ -879,9 +1169,14 @@ class Client:
         self._credentials = _supplied_credentials(
             aws_access_key_id, aws_secret_access_key, aws_session_token
         )
-        self._endpoint_url = "https://%s.%s.amazonaws.com" % (
-            service_name,
-            self._region_name,
+        # WHERE this client's calls are addressed: "The complete URL to use for the
+        # constructed client", which the SDK sends every call of this client to. A client
+        # built with none is addressed at the service's own regional endpoint, and that is
+        # what it reports; an API whose resource is named only by its endpoint — the
+        # `@connections` surface of a WebSocket api — is reachable no other way.
+        self._configured_endpoint = endpoint_url if endpoint_url else ""
+        self._endpoint_url = self._configured_endpoint or (
+            "https://%s.%s.amazonaws.com" % (service_name, self._region_name)
         )
         self.exceptions = _ClientExceptions(service_name)
         self.meta = _ClientMeta(
@@ -899,6 +1194,14 @@ class Client:
                     "'%s' object has no attribute '%s'" % (self._service_name, name)
                 )
             return self._db_auth_token
+        # The managed transfers the SDK adds to the Amazon S3 client, and to no other client
+        # ([`_S3_TRANSFER_METHODS`]).
+        if name in _S3_TRANSFER_METHODS:
+            if self._service_name not in _S3_TRANSFER_SERVICES:
+                raise AttributeError(
+                    "'%s' object has no attribute '%s'" % (self._service_name, name)
+                )
+            return getattr(self, "_transfer_" + name)
         operation_name = _operation_name(name)
 
         def method(**parameters):
@@ -951,6 +1254,26 @@ class Client:
             getattr(self, operation_name), _operation_name(operation_name), config
         )
 
+    def get_waiter(self, waiter_name):
+        """The waiter of that name, which polls this client until the state it waits for.
+
+        WHICH operation it polls, what it accepts and how long it waits are the service's own
+        waiter definition's; a state this service publishes no waiter for does not exist,
+        which is what the SDK says rather than polling something else.
+        """
+        # Imported here rather than at module scope, like the paginator above: a handler that
+        # waits for nothing pays nothing for the waiter interface's own module.
+        from botocore.waiter import waiter_for
+
+        return waiter_for(self, self._service_name, waiter_name)
+
+    @property
+    def waiter_names(self):
+        """The waiters this client has, under the names the SDK reports them by."""
+        from botocore.waiter import waiter_names
+
+        return waiter_names(self._service_name)
+
     def _pagination(self, operation_name):
         """How the named operation is paged through, as its own model states it."""
         return json.loads(
@@ -958,6 +1281,95 @@ class Client:
         )
 
     def close(self):
+        return None
+
+    def _transfer_upload_fileobj(
+        self, Fileobj, Bucket, Key, ExtraArgs=None, Callback=None, Config=None
+    ):
+        """`upload_fileobj`: "Upload a file-like object to S3."
+
+        The object is read from where it stands ([`_file_like_bytes`]) and written with one
+        `PutObject`, carrying every member `ExtraArgs` names ("Extra arguments that may be
+        passed to the client operation") — which is how a transfer states the object's
+        `ContentType`, its metadata or its encryption. `Callback` is told how many bytes were
+        transferred, as a transfer's progress callback is.
+
+        "The file-like object must be in binary mode": the transfer itself checks that the
+        value it was handed is one it can read, before it reads anything, and says which
+        method it must carry.
+        """
+        if not callable(getattr(Fileobj, "read", None)):
+            raise ValueError("Fileobj must implement read")
+        carried = _file_like_bytes(Fileobj)
+        if carried is None:
+            raise ParamValidationError(report=_blob_type_report("Fileobj", Fileobj))
+        parameters = dict(ExtraArgs or {})
+        parameters.update(Bucket=Bucket, Key=Key, Body=carried)
+        self._call("PutObject", parameters)
+        if Callback is not None:
+            Callback(len(carried))
+        return None
+
+    def _transfer_download_fileobj(
+        self, Bucket, Key, Fileobj, ExtraArgs=None, Callback=None, Config=None
+    ):
+        """`download_fileobj`: "Download an object from S3 to a file-like object."
+
+        One `GetObject`, whose body is written to the object the caller handed in — which is
+        where a handler that reads an object it then parses in memory puts it. The value is
+        checked for the method it has to carry first, as the upload above is.
+        """
+        if not callable(getattr(Fileobj, "write", None)):
+            raise ValueError("Fileobj must implement write")
+        parameters = dict(ExtraArgs or {})
+        parameters.update(Bucket=Bucket, Key=Key)
+        answered = self._call("GetObject", parameters)
+        # The answer side hands a blob over as a stream or as its own bytes ([`_blob_bytes`]
+        # reads either), so a `Body` that is neither is no object this transfer can write:
+        # writing nothing and reporting success would be indistinguishable from an empty
+        # object, which is a different answer.
+        carried = _blob_bytes(answered.get("Body"))
+        if carried is None:
+            raise SdkCallNotMade(
+                detail="GetObject answered a Body this SDK cannot read as bytes"
+            )
+        Fileobj.write(carried)
+        if Callback is not None:
+            Callback(len(carried))
+        return None
+
+    def _transfer_upload_file(
+        self, Filename, Bucket, Key, ExtraArgs=None, Callback=None, Config=None
+    ):
+        """`upload_file`: "Upload a file to an S3 object", named by its path.
+
+        The path is the function's own — the ephemeral storage a handler writes its working
+        files to — and the upload is the one above over the file's own bytes. WHICH paths a
+        run can open at all is the runtime's own file layer's to decide, not this transfer's:
+        `open` dispatches there, so a path that layer does not serve is refused by it.
+        """
+        with open(Filename, "rb") as held:
+            return self._transfer_upload_fileobj(
+                held, Bucket, Key, ExtraArgs=ExtraArgs, Callback=Callback, Config=Config
+            )
+
+    def _transfer_download_file(
+        self, Bucket, Key, Filename, ExtraArgs=None, Callback=None, Config=None
+    ):
+        """`download_file`: "Download an S3 object to a file", named by its path.
+
+        The object is fetched BEFORE the path is opened, so a download the service refused
+        leaves whatever stood at that path untouched rather than truncated — the ordering a
+        transfer that stages its download has.
+        """
+        import io
+
+        buffered = io.BytesIO()
+        self._transfer_download_fileobj(
+            Bucket, Key, buffered, ExtraArgs=ExtraArgs, Callback=Callback, Config=Config
+        )
+        with open(Filename, "wb") as held:
+            held.write(buffered.getvalue())
         return None
 
     def generate_presigned_url(
@@ -1012,6 +1424,7 @@ class Client:
                 self._region_name,
                 json.dumps(self._sent(parameters), default=_encoded),
                 self._credentials,
+                self._configured_endpoint,
             )
         )
         refused = answered.get("refused")
@@ -1058,26 +1471,34 @@ class Client:
             "Error": {"Code": code, "Message": _error_message(document)},
             "ResponseMetadata": metadata,
         }
-        raise self.exceptions.from_code(code, shape)(response, operation_name)
+        # The members the refusal's own error SHAPE declares stand at the TOP of the answer it
+        # is raised with, beside `Error` and `ResponseMetadata`: an error shape is a structure
+        # like any other, so a handler reads `error.response["CancellationReasons"]` — or any
+        # other member its model gives that class — the way it reads an answered call's own
+        # members. WHICH members one carries, and the key the wire carries each of them in, is
+        # the called service's model's to say ([`super::aws_api::Answer::error_members`]); the
+        # value is the service's own, exactly as it answered it.
+        for member, carried in (answered.get("errorMembers") or {}).items():
+            held, present = _member_of(document, carried)
+            if present:
+                response[member] = held
+        raise self.exceptions.from_code(code, shape, operation_name)(response, operation_name)
 
     def _sent(self, parameters):
         """The call's parameters, with every byte-carrying member encoded as base64."""
-        members = _BLOB_PARAMETERS.get(self._service_name, ())
+        members = _BLOB_PARAMETERS.get(self._service_name.replace("-", ""), ())
         if not members:
             return parameters
         sent = dict(parameters)
         for member in members:
             if member not in sent:
                 continue
-            value = sent[member]
-            if isinstance(value, str):
-                value = value.encode("utf-8")
-            if not isinstance(value, (bytes, bytearray)):
+            carried = _blob_bytes(sent[member])
+            if carried is None:
                 raise ParamValidationError(
-                    report="Invalid type for parameter %s: this SDK carries it as bytes "
-                    "or as a string" % (member,)
+                    report=_blob_type_report(member, sent[member])
                 )
-            sent[member] = base64.b64encode(bytes(value)).decode("ascii")
+            sent[member] = base64.b64encode(carried).decode("ascii")
         return sent
 
     def _raise_refusal(self, refused, answered, operation_name):
@@ -1087,9 +1508,13 @@ class Client:
                 service_name=self._service_name, known_service_names=detail
             )
         if refused == "unknown_operation":
+            # An SDK carries a method per operation its service's model declares and no other,
+            # so a method naming no operation of that service does not exist on the client at
+            # all: the attribute is missing, which is what the SDK says, and the name it names
+            # is the one the caller asked for.
             raise AttributeError(
                 "'%s' object has no attribute '%s'"
-                % (self._service_name, operation_name)
+                % (self._service_name, xform_name(operation_name))
             )
         if refused == "timed_out":
             raise ReadTimeoutError(endpoint_url=self._endpoint_url)
@@ -1101,6 +1526,11 @@ const BOTO3_SOURCE: &str = r#"
 """The AWS SDK for Python, as this runtime supplies it."""
 
 from boto3.session import Session
+
+# The GENERATION of the SDK these modules implement, reported the way the SDK reports its own
+# (`boto3.__version__`), and the same generation its lower half reports
+# (`botocore.__version__`).
+__version__ = "1.0.0"
 
 
 def client(*args, **kwargs):

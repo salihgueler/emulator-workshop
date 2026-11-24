@@ -29,12 +29,25 @@
 //! encryption and delete-on-termination define the volume, and the AMI's own mapping answers
 //! the members the launch left out ([`crate::state::ComAmazonawsEc2Amazonec2State::launch_root_block_device`]
 //! is where the two are read into one device, the Region's EBS encryption default included).
+//! An entry that names a `KmsKeyId` without asking for encryption names a volume that cannot
+//! be created, so the launch is refused the parameter-dependency error before anything else;
+//! an entry whose key KMS will not produce a data key under launches the instance and leaves
+//! it the termination the clock owes it instead of `running`
+//! ([`crate::state::launch_volume_encryption_keys`] is where the keys of one launch are read,
+//! and [`crate::state::ComAmazonawsEc2Amazonec2State::withdraw_launch_under_unusable_volume_key`]
+//! is what the refusal leaves behind).
 //! Hibernation is admitted against THAT volume: "set to true to enable your instance for
 //! hibernation" is valid "only if the instance meets the hibernation prerequisites", of which
 //! an encrypted root volume is one, so a launch asking for it over a root device that would
 //! not be encrypted is refused `UnsupportedHibernationConfiguration` before anything is
 //! created. An entry for any OTHER device neither moves the root device nor creates a volume
 //! of its own here.
+//!
+//! The MOVES every instance of a launch then makes are published as they fall due: an
+//! instance's state change is an event of the account's default EventBridge bus
+//! ([`crate::state::InstanceStateNotification`]), so the `pending` the launch answers and the
+//! `running` — or the `terminated` an unusable volume key owes it — reach a client watching
+//! the bus without it calling EC2 again.
 //!
 //! An `ImageId` may name a Systems Manager parameter instead of an AMI — "alternatively, you
 //! can specify a Systems Manager parameter […] The Systems Manager parameter will resolve to
@@ -382,7 +395,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             MONITORING_STATE_DISABLED, MONITORING_STATE_ENABLED,
             PendingTransition, ReservationRecord,
             DEFAULT_INSTANCE_TYPE,
-            DEFAULT_SOURCE_DEST_CHECK, MAX_IAM_INSTANCE_PROFILE_ASSOCIATIONS,
+            DEFAULT_SOURCE_DEST_CHECK, MAX_BLOCK_DEVICE_MAPPINGS,
+            MAX_IAM_INSTANCE_PROFILE_ASSOCIATIONS,
             MAX_INSTANCES_PER_RUN,
             MAX_SECURITY_GROUPS_PER_INSTANCE, MAX_STORED_BYTES, MAX_STORED_INSTANCES,
             MAX_NETWORK_INTERFACES, MAX_USER_DATA_BYTES, RUN_INSTANCES_TAGGABLE_RESOURCES,
@@ -452,29 +466,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // value of $Default uses the default version of the launch template.
                     // Default: The default version of the launch template"
                     // (`LaunchTemplateSpecification$Version`), resolved through the one
-                    // reading of that member this crate has. Only its VERSION-NOT-FOUND
-                    // verdict is re-worded here, in this operation's own recorded sentence
-                    // (`crate::state::specified_launch_template_version_not_found`): a
-                    // launch that pinned a version the template never minted is told which
-                    // version of which template could not be found.
-                    let version = match crate::state::resolve_launch_template_version(
-                        record,
-                        requested_version,
-                    ) {
-                        Ok(version) => version,
-                        Err(crate::scaffolded::Scaffolded::ServiceError(refusal))
-                            if refusal.code
-                                == crate::state::INVALID_LAUNCH_TEMPLATE_ID_VERSION_NOT_FOUND =>
-                        {
-                            return Err(
-                                crate::state::specified_launch_template_version_not_found(
-                                    &launch_template_id,
-                                    requested_version,
-                                ),
-                            );
-                        }
-                        Err(refusal) => return Err(refusal),
-                    };
+                    // reading of that member this crate has — which refuses a version the
+                    // template never minted in the sentence a launch answers
+                    // (`crate::state::specified_launch_template_version_not_found`): the
+                    // caller is told which version of which template could not be found.
+                    let version =
+                        crate::state::resolve_launch_template_version(record, requested_version)?;
                     // The pair this launch resolved, kept for the two system tags every
                     // instance it mints carries.
                     launched_template = Some((launch_template_id.clone(), version));
@@ -493,6 +490,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 launch_overlaid_with_template(input, &data)?
             }
         };
+        // Whether this launch is a PROBE: `DryRun` "checks whether you have the required
+        // permissions for the action, WITHOUT ACTUALLY MAKING THE REQUEST, and provides an
+        // error response. If you have the required permissions, the error response is
+        // DryRunOperation" (`RunInstancesRequest$DryRun`). So a probe is answered once the
+        // request's own values have been read and the resources it NAMES resolved — which is
+        // where the arm below sits — and before the resources it named are read AGAINST EACH
+        // OTHER, which is part of carrying the launch out. The recorded contract draws that
+        // line exactly: a probe whose network interfaces and instance-level members cannot
+        // be given together is answered that parameter combination, while one naming a
+        // security group of another VPC than the subnet it lands in is answered the verdict.
+        let probe = input.dry_run == Some(true);
         // The combination rule above, asked of the launch as RESOLVED: the facts a launch
         // expresses are the facts of the merged parameters, so a launch whose interfaces come
         // from its template and whose subnet, security groups or primary private address come
@@ -543,7 +551,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .as_ref()
             .is_some_and(|addresses| !addresses.is_empty())
             || input.ipv6_address_count.is_some_and(|count| count > 0)
-            || interface_requests.iter().any(|interface| interface.ipv6)
+            || input
+                .network_interfaces
+                .iter()
+                .flatten()
+                .any(interface_asks_for_ipv6)
         {
             return Err(Scaffolded::not_implemented(
                 "RunInstances with IPv6 addresses",
@@ -625,6 +637,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )?;
             }
         }
+        // "Each resource can have up to 50 tags" — [`crate::state::MAX_TAGS_PER_RESOURCE`],
+        // the count every create of this crate holds its tag payload to
+        // ([`crate::state::tags_from_specifications`]). A launch's entries are retained by
+        // each resource it creates of their type, so the COUNT per type is bounded here
+        // beside the per-tag lengths above: without it one request could hand a resource
+        // more tags than it may hold, and retain them on every record the launch mints.
+        for resource_type in RUN_INSTANCES_TAGGABLE_RESOURCES {
+            let asked = crate::state::launch_resource_tags(
+                input.tag_specifications.as_deref().unwrap_or_default(),
+                resource_type,
+            )
+            .len();
+            if asked > crate::state::MAX_TAGS_PER_RESOURCE {
+                return Err(Scaffolded::tag_limit_exceeded(format!(
+                    "The request carries {asked} tags, above the maximum of {max} per resource",
+                    max = crate::state::MAX_TAGS_PER_RESOURCE,
+                )));
+            }
+        }
         // Each member below is CLONED into every instance the request mints, so a
         // count ceiling on `MaxCount` alone does not bound the BYTES one request can
         // retain: each needs a size bound of its own.
@@ -649,6 +680,69 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                  {MAX_SECURITY_GROUPS_PER_INSTANCE} security groups, not {named_groups}"
             )));
         }
+        // "[Default VPC] The names of the security groups"
+        // (`RunInstancesRequest$SecurityGroups`): a NAME is the default VPC's spelling of a
+        // group, the id being how a group of any other network is named
+        // (`$SecurityGroupIds`) — so a launch that names the SUBNET it goes into gives its
+        // groups by id, and one that names them by name beside a subnet has given two members
+        // that cannot be served together. Asked of the RESOLVED launch, so a name and a
+        // subnet that reached it from its launch template are held to the same rule, and
+        // asked HERE, with the rest of the parameter validation and BEFORE the DryRun arm: a
+        // request whose own members cannot hold together is refused for that whether or not
+        // it was only a probe.
+        if input
+            .subnet_id
+            .as_deref()
+            .is_some_and(|subnet_id| !subnet_id.is_empty())
+            && input
+                .security_groups
+                .iter()
+                .flatten()
+                .any(|group_name| !group_name.is_empty())
+        {
+            return Err(crate::state::parameters_cannot_be_combined(
+                "groupName", "subnet",
+            ));
+        }
+        // `BlockDeviceMappings` carries no modelled `@length` either, and every entry of it is
+        // walked below — the `KmsKeyId`/`Encrypted` pairing, the root device overlay, and the
+        // keys this launch asks the service that owns them about — so the list needs a ceiling
+        // of its own beside the count one, and it has to dominate all three: without it one
+        // request could name a list as long as its body has room for and turn it into that much
+        // work before any other bound is reached.
+        let named_mappings = input.block_device_mappings.as_ref().map_or(0, Vec::len);
+        if named_mappings > MAX_BLOCK_DEVICE_MAPPINGS {
+            return Err(Scaffolded::invalid_parameter_value(format!(
+                "An instance may be launched with at most {MAX_BLOCK_DEVICE_MAPPINGS} block \
+                 device mappings, not {named_mappings}"
+            )));
+        }
+        // "If KmsKeyId is specified, the encrypted state must be true" — the rule the same
+        // pair of members carries wherever a volume is created
+        // (`CreateVolumeRequest$KmsKeyId`): a key names HOW a volume is encrypted, so an
+        // entry naming one without asking for encryption names a volume Amazon EC2 cannot
+        // create, and the half the request left out is what it got wrong — EC2's parameter
+        // DEPENDENCY refusal rather than a bad value. Asked of EVERY `BlockDeviceMappings`
+        // entry of the RESOLVED launch, so a mapping that reached the launch from its launch
+        // template is held to it exactly as one the request spelled out is, and asked HERE,
+        // with the rest of the parameter validation and before the DryRun arm: a request
+        // whose parameters cannot hold together is refused for that whether or not it was
+        // only a probe.
+        for mapping in input.block_device_mappings.iter().flatten() {
+            let Some(ebs) = mapping.ebs.as_ref() else {
+                continue;
+            };
+            if ebs
+                .kms_key_id
+                .as_deref()
+                .is_some_and(|key_id| !key_id.is_empty())
+                && ebs.encrypted != Some(true)
+            {
+                return Err(Scaffolded::invalid_parameter_dependency(
+                    "KmsKeyId", "Encrypted",
+                ));
+            }
+        }
 
         // "The name or Amazon Resource Name (ARN) of an IAM instance profile"
         // (`RunInstancesRequest$IamInstanceProfile`): a launch that names one gives every
@@ -657,8 +751,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // so a profile cannot be spelled one way here and another there — BEFORE the store
         // is touched. A reference this service cannot act on refuses the whole launch
         // rather than being accepted and dropped.
+        //
+        // And the profile a launch names has to EXIST: the instance would run as it, so a
+        // name the account's IAM records hold no profile under names no profile the instance
+        // could ever run as, and the launch is refused for that member
+        // ([`crate::state::unheld_iam_instance_profile`]) — a `DryRun` probe included,
+        // because this reads the launch's own member rather than the launch this handler
+        // would have assembled. That is the recorded answer to a launch, probe or not, that
+        // names a role's name where an instance profile's belongs.
         let iam_instance_profile = match input.iam_instance_profile.as_ref() {
-            Some(specification) => Some(resolve_iam_instance_profile(&*self.engine, specification)?),
+            Some(specification) => {
+                let resolved = resolve_iam_instance_profile(&*self.engine, specification)?;
+                if let Some(refusal) = crate::state::unheld_iam_instance_profile(
+                    ctx,
+                    &request_region(ctx.parts()),
+                    specification,
+                )
+                .await
+                {
+                    return Err(refusal);
+                }
+                Some(resolved)
+            }
             None => None,
         };
 
@@ -692,6 +806,100 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     ))
                 })?,
         };
+
+        // The AMI this launch runs from and the ROOT BLOCK DEVICE every instance of it would
+        // be created with, read under a guard of this store that is taken, read and GIVEN
+        // BACK here — because the keys that device names are asked of the service that owns
+        // them straight after, and no lock of this store is ever held while another service
+        // is called.
+        //
+        // These two reads therefore happen under their own guard, which materialises the
+        // transitions the clock owes before reading exactly as the main guard below does — a
+        // recycled AMI past its retention period and a `pending` AMI a copy produced are among
+        // those moves, so the image this launch resolves is the image a describe would report
+        // at this instant either way.
+        //
+        // The parameter an `ImageId` of the `resolve:ssm:` form names is resolved in the same
+        // read: "the Systems Manager parameter will resolve to an AMI ID on launch". The
+        // mapping is the image catalogue's own
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::public_ssm_parameter_image_ids`]),
+        // the one place this emulator records which AMI a parameter names, so the launch runs
+        // from the image `DescribeImages` reports under that parameter and the instance
+        // reports THAT id — not the parameter it was asked for. A parameter the account can
+        // see no image under names no AMI, which is the launch's `InvalidAMIID.NotFound`: the
+        // value is well formed and there is simply no image behind it — and the value that
+        // refusal names the caller back is cut to the same bound every echoed id of this crate
+        // is ([`crate::state::echoed_resource_id`]), a parameter name carrying no modelled
+        // length of its own.
+        //
+        // "The block device mapping, which defines the EBS volumes and instance store volumes
+        // to attach to the instance at launch" (`RunInstancesRequest$BlockDeviceMappings`):
+        // the root device every instance of this launch is created with is the AMI's own with
+        // the launch's entry for that device overlaid, read through the ONE resolution of it —
+        // so the volume stored below, the prerequisite asked of it and the key asked about are
+        // the same device.
+        let (image_id, root_block_device, data_block_devices) = {
+            let state = require_service_state(&*self.engine)?;
+            let mut store = state.lock();
+            store.materialize_due_transitions();
+            let image_id = match image_alias {
+                Some(parameter) => {
+                    match store
+                        .public_ssm_parameter_image_ids(::engine::emulator_account_id())
+                        .remove(&parameter)
+                    {
+                        Some(resolved) => resolved,
+                        None => {
+                            return Err(invalid_ami_id_not_found(&echoed_resource_id(&image_id)));
+                        }
+                    }
+                }
+                None => image_id,
+            };
+            let root_block_device = store
+                .launch_root_block_device(
+                    Some(&image_id),
+                    input.block_device_mappings.as_deref().unwrap_or_default(),
+                    &region,
+                )
+                .map(|(_, ebs)| ebs);
+            // And the devices the mapping names BESIDE the root one, read through the one
+            // resolution of those: each is a volume this launch creates for every instance
+            // it mints.
+            let data_block_devices = store.launch_data_block_devices(
+                Some(&image_id),
+                input.block_device_mappings.as_deref().unwrap_or_default(),
+                &region,
+            );
+            (image_id, root_block_device, data_block_devices)
+        };
+
+        // WHETHER THE VOLUMES THIS LAUNCH WOULD CREATE CAN EXIST AT ALL under the keys they
+        // name, asked of the service that owns those keys and asked BEFORE this store's guard
+        // is taken, because the ask is a call into another service: "Amazon EBS … requests a
+        // data key from KMS" for an encrypted volume, so a key that will not produce one —
+        // disabled, pending deletion, in a state KMS will not use, or naming no key of the
+        // account — leaves the instance with no root volume to boot from. The launch is still
+        // ACCEPTED and answers the `pending` instances it minted: what the key refuses is
+        // those instances coming up, which is recorded as the termination the clock then owes
+        // each of them ([`crate::state::ComAmazonawsEc2Amazonec2State::withdraw_launch_under_unusable_volume_key`]).
+        // A key that will serve, and an emulator with no KMS to ask, leave every instance on
+        // the ordinary path to `running`.
+        //
+        // A `DryRun` probe asks nothing of KMS: it is answered below without creating
+        // anything, and a data key is requested for volumes that are really being created.
+        let mut volume_key_refusal = None;
+        if !probe {
+            for key_id in crate::state::launch_volume_encryption_keys(
+                root_block_device.as_ref(),
+                input.block_device_mappings.as_deref().unwrap_or_default(),
+            ) {
+                volume_key_refusal = crate::state::volume_key_refusal(ctx, &region, &key_id).await;
+                if volume_key_refusal.is_some() {
+                    break;
+                }
+            }
+        }
 
         let state = require_service_state(&*self.engine)?;
         let mut store = state.lock();
@@ -727,31 +935,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        // The parameter an `ImageId` of the `resolve:ssm:` form names, resolved: "the Systems
-        // Manager parameter will resolve to an AMI ID on launch". The mapping is the image
-        // catalogue's own ([`crate::state::ComAmazonawsEc2Amazonec2State::public_ssm_parameter_image_ids`]),
-        // the one place this emulator records which AMI a parameter names, so the launch runs
-        // from the image `DescribeImages` reports under that parameter and the instance
-        // reports THAT id — not the parameter it was asked for. A parameter the account can
-        // see no image under names no AMI, which is the launch's `InvalidAMIID.NotFound`: the
-        // value is well formed and there is simply no image behind it — and the value that
-        // refusal names the caller back is cut to the same bound every echoed id of this crate
-        // is ([`crate::state::echoed_resource_id`]), a parameter name carrying no modelled
-        // length of its own.
-        let image_id = match image_alias {
-            Some(parameter) => {
-                match store
-                    .public_ssm_parameter_image_ids(::engine::emulator_account_id())
-                    .remove(&parameter)
-                {
-                    Some(resolved) => resolved,
-                    None => {
-                        return Err(invalid_ami_id_not_found(&echoed_resource_id(&image_id)));
-                    }
-                }
-            }
-            None => image_id,
-        };
+        // The parameter an `ImageId` of the `resolve:ssm:` form names was resolved above, with
+        // the root block device this launch creates, under the guard that was given back
+        // before the volumes' keys were asked about.
 
         // "The ID of the subnet to launch the instance into" (`RunInstancesRequest$SubnetId`)
         // — and a subnet belongs to ONE Availability Zone, so a launch that named a subnet
@@ -759,6 +945,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the Region's first. A launch that named a zone keeps it; the two are checked
         // against each other by nothing here, because the model's `Placement` is what the
         // caller asked for.
+        //
+        // A launch that named NEITHER, and targets a Capacity Reservation, runs in THAT
+        // reservation's zone: a reservation reserves capacity in one Availability Zone
+        // (`CapacityReservation$AvailabilityZone`), so the zone the caller left open is the
+        // reservation's — a launch into the Region's first zone would be a launch the
+        // reservation it explicitly targeted could not hold.
+        let targeted_reservation_zone = input
+            .capacity_reservation_specification
+            .as_ref()
+            .and_then(|specification| specification.capacity_reservation_target.as_ref())
+            .and_then(|target| target.capacity_reservation_id.as_deref())
+            .filter(|capacity_reservation_id| !capacity_reservation_id.is_empty())
+            .and_then(|capacity_reservation_id| {
+                store.capacity_reservations.get(capacity_reservation_id)
+            })
+            .and_then(|record| record.view.availability_zone.clone());
         let availability_zone = if input
             .placement
             .as_ref()
@@ -771,6 +973,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .as_deref()
                 .and_then(|subnet_id| store.subnets.get(subnet_id))
                 .and_then(|subnet| subnet.availability_zone.clone())
+                .or(targeted_reservation_zone)
                 .unwrap_or(availability_zone)
         };
 
@@ -794,6 +997,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .instance_type
             .clone()
             .unwrap_or_else(|| DEFAULT_INSTANCE_TYPE.to_string());
+        // The type an instance is PLACED as has to be one the catalog holds. A launch that
+        // names it itself is held to that set by the model, but a type this launch took from
+        // a launch TEMPLATE reached here without passing it: a template stores launch
+        // PARAMETERS, so an instance type the catalog does not hold is a finding on the write
+        // that stored it (`crate::state::launch_template_warning`) and this refusal on the
+        // placement that tries to use it — through the ONE writer of that refusal
+        // ([`crate::state::unplaceable_instance_type`], which every placement of this service
+        // answers from), so a caller reads one code and one wording whichever way the type
+        // reached the launch.
+        if let Some(refusal) = crate::state::unplaceable_instance_type(Some(&instance_type)) {
+            return Err(refusal);
+        }
         // An instance type is offered per Availability Zone, not per Region: AWS does not
         // offer every type in every zone, so a launch into a zone that does not offer the
         // requested type is refused `Unsupported` rather than placed there. Asked against
@@ -810,19 +1025,91 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // launch that names more than its type can hold is refused before anything is
         // stored.
         refuse_too_many_interfaces(&planned_interfaces, &instance_type)?;
-        // "The block device mapping, which defines the EBS volumes and instance store
-        // volumes to attach to the instance at launch"
-        // (`RunInstancesRequest$BlockDeviceMappings`): the root device every instance of this
-        // launch is created with is the AMI's own with the launch's entry for that device
-        // overlaid, read through the ONE resolution of it — so the volume stored below and
-        // the prerequisite asked of it here are the same device.
-        let root_block_device = store
-            .launch_root_block_device(
-                Some(&image_id),
-                input.block_device_mappings.as_deref().unwrap_or_default(),
-                &region,
-            )
-            .map(|(_, ebs)| ebs);
+        // "You can only specify `CapacityReservationPreference` and
+        // `CapacityReservationTarget` if the `CapacityReservationPreference` is
+        // `capacity-reservations-only`" (`CapacityReservationSpecification`): any other
+        // preference describes where the instance runs INSTEAD of a reservation the request
+        // also targets, so the two members name two different placements and cannot be
+        // combined. Asked BEFORE the target is resolved, the way EC2 orders a parameter
+        // combination against a resource lookup: a request whose members cannot be served
+        // together is refused for that, not for the id it also carried.
+        if let Some(specification) = input.capacity_reservation_specification.as_ref() {
+            let targets_a_reservation = specification.capacity_reservation_target.is_some();
+            let preference = specification
+                .capacity_reservation_preference
+                .as_deref()
+                .filter(|preference| !preference.is_empty());
+            if targets_a_reservation
+                && preference.is_some_and(|preference| {
+                    preference != crate::state::CAPACITY_RESERVATION_PREFERENCE_ONLY
+                })
+            {
+                return Err(crate::state::parameters_cannot_be_combined(
+                    "capacityReservationPreference",
+                    "capacityReservationTarget",
+                ));
+            }
+        }
+        // "Use the CapacityReservationTarget parameter to explicitly target a specific
+        // Capacity Reservation or a Capacity Reservation group"
+        // (`CapacityReservationSpecification`), and a reservation serves an instance only
+        // when it "has matching attributes (instance type, platform, Availability Zone, and
+        // tenancy)" (`CapacityReservationPreference`) — so a launch that TARGETS one is held
+        // to the reservation's own instance type before anything is minted.
+        // The Capacity Reservation this launch TARGETS, resolved against the reservation
+        // store here and carried onto every instance the launch mints, so an instance never
+        // reports a reservation the account does not hold.
+        let targeted_capacity_reservation: Option<String> = match input
+            .capacity_reservation_specification
+            .as_ref()
+            .and_then(|specification| specification.capacity_reservation_target.as_ref())
+            .and_then(|target| target.capacity_reservation_id.as_deref())
+            .filter(|id| !id.is_empty())
+        {
+            None => None,
+            Some(capacity_reservation_id) => {
+                // The reservation is resolved the way this operation's validator reads a
+                // `cr-` id: a value EC2 could not have ISSUED — the all-zero placeholder
+                // among them — is malformed before any lookup, and only an issuable id the
+                // account holds no reservation under is reported not found
+                // ([`crate::state::require_known_capacity_reservation`]).
+                let reservation = crate::state::require_known_capacity_reservation(
+                    &store,
+                    capacity_reservation_id,
+                )?;
+                let reserved_instance_type = reservation.view.instance_type.clone();
+                let reserved_zone = reservation.view.availability_zone.clone();
+                let available = reservation.available_instance_count();
+                if reserved_instance_type
+                    .as_deref()
+                    .is_some_and(|reserved| reserved != instance_type)
+                {
+                    return Err(crate::state::capacity_reservation_attributes_do_not_match(
+                        capacity_reservation_id,
+                        "instance type",
+                        reserved_instance_type.as_deref().unwrap_or_default(),
+                        &instance_type,
+                    ));
+                }
+                // A reservation reserves capacity in ONE Availability Zone
+                // (`CapacityReservation$AvailabilityZone`), so a launch placed in another
+                // zone has no capacity of this reservation to take, and neither has one
+                // asking for more instances than the reservation holds — the same cause,
+                // which EC2 reports as the reservation's capacity being exceeded rather than
+                // as a bad parameter.
+                let requested_count = usize::try_from(input.max_count).unwrap_or(usize::MAX);
+                if reserved_zone
+                    .as_deref()
+                    .is_some_and(|zone| zone != availability_zone)
+                    || usize::try_from(available).unwrap_or(0) < requested_count
+                {
+                    return Err(crate::state::reservation_capacity_exceeded(
+                        capacity_reservation_id,
+                    ));
+                }
+                Some(capacity_reservation_id.to_string())
+            }
+        };
         // "Set to true to enable your instance for hibernation"
         // (`HibernationOptionsRequest$Configured`) — and hibernation has prerequisites: the
         // instance writes its memory to its root volume, so "the root volume must be an
@@ -851,6 +1138,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         } else {
             MONITORING_STATE_DISABLED
         };
+        // "The name of the key pair" (`RunInstancesRequest$KeyName`): the key pair is the
+        // credential every instance of this launch is reachable with, so a name the account
+        // holds no key pair under names a credential no instance of it could ever carry, and
+        // the launch is refused with the key pair's own not-found class rather than placed
+        // with a name that resolves to nothing — the reading `RequestSpotFleet` already gives
+        // a launch specification's key pair, so one launch path cannot accept a key pair name
+        // another refuses. Read BEFORE the DryRun arm, with the rest of the resources the
+        // request NAMES.
+        if let Some(key_name) = input
+            .key_name
+            .as_deref()
+            .filter(|key_name| !key_name.is_empty())
+        {
+            if store.key_pair_id_for_name(key_name).is_none() {
+                return Err(crate::state::invalid_key_pair_name_not_found(key_name));
+            }
+        }
         // "The name of the placement group that the instance is in"
         // (`Placement$GroupName`): a launch that names one puts every instance it mints in
         // THAT group, so the name is resolved against the placement group store here — a
@@ -868,6 +1172,49 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     return Err(crate::state::invalid_placement_group_unknown(group_name));
                 }
                 Some(group_name.to_string())
+            }
+            None => None,
+        };
+        // "The number of the partition that the instance is in. Valid only if the placement
+        // group strategy is set to `partition`" (`Placement$PartitionNumber`): a launch that
+        // names one places every instance it mints in THAT partition, so the number is read
+        // against the partition count of the group resolved above — through the ONE reading of
+        // that rule, which `ModifyInstancePlacement` shares — and a number naming no partition
+        // of that group refuses the launch rather than being accepted and dropped, which would
+        // leave the instance reporting no partition at all.
+        let placement_partition_number = input
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.partition_number);
+        if let Some(partition_number) = placement_partition_number {
+            crate::state::require_partition_of_group(
+                &store,
+                placement_group_name.as_deref(),
+                partition_number,
+            )?;
+        }
+        // "The ID of the Dedicated Host on which the instance resides"
+        // (`Placement$HostId`): a launch that names one puts every instance it mints ON that
+        // host, so the id is resolved against the Dedicated Host store here — a host the
+        // account does not hold, or one it has given back, is refused with EC2's own
+        // `InvalidHostID.NotFound` rather than accepted and dropped, which would leave the
+        // instance reporting a host nothing holds and the host reporting no instance running
+        // on it.
+        let placement_host_id = match input
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.host_id.as_deref())
+            .filter(|host_id| !host_id.is_empty())
+        {
+            Some(host_id) => {
+                if store
+                    .dedicated_hosts
+                    .get(host_id)
+                    .is_none_or(crate::state::host_is_released)
+                {
+                    return Err(crate::state::invalid_host_id_not_found(host_id));
+                }
+                Some(host_id.to_string())
             }
             None => None,
         };
@@ -915,14 +1262,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .capacity_reservation_specification
                 .as_ref()
                 .and_then(|specification| specification.capacity_reservation_preference.as_deref()),
+            capacity_reservation_id: targeted_capacity_reservation.as_deref(),
             maintenance_options: input.maintenance_options.as_ref(),
             network_performance_options: input.network_performance_options.as_ref(),
             private_dns_name_options: input.private_dns_name_options.as_ref(),
+            cpu_options: input.cpu_options.as_ref(),
+            instance_type: Some(instance_type.as_str()),
             tenancy: input
                 .placement
                 .as_ref()
                 .and_then(|placement| placement.tenancy.as_deref()),
             placement_group_name: placement_group_name.as_deref(),
+            partition_number: placement_partition_number,
+            host_id: placement_host_id.as_deref(),
             account_metadata_defaults: store.instance_metadata_defaults(),
             image_imds_support: image_imds_support.as_deref(),
         })?;
@@ -948,22 +1300,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .collect();
         // "The tags to apply to the resources that are created during instance launch"
         // (`TagSpecifications`): each specification tags the resources of ITS OWN type, so
-        // the instance carries the `instance` entries and nothing else. A specification for
-        // one of the other documented types names a resource this launch does not tag (the
-        // volume and the network interfaces a launch creates are tagged by nothing here, and
-        // this slice stores no Spot Instance request for a launch), so its tags are carried
-        // by no resource here — they must not land on the instance, which would report a tag
-        // the caller set on something else.
-        let mut tags = ::std::collections::BTreeMap::new();
-        for specification in input.tag_specifications.iter().flatten() {
-            if specification.resource_type.as_deref() != Some("instance") {
-                continue;
-            }
-            for tag in specification.tags.iter().flatten() {
-                let Some(key) = tag.key.clone() else { continue };
-                tags.insert(key, tag.value.clone().unwrap_or_default());
-            }
-        }
+        // the instance carries the `instance` entries, the EBS volume this launch creates
+        // the `volume` entries and the network interfaces it creates the
+        // `network-interface` ones — one reading per type
+        // ([`crate::state::launch_resource_tags`]), so no entry lands on a resource it does
+        // not name. A `spot-instances-request` entry names a resource this slice stores none
+        // of for a launch, so its tags are carried by nothing here.
+        let specifications = input.tag_specifications.as_deref().unwrap_or_default();
+        let mut tags = crate::state::launch_resource_tags(
+            specifications,
+            crate::state::RESOURCE_TYPE_INSTANCE,
+        );
+        let launched_volume_tags = crate::state::tag_list(&crate::state::launch_resource_tags(
+            specifications,
+            crate::state::RESOURCE_TYPE_VOLUME,
+        ));
+        let launched_interface_tags = crate::state::tag_list(&crate::state::launch_resource_tags(
+            specifications,
+            crate::state::RESOURCE_TYPE_NETWORK_INTERFACE,
+        ));
         // A launch that READ A LAUNCH TEMPLATE adds the two system tags Amazon EC2 puts on an
         // instance launched from one, naming the template and the version it read
         // ([`crate::state::LAUNCH_TEMPLATE_ID_TAG`]): they are the service's own, so they are
@@ -1009,6 +1364,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .saturating_add(STORED_RECORD_OVERHEAD_BYTES)
             })
             + crate::state::tag_bytes(&tags)
+            // The tags the launch asks for on the resources it CREATES beside the instance
+            // are retained once per such RECORD, not once per launch: one volume per device
+            // this launch creates (the root one and each device its own mapping names) and
+            // one interface per interface it creates — plus the copy the instance record
+            // itself keeps for those seams to read
+            // ([`crate::state::instance_payload_bytes`] charges that one). So the charge
+            // counts the PRODUCT of the list's size and the records that hold it, rather
+            // than one factor of it.
+            + crate::state::tag_list_bytes(&launched_volume_tags).saturating_mul(
+                data_block_devices.len().saturating_add(2),
+            )
+            + crate::state::tag_list_bytes(&launched_interface_tags).saturating_mul(
+                planned_interfaces
+                    .iter()
+                    .filter(|interface| interface.request.network_interface_id.is_none())
+                    .count()
+                    .max(1)
+                    .saturating_add(1),
+            )
             // The root block device this launch resolved is kept on every instance it mints,
             // charged by the one definition of that charge.
             + crate::state::root_block_device_bytes(root_block_device.as_ref())
@@ -1125,11 +1499,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        // DryRun sits AFTER every parameter has been validated and every read-only
-        // check made, and BEFORE the first write: the flag asks whether the request
-        // WOULD have worked, so one that would have been refused is refused with that
-        // reason instead, and one that would have succeeded leaves state untouched.
-        if input.dry_run == Some(true) {
+        // The probe's own answer, now that the request's values have been read and every
+        // resource it NAMES resolved — the image, the instance profile, the key pair, the
+        // placement group, the Dedicated Host, the Capacity Reservation: "if you have the
+        // required permissions, the error response is DryRunOperation" (`DryRun`). A launch
+        // that would have been refused for one of its own members is refused with that
+        // reason instead; one that got this far is answered the verdict, and the refusals
+        // that come out of ASSEMBLING the launch — reading its groups against the subnet it
+        // would sit in, and the interface plan skipped above — belong to the real call.
+        if probe {
             return Err(Scaffolded::dry_run_operation());
         }
 
@@ -1285,6 +1663,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // launch asked its primary interface for one — assigned with that interface,
                 // below, so the instance and the interface report one address.
                 public_ip: None,
+                // Whether Amazon maps one to this instance is decided where that address is
+                // assigned, with the interface it goes to below.
+                mapped_public_ipv4: false,
                 state: InstanceStateName::Pending,
                 pending_transition: Some(PendingTransition::starting_now(
                     InstanceStateName::Running,
@@ -1304,6 +1685,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // The guest's own storage starts empty: what is on it is what the
                 // instance's user-data program puts there, boot by boot.
                 guest_files: ::std::collections::BTreeMap::new(),
+                // And it is running nothing: what it runs is what that program installs and
+                // starts ([`crate::state::guest_services`]).
+                guest_runtime: crate::state::GuestRuntime::default(),
                 boot_due: Some(launch_time + TRANSITION_DELAY),
                 launch_time,
                 ami_launch_index: i32::try_from(launch_index).unwrap_or(i32::MAX),
@@ -1340,8 +1724,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // once above against the AMI's own mapping and this Region's encryption
                 // default.
                 root_block_device: root_block_device.clone(),
+                // And every other Amazon EBS device the launch's mapping names, resolved
+                // once above by the same reading: each is a volume this launch creates and
+                // the instance holds at that device.
+                data_block_devices: data_block_devices.clone(),
                 disable_api_termination: input.disable_api_termination.unwrap_or(false),
                 tags: tags.clone(),
+                // The tags this launch asks for on the resources it CREATES beside the
+                // instance: the EBS volume and the network interfaces the store mints with
+                // the instance carry them from the moment they exist.
+                launched_volume_tags: launched_volume_tags.clone(),
+                launched_interface_tags: launched_interface_tags.clone(),
                 client_token: input.client_token.clone(),
                 // An on-demand launch fulfills no Spot Instance request, so the instance
                 // carries neither a request id nor the `spot` lifecycle.
@@ -1383,15 +1776,49 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     )));
                 }
             }
+            // And the instance is taken back where the key its volumes are to be encrypted
+            // under refused their data key, asked of the service that owns that key above:
+            // the instance exists and is `pending`, with the clock owing it `terminated`
+            // under the state reason that says why instead of `running`.
+            if let Some(refusal) = volume_key_refusal.as_ref() {
+                store.withdraw_launch_under_unusable_volume_key(&instance_id, refusal);
+            }
         }
 
         if let Some(token) = input.client_token.clone() {
             store.client_tokens.insert(token, reservation_id.clone());
         }
 
-        store
+        // The hosts this launch put instances on now report them: a Dedicated Host's
+        // `Instances` follows from where the account's instances were launched
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::resync_dedicated_host_instances`]),
+        // so it is recomputed here rather than written beside the instance records — which is
+        // what makes a host carrying an instance refuse to be released under it.
+        store.resync_dedicated_host_instances();
+
+        // The moves every instance of this launch makes, published for whatever watches
+        // instances: the `pending` it is in now and the state the clock owes it — `running`,
+        // or the `terminated` a volume that cannot be encrypted owes it — each when that move
+        // falls due ([`crate::state::InstanceStateNotification`]). Rendered from the STORED
+        // instances, so what is published is what the store settled on, and handed on below
+        // with the guard already given back: a lock of this store is never held while another
+        // service is called.
+        let launched: Vec<String> = store
+            .reservations
+            .get(&reservation_id)
+            .map(|reservation| reservation.instance_ids.clone())
+            .unwrap_or_default();
+        let moves =
+            store.instance_state_change_notifications(&launched, ::std::time::Instant::now());
+        let answer = store
             .whole_reservation_view(&reservation_id)
-            .ok_or_else(|| Scaffolded::internal_error("the launched reservation was not stored"))
+            .ok_or_else(|| Scaffolded::internal_error("the launched reservation was not stored"));
+        drop(store);
+        let answer = answer?;
+        for notification in moves {
+            notification.publish_when_due(state.clone(), ctx.callback().clone());
+        }
+        Ok(answer)
     }
 }
 
@@ -1760,9 +2187,12 @@ fn refuse_incompatible_security_groups(
                 })
                 .ok_or_else(|| {
                     // The name was resolved IN the launch subnet's VPC, so the sentence names
-                    // the network the lookup was scoped to — the wording the rule path of this
-                    // crate answers a reference it scoped the same way with
-                    // (`crate::state::prepared_user_id_group_pair`).
+                    // the network the lookup was scoped to: a name is only a name INSIDE one
+                    // network, so which network it was looked up in is what the caller has to
+                    // correct. A RULE's referenced group is named by an id instead, which
+                    // identifies one group account-wide, so that path answers EC2's generic
+                    // different-networks sentence rather than this one
+                    // (`crate::state::RESOURCES_IN_DIFFERENT_NETWORKS`).
                     crate::scaffolded::Scaffolded::service_error(
                         crate::state::INVALID_GROUP_NOT_FOUND,
                         400,
@@ -1835,9 +2265,6 @@ struct InterfaceRequest {
     /// not known until the account's records are read ([`take_launch_interfaces`]).
     associate_public_ip_address: Option<bool>,
     addresses: crate::state::RequestedPrivateIps,
-    /// Whether the entry asked for an IPv6 address at all — a range this slice does not
-    /// model, answered where the launch's own IPv6 members are.
-    ipv6: bool,
     ena_srd_specification: Option<AttachmentEnaSrdSpecification>,
     ena_queue_count: Option<i32>,
 }
@@ -1854,44 +2281,33 @@ struct PlannedInterface {
     cidr_block: String,
 }
 
-/// Read a launch's `NetworkInterfaces` into what each entry asks for, refusing what the
-/// entries themselves rule out. Empty in, empty out: a launch that names no interface gets
-/// the single primary one the store creates for it.
+/// Whether one `NetworkInterfaces` entry asks for an IPv6 address — on either of the two
+/// members that ask for one (`Ipv6Addresses`, `Ipv6AddressCount`).
+fn interface_asks_for_ipv6(interface: &InstanceNetworkInterfaceSpecification) -> bool {
+    interface
+        .ipv6_addresses
+        .as_ref()
+        .is_some_and(|addresses| !addresses.is_empty())
+        || interface.ipv6_address_count.is_some_and(|count| count > 0)
+}
+
+/// Refuse a launch whose `NetworkInterfaces` name state this slice holds nothing of.
 ///
-/// `max_count` is the launch's own, because two members of an entry can serve exactly ONE
-/// instance: a private address it names, and an existing interface it attaches. `instance_type`
-/// is the launch's, because how many interfaces an instance may hold is a fact of its type.
-fn read_interface_specifications(
+/// Each of these members CONTRADICTS what the interface would otherwise report — a delegated
+/// prefix comes out of the subnet's prefixes, a primary IPv6 address out of its IPv6 range, a
+/// carrier IP address out of a Wavelength zone's carrier network, and a connection tracking
+/// configuration is a setting of its own — so a launch that asks for one is refused as
+/// unwritten rather than answered with an interface that silently lacks it.
+///
+/// Asked of every launch that names its interfaces, before anything is made of the entries:
+/// the answer is a statement about the REQUEST — this emulator cannot perform the work it
+/// asks for — rather than one about the launch the handler would have assembled from it.
+fn refuse_unwritten_interface_members(
     interfaces: &[InstanceNetworkInterfaceSpecification],
-    max_count: i32,
-    instance_type: &str,
-) -> Result<Vec<InterfaceRequest>, RunInstancesError> {
+) -> Result<(), RunInstancesError> {
     use crate::scaffolded::Scaffolded;
 
-    if interfaces.is_empty() {
-        return Ok(Vec::new());
-    }
-    // The list a caller may send carries no modelled length, so it is bounded HERE, before any
-    // work proportional to its length — reading each entry, and the scan for a device index
-    // another entry already took — is done. The ceiling is the number of interfaces the
-    // instance type can hold, read off the one derivation of a type's facts.
-    let held_at_most = crate::state::network_interface_limit(instance_type)
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(MAX_LAUNCH_INTERFACES);
-    if interfaces.len() > held_at_most {
-        return Err(crate::state::attachment_limit_exceeded(format!(
-            "Interface count {} exceeds the limit for {instance_type}",
-            interfaces.len()
-        )));
-    }
-    let mut requests: Vec<InterfaceRequest> = Vec::with_capacity(interfaces.len());
     for interface in interfaces {
-        // Members naming state this slice holds nothing of. Each CONTRADICTS what the
-        // interface would otherwise report — a delegated prefix comes out of the subnet's
-        // prefixes, an IPv6 GUA address out of its IPv6 range, a carrier IP address out of a
-        // Wavelength zone's carrier network, and a connection tracking configuration is a
-        // setting of its own — so a launch that asks for one is refused as unwritten rather
-        // than answered with an interface that silently lacks it.
         if interface
             .ipv4_prefixes
             .as_ref()
@@ -1922,7 +2338,45 @@ fn read_interface_specifications(
                 "RunInstances with a connection tracking specification on a network interface",
             ));
         }
+    }
+    Ok(())
+}
 
+/// Read a launch's `NetworkInterfaces` into what each entry asks for, refusing what the
+/// entries themselves rule out. Empty in, empty out: a launch that names no interface gets
+/// the single primary one the store creates for it.
+///
+/// `max_count` is the launch's own, because two members of an entry can serve exactly ONE
+/// instance: a private address it names, and an existing interface it attaches. `instance_type`
+/// is the launch's, because how many interfaces an instance may hold is a fact of its type.
+fn read_interface_specifications(
+    interfaces: &[InstanceNetworkInterfaceSpecification],
+    max_count: i32,
+    instance_type: &str,
+) -> Result<Vec<InterfaceRequest>, RunInstancesError> {
+    use crate::scaffolded::Scaffolded;
+
+    if interfaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The members of an entry this slice holds no state for, read before anything else is
+    // made of the entries ([`refuse_unwritten_interface_members`]).
+    refuse_unwritten_interface_members(interfaces)?;
+    // The list a caller may send carries no modelled length, so it is bounded HERE, before any
+    // work proportional to its length — reading each entry, and the scan for a device index
+    // another entry already took — is done. The ceiling is the number of interfaces the
+    // instance type can hold, read off the one derivation of a type's facts.
+    let held_at_most = crate::state::network_interface_limit(instance_type)
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(MAX_LAUNCH_INTERFACES);
+    if interfaces.len() > held_at_most {
+        return Err(crate::state::attachment_limit_exceeded(format!(
+            "Interface count {} exceeds the limit for {instance_type}",
+            interfaces.len()
+        )));
+    }
+    let mut requests: Vec<InterfaceRequest> = Vec::with_capacity(interfaces.len());
+    for interface in interfaces {
         // "The position of the network interface in the attachment order. A primary network
         // interface has a device index of 0" (`DeviceIndex`), which is the position an entry
         // that names none takes. A position cannot be below zero, and two interfaces cannot
@@ -2069,11 +2523,6 @@ fn read_interface_specifications(
             delete_on_termination,
             associate_public_ip_address,
             addresses,
-            ipv6: interface
-                .ipv6_addresses
-                .as_ref()
-                .is_some_and(|addresses| !addresses.is_empty())
-                || interface.ipv6_address_count.is_some_and(|count| count > 0),
             // "Specifies the ENA Express settings for the network interface that's attached
             // to the instance" (`EnaSrdSpecification`): the request's shape and the one the
             // attachment reports carry the same settings, so what the launch asked for

@@ -9,7 +9,10 @@
 //! modelled member list does not mention. A recorded `DescribeVpcs` answers every VPC with
 //! `<dhcpOptionsSource>`, every operation that reports a Verified Access instance
 //! answers it with `<verifiedAccessInstanceTransitGatewayAttachmentSet>` — present and
-//! empty for an instance with no transit-gateway attachment — and a recorded
+//! empty for an instance with no transit-gateway attachment — a recorded
+//! `CreateInternetGateway` answers its gateway with `<association>`, present and empty for a
+//! gateway no association has been made for, a recorded `DescribeNetworkInterfaces` answers
+//! the association of an Elastic IP address with `<natEnabled>`, and a recorded
 //! `DescribeInstanceTypes` answers every instance type with `<cpuBurstModel>` and every
 //! `networkInfo` with `<trafficMirroringSupport>`, and a recorded `DescribeSubnets` answers
 //! every subnet with the `<dhcpOptionsId>` it inherits from its VPC and the
@@ -25,13 +28,15 @@
 //! way the envelope's own `<return>` flag is: a member schema built by hand, written after
 //! the shape's modelled members. The rule is the PROTOCOL's — "an element the live wire
 //! renders on this shape is written whichever operation reports the shape" — so it reaches
-//! every operation that answers with a VPC or a Verified Access instance (a create, a
-//! modify, a describe, a delete) rather than being restated per handler.
+//! every operation that answers with a VPC, an internet gateway or a Verified Access
+//! instance (a create, a modify, a describe, a delete) rather than being restated per
+//! handler.
 //!
 //! Nothing here invents a value: each element is derived from the record being reported —
 //! the VPC's own DHCP option set association ([`WrittenMembers::dhcp_options_id`]), the
 //! transit-gateway attachments a Verified Access instance of this store holds, of which
-//! there are none, no operation of this service attaching one, the Availability Zone a
+//! there are none, no operation of this service attaching one, the association an internet
+//! gateway of this store is under, of which there is likewise none, the Availability Zone a
 //! reported volume's attachment sits in, which is the zone of the VOLUME the attachment was
 //! written under ([`EnclosingRecord`]) — a volume and the instance it is attached to are always
 //! in one zone, which is what "the volume must be in the same Availability Zone as the
@@ -41,10 +46,20 @@
 //! # What it does NOT derive here
 //!
 //! An element whose value is NOT a function of the reported record — a subnet's inherited
-//! DHCP option set id, which has to be resolved from the subnet's VPC — needs the store, and
-//! a protocol has none. The PROJECTION that owns the value resolves it and hands it here
-//! ([`hold_subnet_dhcp_options`]), because writing an element the model does not declare is
-//! still only possible at this seam.
+//! DHCP option set id, which has to be resolved from the subnet's VPC, or the public hostname
+//! a network interface holds, which the instance's projection of that interface reads off the
+//! interface's own record — needs the store, and a protocol has none. The PROJECTION that
+//! owns the value resolves it and hands it here ([`hold_subnet_dhcp_options`],
+//! [`hold_instance_interface_public_hostname`]), because writing an element the model does
+//! not declare is still only possible at this seam.
+//!
+//! # The other difference this seam closes
+//!
+//! The same walk the envelope wraps is also where a value's RENDERING is corrected: EC2
+//! writes a `double`-typed member as a double, fraction and all, which
+//! [`service_common::query_decimal_floats`] does for every floating-point member of a body
+//! this service answers with ([`super::Ec2QueryEnvelope::serialize_output`] wraps this walk
+//! in its `DecimalFloatsRef`). Nothing here restates that rule.
 
 use ::aws_smithy_schema::serde::{SerdeError, SerializableStruct, ShapeSerializer};
 use ::aws_smithy_schema::{Schema, ShapeId, ShapeType};
@@ -120,9 +135,82 @@ fn held_subnet_dhcp_options(subnet_id: &str) -> Option<String> {
     SUBNET_DHCP_OPTIONS.with(|slot| slot.borrow().get(subnet_id).cloned())
 }
 
+thread_local! {
+    /// The public hostname each network interface THIS response reports under the instance
+    /// holding it holds, and the public-hostname options naming it, keyed by
+    /// `NetworkInterfaceId`.
+    ///
+    /// Held for the same reason as [`SUBNET_DHCP_OPTIONS`], and on the same invariant: a
+    /// public hostname is a member of the interface's OWN shape
+    /// (`NetworkInterface$PublicDnsName`) and `InstanceNetworkInterface` declares none, so the
+    /// projection that reports an interface under its instance
+    /// ([`crate::state::instance_network_interfaces`]) hands the hostname here and this seam
+    /// writes it. An interface left out of the slot is reported without the elements below.
+    static INSTANCE_INTERFACE_PUBLIC_HOSTNAMES: RefCell<BTreeMap<String, HeldPublicHostname>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What the instance's projection of one network interface read off that interface's own
+/// record: the public hostname it holds, and the public-hostname options naming it.
+///
+/// Both are members of the interface's OWN shape, so the projection resolves them ONCE —
+/// through [`crate::state::interface_public_ip_dns_name_options`], the one derivation of an
+/// interface's options — and this seam only writes what it was handed. An interface the
+/// derivation gives no options holds none here either.
+#[derive(Debug, Clone)]
+struct HeldPublicHostname {
+    public_dns_name: String,
+    options: Option<crate::ops::types::PublicIpDnsNameOptions>,
+}
+
+/// Hold the public hostname the network interface `network_interface_id` holds and the options
+/// naming it, as the instance's projection of that interface read them off the interface's own
+/// record.
+///
+/// Keyed by interface id and added to rather than replacing, because one response reports the
+/// interfaces of every instance it answers with, projected one instance at a time. The run
+/// about to serve a call clears the slot ([`forget_any_held_instance_interface_hostnames`]),
+/// so nothing another call held can be written onto this one's interfaces.
+pub fn hold_instance_interface_public_hostname(
+    network_interface_id: &str,
+    public_dns_name: &str,
+    options: Option<crate::ops::types::PublicIpDnsNameOptions>,
+) {
+    INSTANCE_INTERFACE_PUBLIC_HOSTNAMES.with(|slot| {
+        slot.borrow_mut().insert(
+            network_interface_id.to_string(),
+            HeldPublicHostname {
+                public_dns_name: public_dns_name.to_string(),
+                options,
+            },
+        )
+    });
+}
+
+/// Drop whatever interface hostnames this thread may still hold: they belong to no call the
+/// run about to start serves.
+pub fn forget_any_held_instance_interface_hostnames() {
+    INSTANCE_INTERFACE_PUBLIC_HOSTNAMES.with(|slot| slot.borrow_mut().clear());
+}
+
+/// The public hostname held for the interface `network_interface_id`, or `None` when the
+/// projection held none for it.
+fn held_instance_interface_public_hostname(
+    network_interface_id: &str,
+) -> Option<HeldPublicHostname> {
+    INSTANCE_INTERFACE_PUBLIC_HOSTNAMES
+        .with(|slot| slot.borrow().get(network_interface_id).cloned())
+}
+
 /// The Smithy member name a Verified Access instance's own id is written under, which is
 /// what says the structure being walked IS such an instance.
 const VERIFIED_ACCESS_INSTANCE_ID_MEMBER: &str = "VerifiedAccessInstanceId";
+
+/// The Smithy member name an internet gateway's own id is written under, which is what says
+/// the structure being walked IS a reported internet gateway rather than a shape whose
+/// member merely shares the name (`Explanation$InternetGateway` targets an analysis
+/// component).
+const INTERNET_GATEWAY_ID_MEMBER: &str = "InternetGatewayId";
 
 /// `InstanceMetadataProtocolState`'s `enabled`, the state of the IPv4 metadata endpoint on
 /// every instance: IMDS has always served IPv4 and no operation of this service turns it
@@ -162,6 +250,32 @@ const ENA_SUPPORT_MEMBER: &str = "EnaSupport";
 /// The Smithy member name an instance type's bare metal flag is written under, which is
 /// what says a type runs the caller's software on the host with no hypervisor under it.
 const BARE_METAL_MEMBER: &str = "BareMetal";
+
+/// The Smithy member name a network interface's own id is written under, which is what says
+/// WHICH interface a structure named after one is, and the key its public hostname was held
+/// under.
+const NETWORK_INTERFACE_ID_MEMBER: &str = "NetworkInterfaceId";
+
+/// The Smithy member name a public hostname is written under, on every shape that reports
+/// one — on a reported instance, the `dnsName` the public-hostname options below name.
+const PUBLIC_DNS_NAME_MEMBER: &str = "PublicDnsName";
+
+/// The Smithy member name an allocation id is written under, which on a reported association
+/// is what says the public address bound there is an Elastic IP address the account
+/// ALLOCATED rather than one AWS assigned itself.
+const ALLOCATION_ID_MEMBER: &str = "AllocationId";
+
+/// The Smithy member name a reported association is written under. Every shape that reports
+/// one names the member after the association rather than after the shape it targets, so the
+/// DECLARING shape is what says WHICH association it is ([`recorded_writer_for`]).
+const ASSOCIATION_MEMBER: &str = "Association";
+
+/// The shapes whose `Association` member is the association of a public address with a
+/// NETWORK INTERFACE (`com.amazonaws.ec2#NetworkInterfaceAssociation`): the interface itself,
+/// and the private address of it the public one is bound to — the two places one such
+/// association is reported.
+const NETWORK_INTERFACE_ASSOCIATION_HOLDERS: &[&str] =
+    &["NetworkInterface", "NetworkInterfacePrivateIpAddress"];
 
 /// `cpuBurstModel` of a burstable performance type: its vCPUs run at a baseline rate and
 /// spend the CPU credits they earn to run above it.
@@ -249,6 +363,53 @@ static SUBNET_DHCP_OPTIONS_SOURCE: Schema = Schema::new_member(
     0,
 );
 
+/// `<publicIpDnsNameOptions>` on a reported INSTANCE — a member schema for the same reason
+/// as [`VPC_DHCP_OPTIONS_SOURCE`]: `com.amazonaws.ec2#Instance` declares the public hostname
+/// (`dnsName`) and no options naming it, where the network interface's own shape declares
+/// both.
+///
+/// The element is a STRUCTURE, so the modelled `PublicIpDnsNameOptions` shape is what is
+/// written into it ([`crate::state::public_ip_dns_name_options`]) rather than a second
+/// hand-built rendering of the same members.
+static INSTANCE_PUBLIC_IP_DNS_NAME_OPTIONS: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "com.amazonaws.ec2#Instance$publicIpDnsNameOptions",
+        EC2_NAMESPACE,
+        "publicIpDnsNameOptions",
+    ),
+    ShapeType::Structure,
+    "publicIpDnsNameOptions",
+    0,
+);
+
+/// `<publicDnsName>` on a network interface reported under the instance holding it — a member
+/// schema for the same reason as [`VPC_DHCP_OPTIONS_SOURCE`]:
+/// `com.amazonaws.ec2#InstanceNetworkInterface` declares neither this member nor the options
+/// below, where `com.amazonaws.ec2#NetworkInterface` declares both.
+static INSTANCE_NETWORK_INTERFACE_PUBLIC_DNS_NAME: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "com.amazonaws.ec2#InstanceNetworkInterface$publicDnsName",
+        EC2_NAMESPACE,
+        "publicDnsName",
+    ),
+    ShapeType::String,
+    "publicDnsName",
+    0,
+);
+
+/// `<publicIpDnsNameOptions>` on a network interface reported under the instance holding it,
+/// naming the hostname written above.
+static INSTANCE_NETWORK_INTERFACE_PUBLIC_IP_DNS_NAME_OPTIONS: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "com.amazonaws.ec2#InstanceNetworkInterface$publicIpDnsNameOptions",
+        EC2_NAMESPACE,
+        "publicIpDnsNameOptions",
+    ),
+    ShapeType::Structure,
+    "publicIpDnsNameOptions",
+    0,
+);
+
 /// `<availabilityZone>` on a reported volume attachment — a member schema for the same
 /// reason as [`VPC_DHCP_OPTIONS_SOURCE`]: `com.amazonaws.ec2#VolumeAttachment` declares no
 /// Availability Zone member.
@@ -301,6 +462,50 @@ static VERIFIED_ACCESS_INSTANCE_TRANSIT_GATEWAY_ATTACHMENT_SET: Schema = Schema:
     "verifiedAccessInstanceTransitGatewayAttachmentSet",
     0,
 );
+
+/// `<association>` on a reported internet gateway — a member schema for the same reason as
+/// [`VPC_DHCP_OPTIONS_SOURCE`]: `com.amazonaws.ec2#InternetGateway` declares only
+/// `attachmentSet`, `internetGatewayId`, `ownerId` and `tagSet`.
+///
+/// The element the live wire renders is a CONTAINER naming the association rather than a
+/// value of its own, so it is written as a structure ([`NoAssociation`]) — the same reading
+/// the always-empty attachment set above takes of its collection, rather than an element
+/// that happens to render the same bytes while claiming to be text.
+static INTERNET_GATEWAY_ASSOCIATION: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "com.amazonaws.ec2#InternetGateway$association",
+        EC2_NAMESPACE,
+        "association",
+    ),
+    ShapeType::Structure,
+    "association",
+    0,
+);
+
+/// `<natEnabled>` on a reported network-interface association — a member schema for the same
+/// reason as [`VPC_DHCP_OPTIONS_SOURCE`]: `com.amazonaws.ec2#NetworkInterfaceAssociation`
+/// declares the addressing members of the association and no flag for the translation that
+/// carries traffic to the address.
+static NETWORK_INTERFACE_ASSOCIATION_NAT_ENABLED: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "com.amazonaws.ec2#NetworkInterfaceAssociation$natEnabled",
+        EC2_NAMESPACE,
+        "natEnabled",
+    ),
+    ShapeType::Boolean,
+    "natEnabled",
+    0,
+);
+
+/// The content of the `association` element of a gateway no association has been made for:
+/// no member at all, which is what makes the element present and empty.
+struct NoAssociation;
+
+impl SerializableStruct for NoAssociation {
+    fn serialize_members(&self, _s: &mut dyn ShapeSerializer) -> Result<(), SerdeError> {
+        Ok(())
+    }
+}
 
 /// One BORROWED structure serialized with the recorded elements of every shape under it.
 ///
@@ -399,6 +604,9 @@ struct WrittenMembers {
     /// Whether the structure wrote a Verified Access instance id of its own, which is the
     /// id the attachment set below belongs to.
     verified_access_instance_id: bool,
+    /// Whether the structure wrote an internet gateway id of its own, which is what makes a
+    /// structure named after an internet gateway one.
+    internet_gateway_id: bool,
     /// Whether the structure wrote a volume id of its own, which is what makes a structure
     /// named after a volume attachment one.
     volume_id: bool,
@@ -413,6 +621,17 @@ struct WrittenMembers {
     /// The Elastic Network Adapter support the structure reported for itself, which is what
     /// says it IS a reported `networkInfo`.
     ena_support: Option<String>,
+    /// The network interface id the structure wrote for itself, which is what says WHICH
+    /// interface it is and whose public hostname is written on it.
+    network_interface_id: Option<String>,
+    /// Whether the structure wrote an allocation id of its own, which on an association is
+    /// what says the public address bound there is an Elastic IP address the account
+    /// allocated.
+    allocation_id: bool,
+    /// The public hostname the structure wrote for itself, which an instance's
+    /// public-hostname options NAME — and whose emptiness says the instance holds no public
+    /// address for them to name.
+    public_dns_name: Option<String>,
     /// The context the structure reported for ITSELF — the zone it is in, and whether it is
     /// a bare metal instance type — which is what the structures nested under it are handed.
     zone: EnclosingRecord,
@@ -446,7 +665,10 @@ fn recorded_writer_for(schema: &Schema) -> Option<RecordedWriter> {
         "Vpc" => Some(write_vpc_recorded_members),
         "Subnet" => Some(write_subnet_recorded_members),
         "VerifiedAccessInstance" => Some(write_verified_access_instance_recorded_members),
+        "InternetGateway" => Some(write_internet_gateway_recorded_members),
         "VolumeAttachment" => Some(write_volume_attachment_recorded_members),
+        "Instance" => Some(write_instance_recorded_members),
+        "InstanceNetworkInterface" => Some(write_instance_network_interface_recorded_members),
         "InstanceTypeInfo" => Some(write_instance_type_recorded_members),
         "NetworkInfo" => Some(write_network_info_recorded_members),
         // An INSTANCE's metadata option set (`InstanceMetadataOptionsResponse`), which this
@@ -459,6 +681,18 @@ fn recorded_writer_for(schema: &Schema) -> Option<RecordedWriter> {
         "InstanceMetadataOptions" => Some(write_metadata_options_recorded_members),
         "MetadataOptions" if declaring_shape(schema).as_deref() == Some("Instance") => {
             Some(write_metadata_options_recorded_members)
+        }
+        // The association of a PUBLIC ADDRESS with a network interface
+        // (`NetworkInterfaceAssociation`), reported under a member named after the
+        // association rather than after that shape. Other shapes declare a member of the
+        // same name targeting something else — an internet gateway's association, written
+        // below, and the instance report's own projection of this one
+        // (`InstanceNetworkInterfaceAssociation`) — so the DECLARING shape decides here too.
+        ASSOCIATION_MEMBER
+            if declaring_shape(schema)
+                .is_some_and(|shape| NETWORK_INTERFACE_ASSOCIATION_HOLDERS.contains(&shape.as_str())) =>
+        {
+            Some(write_network_interface_association_recorded_members)
         }
         // A reported volume renders every element the model declares for it, and is walked
         // for its own shape all the same: the zone it reports is the zone the attachments
@@ -540,6 +774,69 @@ fn write_volume_attachment_recorded_members(
     Ok(())
 }
 
+/// A reported INSTANCE's recorded elements: the public-hostname options naming the public
+/// hostname it reported.
+///
+/// "Public hostname type options" (`PublicIpDnsNameOptions`) name the public hostname a
+/// resource holds, so they are derived from the hostname the instance itself wrote
+/// (`Instance$PublicDnsName`, the `dnsName` element) through the one derivation this crate
+/// has ([`crate::state::public_ip_dns_name_options`]) — never resolved a second time, so the
+/// options and the hostname they name cannot disagree.
+///
+/// Written only for a structure that reported a public hostname of its own, and only when
+/// that hostname is not the EMPTY one an instance holding no public address reports: there is
+/// then no hostname for the options to name.
+fn write_instance_recorded_members(
+    s: &mut dyn ShapeSerializer,
+    written: &WrittenMembers,
+    _zone: &EnclosingRecord,
+) -> Result<(), SerdeError> {
+    let Some(public_dns_name) = written.public_dns_name.as_deref() else {
+        return Ok(());
+    };
+    let Some(options) = crate::state::public_ip_dns_name_options(public_dns_name) else {
+        return Ok(());
+    };
+    s.write_struct(&INSTANCE_PUBLIC_IP_DNS_NAME_OPTIONS, &options)
+}
+
+/// A network interface reported UNDER its instance: the public hostname it holds, and the
+/// public-hostname options naming it.
+///
+/// The same two facts `DescribeNetworkInterfaces` reports for that interface off its own
+/// shape, read off the one record both reports project — handed here by that projection
+/// ([`hold_instance_interface_public_hostname`]), a protocol having no store to resolve an
+/// interface in. So an interface read through the instance holding it and the same interface
+/// read on its own cannot disagree about the hostname it answers to.
+///
+/// The hostname is written whenever one was held, EMPTY included: an interface holding no
+/// public address reports the empty hostname, which is the member AWS renders for one rather
+/// than no member at all. The options are written only when the projection resolved some —
+/// there is a hostname for them to name, or a hostname type a caller chose for the interface.
+fn write_instance_network_interface_recorded_members(
+    s: &mut dyn ShapeSerializer,
+    written: &WrittenMembers,
+    _zone: &EnclosingRecord,
+) -> Result<(), SerdeError> {
+    let Some(network_interface_id) = written.network_interface_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(held) = held_instance_interface_public_hostname(network_interface_id) else {
+        return Ok(());
+    };
+    s.write_string(
+        &INSTANCE_NETWORK_INTERFACE_PUBLIC_DNS_NAME,
+        &held.public_dns_name,
+    )?;
+    let Some(options) = held.options else {
+        return Ok(());
+    };
+    s.write_struct(
+        &INSTANCE_NETWORK_INTERFACE_PUBLIC_IP_DNS_NAME_OPTIONS,
+        &options,
+    )
+}
+
 /// A reported instance type's recorded elements: the burst model of its vCPUs.
 ///
 /// "Burstable performance instances ... can burst above the baseline" (EC2 User Guide): a
@@ -605,6 +902,34 @@ fn write_network_info_recorded_members(
     s.write_string(&NETWORK_INFO_TRAFFIC_MIRRORING_SUPPORT, mirroring)
 }
 
+/// A reported network-interface association's recorded elements: that the public address
+/// bound there is reached by network address translation.
+///
+/// An Elastic IP address is a PUBLIC address held by the network's internet gateway, which
+/// translates between it and the private address it is bound to — so the association of one
+/// is a translated binding, which is what the element says. It is derived from the ALLOCATION
+/// the association itself reported (`NetworkInterfaceAssociation$AllocationId`): an
+/// allocation is what the account holds an Elastic IP address as, so an association that
+/// reports one binds an Elastic IP address. An association that reports no allocation — a
+/// public address AWS assigned the interface itself, which this store records with the owner
+/// `amazon` and no allocation at all — has none of this to report, so the element is left out
+/// rather than claiming a translation for an address the store knows nothing of the kind
+/// about.
+///
+/// The rule is the shape's, so it reaches the association wherever one is reported: on the
+/// interface, and on the private address the public one is bound to, which is where
+/// `DescribeNetworkInterfaces` reports each.
+fn write_network_interface_association_recorded_members(
+    s: &mut dyn ShapeSerializer,
+    written: &WrittenMembers,
+    _zone: &EnclosingRecord,
+) -> Result<(), SerdeError> {
+    if !written.allocation_id {
+        return Ok(());
+    }
+    s.write_boolean(&NETWORK_INTERFACE_ASSOCIATION_NAT_ENABLED, true)
+}
+
 /// A reported VPC's recorded elements: the scope its DHCP option set comes from.
 ///
 /// Written only for a VPC that reported an option set association of its own: a VPC with no
@@ -665,6 +990,38 @@ fn write_verified_access_instance_recorded_members(
         &VERIFIED_ACCESS_INSTANCE_TRANSIT_GATEWAY_ATTACHMENT_SET,
         &|_items| Ok(()),
     )
+}
+
+/// A reported INTERNET GATEWAY's recorded elements: the association it is under.
+///
+/// Always EMPTY, and present: an association is not a thing any operation of this service
+/// makes — what a caller does with a new gateway is "attach it to a VPC using
+/// AttachInternetGateway" (`CreateInternetGateway`), which is the record's own
+/// `attachmentSet` member — so a gateway of this store is under none, and the element says so
+/// by being there and carrying nothing. That is the whole difference it closes for a client
+/// that reads it to decide whether a gateway is already associated: absent reads as "this
+/// answer does not say", present and empty as "nothing".
+///
+/// Written only for a structure that reported an internet gateway id of its own, which is
+/// what makes it one of these gateways rather than a shape whose member shares the name — so
+/// it reaches the create's `internetGateway` and every item of a describe's
+/// `internetGatewaySet` alike, the rule being the protocol's rather than one handler's.
+///
+/// The element is empty because the STORE holds no association for any gateway, not because
+/// the element is a constant: the day an operation that associates one is implemented, the
+/// association it writes belongs on the gateway's record in
+/// [`crate::state::ComAmazonawsEc2Amazonec2State::internet_gateways`], and this writer reads
+/// it from there the way [`write_subnet_recorded_members`] reads what its projection
+/// resolved.
+fn write_internet_gateway_recorded_members(
+    s: &mut dyn ShapeSerializer,
+    written: &WrittenMembers,
+    _zone: &EnclosingRecord,
+) -> Result<(), SerdeError> {
+    if !written.internet_gateway_id {
+        return Ok(());
+    }
+    s.write_struct(&INTERNET_GATEWAY_ASSOCIATION, &NoAssociation)
 }
 
 /// One structure, serialized as its modelled members followed by the recorded elements its
@@ -827,11 +1184,14 @@ impl ShapeSerializer for RecordedMemberSerializer<'_> {
 
     /// The leaves this notes as it forwards: the DHCP option set id a VPC reports, which is
     /// what [`write_vpc_recorded_members`] names the scope of, the id a Verified Access
-    /// instance reports, which is what identifies it as one, the volume id that identifies a
+    /// instance reports, which is what identifies it as one, the id an internet gateway
+    /// reports, which identifies it the same way, the volume id that identifies a
     /// volume attachment, the zone a record reports for itself, which is the zone the
     /// records nested under it are in
-    /// ([`write_volume_attachment_recorded_members`]), and the instance type name and
-    /// adapter support a reported instance type and its network settings carry.
+    /// ([`write_volume_attachment_recorded_members`]), the instance type name and
+    /// adapter support a reported instance type and its network settings carry, and the
+    /// allocation id that makes a reported association an Elastic IP address's
+    /// ([`write_network_interface_association_recorded_members`]).
     fn write_string(&mut self, schema: &Schema, value: &str) -> Result<(), SerdeError> {
         if let Some(written) = self.written.as_deref_mut() {
             if schema.shape_id().namespace() == EC2_NAMESPACE {
@@ -841,6 +1201,7 @@ impl ShapeSerializer for RecordedMemberSerializer<'_> {
                     VERIFIED_ACCESS_INSTANCE_ID_MEMBER => {
                         written.verified_access_instance_id = true;
                     }
+                    INTERNET_GATEWAY_ID_MEMBER => written.internet_gateway_id = true,
                     VOLUME_ID_MEMBER => written.volume_id = true,
                     HTTP_TOKENS_MEMBER => written.http_tokens = true,
                     AVAILABILITY_ZONE_MEMBER => {
@@ -854,6 +1215,11 @@ impl ShapeSerializer for RecordedMemberSerializer<'_> {
                         written.zone.instance_type = Some(value.to_string());
                     }
                     ENA_SUPPORT_MEMBER => written.ena_support = Some(value.to_string()),
+                    NETWORK_INTERFACE_ID_MEMBER => {
+                        written.network_interface_id = Some(value.to_string());
+                    }
+                    PUBLIC_DNS_NAME_MEMBER => written.public_dns_name = Some(value.to_string()),
+                    ALLOCATION_ID_MEMBER => written.allocation_id = true,
                     _ => {}
                 }
             }

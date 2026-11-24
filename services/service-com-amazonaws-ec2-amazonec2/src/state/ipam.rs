@@ -120,10 +120,10 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         let domain_id = self.next_id(TRANSIT_GATEWAY_MULTICAST_DOMAIN_ID_PREFIX);
         record.transit_gateway_multicast_domain_id = domain_id.clone();
-        // The caller-chosen bytes a domain holds are the ids of the associations written
-        // with it, charged here like every other writer's — on top of the fixed overhead
-        // the record itself costs — so no path can store them uncharged and a domain with
-        // no association is not free against the byte budget either.
+        // The caller-chosen bytes a domain holds are its tags and the ids of the associations
+        // written with it, charged here like every other writer's — on top of the fixed
+        // overhead the record itself costs — so no path can store them uncharged and a domain
+        // with no tag and no association is not free against the byte budget either.
         let association_bytes: usize = record
             .associations
             .iter()
@@ -133,10 +133,73 @@ impl ComAmazonawsEc2Amazonec2State {
                     + association.subnet_id.len()
             })
             .sum();
-        self.add_stored_bytes(STORED_RECORD_OVERHEAD_BYTES + association_bytes);
+        self.add_stored_bytes(
+            STORED_RECORD_OVERHEAD_BYTES
+                + tag_list_bytes(record.tags.as_deref().unwrap_or_default())
+                + association_bytes,
+        );
         self.transit_gateway_multicast_domains
             .insert(domain_id.clone(), record);
         Some(domain_id)
+    }
+
+    /// Store the multicast domain `CreateTransitGatewayMulticastDomain` asks for, in the
+    /// non-terminal state a create leaves it in, and answer it AS STORED — or `None` when the
+    /// store is at its ceiling and nothing was stored.
+    ///
+    /// Everything the SERVICE owns is derived here rather than taken from a caller — the id,
+    /// the ARN, the owning account, the state and the clock-owed `available` move — the way
+    /// [`Self::insert_transit_gateway`] derives a gateway's, so no two writers can report one
+    /// domain differently; `spec` carries only what the request said. The id and the byte
+    /// charge are the shared [`Self::insert_transit_gateway_multicast_domain`]'s, so a created
+    /// domain is stored and charged exactly like any other.
+    ///
+    /// A multicast domain carries traffic only once the transit gateway it belongs to does, so
+    /// the move it owes falls due one [`TRANSITION_DELAY`] after that gateway's own move to
+    /// `available` is due ([`Self::transit_gateway_available_at`]) — and one span after this
+    /// call for a gateway that is in service already. Nothing is slept for either way.
+    pub fn insert_created_transit_gateway_multicast_domain(
+        &mut self,
+        spec: TransitGatewayMulticastDomainSpec,
+    ) -> Option<TransitGatewayMulticastDomainRecord> {
+        let now = Instant::now();
+        let gateway_ready_at = self
+            .transit_gateway_available_at
+            .get(spec.transit_gateway_id.as_str())
+            .copied()
+            .unwrap_or(now);
+        let record = TransitGatewayMulticastDomainRecord {
+            // The store mints the id, and the ARN that carries it is derived below.
+            transit_gateway_multicast_domain_id: String::new(),
+            transit_gateway_id: spec.transit_gateway_id,
+            transit_gateway_multicast_domain_arn: None,
+            owner_id: ::engine::emulator_account_id().to_string(),
+            options: Some(spec.options),
+            // The TRANSIENT state of a create, with the clock owing it `available`: the span
+            // is never zero, so a caller acting straight after this call still sees the
+            // domain pending.
+            state: TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_PENDING.to_string(),
+            creation_time: Some(system_time_to_date_time(spec.created_at)),
+            tags: Some(spec.tags),
+            associations: Vec::new(),
+            pending: Some(PendingStateMove {
+                to: TRANSIT_GATEWAY_MULTICAST_DOMAIN_STATE_AVAILABLE.to_string(),
+                due_at: now.max(gateway_ready_at) + TRANSITION_DELAY,
+            }),
+        };
+        let domain_id = self.insert_transit_gateway_multicast_domain(record)?;
+        // "The Amazon Resource Name (ARN) of the transit gateway multicast domain"
+        // (`TransitGatewayMulticastDomain$TransitGatewayMulticastDomainArn`): built from the
+        // id the store just minted and the Region the request was signed for, through the one
+        // ARN builder this emulator has.
+        let arn = ::engine::emulator_arn(
+            "ec2",
+            &spec.region,
+            &format!("{RESOURCE_TYPE_TRANSIT_GATEWAY_MULTICAST_DOMAIN}/{domain_id}"),
+        );
+        let stored = self.transit_gateway_multicast_domains.get_mut(&domain_id)?;
+        stored.transit_gateway_multicast_domain_arn = Some(arn);
+        Some(stored.clone())
     }
 
     /// Store a transit gateway route table announcement and answer the
@@ -705,8 +768,10 @@ pub fn ipam_id_not_found<E>(ipam_id: &str) -> Scaffolded<E> {
 /// `RemoveIpamOperatingRegionSet` goes through — `CreateIpam`'s `OperatingRegions` and
 /// `ModifyIpam`'s `AddOperatingRegions` and `RemoveOperatingRegions` — so no two of them can
 /// disagree about which Region names an IPAM may operate in, the same contract
-/// [`tags_from_specifications`] has for a tag payload. `member` is the parameter the refusal
-/// names, since that is all that differs between them.
+/// [`tags_from_specifications`] has for a tag payload. A name that is no Region's is refused
+/// in the sentence this service answers EVERY member that has to name a Region with
+/// ([`Scaffolded::invalid_region_name`]), which names the value rather than the member, so
+/// the three lists above cannot word one cause three ways.
 ///
 /// "The name of the operating Region" (`AddIpamOperatingRegion$RegionName` /
 /// `RemoveIpamOperatingRegion$RegionName`) is the only member either shape has, so an entry
@@ -719,7 +784,6 @@ pub fn ipam_id_not_found<E>(ipam_id: &str) -> Scaffolded<E> {
 /// mention does not and is kept once, in the order the request named them.
 pub fn ipam_operating_region_names<'a, E>(
     requested: impl IntoIterator<Item = Option<&'a str>>,
-    member: &str,
 ) -> Result<Vec<String>, Scaffolded<E>> {
     let catalog = commercial_regions();
     let mut regions: Vec<String> = Vec::new();
@@ -730,10 +794,7 @@ pub fn ipam_operating_region_names<'a, E>(
             ));
         };
         if !catalog.contains(&region_name) {
-            return Err(invalid_parameter_value(format!(
-                "Value ({region_name}) for parameter {member} is invalid. \
-                 This is not a valid Region name."
-            )));
+            return Err(Scaffolded::invalid_region_name(region_name));
         }
         if !regions.iter().any(|held| held == region_name) {
             regions.push(region_name.to_string());
@@ -1765,16 +1826,38 @@ pub const INVALID_IPAM_RESOURCE_DISCOVERY_ID_MALFORMED: &str =
 pub const INVALID_IPAM_RESOURCE_DISCOVERY_ID_NOT_FOUND: &str =
     "InvalidIpamResourceDiscoveryId.NotFound";
 
-/// Whether `id` is a well-formed IPAM resource discovery id — one this service could have
-/// ISSUED.
+/// Whether `id` is an IPAM resource discovery id — one this operation is to LOOK UP rather
+/// than refuse as unreadable.
 ///
-/// `<prefix>-<8 or 17 lowercase hex digits>`, read by the one generic id reader
-/// ([`prefixed_id_is_well_formed`]) under this resource's own prefix
-/// ([`IPAM_RESOURCE_DISCOVERY_ID_PREFIX`]). An ASSOCIATION id is therefore not one:
-/// `ipam-res-disco-assoc-…` leaves a suffix that is no run of hex digits, so the two
-/// resources of that shared prefix cannot be confused.
+/// `<prefix>-<run of lowercase hex digits>`: a value carrying this resource's own prefix
+/// ([`IPAM_RESOURCE_DISCOVERY_ID_PREFIX`]) followed by a non-empty run of hexadecimal digits
+/// is an id of this kind, so whether the account holds a discovery under it is the next
+/// question and absence is answered `…NotFound`
+/// ([`invalid_ipam_resource_discovery_id_not_found`]). The `…Malformed` classification is
+/// reserved for a value that names no discovery at all: one without that prefix, one whose
+/// suffix is no run of hex digits, and one carrying the prefix of the ASSOCIATION resource
+/// ([`IPAM_RESOURCE_DISCOVERY_ASSOCIATION_ID_PREFIX`]), which EXTENDS this one — so the two
+/// resources sharing a prefix cannot be confused, however much of it they share.
+///
+/// The DIGIT COUNT is not part of the question, which is where this parts company with the
+/// generic reading the older EC2 resources are read under
+/// ([`prefixed_id_is_well_formed`], `<prefix>-<8 or 17 digits>`): this surface answers
+/// `…NotFound` for an id of its own form the account holds nothing under, whatever its
+/// length, rather than calling an id of another length malformed.
 pub fn ipam_resource_discovery_id_is_well_formed(id: &str) -> bool {
-    prefixed_id_is_well_formed(IPAM_RESOURCE_DISCOVERY_ID_PREFIX, id)
+    let Some(suffix) = id
+        .strip_prefix(IPAM_RESOURCE_DISCOVERY_ID_PREFIX)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && id
+            .strip_prefix(IPAM_RESOURCE_DISCOVERY_ASSOCIATION_ID_PREFIX)
+            .is_none_or(|rest| !rest.starts_with('-'))
 }
 
 /// Refuse something that is not an IPAM resource discovery id at all: HTTP 400
@@ -1792,6 +1875,9 @@ pub fn invalid_ipam_resource_discovery_id_malformed<E>(id: &str) -> Scaffolded<E
 /// Refuse a well-formed IPAM resource discovery id this account holds no discovery for: HTTP
 /// 400 `InvalidIpamResourceDiscoveryId.NotFound`, worded by the one writer of that refusal
 /// ([`id_not_found`]).
+///
+/// The sentence is the recorded one for this resource's NotFound: "The ipam-resource-discovery
+/// ID '<id>' does not exist", with the id taken from the request.
 pub fn invalid_ipam_resource_discovery_id_not_found<E>(id: &str) -> Scaffolded<E> {
     id_not_found(
         INVALID_IPAM_RESOURCE_DISCOVERY_ID_NOT_FOUND,

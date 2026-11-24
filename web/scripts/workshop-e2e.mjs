@@ -23,7 +23,7 @@ const small = (await loadCore()).core;
 const full = (await loadCore(new URL("../src/generated/emulator_wasm_full.wasm.gz", import.meta.url))).core;
 let active = small;
 const core = { dispatch: (r) => active.dispatch(r), reset: () => active.reset() };
-const use = (workshop) => {
+const selectBuild = (workshop) => {
   active = workshop.build === "full" ? full : small;
   setEmulatorBuild(workshop.build ?? "small");
 };
@@ -67,7 +67,7 @@ let p1 = 0;
 let p1Total = 0;
 const unchecked = [];
 for (const [cliName, awsCli] of CLIS) for (const workshop of WORKSHOPS) {
-  use(workshop);
+  selectBuild(workshop);
   core.reset();
   shell = await shellFor(workshop, awsCli);
   console.log(`\nPart 1 on ${cliName}: ${workshop.title}, command by command`);
@@ -113,7 +113,7 @@ for (const [argv, expected] of [
 
 // Part 2: the same lab on a fresh emulator, with extra get-item checks between
 // steps (lab.ts), so the state each step leaves behind is verified too.
-use(EXPLORE_CLI);
+selectBuild(EXPLORE_CLI);
 core.reset();
 shell = await shellFor(EXPLORE_CLI);
 console.log("\nPart 2: the lab with state checks between steps");
@@ -145,7 +145,7 @@ const p2Total = LAB.reduce((sum, s) => sum + s.commands.length, 0);
 console.log(`\n${p2}/${p2Total} commands with state checks matched`);
 
 // Part 3: the terminal runs other commands too: AWS commands for every service in the build, and bash.
-use(EXPLORE_CLI);
+selectBuild(EXPLORE_CLI);
 core.reset();
 shell = await shellFor(EXPLORE_CLI);
 console.log("\nPart 3: other AWS commands");

@@ -25,6 +25,20 @@ use super::*;
 /// reads on the wire (`IpamPoolCidr$IpamPoolCidrId`).
 pub const IPAM_POOL_CIDR_ID_PREFIX: &str = "ipam-pool-cidr";
 
+/// How many lowercase hexadecimal digits an `IpamPoolCidr$IpamPoolCidrId` carries after
+/// [`IPAM_POOL_CIDR_ID_PREFIX`].
+///
+/// A provisioned CIDR's id is NOT an EC2 resource id: the 8- and 17-digit forms
+/// [`prefixed_id_is_well_formed`] reads are what a resource a request NAMES BY ID carries,
+/// and nothing names a pool CIDR by id — `DeprovisionIpamPoolCidr` names the RANGE
+/// (`DeprovisionIpamPoolCidrRequest$Cidr`), and no operation of this service takes an
+/// `IpamPoolCidrId` as a parameter at all. AWS mints this one as an opaque per-CIDR
+/// identifier of its own, wider than a resource id, which is the form the wire corpus
+/// records for it — so it is minted by [`ComAmazonawsEc2Amazonec2State::mint_ipam_pool_cidr_id`]
+/// rather than by the resource-id mint every id a caller may name goes through. An even count,
+/// which that mint fills in two halves.
+pub const IPAM_POOL_CIDR_ID_DIGITS: usize = 32;
+
 /// A CIDR whose provisioning has been asked for and has not settled yet: the
 /// `IpamPoolCidrState` enum's `pending-provision` member
 /// (`smithy_query(query="shape",shape="IpamPoolCidrState")`), which is what
@@ -35,6 +49,24 @@ pub const IPAM_POOL_CIDR_STATE_PENDING_PROVISION: &str = "pending-provision";
 /// member, which the clock owes an [`IPAM_POOL_CIDR_STATE_PENDING_PROVISION`] CIDR one
 /// [`TRANSITION_DELAY`] after the call that provisioned it.
 pub const IPAM_POOL_CIDR_STATE_PROVISIONED: &str = "provisioned";
+
+/// A CIDR whose provisioning settled as a FAILURE: the `IpamPoolCidrState` enum's
+/// `failed-provision` member.
+///
+/// "Details related to why an IPAM pool CIDR FAILED TO BE PROVISIONED"
+/// (`IpamPoolCidr$FailureReason`) is the member such a record carries, so work a provision
+/// cannot carry out is reported as a settled failure OF THE RANGE rather than as a refusal of
+/// the request: the request itself was well formed and was accepted, and what could not be
+/// done is the provisioning. The clock owes this state one [`TRANSITION_DELAY`] after the call
+/// that asked for it, exactly as it owes [`IPAM_POOL_CIDR_STATE_PROVISIONED`] to a provision
+/// that can be carried out.
+pub const IPAM_POOL_CIDR_STATE_FAILED_PROVISION: &str = "failed-provision";
+
+/// The `IpamPoolCidrFailureReason$Code` of a provision there was no space for: the
+/// `IpamPoolCidrFailureCode` enum's `cidr-not-available` member
+/// (`smithy_query(query="shape",shape="IpamPoolCidrFailureCode")`), that catalog's own name
+/// for "the range this pool was to be given could not be had".
+pub const IPAM_POOL_CIDR_FAILURE_CODE_NOT_AVAILABLE: &str = "cidr-not-available";
 
 /// A CIDR whose deprovisioning has been asked for and has not settled yet: the
 /// `IpamPoolCidrState` enum's `pending-deprovision` member, which
@@ -63,6 +95,15 @@ pub struct IpamPoolCidrRecord {
     /// The state the clock owes this CIDR, if it owes one — `provisioned` after a
     /// provision, `deprovisioned` after a deprovision.
     pub pending: Option<PendingStateMove>,
+    /// What the CIDR reports about the failure once the move the clock owes it is a FAILED
+    /// one; nothing at all for a move that settles as a success.
+    ///
+    /// Held beside the view rather than on it because the record carries no failure WHILE the
+    /// work is still under way: "details related to why an IPAM pool CIDR failed to be
+    /// provisioned" (`IpamPoolCidr$FailureReason`) is what a SETTLED failure reports, so the
+    /// reason is applied at the instant the state becomes the failed one
+    /// ([`ComAmazonawsEc2Amazonec2State::materialize_due_ipam_pool_cidr_moves`]).
+    pub failure_reason_when_due: Option<IpamPoolCidrFailureReason>,
 }
 
 /// Whether a CIDR in `state` still holds space in its pool — whether it is one of the
@@ -71,11 +112,14 @@ pub struct IpamPoolCidrRecord {
 /// A range whose deprovisioning the caller has ALREADY asked for is not: the caller has
 /// taken it back, and "to deprovision pool CIDRs, see DeprovisionIpamPoolCidr"
 /// (`DeleteIpamPool`) is exactly the step that asking performs, so the pool no longer counts
-/// it against a delete. Everything else does.
+/// it against a delete. Neither is a range whose provisioning FAILED: nothing was ever given
+/// to the pool, so there is no space for it to hold. Everything else does.
 pub fn ipam_pool_cidr_holds_space(state: Option<&str>) -> bool {
     !matches!(
         state,
-        Some(IPAM_POOL_CIDR_STATE_PENDING_DEPROVISION) | Some(IPAM_POOL_CIDR_STATE_DEPROVISIONED)
+        Some(IPAM_POOL_CIDR_STATE_PENDING_DEPROVISION)
+            | Some(IPAM_POOL_CIDR_STATE_DEPROVISIONED)
+            | Some(IPAM_POOL_CIDR_STATE_FAILED_PROVISION)
     )
 }
 
@@ -88,7 +132,51 @@ pub fn ipam_pool_cidr_payload_bytes(view: &IpamPoolCidr) -> usize {
     STORED_RECORD_OVERHEAD_BYTES + view.cidr.as_deref().map_or(0, str::len)
 }
 
+/// Spread `value` across all of its bits, so the second half of an id built out of the store's
+/// counter reads as the opaque identifier AWS hands out rather than as a count.
+///
+/// Every step is invertible — a multiplication by an odd constant and a xor with a shift of
+/// the value itself — so this is a BIJECTION of its input: two counter values can never be
+/// spread onto one value. Nothing is read off a clock or a random source, so the same sequence
+/// of calls mints the same ids.
+fn spread_counter(value: u64) -> u64 {
+    let mut spread = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    spread ^= spread >> 30;
+    spread = spread.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    spread ^= spread >> 27;
+    spread = spread.wrapping_mul(0x94d0_49bb_1331_11eb);
+    spread ^ (spread >> 31)
+}
+
 impl ComAmazonawsEc2Amazonec2State {
+    /// Mint the id one provisioned CIDR is reported by: [`IPAM_POOL_CIDR_ID_PREFIX`] and
+    /// [`IPAM_POOL_CIDR_ID_DIGITS`] lowercase hexadecimal digits, the opaque per-CIDR form
+    /// AWS hands out for an `IpamPoolCidr$IpamPoolCidrId`.
+    ///
+    /// The ONE mint of this id, so every stored pool CIDR — a provision that settles as a
+    /// success and one that settles as a failure alike — is reported by an id of one form.
+    ///
+    /// The id is derived from the store's own monotonic counter, the source [`Self::next_id`]
+    /// draws on, so it is read off no clock and no random source and a run that provisions the
+    /// same ranges reports the same ids. Two things differ from a resource id, which is why
+    /// this does not go through that mint: the suffix is WIDER, and only its FIRST half is the
+    /// counter — the second is that counter spread across its digits ([`spread_counter`]),
+    /// because what AWS hands out here is an opaque identifier rather than a count.
+    ///
+    /// The counter leads, so the ids of one pool sort in the order the ranges were provisioned
+    /// — which is the order every reader of them reports
+    /// ([`Self::ipam_pool_cidr_records`]) and the order the page cursor of
+    /// `GetIpamPoolCidrs` names a position in.
+    fn mint_ipam_pool_cidr_id(&mut self) -> String {
+        self.id_counter = self.id_counter.saturating_add(1);
+        let counter = self.id_counter;
+        format!(
+            "{IPAM_POOL_CIDR_ID_PREFIX}-{counter:0half$x}{spread:0half$x}",
+            spread = spread_counter(counter),
+            half = IPAM_POOL_CIDR_ID_DIGITS / 2,
+        )
+    }
+
     /// Whether another IPAM pool CIDR fits inside the store's ceiling
     /// ([`MAX_STORED_RECORDS_PER_STORE`]) — the same contract as
     /// [`Self::has_ipam_pool_capacity`]: a writer asks first and refuses when it answers
@@ -161,7 +249,7 @@ impl ComAmazonawsEc2Amazonec2State {
         {
             return None;
         }
-        let cidr_id = self.next_id(IPAM_POOL_CIDR_ID_PREFIX);
+        let cidr_id = self.mint_ipam_pool_cidr_id();
         let mut view = view;
         view.ipam_pool_cidr_id = Some(cidr_id.clone());
         self.add_stored_bytes(charge);
@@ -173,6 +261,9 @@ impl ComAmazonawsEc2Amazonec2State {
                 pending: Some(PendingStateMove::starting_now(
                     IPAM_POOL_CIDR_STATE_PROVISIONED,
                 )),
+                // The move this provision owes settles as a SUCCESS, so there is no failure
+                // to report when it falls due.
+                failure_reason_when_due: None,
             },
         );
         if let Some((source_pool_id, allocation)) = assignment {
@@ -180,6 +271,63 @@ impl ComAmazonawsEc2Amazonec2State {
             // provisioned RANGE, which is what a replay of it is answered by.
             self.allocate_ipam_pool_cidr(&source_pool_id, None, allocation);
         }
+        Some(view)
+    }
+
+    /// Record a provision of a range of `netmask_length` bits the pool CANNOT be given, and
+    /// answer the CIDR as the store then holds it — `None` when the store is at its ceiling
+    /// and NOTHING was stored.
+    ///
+    /// A request that names a SIZE asks the service to choose the range, and the space it
+    /// would choose out of may hold no free block of that size. That is not something wrong
+    /// with the REQUEST — it names a size the pool's own rules admit, and the space a pool
+    /// holds changes without the caller — so the provision is accepted and the range it would
+    /// have created settles as a failure: the record starts
+    /// [`IPAM_POOL_CIDR_STATE_PENDING_PROVISION`] like any other and the clock owes it
+    /// [`IPAM_POOL_CIDR_STATE_FAILED_PROVISION`] with `reason` beside it, rather than
+    /// `provisioned`.
+    ///
+    /// Nothing is assigned out of any pool for it: no range was chosen, so the record carries
+    /// no `Cidr` at all and no source pool gives up space for one.
+    pub fn provision_failing_ipam_pool_cidr(
+        &mut self,
+        pool_id: &str,
+        netmask_length: Option<i32>,
+        reason: IpamPoolCidrFailureReason,
+    ) -> Option<IpamPoolCidr> {
+        let view = IpamPoolCidr {
+            // No range was chosen, so there is none to report: the size asked for is the only
+            // thing this record knows about the range it would have held.
+            cidr: None,
+            state: Some(IPAM_POOL_CIDR_STATE_PENDING_PROVISION.to_string()),
+            // Reported once the failure has SETTLED, which is the move recorded below.
+            failure_reason: None,
+            ipam_pool_cidr_id: None,
+            netmask_length,
+        };
+        // The message beside the failure is the SERVICE's own wording rather than anything the
+        // caller chose, so what this record costs the store's budget of caller-supplied data
+        // is what every other pool CIDR record costs — which is also what is refunded when it
+        // is removed.
+        let charge = ipam_pool_cidr_payload_bytes(&view);
+        if !self.has_ipam_pool_cidr_capacity() || self.would_exceed_stored_bytes(charge) {
+            return None;
+        }
+        let cidr_id = self.mint_ipam_pool_cidr_id();
+        let mut view = view;
+        view.ipam_pool_cidr_id = Some(cidr_id.clone());
+        self.add_stored_bytes(charge);
+        self.ipam_pool_cidrs.insert(
+            cidr_id,
+            IpamPoolCidrRecord {
+                ipam_pool_id: pool_id.to_string(),
+                view: view.clone(),
+                pending: Some(PendingStateMove::starting_now(
+                    IPAM_POOL_CIDR_STATE_FAILED_PROVISION,
+                )),
+                failure_reason_when_due: Some(reason),
+            },
+        );
         Some(view)
     }
 
@@ -310,9 +458,11 @@ impl ComAmazonawsEc2Amazonec2State {
 
     /// Apply the state moves the clock owes the stored pool CIDRs, as of `now`.
     ///
-    /// A `pending-provision` range is `provisioned` once its own instant has passed, and a
-    /// `pending-deprovision` one has left the pool at its instant — both owed whether or not
-    /// anybody called, which is why they are applied from
+    /// A `pending-provision` range is `provisioned` once its own instant has passed — or
+    /// `failed-provision`, carrying the reason recorded for it, when the work it asked for
+    /// could not be carried out ([`Self::provision_failing_ipam_pool_cidr`]) — and a
+    /// `pending-deprovision` one has left the pool at its instant. All of them are owed whether
+    /// or not anybody called, which is why they are applied from
     /// [`Self::materialize_due_transitions`], its one caller, before anything reads the
     /// store.
     pub(super) fn materialize_due_ipam_pool_cidr_moves(&mut self, now: Instant) {
@@ -330,6 +480,10 @@ impl ComAmazonawsEc2Amazonec2State {
                 continue;
             }
             record.view.state = Some(due.to_string());
+            // "Details related to why an IPAM pool CIDR failed to be provisioned"
+            // (`IpamPoolCidr$FailureReason`): the reason is part of the SETTLED failure, so it
+            // starts being reported at the instant the failed state does.
+            record.view.failure_reason = record.failure_reason_when_due.take();
             record.pending = None;
         }
         for cidr_id in deprovisioned {

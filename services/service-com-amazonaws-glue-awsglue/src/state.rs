@@ -233,8 +233,11 @@
 //! endpoint that created it exactly as a job definition is. A session's status is not final
 //! when the create returns — the environment is still being provisioned — so the record
 //! carries the instant the clock owes it the next status ([`SessionEntry::settles_at`]) and
-//! the instant its own timeouts fall due, and whichever later call reads it materialises
-//! what the clock had already reached.
+//! the status it is owed there ([`SessionEntry::settles_to`]), beside the instant its own
+//! timeouts fall due, and whichever later call reads it materialises what the clock had
+//! already reached. A stop goes the same way ([`SessionEntry::stop`]): the environment is
+//! reported being taken down until the instant the clock owes the session the status it
+//! comes to rest in.
 //!
 //! A session also holds the STATEMENTS run on it ([`SessionEntry::statements`]), in the
 //! order they were submitted, because every operation that addresses a statement names its
@@ -259,6 +262,7 @@ pub mod catalog_encryption;
 /// reached as `crate::state::lake_formation` rather than glob re-exported, because what it
 /// answers is a decision about a request and not a record this store holds.
 pub mod lake_formation;
+mod blueprint_layout;
 mod blueprints;
 mod catalog;
 mod classifiers;
@@ -266,15 +270,23 @@ mod clock_pump;
 mod column_statistics;
 mod column_statistics_source;
 mod column_statistics_values;
+mod conditional_triggers;
+mod connection_tests;
+mod connection_type_catalog;
 mod crawl;
+mod crawl_authorization;
+mod crawl_history;
 mod crawl_source;
+mod crawl_table_grouping;
 mod crawler_events;
 mod crawler_roles_and_connections;
 mod crawlers;
 mod data_assets;
 mod data_catalog_export;
+mod data_quality_profiles;
 mod data_quality_results;
 mod data_quality_rules;
+mod dynamodb_crawl_source;
 mod glue_etl;
 mod hive_registration;
 mod hive_types;
@@ -285,18 +297,29 @@ mod job_run_events;
 mod job_script;
 mod jobs;
 mod lookups;
+mod materialized_views;
+mod ml_labels;
 mod ml_transforms;
 mod pagination;
 mod partition_predicate;
+mod policy_documents;
+mod registered_connection_types;
 mod schema_compatibility;
+mod schema_definition_canonical;
+mod schema_definition_json;
+mod schema_definition_protobuf;
 mod schema_registry;
+mod scheduled_triggers;
 mod security_configurations;
 mod sessions;
+mod statement_execution;
 mod table_rows;
+mod tagged_resources;
 mod triggers;
 mod workflow_runs;
 mod workflows;
 
+pub use blueprint_layout::*;
 pub use blueprints::*;
 pub use catalog::*;
 pub use classifiers::*;
@@ -304,15 +327,23 @@ pub use clock_pump::*;
 pub use column_statistics::*;
 pub use column_statistics_source::*;
 pub use column_statistics_values::*;
+pub use conditional_triggers::*;
+pub use connection_tests::*;
+pub use connection_type_catalog::*;
 pub use crawl::*;
+pub use crawl_authorization::*;
+pub use crawl_history::*;
 pub use crawl_source::*;
+pub use crawl_table_grouping::*;
 pub use crawler_events::*;
 pub use crawler_roles_and_connections::*;
 pub use crawlers::*;
 pub use data_assets::*;
 pub use data_catalog_export::*;
+pub use data_quality_profiles::*;
 pub use data_quality_results::*;
 pub use data_quality_rules::*;
+pub use dynamodb_crawl_source::*;
 pub use glue_etl::*;
 pub use hive_registration::*;
 pub use hive_types::*;
@@ -323,14 +354,24 @@ pub use job_run_events::*;
 pub use job_script::*;
 pub use jobs::*;
 pub use lookups::*;
+pub use materialized_views::*;
+pub use ml_labels::*;
 pub use ml_transforms::*;
 pub use pagination::*;
 pub use partition_predicate::*;
+pub use policy_documents::*;
+pub use registered_connection_types::*;
 pub use schema_compatibility::*;
+pub use schema_definition_canonical::*;
+pub use schema_definition_json::*;
+pub use schema_definition_protobuf::*;
 pub use schema_registry::*;
+pub use scheduled_triggers::*;
 pub use security_configurations::*;
 pub use sessions::*;
+pub use statement_execution::*;
 pub use table_rows::*;
+pub use tagged_resources::*;
 pub use triggers::*;
 pub use workflow_runs::*;
 pub use workflows::*;
@@ -343,6 +384,7 @@ use self::catalog_encryption::ObjectEncryption;
 
 use crate::ops::types::{
     Action, AssetFormEntry, AssetFormRecord, AssetTypeFormReference, CatalogImportStatus,
+    AuthenticationConfigurationInput,
     CatalogInput,
     CatalogProperties,
     CatalogPropertiesOutput,
@@ -351,11 +393,13 @@ use crate::ops::types::{
     CodeGenConfigurationNode, Column, ColumnError, ColumnStatistics, ColumnStatisticsData,
     ColumnStatisticsTaskRun, ColumnStatisticsTaskSettings,
     DateColumnStatisticsData, DecimalColumnStatisticsData, DecimalNumber,
-    DoubleColumnStatisticsData, LongColumnStatisticsData, StringColumnStatisticsData,
+    DoubleColumnStatisticsData, DynamoDBTarget, LongColumnStatisticsData,
+    StringColumnStatisticsData,
     ConfigurationObject,
     Condition,
     Connection, ConnectionInput,
-    ConnectionPasswordEncryption, ConnectionsList, Crawler, CrawlerMetrics, CrawlerTargets,
+    ConnectionPasswordEncryption, ConnectionsList, Crawler, CrawlerHistory, CrawlerMetrics,
+    CrawlerTargets, CrawlsFilter,
     CreateClassifierInput,
     CreateColumnStatisticsTaskSettingsInput, CreateCrawlerInput,
     CreateCustomEntityTypeInput, CreateDataQualityRulesetInput, CreateGlossaryInput,
@@ -368,7 +412,8 @@ use crate::ops::types::{
     CustomEntityType,
     DataCatalogEncryptionSettings, DataLakeAccessPropertiesOutput, DataLakePrincipal,
     DataQualityRuleRecommendationRunAdditionalRunOptions, DataQualityEvaluationRunAdditionalRunOptions,
-    DataQualityRulesetEvaluationRunDescription, DataQualityRulesetEvaluationRunFilter,
+    DataQualityRulesetEvaluationRun, DataQualityRulesetEvaluationRunDescription,
+    DataQualityRulesetEvaluationRunFilter,
     DataQualityResultDescription, DataQualityResultFilterCriteria,
     DataQualityRuleRecommendationRunDescription, DataQualityRuleRecommendationRunFilter,
     DataQualityRulesetFilterCriteria,
@@ -379,7 +424,7 @@ use crate::ops::types::{
     ExportEncryptionConfiguration,
     ExecutionAttempt, ExecutionProperty, FederatedCatalog, FederatedDatabase,
     FederatedTable, GlueTable, GrokClassifier, IcebergOptimizationPropertiesOutput, Job,
-    JsonClassifier, LastCrawlInfo, MLTransform,
+    JsonClassifier, LastCrawlInfo, MLTransform, MaterializedViewRefreshTaskRun,
     CreateUsageProfileInput,
     JobCommand, JobNodeDetails, JobRun, JobUpdate, LakeFormationConfiguration,
     LineageConfiguration,
@@ -388,7 +433,8 @@ use crate::ops::types::{
     ProfileConfiguration,
     RLSProperties,
     RecrawlPolicy, RegistryId, S3Target, Schedule,
-    SchemaChangePolicy, SchemaColumn, SchemaId, SecurityConfiguration, SerDeInfo, Session,
+    SchemaChangePolicy, SchemaColumn, SchemaId, SchemaVersionNumber, SecurityConfiguration,
+    SerDeInfo, Session,
     SessionCommand,
     SourceControlDetails,
     SourceProcessingProperties, SourceTableConfig,
@@ -403,8 +449,10 @@ use crate::ops::types::{
     Trigger, TriggerNodeDetails,
     Tag, TargetProcessingProperties, TargetTableConfig,
     TriggerUpdate,
-    UpdateClassifierInput, UpdateCrawlerInput, UpdateDataQualityRulesetInput, UpdateGlossaryInput,
+    UpdateClassifierInput, UpdateColumnStatisticsTaskSettingsInput, UpdateCrawlerInput,
+    UpdateDataQualityRulesetInput, UpdateGlossaryInput, UpdateGlossaryTermInput,
     UpdateMLTransformInput,
+    UpdateUsageProfileInput,
     UpdateWorkflowInput,
     UsageProfileDefinition,
     Workflow, WorkflowGraph,
@@ -545,6 +593,20 @@ pub const MAX_JOBS: usize = 1_000;
 /// [`MAX_CRAWLERS`]. A create past it is refused with `CreateTrigger`'s own modelled
 /// `ResourceNumberLimitExceededException`.
 pub const MAX_TRIGGERS: usize = 1_000;
+
+/// Ceiling on the `Node$UniqueId` assignments ONE workflow's graph will hold
+/// ([`WorkflowEntry::graph_node_ids`]), for the same reason as [`MAX_CRAWLERS`]: resident
+/// memory bounded against a write any caller can reach.
+///
+/// The keys are the names a trigger's actions and conditions name, which a caller chooses
+/// and an `UpdateTrigger` can replace, so the map is both PRUNED to the nodes the Region's
+/// triggers still name ([`ComAmazonawsGlueAwsglueState::assign_workflow_graph_node_ids`]) and
+/// held at this ceiling: past it no further node is assigned an id, and a node with no id is
+/// no node of the graph ([`ComAmazonawsGlueAwsglueState::workflow_graph`]). It is well above
+/// the nodes the triggers of one workflow can place — each of the [`MAX_TRIGGERS`] triggers
+/// is one node and names a bounded handful of components — so no graph a client builds
+/// reaches it.
+pub const MAX_WORKFLOW_GRAPH_NODES: usize = 4_000;
 
 /// Ceiling on the custom entity types this emulator will hold, for the same reason as
 /// [`MAX_CRAWLERS`]. A create past it is refused with `CreateCustomEntityType`'s own
@@ -697,9 +759,9 @@ pub const EXIST_CONDITION_MUST_EXIST: &str = "MUST_EXIST";
 pub const EXIST_CONDITION_NOT_EXIST: &str = "NOT_EXIST";
 
 /// The `CrawlerState` of a crawler with no run in progress — the state a crawler is in
-/// the moment `CreateCrawler` returns, and the only one this emulator stores until
-/// `StartCrawler`/`StopCrawler` are implemented. One of the modelled `CrawlerState`
-/// values (`READY`, `RUNNING`, `STOPPING`).
+/// the moment `CreateCrawler` returns, and the one a crawl comes back to once it has
+/// finished or been stopped. One of the modelled `CrawlerState` values (`READY`,
+/// `RUNNING`, `STOPPING`).
 pub const CRAWLER_STATE_READY: &str = "READY";
 
 /// The `CrawlerState` of a crawler whose crawl is in progress — "indicates whether the
@@ -750,8 +812,10 @@ pub const TRIGGER_STATE_ACTIVATED: &str = "ACTIVATED";
 ///
 /// A stop leaves the trigger in this STEADY state rather than in the enum's
 /// `DEACTIVATING`, exactly as a start leaves it in [`TRIGGER_STATE_ACTIVATED`] rather than
-/// in `ACTIVATING`: nothing in this emulator keeps a trigger's schedule or predicate
-/// running, so the clock owes a stopped trigger no further transition.
+/// in `ACTIVATING`: the state itself is what a stop decides, and the clock owes a stopped
+/// trigger no transition of its own. What it does take away is the trigger's own schedule: a
+/// stopped `SCHEDULED` trigger fires at none of the instants its expression names
+/// ([`TriggerEntry::arm_schedule`]).
 pub const TRIGGER_STATE_DEACTIVATED: &str = "DEACTIVATED";
 
 /// The `TriggerType` of a trigger that fires only when a caller starts it: the one type
@@ -964,6 +1028,27 @@ pub fn new_database_id() -> String {
 /// form type id alike — both are ids the catalog assigns a resource.
 const CATALOG_ID_WORDS: usize = 2;
 
+/// A fresh GENERATED identifier of this service: a version-4 UUID, rendered canonically as
+/// 32 lowercase hexadecimal digits grouped 8-4-4-4-12.
+///
+/// The ONE form this service hands out an identifier the caller never sent and cannot
+/// predict, so every surface that reports one agrees on how it reads: it is the form the
+/// model pins for the generated id it DOES constrain (`SchemaVersionIdString`, `length 36`
+/// and pattern `^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`), so a
+/// client that validates the id it holds for one of them holds it for all.
+///
+/// The randomness is the `uuid` crate's, reached through `emulator_telemetry`'s uuid-backed
+/// id newtype (`BatchId::random()` is `uuid::Uuid::new_v4()` rendered canonically), which
+/// this crate already depends on: nothing here is a hand-rolled generator. An identifier is
+/// minted ONCE, where the resource or the node it names enters this store, and stored with
+/// it, so every later answer reports the same value and two mintings never agree.
+///
+/// This names a RESOURCE, not a credential: a credential would come from the credential
+/// store, never from here.
+pub fn new_generated_identifier() -> String {
+    ::emulator_telemetry::BatchId::random().as_str().to_string()
+}
+
 /// `words` 64-bit draws rendered as lowercase hexadecimal: how this crate spells an opaque
 /// id the catalog assigns, so every id-minting function below agrees on how it reads.
 ///
@@ -1009,8 +1094,10 @@ pub(super) fn id_draw(sequence: u64, index: usize) -> u64 {
 /// Per-service state for com-amazonaws-glue-awsglue. A handler reaches it through [`service_state`].
 #[derive(Debug, Default)]
 pub struct ComAmazonawsGlueAwsglueState {
-    /// Every Data Catalog this emulator holds, keyed by `CatalogId`.
-    pub catalogs: HashMap<String, Catalog>,
+    /// Every Data Catalog this emulator holds, keyed by `CatalogId` — the account's own
+    /// holding the [`CATALOG_DEFAULT_DATABASE`] database a Data Catalog HAS from the
+    /// moment the store exists ([`Catalogs`]).
+    pub catalogs: Catalogs,
     /// The instant the Data Catalogs of this store carry their DEFAULT migration status
     /// from ([`CatalogStatusStamp`]): the instant a status read reports as
     /// `CatalogImportStatus$ImportTime` for a catalog no `ImportCatalogToGlue` has
@@ -1094,6 +1181,16 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// so `ListCustomEntityTypes` has one deterministic order to page over. The key is
     /// the name exactly as sent — the model documents no case fold for it.
     pub custom_entity_types: BTreeMap<String, CustomEntityTypeEntry>,
+    /// Every CUSTOM connection type `RegisterConnectionType` registered in this account,
+    /// keyed by the name it was registered under.
+    ///
+    /// Per account and beside the catalog tree, like the crawlers and the custom entity
+    /// types: `DescribeConnectionType` and `DeleteConnectionType` address a connection type
+    /// by `ConnectionType` alone, with no `CatalogId` member, so the name a registration
+    /// sends is the whole address. Ordered, so a listing has one deterministic order to page
+    /// over. The key is the name exactly as sent — the model documents no case fold for
+    /// `NameString`. See [`RegisteredConnectionTypeEntry`].
+    pub registered_connection_types: BTreeMap<String, RegisteredConnectionTypeEntry>,
     /// Every security configuration this emulator holds, keyed by its name.
     ///
     /// Per account, like crawlers and custom entity types: `GetSecurityConfiguration`,
@@ -1201,6 +1298,25 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// `ListColumnStatisticsTaskRuns` has one deterministic order to page over, and
     /// bounded by [`MAX_COLUMN_STATISTICS_TASK_RUNS`].
     pub column_statistics_task_runs: Vec<ColumnStatisticsTaskRunEntry>,
+    /// Every materialized view refresh task run this emulator holds, oldest first.
+    ///
+    /// A run lives BESIDE the catalog tree rather than on the view it refreshes, for the
+    /// reason a column statistics task run does:
+    /// `GetMaterializedViewRefreshTaskRun` addresses one by the
+    /// `MaterializedViewRefreshTaskRunId` a start minted, so the id is the whole address and
+    /// the view a run refreshes is recorded ON the run
+    /// ([`MaterializedViewRefreshTaskRunEntry`]). Kept in start order, so a listing of runs
+    /// has one deterministic order to page over.
+    ///
+    /// A run is written by the START of a refresh task
+    /// (`StartMaterializedViewRefreshTaskRun`), which is still a scaffold, so this account
+    /// holds no run yet and every well-formed id a read addresses is a miss
+    /// ([`Self::materialized_view_refresh_task_run`]) — the answer this store computes, and
+    /// not one its reader states on its own. The start that begins writing runs bounds this
+    /// list the way the column statistics task runs beside it are bounded
+    /// ([`MAX_COLUMN_STATISTICS_TASK_RUNS`]), since a caller can ask for runs without end;
+    /// no ceiling is stated before there is a write to enforce it on.
+    pub materialized_view_refresh_task_runs: Vec<MaterializedViewRefreshTaskRunEntry>,
     /// Every data quality rule recommendation run this emulator holds, oldest first.
     ///
     /// A run lives BESIDE the catalog tree rather than on the table it covers, for the
@@ -1229,6 +1345,23 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// out of are recorded ON the result ([`DataQualityResultEntry`]). Kept in the order the
     /// runs produced them and bounded by [`MAX_DATA_QUALITY_RESULTS`].
     pub data_quality_results: Vec<DataQualityResultEntry>,
+    /// Every data quality PROFILE this emulator holds, oldest first.
+    ///
+    /// A profile lives beside the results, for the reason a result lives beside the runs:
+    /// `GetDataQualityModel` and `PutDataQualityProfileAnnotation` address one by `ProfileId`
+    /// alone, so the namespace is per account and the run and the dataset a profile's
+    /// measurements came from are recorded ON the profile ([`DataQualityProfileEntry`]). Kept
+    /// in the order the runs recorded them — which is the order a statistic's datapoints form
+    /// its history in — and bounded by [`MAX_DATA_QUALITY_PROFILES`].
+    pub data_quality_profiles: Vec<DataQualityProfileEntry>,
+    /// The `StatisticId` of every (dataset, measurement) pair a run of this account has
+    /// measured, keyed by that pair ([`ComAmazonawsGlueAwsglueState::data_quality_statistic_id`]).
+    ///
+    /// Beside the profiles rather than on one of them, because a statistic OUTLIVES the
+    /// profile holding one of its datapoints: what the anomaly-detection surface is about is
+    /// one statistic's history across runs, so the id has to be the same the next time the
+    /// same thing is measured.
+    pub data_quality_statistic_ids: HashMap<String, String>,
     /// Every data quality ruleset this emulator holds, keyed by its name, in name order.
     ///
     /// Per account and beside the catalog tree, like crawlers and custom entity types:
@@ -1357,18 +1490,26 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// Which claim on that pump is the live one: a pump releases its own claim and never a
     /// later pump's.
     pub clock_pump_generation: u64,
-    /// The running pump's task handle, kept so the pump it replaces is aborted rather than
-    /// merely forgotten.
-    pub clock_pump: Option<::tokio::task::JoinHandle<()>>,
-    /// The tasks the HANDED-OFF job script executions are running on
-    /// ([`hand_off_job_script`]), kept so an execution this service began is reachable — and
-    /// so abortable — rather than detached.
+    /// A weak reference to the token the running pump OWNS ([`ClockPumpLife`]), which is what
+    /// says whether the claim above is still held by a pump that exists: the token is dropped
+    /// whenever that task ends, however it ended, so a claim whose token can no longer be
+    /// upgraded is one the next door takes over. Recorded in the same critical section the
+    /// claim is taken in, which is what the task handle below cannot be.
+    pub clock_pump_life: Option<::std::sync::Weak<ClockPumpLife>>,
+    /// The running pump's task handle and the generation of the claim it was spawned under,
+    /// kept so a pump this service started stays reachable, and so abortable, rather than
+    /// detached — and keyed by that generation so an earlier pump's handle cannot replace a
+    /// later one's, which is what would otherwise abort the pump holding the claim.
+    pub clock_pump: Option<(u64, ::tokio::task::JoinHandle<()>)>,
+    /// The tasks the HANDED-OFF executions of caller-supplied code are running on — a job
+    /// run's script ([`hand_off_job_script`]) and an interactive session's statement — kept so
+    /// an execution this service began is reachable, and so abortable, rather than detached.
     ///
-    /// Bounded by construction: a hand-off takes one of
-    /// [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`]'s permits BEFORE it spawns, so at most that many
-    /// executions are ever in flight, and the handles of the ones that have ended are dropped
-    /// whenever another is recorded ([`Self::record_handed_off_job_script`]).
-    pub handed_off_job_scripts: Vec<::tokio::task::JoinHandle<()>>,
+    /// Bounded by construction: a hand-off takes one of its path's permits BEFORE it spawns
+    /// ([`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], [`MAX_CONCURRENT_STATEMENT_RUNS`]), so at most that
+    /// many executions are ever in flight, and the handles of the ones that have ended are
+    /// dropped whenever another is recorded ([`Self::record_handed_off_execution`]).
+    pub handed_off_executions: Vec<::tokio::task::JoinHandle<()>>,
 }
 
 impl ComAmazonawsGlueAwsglueState {
@@ -1492,6 +1633,82 @@ impl ComAmazonawsGlueAwsglueState {
             let overflow = self.column_statistics_task_runs.len() - MAX_COLUMN_STATISTICS_TASK_RUNS;
             self.column_statistics_task_runs.drain(..overflow);
         }
+    }
+
+    /// The column statistics task settings a create wrote for this table, or `None` when
+    /// the addressed catalog holds no entry under those names — because it holds no such
+    /// database, no such table, or a table no create has written settings for.
+    ///
+    /// ONE resolution of that address, so the read-only probe an operation makes before it
+    /// writes and the write itself cannot drift: the settings hang on the stored table
+    /// ([`TableEntry::column_statistics_task_settings`]) and `database_name` and
+    /// `table_name` are matched folded, the way the catalog stores them.
+    pub fn column_statistics_task_settings(
+        &self,
+        catalog_id: &str,
+        database_name: &str,
+        table_name: &str,
+    ) -> Option<&ColumnStatisticsTaskSettingsEntry> {
+        self.database(catalog_id, database_name)
+            .and_then(|database| database.tables.get(&fold_name(table_name)))
+            .and_then(|table| table.column_statistics_task_settings.as_ref())
+    }
+
+    /// The same entry, mutably: the one `UpdateColumnStatisticsTaskSettings` rewrites.
+    ///
+    /// The lookup rule is [`Self::column_statistics_task_settings`]'s, so the entry a
+    /// write rewrites is exactly the entry a read reports.
+    pub fn column_statistics_task_settings_mut(
+        &mut self,
+        catalog_id: &str,
+        database_name: &str,
+        table_name: &str,
+    ) -> Option<&mut ColumnStatisticsTaskSettingsEntry> {
+        self.database_mut(catalog_id, database_name)
+            .and_then(|database| database.tables.get_mut(&fold_name(table_name)))
+            .and_then(|table| table.column_statistics_task_settings.as_mut())
+    }
+
+    /// Why there is no column statistics task run schedule to start or stop under this
+    /// address, or `None` when the settings it names carry one.
+    ///
+    /// ONE resolution for the two operations that decide that schedule's state
+    /// (`StartColumnStatisticsTaskRunSchedule` and `StopColumnStatisticsTaskRunSchedule`), so
+    /// the address a start is refused for and the address a stop is refused for cannot drift
+    /// apart.
+    ///
+    /// The schedule those two act on is a member of the column statistics task SETTINGS of
+    /// the addressed table, so the settings record is the entity they look up and the entity
+    /// whose absence they report — in the record's own account-qualified key
+    /// ([`messages::column_statistics_task_settings_key_not_found`]), whatever the catalog
+    /// holds under the database and the table name on the way to it. A database the catalog
+    /// does not hold and a table it does not hold are not reported here, because neither is
+    /// the entity this address names: no settings exist under either, and the missing
+    /// settings are what the caller has to create ([`messages::database_not_found`] and
+    /// [`messages::table_not_found`] stay with the operations that address a database or a
+    /// table itself).
+    ///
+    /// Settings that exist while carrying no cron expression
+    /// ([`ColumnStatisticsTaskSettingsEntry::has_schedule`]) are the SCHEDULE that does not
+    /// exist ([`messages::COLUMN_STATISTICS_TASK_RUN_SCHEDULE_NOT_FOUND`]) — the record is
+    /// there, the thing these operations act on is not.
+    pub fn column_statistics_task_run_schedule_miss(
+        &self,
+        catalog_id: &str,
+        database_name: &str,
+        table_name: &str,
+    ) -> Option<String> {
+        let Some(settings) =
+            self.column_statistics_task_settings(catalog_id, database_name, table_name)
+        else {
+            return Some(messages::column_statistics_task_settings_key_not_found(
+                catalog_id,
+                database_name,
+                table_name,
+            ));
+        };
+        (!settings.has_schedule())
+            .then(|| messages::COLUMN_STATISTICS_TASK_RUN_SCHEDULE_NOT_FOUND.to_string())
     }
 
     /// Give every data quality rule recommendation run the state the CLOCK already owed
@@ -1645,6 +1862,11 @@ impl ComAmazonawsGlueAwsglueState {
     /// applied afterwards: one walk reads the catalog, the next writes the runs. A run that
     /// finished its evaluation publishes the results it produced
     /// ([`DataQualityResultEntry`]), which is what `GetDataQualityResult` reads back.
+    ///
+    /// It publishes a PROFILE with them ([`DataQualityProfileEntry`]) wherever its evaluation
+    /// measured anything about the dataset: those measurements are the profile's datapoints,
+    /// the results it produced name the profile they were measured alongside, and the model
+    /// over the datapoints starts training from the instant the run finished.
     pub fn settle_due_data_quality_ruleset_evaluation_runs(&mut self, now: SystemTime) {
         let misses: Vec<(usize, Option<String>)> = self
             .data_quality_ruleset_evaluation_runs
@@ -1655,9 +1877,35 @@ impl ComAmazonawsGlueAwsglueState {
             .collect();
         let mut produced: Vec<DataQualityResultEntry> = Vec::new();
         for (index, miss) in misses {
-            if let Some(run) = self.data_quality_ruleset_evaluation_runs.get_mut(index) {
-                produced.extend(run.settle(miss));
+            let Some(run) = self.data_quality_ruleset_evaluation_runs.get_mut(index) else {
+                continue;
+            };
+            let mut settled = run.settle(miss);
+            // A run that produced no result EVALUATED nothing — its data source was gone, or
+            // its own evaluation failed — so it measured nothing to profile either.
+            if settled.is_empty() {
+                continue;
             }
+            // The run's own address and what its evaluation measured, read off the record
+            // before the store is borrowed again to mint the statistic ids.
+            let run_id = run.id.clone();
+            let table = run.primary_table.clone();
+            let measured: Vec<(String, f64)> = settled
+                .iter()
+                .flat_map(|result| result.rules.iter())
+                .flat_map(|rule| rule.metrics.iter().cloned())
+                .collect();
+            let completed_on = settled
+                .first()
+                .map_or(now, |result| result.completed_on);
+            let profile = self.profile_of_settled_run(&run_id, table, &measured, completed_on);
+            // Each result of this run names the profile measured alongside it, which is how
+            // a client that reads a result reaches the datapoints it was produced with.
+            for result in &mut settled {
+                result.profile_id = Some(profile.id.clone());
+            }
+            self.record_data_quality_profile(profile);
+            produced.extend(settled);
         }
         self.record_data_quality_results(produced);
     }
@@ -1908,6 +2156,22 @@ impl ComAmazonawsGlueAwsglueState {
                 &fold_name(&reference.name),
             ))
             .and_then(|catalog| catalog.definition.as_ref())
+    }
+
+    /// The same record, for the one operation that WRITES a stored catalog's definition
+    /// (`UpdateCatalog`): resolved exactly as [`Self::catalog_definition`] resolves it, so a
+    /// write reaches the catalog a read of the same id reports and no other, and a `None`
+    /// here is the same miss a read answers.
+    pub fn catalog_definition_mut(
+        &mut self,
+        reference: &CatalogReference,
+    ) -> Option<&mut CatalogDefinition> {
+        self.catalogs
+            .get_mut(&child_catalog_id(
+                &reference.account_id,
+                &fold_name(&reference.name),
+            ))
+            .and_then(|catalog| catalog.definition.as_mut())
     }
 
     /// The catalog RESOURCES this store holds inside the Data Catalog of `account_id`, each
@@ -2194,65 +2458,145 @@ impl ComAmazonawsGlueAwsglueState {
             .and_then(|sessions| sessions.remove(id))
     }
 
-    /// Start a run of the blueprint `input` names at `now` and answer the id minted for that
-    /// run, or why no run could be started.
+    /// Begin a run of the blueprint `input` names at `now`: resolve the blueprint, create the
+    /// workflow the run produces, and answer what the run must do next — or why no run could be
+    /// started.
     ///
-    /// The ONE place a blueprint run is started, so a run and the workflow it produced are
-    /// written together or not at all. In order: the blueprint is resolved, the registration
-    /// status the CLOCK already owed it is materialised, a run is refused of a registration
-    /// that has not finished, the workflow the run lays out is created, and the run of it is
-    /// recorded carrying what that layout came to.
+    /// The ONE place a blueprint run begins. In order: the blueprint is resolved, the
+    /// registration status the CLOCK already owed it is materialised, a run is refused of a
+    /// registration that has not finished, and the workflow the run lays its entities out in is
+    /// created, carrying the run that created it ("the details of the blueprint that this
+    /// particular workflow is created from", `Workflow$BlueprintDetails`).
     ///
     /// "The name of a workflow that is created as a result of a successful blueprint run"
-    /// (`BlueprintRun$WorkflowName`) is what a run produces, and the workflow it creates
-    /// carries the run that created it ("The details of the blueprint that this particular
-    /// workflow is created from", `Workflow$BlueprintDetails`). A name this account already
-    /// holds a workflow under is NOT overwritten: that run creates nothing and fails, the
-    /// way any blueprint run that cannot create its entities does.
-    pub fn start_blueprint_run(
+    /// (`BlueprintRun$WorkflowName`) is what a run produces, so a name this account already
+    /// holds a workflow under is NOT overwritten: that run creates nothing, which is recorded
+    /// here as the run it is, and the caller performs no layout for it.
+    ///
+    /// The run of a workflow the layout is still to be deployed into is NOT recorded yet: the
+    /// state a run comes to rest in is what its layout came to, so the record is written by
+    /// [`Self::record_blueprint_run`] once that is known. The id is minted here, because the
+    /// workflow this creates carries the id of the run that created it.
+    ///
+    /// The nodes the workflow this run creates holds in its graph are assigned their
+    /// identifiers before the call answers ([`Self::assign_workflow_graph_node_ids`]): a
+    /// trigger outlives the workflow it names, so a workflow a run laid out under a name
+    /// triggers already point at is read with the graph those triggers make it of.
+    pub fn begin_blueprint_run(
         &mut self,
         input: &StartBlueprintRunInput,
         now: SystemTime,
-    ) -> Result<String, BlueprintRunNotStarted> {
+    ) -> Result<BlueprintRunBegun, BlueprintRunNotStarted> {
         // Whether the store has room for the workflow the run would create, read before the
         // two maps below are borrowed apart.
         let can_store_workflow = self.can_store_workflow();
-        // The blueprint and the workflows are two different maps of this store, borrowed
-        // apart here so the run and the workflow it lays out are written in ONE pass rather
-        // than by resolving the blueprint a second time.
-        let Self {
-            blueprints,
-            workflows,
-            ..
-        } = self;
-        let Some(blueprint) = blueprints.get_mut(&input.blueprint_name) else {
-            return Err(BlueprintRunNotStarted::NoSuchBlueprint);
-        };
-        // The status the clock had already made due, materialised before it is read: the
-        // registration was owed its terminal status at its due instant whether or not
-        // anybody called.
-        blueprint.settle_if_due(now);
-        if !blueprint.is_active() {
-            return Err(BlueprintRunNotStarted::NoActiveDefinition);
-        }
+        let begun = {
+            // The blueprint and the workflows are two different maps of this store, borrowed
+            // apart here so the run and the workflow it lays out are written in ONE pass rather
+            // than by resolving the blueprint a second time.
+            let Self {
+                blueprints,
+                workflows,
+                ..
+            } = self;
+            let Some(blueprint) = blueprints.get_mut(&input.blueprint_name) else {
+                return Err(BlueprintRunNotStarted::NoSuchBlueprint);
+            };
+            // The status the clock had already made due, materialised before it is read: the
+            // registration was owed its terminal status at its due instant whether or not
+            // anybody called.
+            blueprint.settle_if_due(now);
+            if !blueprint.is_active() {
+                return Err(BlueprintRunNotStarted::NoActiveDefinition);
+            }
 
-        let workflow_name =
-            blueprint_run_workflow_name(&blueprint.name, input.parameters.as_deref());
-        let run_id = new_blueprint_run_id();
-        let layout = if workflows.contains_key(&workflow_name) {
-            BlueprintRunLayout::WorkflowAlreadyExists(workflow_name)
-        } else if can_store_workflow {
+            let workflow_name =
+                blueprint_run_workflow_name(&blueprint.name, input.parameters.as_deref());
+            let run_id = new_blueprint_run_id();
+            if workflows.contains_key(&workflow_name) {
+                blueprint.begin_run(
+                    input,
+                    run_id.clone(),
+                    now,
+                    &BlueprintRunLayout::WorkflowAlreadyExists(workflow_name),
+                );
+                return Ok(BlueprintRunBegun::Recorded { run_id });
+            }
+            if !can_store_workflow {
+                return Err(BlueprintRunNotStarted::WorkflowCeilingReached(MAX_WORKFLOWS));
+            }
             insert_workflow_into(
                 workflows,
                 WorkflowEntry::from_blueprint_run(&workflow_name, &blueprint.name, &run_id, now),
             );
-            BlueprintRunLayout::Created(workflow_name)
-        } else {
-            return Err(BlueprintRunNotStarted::WorkflowCeilingReached(MAX_WORKFLOWS));
+            BlueprintLayoutPlan {
+                blueprint_name: blueprint.name.clone(),
+                run_id,
+                workflow_name,
+                blueprint_location: blueprint.blueprint_location.clone(),
+                role_arn: input.role_arn.clone(),
+                parameters: input.parameters.clone(),
+            }
         };
+        // The workflow this run created is in the store now, so the nodes the Region's
+        // triggers place in its graph are given their identifiers, exactly as they are for a
+        // workflow a create registered ([`Self::insert_workflow`]).
+        let regions: Vec<String> = self.triggers.keys().cloned().collect();
+        for region in regions {
+            self.assign_workflow_graph_node_ids(&region, &begun.workflow_name);
+        }
+        Ok(BlueprintRunBegun::Deploying(begun))
+    }
 
-        blueprint.begin_run(input, run_id.clone(), now, &layout);
-        Ok(run_id)
+    /// Record the run `plan` began, carrying what deploying its layout came to.
+    ///
+    /// A run that created at least one entity succeeded carrying the workflow it deployed them
+    /// into. A run that created none did not produce a workflow — "if a blueprint run has an
+    /// error, there will not be a workflow created" — so the workflow the run had created is
+    /// REMOVED again, which is the rollback of the entities a failed run created ("we try to
+    /// roll back the created entities until that point and delete them") for the one entity
+    /// this phase created, and the run is recorded as the failure it is.
+    pub fn record_blueprint_run(
+        &mut self,
+        input: &StartBlueprintRunInput,
+        plan: &BlueprintLayoutPlan,
+        outcome: &BlueprintLayoutOutcome,
+        now: SystemTime,
+    ) {
+        let layout = match outcome {
+            BlueprintLayoutOutcome::Deployed { .. } => {
+                BlueprintRunLayout::Created(plan.workflow_name.clone())
+            }
+            // NOTHING ANSWERED the read of the archive, so nothing is established about the
+            // layout: this emulator cannot show that the blueprint deploys entities, and it
+            // cannot show that it does not either, so the run is left reporting what this
+            // phase itself DID — it created the workflow — rather than a failure of the
+            // blueprint's own. It is the one outcome here that claims no deployment: the
+            // workflow it reports is empty, which a `GetWorkflow` of it shows, and no entity
+            // is reported as created anywhere. The alternative — failing the run — would
+            // report a defect of the blueprint that nothing established, which is why this
+            // follows the registration's own reading of an unanswered object read
+            // ([`BlueprintLayoutOutcome::NotEstablished`]); an emulator with an object store
+            // mounted never takes this branch, because the store then ANSWERS.
+            BlueprintLayoutOutcome::NotEstablished => {
+                BlueprintRunLayout::Created(plan.workflow_name.clone())
+            }
+            BlueprintLayoutOutcome::NothingDeployed => {
+                self.workflows.remove(&plan.workflow_name);
+                BlueprintRunLayout::NothingDeployed
+            }
+            BlueprintLayoutOutcome::Failed(reason) => {
+                self.workflows.remove(&plan.workflow_name);
+                BlueprintRunLayout::Failed(reason.clone())
+            }
+        };
+        // The blueprint a run belongs to is where the run's record lives, so a blueprint a
+        // delete removed while the layout ran holds no run to record: the workflow this phase
+        // rolled back is rolled back all the same, and the id the start answers with addresses
+        // the run of a blueprint that is gone, which a read of it reports as the miss it is.
+        if let Some(blueprint) = self.blueprints.get_mut(&plan.blueprint_name) {
+            blueprint.begin_run(input, plan.run_id.clone(), now, &layout);
+        }
     }
 
     /// The stored workflow `name`, or `None` when this account holds no such workflow.
@@ -2328,13 +2672,21 @@ impl ComAmazonawsGlueAwsglueState {
     /// `run` is the workflow run the graph is reported BESIDE, whose job runs each `JOB`
     /// node reports as "the information for the job runs represented by the job node"
     /// (`JobNodeDetails$JobRuns`), and `None` for a read that reports no run at all.
+    ///
+    /// Each node is reported under the `UniqueId` the write that put it in the graph assigned
+    /// it ([`Self::assign_workflow_graph_node_ids`]) and each edge references those same
+    /// stored ids, so a client correlates the graph by ids the service issued rather than by
+    /// anything derived from the names it is made of.
     pub fn workflow_graph(
         &self,
         region: &str,
         workflow_name: &str,
         run: Option<&WorkflowRunEntry>,
     ) -> WorkflowGraph {
-        let mut graph = WorkflowGraphBuilder::for_workflow(workflow_name);
+        let mut graph = WorkflowGraphBuilder::default();
+        let Some(workflow) = self.workflow(workflow_name) else {
+            return graph.build();
+        };
         let attached = self
             .triggers
             .get(region)
@@ -2342,13 +2694,27 @@ impl ComAmazonawsGlueAwsglueState {
             .flat_map(BTreeMap::values)
             .filter(|trigger| trigger.workflow_name.as_deref() == Some(workflow_name));
         for trigger in attached {
-            let trigger_id = graph.node(NODE_TYPE_TRIGGER, &trigger.name, Some(trigger), &[]);
+            // A node is in the graph once the write that stored its trigger has identified
+            // it; one no write has placed is no node of the graph, so nothing is reported
+            // for it and no edge reaches it.
+            let Some(trigger_id) = workflow
+                .graph_node_id(region, NODE_TYPE_TRIGGER, &trigger.name)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            graph.node(&trigger_id, NODE_TYPE_TRIGGER, &trigger.name, Some(trigger), &[]);
             for action in &trigger.actions {
                 for (node_type, name) in
                     named_components(action.job_name.as_deref(), action.crawler_name.as_deref())
                 {
+                    let Some(initiated) =
+                        workflow.graph_node_id(region, node_type, name).map(str::to_string)
+                    else {
+                        continue;
+                    };
                     let runs = self.component_job_runs(region, run, node_type, name);
-                    let initiated = graph.node(node_type, name, None, &runs);
+                    graph.node(&initiated, node_type, name, None, &runs);
                     graph.edge(&trigger_id, &initiated);
                 }
             }
@@ -2363,8 +2729,13 @@ impl ComAmazonawsGlueAwsglueState {
                     condition.job_name.as_deref(),
                     condition.crawler_name.as_deref(),
                 ) {
+                    let Some(waited_on) =
+                        workflow.graph_node_id(region, node_type, name).map(str::to_string)
+                    else {
+                        continue;
+                    };
                     let runs = self.component_job_runs(region, run, node_type, name);
-                    let waited_on = graph.node(node_type, name, None, &runs);
+                    graph.node(&waited_on, node_type, name, None, &runs);
                     graph.edge(&waited_on, &trigger_id);
                 }
             }
@@ -2409,7 +2780,8 @@ impl ComAmazonawsGlueAwsglueState {
     /// workflow run."
     ///
     /// "Total number of Actions in the workflow run" is what the entry point that began the
-    /// run initiates, which the run itself records ([`WorkflowRunEntry::total_actions`]).
+    /// run initiates plus what every gate that has since fired inside it did, which the run
+    /// itself records ([`WorkflowRunEntry::total_actions`]).
     /// Every other count is of the run's actions that are IN one state, so each is taken
     /// from the state the job run that action began has reached by now — the same records
     /// the graph's `JOB` nodes report — rather than from anything stored on the run, so a
@@ -2512,6 +2884,14 @@ impl ComAmazonawsGlueAwsglueState {
         now: SystemTime,
     ) {
         self.settle_due_action_job_runs(region, workflow_name, now);
+        // A CONDITIONAL trigger of this workflow is the GATE between one stage of a run and
+        // the next: it "fires when its predicate is satisfied", and the states that predicate
+        // names are the ones the run's own job runs — just settled above — have reached. So the
+        // firing it was owed the instant the predicate held is materialised HERE, before the
+        // run is asked whether its actions have all come to rest: the actions a gate initiates
+        // are actions of this run, so a run whose next stage has just begun is still running
+        // ([`Self::fire_satisfied_conditional_triggers`]).
+        self.fire_satisfied_conditional_triggers(region, workflow_name, now);
         let awaited = self.workflow_runs_awaiting_their_actions(region, workflow_name, now);
         let Some(workflow) = self.workflow_mut(workflow_name) else {
             return;
@@ -2531,10 +2911,11 @@ impl ComAmazonawsGlueAwsglueState {
     /// all, is absent from the answer: there is nothing left for it to wait for. An action
     /// whose job run the store no longer holds is nothing to wait for either.
     ///
-    /// An action whose job run owes its next state to its own EXECUTION rather than to the
-    /// clock — a run whose script is running, which carries no due instant while it does — is
-    /// waited for one span on and looked at again, so a composite is never reported at rest
-    /// while a run it is made of is still going.
+    /// An action whose job run owes its next state to something other than a FUTURE instant of
+    /// the clock — a run whose script is running, which carries no due instant while it does,
+    /// and one the clock already owes a state this pass has not materialised, as an action a
+    /// gate has just begun inside the run does — is waited for one span on and looked at again,
+    /// so a composite is never reported at rest while a run it is made of is still going.
     ///
     /// The walk is over the runs this workflow holds, bounded by [`MAX_RUNS_PER_WORKFLOW`],
     /// each naming the actions of one trigger.
@@ -2558,9 +2939,12 @@ impl ComAmazonawsGlueAwsglueState {
                 })
                 .filter(|job_run| !job_run.is_terminal())
                 .map(|job_run| {
-                    job_run.settles_at.unwrap_or_else(|| {
-                        now.checked_add(JOB_RUN_SETTLES_AFTER).unwrap_or(now)
-                    })
+                    job_run
+                        .settles_at
+                        .filter(|due| *due > now)
+                        .unwrap_or_else(|| {
+                            now.checked_add(JOB_RUN_SETTLES_AFTER).unwrap_or(now)
+                        })
                 })
                 .max();
             if let Some(latest) = latest {
@@ -2639,8 +3023,20 @@ impl ComAmazonawsGlueAwsglueState {
     /// Store `entry` as this account's workflow under its own name, which is the key every
     /// read addresses it by ([`Self::workflow`]) — so the namespace's key form lives in
     /// [`insert_workflow_into`] rather than in each handler that writes to it.
+    ///
+    /// Every component a trigger ALREADY attached to that name puts in the graph enters the
+    /// graph of the workflow this write stores, so each of those nodes is assigned its
+    /// `UniqueId` here ([`Self::assign_workflow_graph_node_ids`]) — a trigger outlives the
+    /// workflow it names, so a workflow stored under a name triggers already point at is
+    /// read with a graph from the moment it exists. The walk is over the Regions this process
+    /// has been addressed in, and each Region's triggers are bounded by [`MAX_TRIGGERS`].
     pub fn insert_workflow(&mut self, entry: WorkflowEntry) {
+        let name = entry.name.clone();
         insert_workflow_into(&mut self.workflows, entry);
+        let regions: Vec<String> = self.triggers.keys().cloned().collect();
+        for region in regions {
+            self.assign_workflow_graph_node_ids(&region, &name);
+        }
     }
 
     /// Whether the store can hold another crawler, i.e. is below [`MAX_CRAWLERS`].
@@ -2761,11 +3157,72 @@ impl ComAmazonawsGlueAwsglueState {
     }
 
     /// Store `entry` as the Region `region`'s trigger under its own name.
+    ///
+    /// The ONE write that puts a trigger in the store, so it is also where the nodes of the
+    /// graph that trigger belongs to are brought up to date
+    /// ([`Self::assign_workflow_graph_node_ids`]): a node entering a graph is given its
+    /// `UniqueId` by the write that puts it there, a node already in the graph keeps the one
+    /// it has, and a node this write no longer places is dropped from the workflow. A trigger
+    /// attached to no workflow is part of no graph, and one naming a workflow this account
+    /// does not hold reaches no graph either.
     pub fn insert_trigger(&mut self, region: &str, entry: TriggerEntry) {
+        let workflow_name = entry.workflow_name.clone();
         self.triggers
             .entry(region.to_string())
             .or_default()
             .insert(entry.name.clone(), entry);
+        if let Some(workflow_name) = workflow_name {
+            self.assign_workflow_graph_node_ids(region, &workflow_name);
+        }
+    }
+
+    /// Give every node the Region `region`'s triggers place in the graph of `workflow_name`
+    /// its `Node$UniqueId`, and drop the ids of the nodes they no longer place.
+    ///
+    /// Driven by the writes that change what a workflow's graph is MADE of — a trigger stored
+    /// ([`Self::insert_trigger`]), a trigger deleted ([`Self::remove_trigger`]) and a workflow
+    /// stored under a name triggers already point at ([`Self::insert_workflow`]) — so the
+    /// stored assignments are exactly the nodes of the graph a read then reports, and nothing
+    /// an earlier definition placed stays resident. A node already in the graph keeps its id:
+    /// what a client correlated the graph by does not move because another node joined it.
+    ///
+    /// The walk is over that Region's triggers, bounded by [`MAX_TRIGGERS`], and what it
+    /// assigns is held at [`MAX_WORKFLOW_GRAPH_NODES`].
+    pub fn assign_workflow_graph_node_ids(&mut self, region: &str, workflow_name: &str) {
+        let placed = self.workflow_graph_node_keys(region, workflow_name);
+        if let Some(workflow) = self.workflows.get_mut(workflow_name) {
+            for (node_region, node_type, name) in &placed {
+                workflow.assign_graph_node_id(node_region, node_type, name);
+            }
+            workflow.retain_graph_node_ids(region, &placed);
+        }
+    }
+
+    /// The `(region, NodeType, name)` key of every node the Region `region`'s triggers place
+    /// in the graph of `workflow_name` — the nodes that graph is made of, which is what
+    /// [`Self::assign_workflow_graph_node_ids`] assigns ids to and keeps.
+    fn workflow_graph_node_keys(
+        &self,
+        region: &str,
+        workflow_name: &str,
+    ) -> BTreeSet<(String, String, String)> {
+        let attached = self
+            .triggers
+            .get(region)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|trigger| trigger.workflow_name.as_deref() == Some(workflow_name));
+        let mut placed = BTreeSet::new();
+        for trigger in attached {
+            for (node_type, name) in trigger_graph_nodes(trigger) {
+                placed.insert((
+                    region.to_string(),
+                    node_type.to_string(),
+                    name.to_string(),
+                ));
+            }
+        }
+        placed
     }
 
     /// Remove the trigger `name` from the Region `region`, answering the record that was
@@ -2775,13 +3232,23 @@ impl ComAmazonawsGlueAwsglueState {
     /// are held ON the entry ([`TriggerEntry`]), so the name a delete frees carries none of
     /// them into the next create under it. The jobs and crawlers its actions named, and the
     /// workflow it was attached to, are their own records of this store and are left where
-    /// they are. Matched by name and Region exactly as the read path matches them
+    /// they are — but the NODES this trigger placed in that workflow's graph go with it
+    /// ([`Self::assign_workflow_graph_node_ids`]), since a component no trigger names is no
+    /// node of the graph. Matched by name and Region exactly as the read path matches them
     /// ([`Self::trigger`]), and the removed entry is handed back rather than dropped for
     /// symmetry with [`Self::remove_job`].
     pub fn remove_trigger(&mut self, region: &str, name: &str) -> Option<TriggerEntry> {
-        self.triggers
+        let removed = self
+            .triggers
             .get_mut(region)
-            .and_then(|triggers| triggers.remove(name))
+            .and_then(|triggers| triggers.remove(name));
+        if let Some(workflow_name) = removed
+            .as_ref()
+            .and_then(|trigger| trigger.workflow_name.clone())
+        {
+            self.assign_workflow_graph_node_ids(region, &workflow_name);
+        }
+        removed
     }
 
     /// Initiate `actions` — the actions of the trigger `trigger_name`, which has just FIRED
@@ -3171,6 +3638,29 @@ impl ComAmazonawsGlueAwsglueState {
         self.integration_resource_properties.len() < MAX_INTEGRATION_RESOURCE_PROPERTIES
     }
 
+    /// The record `resource_arn` keys, held open for a WRITE of the processing properties
+    /// of the resource `resource` — created empty, under the ARN that resource derives
+    /// ([`integration_resource_property_id`]), when this store holds none yet.
+    ///
+    /// The ONE write path of that namespace, the mirror of
+    /// [`Self::integration_resource_property`]: every operation that states a resource's
+    /// processing properties goes through it, so the key a write lands under is the key the
+    /// read and the delete of the same `ResourceArn` look up, and a resource that already
+    /// has a record keeps the one `ResourcePropertyArn` it derives rather than gaining a
+    /// second record. Which MEMBERS the write then states is the operation's own
+    /// ([`IntegrationResourcePropertyEntry::apply_processing_properties`]).
+    pub fn integration_resource_property_mut(
+        &mut self,
+        resource_arn: &str,
+        resource: &TaggedResource,
+    ) -> &mut IntegrationResourcePropertyEntry {
+        self.integration_resource_properties
+            .entry(resource_arn.to_string())
+            .or_insert_with(|| {
+                IntegrationResourcePropertyEntry::for_resource(resource_arn, resource)
+            })
+    }
+
     /// The integration table property record stored for `resource_arn` and `table_name`, if
     /// this account holds one for that pair.
     ///
@@ -3190,36 +3680,6 @@ impl ComAmazonawsGlueAwsglueState {
     /// [`MAX_INTEGRATION_TABLE_PROPERTIES`].
     pub fn can_store_integration_table_properties(&self) -> bool {
         self.integration_table_properties.len() < MAX_INTEGRATION_TABLE_PROPERTIES
-    }
-
-    /// Whether this account holds ANY integration table property record for `resource_arn`,
-    /// whatever table each one overrides.
-    ///
-    /// This is what tells the miss of ONE pair apart from a resource that carries no
-    /// integration table properties at all, which the two operations that address a record
-    /// report differently ([`Self::integration_table_properties_miss`]).
-    pub fn holds_integration_table_properties_of(&self, resource_arn: &str) -> bool {
-        self.integration_table_properties
-            .keys()
-            .any(|(arn, _)| arn == resource_arn)
-    }
-
-    /// The message an operation that addresses ONE integration table property record
-    /// (`GetIntegrationTableProperties`, `DeleteIntegrationTableProperties`) carries when it
-    /// reaches no record for the pair it was asked about.
-    ///
-    /// RECORDED behaviour: a resource carrying no integration table properties at all is
-    /// reported as the resource itself not being found ([`messages::target_resource_not_found`]),
-    /// while a resource that carries properties for other tables answers with the miss of the
-    /// pair the request addressed ([`messages::integration_table_properties_not_found`]). The
-    /// ONE reading of that rule, so the read and the delete cannot disagree about which miss
-    /// a request earns.
-    pub fn integration_table_properties_miss(&self, resource_arn: &str, table_name: &str) -> String {
-        if self.holds_integration_table_properties_of(resource_arn) {
-            messages::integration_table_properties_not_found(resource_arn, table_name)
-        } else {
-            messages::target_resource_not_found(resource_arn)
-        }
     }
 
     /// Whether this store holds the resource an integration table property call's
@@ -3611,131 +4071,9 @@ impl ComAmazonawsGlueAwsglueState {
             .find(|term| term.glossary_id == glossary_id && term.name == name)
     }
 
-    /// The tag set of the resource `resource` names, or `None` when this store holds no
-    /// such resource.
-    ///
-    /// The ONE resolution every tag READ goes through, so an ARN names the same record
-    /// whichever operation — this service's own `GetTags`, or the account-wide tagging
-    /// API that projects this store — resolved it.
-    pub fn resource_tags(&self, resource: &TaggedResource) -> Option<&HashMap<String, String>> {
-        match resource.kind {
-            // A database and a connection live INSIDE a catalog, so the ARN's account
-            // segment is the `CatalogId` they are looked for under.
-            TaggedResourceKind::Database => self
-                .catalogs
-                .get(&resource.account_id)
-                .and_then(|catalog| catalog.databases.get(&resource.name))
-                .map(|database| &database.tags),
-            TaggedResourceKind::Connection => self
-                .catalogs
-                .get(&resource.account_id)
-                .and_then(|catalog| catalog.connections.get(&resource.name))
-                .map(|connection| &connection.tags),
-            // A crawler and a job definition live BESIDE the catalog tree in one
-            // per-account namespace, so the account segment is what decides whether this
-            // emulator could hold them at all.
-            TaggedResourceKind::Crawler => is_served_account(&resource.account_id)
-                .then(|| self.crawlers.get(&resource.name).map(|crawler| &crawler.tags))
-                .flatten(),
-            TaggedResourceKind::Job => is_served_account(&resource.account_id)
-                .then(|| {
-                    self.job(&resource.region, &resource.name)
-                        .map(|job| &job.tags)
-                })
-                .flatten(),
-        }
-    }
-
-    /// [`Self::resource_tags`] mutably: the ONE record every tag WRITE lands in, so a tag
-    /// written through this service's own `TagResource` and one written through the
-    /// account-wide tagging API are the same tag.
-    pub fn resource_tags_mut(
-        &mut self,
-        resource: &TaggedResource,
-    ) -> Option<&mut HashMap<String, String>> {
-        match resource.kind {
-            TaggedResourceKind::Database => self
-                .catalogs
-                .get_mut(&resource.account_id)
-                .and_then(|catalog| catalog.databases.get_mut(&resource.name))
-                .map(|database| &mut database.tags),
-            TaggedResourceKind::Connection => self
-                .catalogs
-                .get_mut(&resource.account_id)
-                .and_then(|catalog| catalog.connections.get_mut(&resource.name))
-                .map(|connection| &mut connection.tags),
-            TaggedResourceKind::Crawler => {
-                if !is_served_account(&resource.account_id) {
-                    return None;
-                }
-                self.crawlers
-                    .get_mut(&resource.name)
-                    .map(|crawler| &mut crawler.tags)
-            }
-            TaggedResourceKind::Job => {
-                if !is_served_account(&resource.account_id) {
-                    return None;
-                }
-                let region = resource.region.clone();
-                let name = resource.name.clone();
-                self.job_mut(&region, &name).map(|job| &mut job.tags)
-            }
-        }
-    }
-
-    /// Every resource of the account `account_id` this store holds a tag set for, as
-    /// `(ARN, tags)`.
-    ///
-    /// This is ONE account's tag-store rows for this service: the tags a create recorded
-    /// are the resource's own, so the account-wide tagging API projects THESE records
-    /// rather than keeping a second copy that a create would have to be taught to write.
-    /// Resources carrying NO tag are included — the caller decides what to do with an
-    /// untagged resource — and `region` is the Region the ARNs are minted for, for the
-    /// reason [`request_region`] gives.
-    ///
-    /// The account is the boundary the single-resource accessors enforce, so it bounds this
-    /// projection too: a database and a connection are reached through the catalog of
-    /// `account_id` alone, exactly as [`Self::resource_tags`] reaches them, and the crawlers
-    /// and job definitions that live beside the catalog tree in one per-account namespace are
-    /// projected only for an account this emulator serves ([`is_served_account`]), exactly as
-    /// that accessor decides it. So no account's rows are ever reported to another's.
-    pub fn tagged_resources(
-        &self,
-        account_id: &str,
-        region: &str,
-    ) -> Vec<(String, HashMap<String, String>)> {
-        let mut found: Vec<(String, HashMap<String, String>)> = Vec::new();
-        if let Some(catalog) = self.catalogs.get(account_id) {
-            for database in catalog.databases.values() {
-                found.push((
-                    TaggedResourceKind::Database.arn(region, &database.name),
-                    database.tags.clone(),
-                ));
-            }
-            for connection in catalog.connections.values() {
-                found.push((
-                    TaggedResourceKind::Connection.arn(region, &connection.name),
-                    connection.tags.clone(),
-                ));
-            }
-        }
-        if !is_served_account(account_id) {
-            return found;
-        }
-        for crawler in self.crawlers.values() {
-            found.push((
-                TaggedResourceKind::Crawler.arn(region, &crawler.name),
-                crawler.tags.clone(),
-            ));
-        }
-        for job in self.jobs_in(region) {
-            found.push((
-                TaggedResourceKind::Job.arn(region, &job.name),
-                job.tags.clone(),
-            ));
-        }
-        found
-    }
+    // The tag set of the resource an ARN names, the resolution of such an ARN and the
+    // projection of this store the account-wide tagging API reads are all in
+    // `state::tagged_resources`, beside the table of kinds they share.
 }
 
 // The shapes a machine learning TASK RUN is made of, declared beside the records and the

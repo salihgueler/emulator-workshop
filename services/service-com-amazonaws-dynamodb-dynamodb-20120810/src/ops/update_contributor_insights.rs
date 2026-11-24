@@ -18,7 +18,7 @@
 //! Insights can only be turned off for a resource whose insights are ON: the status a
 //! `DISABLE` is performed from has to be `ENABLED` (or `FAILED`, which this store never
 //! reports), so a `DISABLE` issued while an accepted `ENABLE` is still `ENABLING` — and one
-//! against a resource that is already `DISABLED` — is refused with the 400
+//! against a resource no enable has ever configured — is refused with the 400
 //! `ValidationException` stating the statuses that action requires, and writes nothing.
 //!
 //! A table name that resolves to no stored table, and an `IndexName` the stored table
@@ -209,19 +209,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
         let table = store.table_mut(&region, &name).map_err(lift)?;
+        // A caller the policies in force do not let change this setting is refused before
+        // anything is written.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            table,
+            "dynamodb:UpdateContributorInsights",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
         let table_name = table.name.clone();
         // The sort-key kinds belong to the resource the request ADDRESSED: an index declares
         // its own key schema, so the question is asked of the index where the request named
         // one and of the table where it named none.
         let has_sort_key = table.resource_declares_sort_key(index_name);
         let insights = table.contributor_insights_mut(index_name).map_err(lift)?;
-        // A `DISABLE` turns insights OFF, and the statuses it can be performed from are the
-        // ones the refusal names: the resource's insights have to be on. One addressed while
-        // the enable that was accepted for it is still in flight, and one that is already
-        // off, are both refused rather than applied
+        // A `DISABLE` applies to the resource's key access insights CONFIGURATION, which an
+        // accepted `ENABLE` writes and a disable does not clear: so it is served for every
+        // resource an enable has configured once that enable's move to `ENABLED` has fallen
+        // due — before it, the resource reports the transient `ENABLING` and the action has no
+        // status it can be performed from — and refused for one no enable has ever named,
+        // which carries no configuration for the action to turn off
         // ([`crate::state::contributor_insights_not_disableable`]).
         if !enable && !insights.disableable(now) {
             return Err(lift(crate::state::contributor_insights_not_disableable()));

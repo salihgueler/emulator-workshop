@@ -149,14 +149,50 @@ pub fn wire_parameter_name(input_shape: Option<&str>, path: &str) -> String {
         )
 }
 
+/// The wire parameter GROUP EC2 names a member under where the whole refusal is that name:
+/// `(input shape, member path, parameter group)`.
+///
+/// EC2's query validator refuses some absent members by stating the parameter group it reads
+/// the value under and NOTHING else — no sentence around it — which is the third of the three
+/// answers [`absent_required_member_message`] gives. The group is not a spelling of the
+/// member: `ModifyReservedInstancesRequest$TargetConfigurations` is read under the
+/// `TargetReservedInstancesConfigurationSet` group, where the model declares the member's
+/// `xmlName` as the list's ITEM type
+/// (`smithy_query(query="operation",operation="ModifyReservedInstances")`), so the group a
+/// member belongs to is recorded here rather than derived.
+///
+/// Keyed on `(input shape, member path)` — the one key that names a member of ONE operation —
+/// because both the group's name and the fact that this surface states it alone are facts of
+/// that operation recorded by its callers, exactly as the page-size wordings are
+/// ([`RECORDED_PAGE_SIZE_WORDINGS`]). A member not named here keeps the sentence its surface
+/// words, so nothing is answered with a group name this service has not recorded.
+pub const RECORDED_PARAMETER_GROUP_ONLY_REFUSALS: &[(&str, &str, &str)] = &[(
+    "ModifyReservedInstancesRequest",
+    "targetConfigurations",
+    "TargetReservedInstancesConfigurationSet",
+)];
+
+/// The parameter group EC2 answers as the WHOLE message for the absent member at `path` of
+/// `input_shape`, or `None` when that member's refusal is a sentence
+/// ([`RECORDED_PARAMETER_GROUP_ONLY_REFUSALS`]).
+pub fn parameter_group_only_refusal(input_shape: Option<&str>, path: &str) -> Option<&'static str> {
+    RECORDED_PARAMETER_GROUP_ONLY_REFUSALS
+        .iter()
+        .find(|(shape, member, _)| Some(*shape) == input_shape && *member == path)
+        .map(|(_, _, parameter)| *parameter)
+}
+
 /// The sentence EC2 refuses a request that left out the `@required` member at `path` of
 /// `input_shape` with, under the one code it answers that refusal with
 /// ([`MISSING_PARAMETER`]).
 ///
-/// Three answers, read off the member and the surface rather than off the request:
+/// Four answers, read off the member and the surface rather than off the request:
 ///
 /// * a required FILTER LIST is [`FILTERS_CANNOT_BE_NULL_OR_EMPTY`], the sentence EC2 states
 ///   that member's own non-empty rule in, whichever operation carries it;
+/// * a member whose refusal EC2 states as the WIRE PARAMETER GROUP ALONE
+///   ([`RECORDED_PARAMETER_GROUP_ONLY_REFUSALS`]) is that group's name and nothing else, with
+///   no sentence around it;
 /// * an operation of a surface the core parameter validator refuses
 ///   ([`CORE_PARAMETER_VALIDATOR_INPUT_SHAPES`]) answers
 ///   [`missing_wire_parameter_message`], naming the parameter as the wire spells it;
@@ -168,6 +204,9 @@ pub fn wire_parameter_name(input_shape: Option<&str>, path: &str) -> String {
 pub fn absent_required_member_message(input_shape: Option<&str>, path: &str) -> String {
     if path == FILTERS_MEMBER_PATH {
         return FILTERS_CANNOT_BE_NULL_OR_EMPTY.to_string();
+    }
+    if let Some(parameter) = parameter_group_only_refusal(input_shape, path) {
+        return parameter.to_string();
     }
     if input_shape.is_some_and(|shape| CORE_PARAMETER_VALIDATOR_INPUT_SHAPES.contains(&shape)) {
         return missing_wire_parameter_message(&wire_parameter_name(input_shape, path));
@@ -205,6 +244,10 @@ pub enum PageSizeWording {
         /// (`smithy_query(query="operation", …)` reports it on `MaxResults`).
         published: (i32, i32),
     },
+    /// `The MaxResults parameter cannot be larger than <bound>.` — the sentence that names
+    /// the member and states the bound as a limit the parameter may not pass, rather than
+    /// stating the value the request sent.
+    ParameterAgainstBound,
     /// `The number of requested max results must be between <minimum> and <maximum>.` — the
     /// same rule stated of the COUNT of results, which is how the IPAM surface words it.
     CountWithinRange {
@@ -239,6 +282,10 @@ impl PageSizeWording {
             Self::WithinRange {
                 published: (minimum, maximum),
             } => format!("MaxResults must be between {minimum} and {maximum}"),
+            Self::ParameterAgainstBound => format!(
+                "The MaxResults parameter cannot be {relation} than {bound}.",
+                relation = outside.relation(),
+            ),
             Self::CountWithinRange {
                 published: (minimum, maximum),
             } => format!(
@@ -331,11 +378,15 @@ pub const RECORDED_PAGE_SIZE_WORDINGS: &[RecordedPageSizeRefusal] = &[
         above_largest_code: INVALID_MAX_RESULTS,
         wording: PageSizeWording::AgainstLimit,
     },
-    // `DescribeByoipCidrs` is NOT named here: its recorded refusal of a page size past its
-    // ceiling carries [`INVALID_MAX_RESULTS`], which is what the default already answers, so
-    // it keeps the code and the sentence every paged operation whose own wording is not
-    // recorded answers.
-    //
+    // The BYOIP CIDR describe states the bound its `MaxResults` may not pass
+    // (`DescribeByoipCidrsMaxResults`, `@range` 1..100), naming the member as the model
+    // declares it and the value not at all, under EC2's own [`INVALID_MAX_RESULTS`].
+    RecordedPageSizeRefusal {
+        input_shape: "DescribeByoipCidrsRequest",
+        below_smallest_code: INVALID_MAX_RESULTS,
+        above_largest_code: INVALID_MAX_RESULTS,
+        wording: PageSizeWording::ParameterAgainstBound,
+    },
     // The Reachability Analyzer describes state the whole range their `MaxResults`
     // publishes (`NetworkInsightsMaxResults`, `@range` 1..100).
     RecordedPageSizeRefusal {
@@ -363,6 +414,21 @@ pub const RECORDED_PAGE_SIZE_WORDINGS: &[RecordedPageSizeRefusal] = &[
         below_smallest_code: INVALID_MAX_RESULTS,
         above_largest_code: INVALID_MAX_RESULTS,
         wording: PageSizeWording::ComparedWithBound,
+    },
+    // `GetManagedPrefixListAssociations` publishes 5..255
+    // (`GetManagedPrefixListAssociationsMaxResults`), and a page size below that floor is
+    // recorded carrying the code EC2 answers for a parameter value it cannot use rather than
+    // its own page-size code: EC2 is not uniform here, so this operation's floor refusal is
+    // keyed to it instead of taking the default. Its sentence is the one every paged operation
+    // whose own wording is not recorded answers ([`DEFAULT_PAGE_SIZE_WORDING`]).
+    RecordedPageSizeRefusal {
+        input_shape: "GetManagedPrefixListAssociationsRequest",
+        below_smallest_code: INVALID_PARAMETER_VALUE,
+        above_largest_code: INVALID_MAX_RESULTS,
+        wording: PageSizeWording::ValueForParameter {
+            parameter: DEFAULT_PAGE_SIZE_WORDING.0,
+            clause: DEFAULT_PAGE_SIZE_WORDING.1,
+        },
     },
 ];
 
@@ -411,8 +477,10 @@ impl PageSizeBound {
         }
     }
 
-    /// The word the sentences that state the LIMIT rather than the member put the value in
-    /// relation to it with ([`PageSizeWording::AgainstLimit`]).
+    /// The word the sentences that state the BOUND rather than the value put the value in
+    /// relation to it with: [`PageSizeWording::AgainstLimit`], which states the limit the
+    /// request overshot, and [`PageSizeWording::ParameterAgainstBound`], which states the
+    /// bound the parameter may not pass.
     fn relation(self) -> &'static str {
         match self {
             Self::Smallest => "smaller",
@@ -496,6 +564,29 @@ pub fn page_size_message(
     )
 }
 
+/// The input shapes whose operation refuses a value outside a member's published `@range` with
+/// EC2's own [`INVALID_REQUEST`] rather than with the framework's model-constraint code.
+///
+/// EC2 answers no error SHAPES, so the code a refused `@range` carries is a fact of the
+/// operation recorded by its callers, exactly as the page-size codes are
+/// ([`RECORDED_PAGE_SIZE_WORDINGS`]): the snapshot-lock surface — whose `LockDuration` and
+/// `CoolOffPeriod` are the periods a lock is asked for — is recorded answering `InvalidRequest`
+/// for a period outside the range the model publishes, under AWS's own validation clause for
+/// the value. Keyed to the INPUT SHAPE, the one key that names the members of ONE operation, so
+/// every ranged member of an operation named here is refused in that operation's own code; an
+/// operation not named here keeps the framework's own refusal whole.
+pub const RANGE_REFUSED_AS_INVALID_REQUEST_INPUT_SHAPES: &[&str] = &["LockSnapshotRequest"];
+
+/// Whether the operation reading `input_shape` refuses a value outside a member's published
+/// `@range` with EC2's own [`INVALID_REQUEST`]
+/// ([`RANGE_REFUSED_AS_INVALID_REQUEST_INPUT_SHAPES`]).
+///
+/// `None` — a refusal given before any input shape was read — is `false`, so such a refusal
+/// keeps the framework's own answer rather than taking another request's.
+pub fn range_refused_as_invalid_request(input_shape: Option<&str>) -> bool {
+    input_shape.is_some_and(|shape| RANGE_REFUSED_AS_INVALID_REQUEST_INPUT_SHAPES.contains(&shape))
+}
+
 /// How EC2 refuses a page size outside the range an operation publishes: the two bounds of
 /// that range and nothing of the request.
 ///
@@ -574,6 +665,21 @@ pub fn unknown_attribute_parameter_value<E>(attribute: &str) -> crate::scaffolde
         "Value ({}) for parameter attribute is invalid. Unknown attribute.",
         echoed_resource_id(attribute)
     ))
+}
+
+/// How EC2 refuses an `attribute` parameter naming a value the action cannot act on, where the
+/// answer names no value at all: the fixed sentence, end to end.
+///
+/// The OTHER of the two sentences EC2 carries for this cause, and the one the operations that
+/// WRITE an attribute answer: `ModifySnapshotAttribute` and `ResetSnapshotAttribute` were
+/// recorded answering exactly this for `productCodes` — "only volume creation permissions can
+/// be modified" — where the describe beside them quotes the value it was given
+/// ([`unknown_attribute_parameter_value`]). Which of the two an operation answers is a fact of
+/// that operation, recorded by its caller; both carry the same `InvalidParameterValue` code.
+///
+/// Nothing of the request reaches the message, so there is nothing to echo or to bound.
+pub fn unrecognized_attribute<E>() -> crate::scaffolded::Scaffolded<E> {
+    invalid_parameter_value("Unrecognized attribute.")
 }
 
 /// How EC2 refuses a request that names more than one attribute type at once: the fixed

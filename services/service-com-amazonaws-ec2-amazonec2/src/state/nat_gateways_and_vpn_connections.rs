@@ -1059,6 +1059,43 @@ pub const NAT_GATEWAY_NOT_FOUND: &str = "NatGatewayNotFound";
 /// id at all, so there is nothing to look up.
 pub const NAT_GATEWAY_MALFORMED: &str = "NatGatewayMalformed";
 
+/// The fixed text of the sentence a NAT gateway id this service never ISSUED is refused with:
+/// `Invalid Nat Gateway ` followed by the id the REQUEST named.
+///
+/// This surface words that refusal its OWN way rather than through [`invalid_id_message`]'s
+/// `Invalid id: "…"`, so the two must not be collapsed into one text.
+pub const INVALID_NAT_GATEWAY_MESSAGE: &str = "Invalid Nat Gateway ";
+
+/// Refuse a value a request gave as a `NatGatewayId` that this service could never have
+/// issued: HTTP 400 [`NAT_GATEWAY_MALFORMED`] with [`INVALID_NAT_GATEWAY_MESSAGE`] and that
+/// value, bounded the way every refusal that echoes a caller's id bounds it
+/// ([`echoed_resource_id`]).
+///
+/// The ONE construction of that refusal, so an operation that screens its `NatGatewayId`
+/// before looking it up and the suites that assert it cannot drift apart.
+pub fn nat_gateway_malformed<E>(nat_gateway_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        NAT_GATEWAY_MALFORMED,
+        400,
+        format!(
+            "{INVALID_NAT_GATEWAY_MESSAGE}{id}",
+            id = echoed_resource_id(nat_gateway_id)
+        ),
+    )
+}
+
+/// `InvalidNatGatewayID.NotFound` (HTTP 400): the code the ROUTE operations answer for a
+/// NAT gateway id the account holds no gateway for.
+///
+/// The NAT gateway family's own operations (`DescribeNatGateways`, `DeleteNatGateway`, the
+/// address calls) answer [`NAT_GATEWAY_NOT_FOUND`] for the same condition. Which of the two
+/// a request gets is a fact of the OPERATION, not of the id: an operation of the ROUTE
+/// family resolves a NAT gateway as a route TARGET, and reports a target it cannot resolve
+/// in the `Invalid<Resource>ID.NotFound` family every other route target is reported in
+/// (`InvalidGatewayID.NotFound`, `InvalidNetworkInterfaceID.NotFound`), which is what a
+/// recorded `CreateRoute` naming an absent gateway carries.
+pub const INVALID_NAT_GATEWAY_ID_NOT_FOUND: &str = "InvalidNatGatewayID.NotFound";
+
 /// EC2's quota code for one NAT gateway too many (EC2 API "Error codes":
 /// `NatGatewayLimitExceeded`).
 pub const NAT_GATEWAY_LIMIT_EXCEEDED: &str = "NatGatewayLimitExceeded";
@@ -1122,6 +1159,230 @@ impl NatGatewayAddressTransition {
             nat_gateway_id: nat_gateway_id.to_string(),
             to,
             due_at: Instant::now() + TRANSITION_DELAY,
+        }
+    }
+}
+
+/// The transient `NatGatewayAddressStatus` a `DisassociateNatGatewayAddress` leaves an
+/// address in while its connections drain: `disassociating`, the member of the modelled
+/// catalog (`crate::ops::types::NAT_GATEWAY_ADDRESS_STATUS_VALUES`) that names a
+/// disassociation under way — the Elastic IP counterpart of
+/// [`NAT_GATEWAY_ADDRESS_STATUS_UNASSIGNING`], whose drain it shares.
+pub const NAT_GATEWAY_ADDRESS_STATUS_DISASSOCIATING: &str = "disassociating";
+
+/// The bounds a drain a request asks for is held to: the published `@range(min: 1, max:
+/// 4000)` both drain members carry
+/// (`UnassignPrivateNatGatewayAddressRequest$MaxDrainDurationSeconds` and
+/// `DisassociateNatGatewayAddressRequest$MaxDrainDurationSeconds`).
+///
+/// The boundary validator has already held the request to that range, so a handler never
+/// sees a value outside it; these two are what make
+/// [`ComAmazonawsEc2Amazonec2State::begin_nat_gateway_address_drain`]'s clock arithmetic
+/// independent of that — a number that came from a request never reaches the clock unclamped.
+pub const MAX_NAT_GATEWAY_DRAIN_SECONDS: u64 = 4_000;
+
+/// The floor of that same range (see [`MAX_NAT_GATEWAY_DRAIN_SECONDS`]).
+pub const MIN_NAT_GATEWAY_DRAIN_SECONDS: u64 = 1;
+
+/// The transient `NatGatewayAddressStatus` of a private address being taken off a gateway:
+/// `unassigning`, the `NatGatewayAddressStatus` member that names an unassignment
+/// (`crate::ops::types::NAT_GATEWAY_ADDRESS_STATUS_VALUES`). An address stays in it while
+/// its connections drain — "The private IP addresses stay associated and support the
+/// existing connections, but do not support any new connections"
+/// (`UnassignPrivateNatGatewayAddress`) — and is RELEASED at the end of that drain rather
+/// than reaching a terminal status, because the address is gone from the gateway by then.
+pub const NAT_GATEWAY_ADDRESS_STATUS_UNASSIGNING: &str = "unassigning";
+
+/// How many SECONDARY private IPv4 addresses one private NAT gateway holds.
+///
+/// "The number of private IP addresses to assign to the NAT gateway"
+/// (`AssignPrivateNatGatewayAddressRequest$PrivateIpAddressCount`) is modelled
+/// `@range(min: 1, max: 31)`, so 31 is the most any one call may ask the service for, and
+/// the most a gateway holds beside the primary private address it was created with — the
+/// one an unassignment cannot take off it ("You cannot unassign your primary private IP",
+/// `UnassignPrivateNatGatewayAddress`).
+pub const MAX_SECONDARY_PRIVATE_IPS_PER_NAT_GATEWAY: usize = 31;
+
+/// How long a drain runs for when the request names no maximum: "Default value is 350
+/// seconds" — the default both drain members document
+/// (`UnassignPrivateNatGatewayAddressRequest$MaxDrainDurationSeconds` and
+/// `DisassociateNatGatewayAddressRequest$MaxDrainDurationSeconds`).
+pub const DEFAULT_NAT_GATEWAY_DRAIN_SECONDS: u64 = 350;
+
+/// Refuse an unassignment of the PRIMARY private IPv4 address of a NAT gateway: HTTP 400
+/// [`INVALID_PARAMETER`] — the code this class of refusal carries, a member's value that
+/// cannot be honoured given the state of the resource it names rather than a value that is
+/// wrong in itself.
+///
+/// "You cannot unassign your primary private IP" (`UnassignPrivateNatGatewayAddress`), and
+/// the sentence states exactly that: the address is the NAT's primary private address and
+/// unassigning the primary address is not supported. Its only variable part is the address,
+/// taken from the request.
+pub fn nat_gateway_primary_private_ip_is_not_unassignable<E>(private_ip: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PARAMETER,
+        400,
+        format!(
+            "Private IP address {private_ip} is primary private IP of NAT, unassigning \
+             primary IP is not supported."
+        ),
+    )
+}
+
+/// Refuse an unassignment naming a private IPv4 address the NAT gateway does not hold: HTTP
+/// 400 [`INVALID_PARAMETER`], in the same form as the primary-address refusal above — the
+/// other state of the same member, so the two are worded alike and the address is the only
+/// variable part.
+pub fn nat_gateway_private_ip_is_not_assigned<E>(private_ip: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PARAMETER,
+        400,
+        format!("Private IP address {private_ip} is not assigned to NAT."),
+    )
+}
+
+impl ComAmazonawsEc2Amazonec2State {
+    /// Every private IPv4 address the NAT gateway `nat_gateway_id` holds, primary and
+    /// secondary alike: one per `NatGatewayAddress` on it.
+    ///
+    /// What tells "an address this gateway does not hold" from "the primary address, which
+    /// cannot be unassigned" ([`Self::nat_gateway_secondary_private_ips`] is the second of
+    /// those two sets).
+    pub fn nat_gateway_private_ips(&self, nat_gateway_id: &str) -> Vec<String> {
+        self.nat_gateways
+            .get(nat_gateway_id)
+            .and_then(|gateway| gateway.nat_gateway_addresses.as_ref())
+            .map(|addresses| {
+                addresses
+                    .iter()
+                    .filter_map(|address| address.private_ip.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The SECONDARY private IPv4 addresses the NAT gateway `nat_gateway_id` holds: every
+    /// private address on it but the primary one it was created with
+    /// (`NatGatewayAddress$IsPrimary`).
+    ///
+    /// The ONE definition of "an address an assignment added", so the per-gateway ceiling
+    /// [`MAX_SECONDARY_PRIVATE_IPS_PER_NAT_GATEWAY`] and the unassignment that refuses the
+    /// primary address cannot disagree about which addresses those are.
+    pub fn nat_gateway_secondary_private_ips(&self, nat_gateway_id: &str) -> Vec<String> {
+        self.nat_gateways
+            .get(nat_gateway_id)
+            .and_then(|gateway| gateway.nat_gateway_addresses.as_ref())
+            .map(|addresses| {
+                addresses
+                    .iter()
+                    .filter(|address| address.is_primary != Some(true))
+                    .filter_map(|address| address.private_ip.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether any address of the NAT gateway `nat_gateway_id` is still draining.
+    ///
+    /// "While unassigning is in progress, you cannot assign/unassign additional IP
+    /// addresses while the connections are being drained"
+    /// (`UnassignPrivateNatGatewayAddress`), and the same sentence for the Elastic IP
+    /// addresses of a public gateway (`DisassociateNatGatewayAddress`): every address call
+    /// asks this before it writes.
+    pub fn nat_gateway_is_draining(&self, nat_gateway_id: &str) -> bool {
+        self.nat_gateway_address_drains
+            .keys()
+            .any(|(gateway, _)| gateway == nat_gateway_id)
+    }
+
+    /// Start the drain of the address of `nat_gateway_id` that holds the private IPv4 address
+    /// `private_ip`: the address stays ON the gateway, and its release falls due `drain` from
+    /// now.
+    ///
+    /// "A private IP address will only be released at the end of MaxDrainDurationSeconds …
+    /// After the existing connections drain out, the private IP addresses are released"
+    /// (`UnassignPrivateNatGatewayAddress`), and "An EIP is released only at the end of
+    /// MaxDrainDurationSeconds … As the existing connections drain out, the EIPs (and the
+    /// corresponding private IP addresses mapped to them) are released"
+    /// (`DisassociateNatGatewayAddress`) — ONE drain for both, recorded rather than waited
+    /// for, so a caller reading the gateway straight after the call still sees the address in
+    /// the transient status its own call started
+    /// ([`NAT_GATEWAY_ADDRESS_STATUS_UNASSIGNING`],
+    /// [`NAT_GATEWAY_ADDRESS_STATUS_DISASSOCIATING`]).
+    ///
+    /// `drain` comes from a request, so it is held to the range both members publish
+    /// ([`MIN_NAT_GATEWAY_DRAIN_SECONDS`]..[`MAX_NAT_GATEWAY_DRAIN_SECONDS`]) and added to
+    /// the clock with `checked_add`: a number a caller chose can neither carry the due
+    /// instant past that ceiling nor overflow the instant.
+    pub fn begin_nat_gateway_address_drain(
+        &mut self,
+        nat_gateway_id: &str,
+        private_ip: &str,
+        drain: Duration,
+    ) {
+        let drain = drain.clamp(
+            Duration::from_secs(MIN_NAT_GATEWAY_DRAIN_SECONDS),
+            Duration::from_secs(MAX_NAT_GATEWAY_DRAIN_SECONDS),
+        );
+        let now = Instant::now();
+        // The address is going away, so the move the clock owed it while it was being
+        // assigned is owed no longer: leaving it would put an address that is draining back
+        // into a terminal `succeeded`.
+        self.nat_gateway_address_transitions.remove(private_ip);
+        self.nat_gateway_address_drains.insert(
+            (nat_gateway_id.to_string(), private_ip.to_string()),
+            now.checked_add(drain).unwrap_or(now + TRANSITION_DELAY),
+        );
+    }
+
+    /// Release every draining address whose wait has run out as of `now`: take it off the
+    /// gateway it was on and hand what it held back — its private IPv4 address to the
+    /// subnet's pool, so something else can be given it, and the Elastic IP address it
+    /// carried (a public gateway's) to the account, through the one seam every path that ends
+    /// an association goes through ([`Self::detach_elastic_ip`]). "Deleting a public NAT
+    /// gateway disassociates its Elastic IP address, but does not release the address from
+    /// your account" (`DeleteNatGateway`) — the same reading of a release: the allocation
+    /// itself stays.
+    ///
+    /// Applied by [`Self::materialize_due_transitions`], the one place every move this store
+    /// owes the clock is materialised.
+    pub(super) fn release_drained_nat_gateway_addresses(&mut self, now: Instant) {
+        let due: Vec<(String, String)> = self
+            .nat_gateway_address_drains
+            .iter()
+            .filter(|(_, due_at)| now >= **due_at)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (nat_gateway_id, private_ip) in due {
+            self.nat_gateway_address_drains
+                .remove(&(nat_gateway_id.clone(), private_ip.clone()));
+            let mut released = Vec::new();
+            if let Some(addresses) = self
+                .nat_gateways
+                .get_mut(&nat_gateway_id)
+                .and_then(|gateway| gateway.nat_gateway_addresses.as_mut())
+            {
+                let (gone, kept): (Vec<_>, Vec<_>) = addresses
+                    .drain(..)
+                    .partition(|address| {
+                        address.private_ip.as_deref() == Some(private_ip.as_str())
+                    });
+                released.extend(gone);
+                *addresses = kept;
+            }
+            for address in released {
+                // The association id an Elastic IP address of this gateway was held under
+                // ([`NatGatewayAddress$AssociationId`]); a private gateway's address carries
+                // none, so this is where the two drains differ and nowhere else.
+                if let Some(allocation_id) = address.allocation_id.clone() {
+                    self.detach_elastic_ip(&allocation_id);
+                }
+                if let Some(association_id) = address.association_id.as_deref() {
+                    self.nat_gateway_address_transitions.remove(association_id);
+                }
+            }
+            self.nat_gateway_address_transitions.remove(&private_ip);
+            self.release_private_ip(&private_ip);
         }
     }
 }
@@ -1342,6 +1603,49 @@ pub fn invalid_capacity_reservation_fleet_id_not_found<E>(fleet_id: &str) -> Sca
     )
 }
 
+/// Is `allowed` the `FleetInstanceMatchCriteria` catalog — the value set the model declares
+/// for the instance matching criteria a Capacity Reservation Fleet accepts
+/// (`crate::ops::types::FLEET_INSTANCE_MATCH_CRITERIA_VALUES`)?
+///
+/// Keyed to the TYPE's value set, the way every catalog-keyed refusal of this crate is
+/// ([`crate::state::is_modelled_catalog`] records that rule), so every member of this model
+/// that names a Fleet's matching criteria is refused an unpublished one in the same words —
+/// "Currently, Capacity Reservation Fleets support `open` instance matching criteria only"
+/// (`CreateCapacityReservationFleetRequest$InstanceMatchCriteria`), so any other word is a
+/// value this service cannot use for that parameter rather than a shape violation.
+pub fn is_fleet_instance_match_criteria_catalog(allowed: &[String]) -> bool {
+    crate::state::is_modelled_catalog(
+        allowed,
+        crate::ops::types::FLEET_INSTANCE_MATCH_CRITERIA_VALUES,
+    )
+}
+
+/// How EC2 states an `InstanceMatchCriteria` a Capacity Reservation Fleet cannot be created
+/// with: the value the request sent, the member it carried it in and the values that member
+/// takes — `targeted is not a valid value for the 'instanceMatchCriteria' parameter. Valid
+/// values include: open.`
+///
+/// The member's OWN sentence rather than this crate's general catalog clause
+/// ([`crate::state::modelled_catalog_refusal_message`]): EC2 does not word a refused catalog
+/// value one way everywhere, and this is the wording the recorded refusals of this member
+/// carry. Both variable parts come from the request and the model — the value as the caller
+/// sent it and the catalog the GENERATED constant publishes — so nothing of one run is written
+/// into the template. The ONE place it lives, for the handler that resolves the member and for
+/// the boundary that refuses a value before that handler runs.
+pub fn fleet_instance_match_criteria_refusal_message(value: &str) -> String {
+    format!(
+        "{value} is not a valid value for the '{member}' parameter. \
+         Valid values include: {valid}.",
+        member = FLEET_INSTANCE_MATCH_CRITERIA_MEMBER,
+        valid = crate::ops::types::FLEET_INSTANCE_MATCH_CRITERIA_VALUES.join(", "),
+    )
+}
+
+/// The member a Capacity Reservation Fleet's instance matching criteria is named by, as the
+/// ec2Query WIRE spells it — which is also the path the boundary's constraint walk reports a
+/// refused value under, so the refusal and the walk cannot name it differently.
+pub const FLEET_INSTANCE_MATCH_CRITERIA_MEMBER: &str = "instanceMatchCriteria";
+
 /// Refuse a create that would take the store past [`MAX_CAPACITY_RESERVATION_FLEETS`]: HTTP
 /// 400 [`CAPACITY_RESERVATION_FLEET_LIMIT_EXCEEDED`].
 pub fn capacity_reservation_fleet_limit_exceeded<E>() -> Scaffolded<E> {
@@ -1390,6 +1694,14 @@ pub struct CapacityReservationFleetRecord {
     /// The Fleet as the model shapes it, carrying the state reached so far and the Capacity
     /// Reservations it reserves its capacity through.
     pub view: CapacityReservationFleet,
+    /// The Region the Fleet was created in, which is the Region of every Capacity
+    /// Reservation it reserves capacity through.
+    ///
+    /// A fact of the Fleet the modelled [`CapacityReservationFleet`] shape carries no member
+    /// for — it is readable out of the Fleet's ARN, but an ARN is a thing to report rather
+    /// than a thing to parse — so a modification that has to reserve a further Capacity
+    /// Reservation reserves it in the Fleet's own Region.
+    pub region: String,
     /// The `CapacityReservationFleetState` the Fleet held BEFORE the one
     /// [`Self::view`] carries: the state word it last moved out of, which is what EC2
     /// reports as a Fleet's previous state. A Fleet that has not left the state it was
@@ -1522,7 +1834,16 @@ impl CapacityReservationFleetRecord {
                 .weight
                 .filter(|weight| *weight > 0.0)
                 .unwrap_or(DEFAULT_FLEET_INSTANCE_WEIGHT);
-            let reserved_here = chosen == Some(index);
+            // A Fleet reserves capacity THROUGH a Capacity Reservation, so a specification
+            // the strategy chose but that holds none — and that this call could not reserve
+            // one for, the Capacity Reservation store having refused it at one of its own
+            // ceilings — reserves nothing, exactly like one the strategy did not choose: it
+            // counts no instances and fulfils no capacity rather than reporting capacity no
+            // stored reservation backs.
+            let chosen_here = chosen == Some(index);
+            let backed = reservation.capacity_reservation_id.is_some()
+                || minted_reservation_id.is_some();
+            let reserved_here = chosen_here && backed;
             let instance_count = if reserved_here {
                 fleet_instance_count(total_target_capacity, weight)
             } else {
@@ -1691,6 +2012,46 @@ pub struct CapacityReservationFleetSpec {
     pub tags: Vec<Tag>,
 }
 
+/// What ONE Capacity Reservation of a Capacity Reservation Fleet is reserved with, for
+/// [`ComAmazonawsEc2Amazonec2State::reserve_fleet_capacity_reservation`].
+///
+/// Borrowed rather than owned, and gathered into one struct rather than passed as a dozen
+/// arguments, because both writers of a Fleet's reservations — the create, which reads a
+/// validated request, and a modification, which reads the Fleet as stored — already hold
+/// these facts and must reserve capacity on the same terms.
+#[derive(Debug, Clone)]
+pub(super) struct FleetCapacityReservationFacts {
+    /// The Fleet the reservation belongs to
+    /// (`CapacityReservation$CapacityReservationFleetId`).
+    pub fleet_id: String,
+    /// The Region the reservation's ARN names: the Fleet's own.
+    pub region: String,
+    /// The tenancy every Capacity Reservation of the Fleet inherits.
+    pub tenancy: String,
+    /// The instance matching criteria every Capacity Reservation of the Fleet inherits.
+    pub instance_match_criteria: String,
+    /// The Fleet's end date, which its Capacity Reservations expire on too, or `None` for a
+    /// Fleet with no end date.
+    pub end_date: Option<::aws_smithy_types::DateTime>,
+    /// The Fleet's tags, which "are automatically assigned to the Capacity Reservations in
+    /// the Fleet" (`CreateCapacityReservationFleetRequest$TagSpecifications`).
+    pub tags: Vec<Tag>,
+    /// The instance type this reservation reserves capacity for.
+    pub instance_type: String,
+    /// The operating system it reserves that capacity for.
+    pub instance_platform: String,
+    /// The Availability Zone the capacity is reserved in.
+    pub availability_zone: String,
+    /// The id of [`Self::availability_zone`].
+    pub availability_zone_id: String,
+    /// Whether the specification reserves capacity for EBS-optimized instances.
+    pub ebs_optimized: bool,
+    /// How many instances this reservation holds capacity for.
+    pub instance_count: i32,
+    /// When it was reserved.
+    pub created_at: SystemTime,
+}
+
 impl ComAmazonawsEc2Amazonec2State {
     /// Whether another Capacity Reservation Fleet fits inside the store's ceiling
     /// ([`MAX_CAPACITY_RESERVATION_FLEETS`]).
@@ -1717,8 +2078,14 @@ impl ComAmazonawsEc2Amazonec2State {
     /// least the target. A specification nothing was reserved on holds no Capacity
     /// Reservation, so it reports neither an id nor a create date: there is no reservation to
     /// name.
+    ///
+    /// Each Capacity Reservation the Fleet reserves through is WRITTEN to this account's
+    /// Capacity Reservation store ([`Self::reserve_fleet_capacity_reservation`]), so the id
+    /// the Fleet reports is an id every reader of a Capacity Reservation resolves rather than
+    /// a number nothing is stored under.
     pub(super) fn fleet_capacity_reservations(
         &mut self,
+        fleet_id: &str,
         spec: &CapacityReservationFleetSpec,
         created_at: SystemTime,
     ) -> Vec<FleetCapacityReservation> {
@@ -1735,15 +2102,47 @@ impl ComAmazonawsEc2Amazonec2State {
             } else {
                 DEFAULT_FLEET_INSTANCE_WEIGHT
             };
-            let reserved_here = chosen == Some(index);
-            let total_instance_count = if reserved_here {
+            let on_the_chosen_specification = chosen == Some(index);
+            let wanted_instance_count = if on_the_chosen_specification {
                 fleet_instance_count(spec.total_target_capacity, weight)
             } else {
                 0
             };
+            // The Capacity Reservation the Fleet reserves this specification's capacity
+            // through is a Capacity Reservation OF THE ACCOUNT: it is written to the one
+            // Capacity Reservation store, so every reader of one resolves it under the id
+            // the Fleet reports. A specification nothing is reserved on gets none.
+            let capacity_reservation_id = if wanted_instance_count > 0 {
+                self.reserve_fleet_capacity_reservation(FleetCapacityReservationFacts {
+                    fleet_id: fleet_id.to_string(),
+                    region: spec.region.clone(),
+                    tenancy: spec.tenancy.to_string(),
+                    instance_match_criteria: spec.instance_match_criteria.to_string(),
+                    end_date: spec.end_date,
+                    tags: spec.tags.clone(),
+                    instance_type: instance_spec.instance_type.to_string(),
+                    instance_platform: instance_spec.instance_platform.to_string(),
+                    availability_zone: instance_spec.availability_zone.clone(),
+                    availability_zone_id: instance_spec.availability_zone_id.clone(),
+                    ebs_optimized: instance_spec.ebs_optimized,
+                    instance_count: wanted_instance_count,
+                    created_at,
+                })
+            } else {
+                None
+            };
+            // A Fleet reserves the capacity its Capacity Reservations hold, so a
+            // specification whose reservation the Capacity Reservation store refused at one
+            // of its own ceilings has reserved nothing: it counts no instances and fulfils
+            // no capacity, exactly like one the strategy did not reserve on.
+            let reserved_here = capacity_reservation_id.is_some();
+            let total_instance_count = if reserved_here {
+                wanted_instance_count
+            } else {
+                0
+            };
             reservations.push(FleetCapacityReservation {
-                capacity_reservation_id: reserved_here
-                    .then(|| self.next_id(CAPACITY_RESERVATION_ID_PREFIX)),
+                capacity_reservation_id,
                 availability_zone: Some(instance_spec.availability_zone.clone()),
                 availability_zone_id: Some(instance_spec.availability_zone_id.clone()),
                 instance_type: Some(instance_spec.instance_type.to_string()),
@@ -1764,6 +2163,69 @@ impl ComAmazonawsEc2Amazonec2State {
             });
         }
         reservations
+    }
+
+    /// Reserve ONE Capacity Reservation of this account for a Capacity Reservation Fleet, and
+    /// answer the id it was stored under — or `None` when the Capacity Reservation store
+    /// refused it at one of its own ceilings.
+    ///
+    /// A Fleet reserves capacity THROUGH Capacity Reservations: "the Fleet automatically
+    /// creates … Capacity Reservations" (`ModifyCapacityReservationFleet`), and the ids it
+    /// reports are ids of this account's reservations, which
+    /// `DescribeCapacityReservations`, `GetCapacityReservationUsage` and
+    /// `GetGroupsForCapacityReservation` resolve like any other. So a Fleet's reservation is
+    /// written through the ONE writer of that store
+    /// ([`Self::insert_capacity_reservation`]) rather than being a number the Fleet alone
+    /// knows, and it carries what the Fleet reserves it with: the Fleet's tenancy and
+    /// matching criteria, which "All Capacity Reservations in the Fleet inherit"
+    /// (`CreateCapacityReservationFleetRequest$Tenancy` / `$InstanceMatchCriteria`); the
+    /// Fleet's end date, because "When the Capacity Reservation Fleet expires … all of the
+    /// Capacity Reservations in the Fleet expire" (`$EndDate`); the Fleet's tags, which "are
+    /// automatically assigned to the Capacity Reservations in the Fleet"
+    /// (`$TagSpecifications`); and the Fleet's own id, which is what
+    /// "The ID of the Capacity Reservation Fleet to which the Capacity Reservation belongs"
+    /// (`CapacityReservation$CapacityReservationFleetId`) names.
+    ///
+    /// The reservation is stored in the non-terminal `pending`, with `active` owed to the
+    /// clock one [`TRANSITION_DELAY`] later: the Fleet is still "preparing to create the
+    /// Capacity Reservations" when it is submitted
+    /// ([`CAPACITY_RESERVATION_FLEET_STATE_SUBMITTED`]), and the Fleet reaches `active` only
+    /// after the reservations it waits on are themselves ready — one span later than they are
+    /// ([`CAPACITY_RESERVATION_FLEET_ACTIVATION_DELAY`]).
+    pub(super) fn reserve_fleet_capacity_reservation(
+        &mut self,
+        facts: FleetCapacityReservationFacts,
+    ) -> Option<String> {
+        self.insert_capacity_reservation(CapacityReservationSpec {
+            instance_type: facts.instance_type,
+            instance_platform: facts.instance_platform,
+            availability_zone: facts.availability_zone,
+            availability_zone_id: facts.availability_zone_id,
+            region: facts.region,
+            tenancy: facts.tenancy,
+            instance_count: facts.instance_count,
+            ebs_optimized: facts.ebs_optimized,
+            // "Deprecated" (`CapacityReservation$EphemeralStorage`), and nothing a Fleet's
+            // instance type specification asks for, so a Fleet's reservation claims none.
+            ephemeral_storage: false,
+            end_date: facts.end_date.map(date_time_to_system_time),
+            instance_match_criteria: facts.instance_match_criteria,
+            created_at: facts.created_at,
+            // Capacity a Fleet reserves for use now: it is not a future-dated request, so it
+            // has no requested delivery date, nothing it committed to and no delivery method.
+            start_date: None,
+            commitment: None,
+            delivery_preference: None,
+            state: CAPACITY_RESERVATION_STATE_PENDING,
+            tags: facts.tags,
+            // Reserved by the Fleet, not carved out of another reservation of the account.
+            interruption_info: None,
+            zero_size_preference: None,
+            pending: Some(CapacityReservationTransition::starting_now(
+                CapacityReservationMove::Active,
+            )),
+            capacity_reservation_fleet_id: Some(facts.fleet_id),
+        })
     }
 
     /// Store a Capacity Reservation Fleet and answer it as it was stored.
@@ -1789,7 +2251,7 @@ impl ComAmazonawsEc2Amazonec2State {
     ) -> CapacityReservationFleet {
         let fleet_id = self.next_id(CAPACITY_RESERVATION_FLEET_ID_PREFIX);
         let created_at = SystemTime::now();
-        let reservations = self.fleet_capacity_reservations(&spec, created_at);
+        let reservations = self.fleet_capacity_reservations(&fleet_id, &spec, created_at);
         let view = CapacityReservationFleet {
             capacity_reservation_fleet_id: Some(fleet_id.clone()),
             // "The ARN of the Capacity Reservation Fleet"
@@ -1820,6 +2282,7 @@ impl ComAmazonawsEc2Amazonec2State {
             fleet_id,
             CapacityReservationFleetRecord {
                 view,
+                region: spec.region,
                 previous_state: CAPACITY_RESERVATION_FLEET_STATE_SUBMITTED.to_string(),
                 pending: Some(CapacityReservationFleetTransition::due_in(
                     CAPACITY_RESERVATION_FLEET_STATE_ACTIVE,
@@ -1860,9 +2323,9 @@ impl ComAmazonawsEc2Amazonec2State {
         if !record.is_modifiable() {
             return false;
         }
-        // Which specification the Fleet reserves on, and the id for a Capacity Reservation
-        // this call has to CREATE there — minted before the record is borrowed mutably,
-        // because only the store mints ids.
+        // Which specification the Fleet reserves on, and the Capacity Reservation this call
+        // has to RESERVE there when that specification holds none — written before the record
+        // is borrowed mutably, because only the store writes a Capacity Reservation.
         let reservations = record
             .view
             .instance_type_specifications
@@ -1870,16 +2333,57 @@ impl ComAmazonawsEc2Amazonec2State {
             .unwrap_or_default();
         let chosen =
             prioritized_fleet_specification(reservations, |reservation| reservation.priority);
-        let needs_reservation_id = chosen.is_some_and(|index| {
-            reservations
-                .get(index)
-                .is_some_and(|reservation| reservation.capacity_reservation_id.is_none())
-        });
-        let minted_reservation_id = (change.total_target_capacity.is_some()
-            && needs_reservation_id)
-            .then(|| self.next_id(CAPACITY_RESERVATION_ID_PREFIX));
-
         let now = SystemTime::now();
+        // The end date the Fleet comes out of this call with, which is also the date its
+        // Capacity Reservations expire on.
+        let end_date = match change.end_date {
+            CapacityReservationFleetEndDate::AsStored => record.view.end_date,
+            CapacityReservationFleetEndDate::MovedTo(end_date) => Some(end_date),
+            CapacityReservationFleetEndDate::Removed => None,
+        };
+        // The Capacity Reservations the Fleet held BEFORE this call, so the ones it no longer
+        // reserves through can be cancelled below rather than left active under an id the
+        // Fleet has stopped reporting.
+        let reserved_before: Vec<String> = reservations
+            .iter()
+            .filter_map(|reservation| reservation.capacity_reservation_id.clone())
+            .collect();
+        let to_reserve = change.total_target_capacity.and_then(|target| {
+            let reservation = reservations.get(chosen?)?;
+            if reservation.capacity_reservation_id.is_some() {
+                return None;
+            }
+            let weight = reservation
+                .weight
+                .filter(|weight| *weight > 0.0)
+                .unwrap_or(DEFAULT_FLEET_INSTANCE_WEIGHT);
+            let instance_count = fleet_instance_count(target, weight);
+            (instance_count > 0).then(|| FleetCapacityReservationFacts {
+                fleet_id: fleet_id.to_string(),
+                region: record.region.clone(),
+                tenancy: record.view.tenancy.clone().unwrap_or_default(),
+                instance_match_criteria: record
+                    .view
+                    .instance_match_criteria
+                    .clone()
+                    .unwrap_or_default(),
+                end_date,
+                tags: record.view.tags.clone().unwrap_or_default(),
+                instance_type: reservation.instance_type.clone().unwrap_or_default(),
+                instance_platform: reservation.instance_platform.clone().unwrap_or_default(),
+                availability_zone: reservation.availability_zone.clone().unwrap_or_default(),
+                availability_zone_id: reservation
+                    .availability_zone_id
+                    .clone()
+                    .unwrap_or_default(),
+                ebs_optimized: reservation.ebs_optimized.unwrap_or(false),
+                instance_count,
+                created_at: now,
+            })
+        });
+        let minted_reservation_id =
+            to_reserve.and_then(|facts| self.reserve_fleet_capacity_reservation(facts));
+
         let Some(record) = self.capacity_reservation_fleets.get_mut(fleet_id) else {
             return false;
         };
@@ -1905,7 +2409,82 @@ impl ComAmazonawsEc2Amazonec2State {
             CapacityReservationFleetEndDate::Removed => record.view.end_date = None,
         }
         record.begin_modification();
+
+        // What the Fleet now reserves, read back off the record it just wrote, so the
+        // Capacity Reservations of the account are brought into line with the Fleet rather
+        // than with what this call meant to write.
+        let reserved_now: Vec<(String, i32)> = record
+            .view
+            .instance_type_specifications
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|reservation| {
+                Some((
+                    reservation.capacity_reservation_id.clone()?,
+                    reservation.total_instance_count.unwrap_or_default(),
+                ))
+            })
+            .collect();
+        // "the Fleet automatically creates new Capacity Reservations, or MODIFIES or CANCELS
+        // existing Capacity Reservations in the Fleet to meet the new total target capacity"
+        // (`ModifyCapacityReservationFleet`): a reservation the Fleet still reserves through
+        // holds the instances the Fleet now counts on it, and one it no longer reserves
+        // through is cancelled. Both are facts of this call, so a reader of either resource
+        // sees the same capacity.
+        for (capacity_reservation_id, instance_count) in &reserved_now {
+            self.resize_capacity_reservation(capacity_reservation_id, *instance_count);
+            if let Some(reservation) = self.capacity_reservations.get_mut(capacity_reservation_id)
+            {
+                reservation.view.end_date = end_date;
+                reservation.view.end_date_type = Some(
+                    if end_date.is_some() {
+                        END_DATE_TYPE_LIMITED
+                    } else {
+                        END_DATE_TYPE_UNLIMITED
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        for capacity_reservation_id in reserved_before {
+            if !reserved_now
+                .iter()
+                .any(|(reserved, _)| *reserved == capacity_reservation_id)
+            {
+                self.cancel_capacity_reservation(&capacity_reservation_id);
+            }
+        }
         true
+    }
+
+    /// Cancel the Capacity Reservation Fleet `fleet_id` names, and the Capacity Reservations
+    /// it reserves its capacity through, answering the Fleet's PREVIOUS state as
+    /// [`CapacityReservationFleetRecord::begin_cancellation`] does — or `None` when the id
+    /// names no Fleet of the account, or one in a state a cancellation does not run from.
+    ///
+    /// "When you cancel a Capacity Reservation Fleet … all of the individual Capacity
+    /// Reservations in the Fleet are cancelled" (`CancelCapacityReservationFleets`): the
+    /// Fleet's own state word and the state of the reservations it holds are one outcome, so
+    /// they are written together rather than by two callers — a cancelled Fleet cannot be
+    /// left reporting Capacity Reservations the Capacity Reservation store still answers as
+    /// usable. The Fleet keeps REPORTING the composition it reserved, which is what EC2
+    /// reports for a cancelled Fleet; it is the reservations themselves that are cancelled.
+    pub fn cancel_capacity_reservation_fleet(&mut self, fleet_id: &str) -> Option<String> {
+        let record = self.capacity_reservation_fleets.get_mut(fleet_id)?;
+        let previous_fleet_state = record.begin_cancellation()?;
+        let cancelled: Vec<String> = record
+            .view
+            .instance_type_specifications
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|reservation| reservation.capacity_reservation_id.clone())
+            .collect();
+        for capacity_reservation_id in cancelled {
+            self.cancel_capacity_reservation(&capacity_reservation_id);
+        }
+        Some(previous_fleet_state)
     }
 
     /// Apply every Capacity Reservation Fleet move the clock owes, as of `now`.

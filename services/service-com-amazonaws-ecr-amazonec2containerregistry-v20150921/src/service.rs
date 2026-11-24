@@ -90,6 +90,13 @@
 /// the layer download plane is.
 mod registry_v2;
 
+/// This service's request-deserialization layer, in `service/unreadable_body.rs`: a body
+/// whose top level is not a JSON structure never becomes an input, so it is refused with
+/// the protocol's own `SerializationException` rather than with the constraint refusal the
+/// framework would render. Reached from [`Service::override_operation`], the one seam a
+/// service has before dispatch.
+mod unreadable_body;
+
 use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse, StatusCode};
 use aws_smithy_types::body::SdkBody;
 use smithy_server_runtime::{
@@ -128,51 +135,57 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
 /// The clause ECR states for one refused input member: the parameter at fault and the
 /// constraint it failed.
 ///
-/// ECR words every such clause `Invalid parameter at '<parameter>' failed to satisfy
-/// constraint: '<constraint>'` and fills both halves from the request and the model, so
-/// they are reproduced from the violation here rather than written out per member. WHICH
-/// validator caught the value decides how each half is SPELLED, and the recorded corpus
-/// shows ECR using both spellings:
+/// ECR words every such clause through [`crate::state::parameter_constraint`] and fills
+/// both halves from the request and the model, so they are reproduced from the violation
+/// here rather than written out per member. The two halves are decided INDEPENDENTLY, and
+/// the recorded corpus shows each of them taking either form:
 ///
-/// * a parameter ECR validates ITSELF is named by its API label alone
-///   ([`member_at_fault`]) and its constraint is stated in ECR's own words: the
-///   expression as ECR publishes it (`… at 'repositoryName' … 'must satisfy regular
-///   expression '[a-z0-9]+…''`), or prose for an ARN-valued member (`… at
-///   'signingProfileArn' … 'The signing profile ARN '<value>' must be well formed''`).
-///   That is every parameter the request CARRIES — a top-level member, or an element of
-///   one of its collections, which is one VALUE of that same parameter and is named by it
-///   in the singular — plus, wherever the request carries one, an ARN ECR has to RESOLVE
-///   to a resource before the call can do its work, because ECR checks such an ARN's form
-///   itself.
-/// * a value the MODEL-DRIVEN walk caught keeps that walk's own rendering: the dotted
-///   path it descended, collection steps included, and the `@pattern` exactly as the
-///   model declares it, anchors and all — `… at
-///   'signingConfiguration.rules.1.member.repositoryFilters.1.member.filter' failed to
-///   satisfy constraint: 'Member must satisfy regular expression pattern: ^(?:[a-z0-9*]+…$'`.
-///   That is every member of a structure NESTED in the request, and also a parameter the
-///   request carries whose value ECR only RECORDS, with nothing of its own to check it
-///   against ([`names_an_iam_principal`]).
+/// * WHICH parameter the clause names follows from WHERE in the request the value sits. A
+///   parameter the request CARRIES ([`carried_parameter`]) is named by its API label
+///   ([`member_at_fault`]) — a top-level member, or an element of one of its collections,
+///   which is one VALUE of that same parameter and is named by it in the singular. A
+///   member of a structure NESTED in the request has no API label of its own, so it is
+///   named by the path the validating walk descended to it, collection steps included
+///   (`… at 'signingConfiguration.rules.1.member.repositoryFilters.1.member.filter' …`).
+/// * HOW the constraint reads follows from WHOSE RULE the value broke. Every constraint
+///   but one is stated in the `Member must …` wording the model-driven walk states a
+///   modelled constraint in, whatever the member's position — a `@length` on a top-level
+///   member included. The exception is a `@pattern`, which ECR words its own way for the
+///   value classes it polices in its OWN code ([`EXPRESSIONS_ECR_POLICES_ITSELF`]): the
+///   expression as ECR publishes it, with no `Member` in front of it (`… at
+///   'repositoryName' … 'must satisfy regular expression '[a-z0-9]+…''`). Every other
+///   class keeps the walk's `Member must satisfy regular expression pattern: <expression>`
+///   ([`pattern_requirement`]) over the expression ECR publishes for that class
+///   ([`policed`]).
 ///
-/// Only a `@pattern` is worded differently by the two: every other constraint is "Member
-/// must …" either way, so only the parameter label can differ for it.
+/// Two refusals are worded by neither rule. An ARN of a class ECR words itself — the
+/// signing profile a signing rule names ([`ARN_EXPRESSIONS_ECR_WORDS_IN_PROSE`]) — is
+/// stated wherever the request carries it in prose naming the kind of ARN and the value
+/// that is not one ([`arn_constraint`]) rather than by quoting an expression. And a LIST
+/// ECR reads no value out of ([`element_constraint`]) has no one value to refuse, so its
+/// clause names the list itself and nests what each element must satisfy.
 ///
 /// A violation kind neither wording knows (the enum is `#[non_exhaustive]`) keeps the
 /// framework's own clause, which states the same two facts in its own words.
 fn clause(violation: &Violation) -> String {
     let member = member_at_fault(&violation.path);
-    // ECR checks such an ARN's form in its own code, wherever the request carries it, and
-    // states the kind of ARN and the value that is not one — so this branch is taken
-    // before the position of the member is even looked at.
+    // An ARN of a class ECR words in its own prose is stated that way wherever the request
+    // carries it, so this branch is taken before the position of the member is even looked
+    // at.
     if let ViolationKind::Pattern(pattern) = &violation.kind {
         if let Some(prose) = arn_constraint(&member, pattern, violation.value.as_deref()) {
             return stated(&member, &prose);
         }
     }
-    let by_ecr = caught_by_ecr(violation);
-    let Some(requirement) = requirement(&violation.kind, by_ecr) else {
+    // A list ECR acts on no value of is refused as a WHOLE, so this is settled before the
+    // position of the member is looked at too; see [`element_constraint`].
+    if let Some((collection, requirement)) = element_constraint(violation) {
+        return stated(collection, &requirement);
+    }
+    let Some(requirement) = requirement(&violation.kind) else {
         return violation.message();
     };
-    let parameter = if by_ecr {
+    let parameter = if carried_parameter(&violation.path) {
         member
     } else {
         ::std::borrow::Cow::Borrowed(violation.path.as_str())
@@ -180,33 +193,19 @@ fn clause(violation: &Violation) -> String {
     stated(&parameter, &requirement)
 }
 
-/// Whether ECR'S OWN validation is what caught this value, which is what decides how both
-/// halves of the clause are spelled.
-///
-/// A parameter the request CARRIES ([`carried_parameter`]) is ECR's own to validate —
-/// except when nothing of ECR's checks it: the value of a member the registry only
-/// RECORDS is left to the model's constraint, and that is what the model-driven walk
-/// states.
-fn caught_by_ecr(violation: &Violation) -> bool {
-    if let ViolationKind::Pattern(pattern) = &violation.kind {
-        if names_an_iam_principal(pattern) {
-            return false;
-        }
-    }
-    carried_parameter(&violation.path)
-}
-
-/// The clause itself, the one place its template is written.
+/// The clause itself, in the one place this service words a refused parameter into it
+/// ([`crate::state::parameter_constraint`]), so the boundary walk's refusal and a
+/// handler's refusal of a rule the model cannot express read as one form.
 fn stated(parameter: &str, constraint: &str) -> String {
-    format!("Invalid parameter at '{parameter}' failed to satisfy constraint: '{constraint}'")
+    crate::state::parameter_constraint(parameter, constraint)
 }
 
-/// The constraint half of a clause. `by_ecr` is whether ECR's own validation caught the
-/// value, which changes the wording of ONE constraint: a `@pattern` ECR checks itself is
-/// stated as the expression ECR publishes ([`as_stated`]), while the model-driven walk
-/// states the model's own pattern in the framework's wording. `None` for a kind neither
-/// states, so the caller can keep the framework's whole clause.
-fn requirement(kind: &ViolationKind, by_ecr: bool) -> Option<String> {
+/// The constraint half of a clause: the `Member must …` wording the model-driven walk
+/// states a modelled constraint in, except for a `@pattern` of a value class ECR polices
+/// itself ([`polices_itself`]), which is stated as the expression ECR publishes
+/// ([`stated_expression`]). `None` for a kind neither states, so the caller can keep the
+/// framework's whole clause.
+fn requirement(kind: &ViolationKind) -> Option<String> {
     Some(match kind {
         ViolationKind::MissingRequiredMember => "Member must not be null".to_string(),
         ViolationKind::MinLength(min) => {
@@ -221,40 +220,153 @@ fn requirement(kind: &ViolationKind, by_ecr: bool) -> Option<String> {
         ViolationKind::MaxValue(max) => {
             format!("Member must have value less than or equal to {max}")
         }
-        // The one requirement NOT worded "Member must …": a parameter ECR validates
-        // itself has its expression stated the way ECR publishes it. Deliberate — do not
-        // "align" it with the arms around it.
-        ViolationKind::Pattern(pattern) if by_ecr => {
-            format!(
-                "must satisfy regular expression '{}'",
-                as_stated(policed(pattern))
-            )
-        }
-        ViolationKind::Pattern(pattern) => {
-            format!(
-                "Member must satisfy regular expression pattern: {}",
-                policed(pattern)
-            )
-        }
+        // The one requirement NOT worded "Member must …": a value class ECR polices in
+        // its own code has its expression stated the way ECR publishes it. Deliberate —
+        // do not "align" it with the arms around it.
+        ViolationKind::Pattern(pattern) if polices_itself(pattern) => stated_expression(pattern),
+        ViolationKind::Pattern(pattern) => pattern_requirement(policed(pattern)),
+        // The value set is stated in the order the admissible values' own HASH TABLE is
+        // walked rather than the order the model declares them in: the front door this
+        // service answers behind holds them keyed on each value's own text and enumerates
+        // that table. The order follows from the values themselves
+        // (`::service_common::validation_message::hashed_enum_order`, the tree's one
+        // derivation of it), so it belongs to the enumerated TYPE: every enum of this
+        // model is stated through it and none is written out anywhere.
         ViolationKind::EnumValue(allowed) => {
-            format!("Member must satisfy enum value set: [{}]", allowed.join(", "))
+            format!(
+                "Member must satisfy enum value set: [{}]",
+                ::service_common::validation_message::hashed_enum_order(allowed).join(", ")
+            )
         }
         ViolationKind::UniqueItems => "Member must have unique values".to_string(),
         _ => return None,
     })
 }
 
-/// Whether `path` names a parameter the request CARRIES, which is what ECR validates in
-/// its own code: a top-level member (`repositoryName`), or an element of a top-level
+/// The requirement a clause states for a `@pattern` in the `Member must …` wording, over
+/// `expression`: the one spelling of that sentence, so the clause the model-driven walk
+/// states and the one nested inside a collection's ([`element_constraint`]) cannot word it
+/// differently.
+fn pattern_requirement(expression: &str) -> String {
+    format!("Member must satisfy regular expression pattern: {expression}")
+}
+
+/// The expressions of the value classes ECR polices in its OWN code, as THE MODEL spells
+/// them: the classes whose `@pattern` a refusal states in ECR's own words rather than in
+/// the model-driven walk's.
+///
+/// These are the two values ECR has to READ before a call can do its work — the name it
+/// resolves a repository by and the account id it resolves a registry by — and the
+/// recorded refusals state each of them as the expression ECR publishes for the class
+/// (`… 'must satisfy regular expression '[a-z0-9]+…''`,
+/// `… 'must satisfy regular expression [0-9]{12}'`). Every other class the recorded
+/// refusals show — a namespace prefix, a layer digest, a repository filter, an ARN the
+/// registry only records — is stated in the walk's wording with the expression ECR
+/// publishes for it, whether the member sits at the top level of the request or inside a
+/// nested structure.
+///
+/// Keyed on the EXPRESSION, exactly as [`policed`] is, so a class is stated the same way
+/// for every member targeting it and on every operation that carries one.
+/// `smithy_query(query="shape", shape="RepositoryName")` and `shape="RegistryId"` give the
+/// two spellings listed here.
+const EXPRESSIONS_ECR_POLICES_ITSELF: [&str; 2] = [
+    r"^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(\/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$",
+    "^[0-9]{12}$",
+];
+
+/// Whether `pattern` constrains a value class ECR polices in its own code
+/// ([`EXPRESSIONS_ECR_POLICES_ITSELF`]).
+fn polices_itself(pattern: &str) -> bool {
+    EXPRESSIONS_ECR_POLICES_ITSELF.contains(&pattern)
+}
+
+/// The expressions ECR states BARE — the expression alone inside the clause's own quotes,
+/// with no inner quoting.
+///
+/// ECR's own validation states the expression it polices for a value class
+/// ([`as_stated`]), and whether that statement DELIMITS the expression is a property of
+/// the value CLASS rather than of the member, the operation or the constraint: the
+/// recorded refusals show the repository-name classes' expression delimited in single
+/// quotes (`… 'must satisfy regular expression '[a-z0-9]+…''`) and the ACCOUNT-ID class's
+/// — the twelve digits a registry id is — stated with nothing around it. Keyed on the
+/// expression, exactly as [`policed`] is, so it holds for every member targeting that
+/// shape: `registryId` is a parameter most operations of this service carry, and the
+/// clause reads the same on each.
+///
+/// `smithy_query(query="shape", shape="RegistryId")` gives `^[0-9]{12}$`, which
+/// [`as_stated`] publishes as the expression listed here.
+const EXPRESSIONS_STATED_BARE: [&str; 1] = ["[0-9]{12}"];
+
+/// The requirement ECR'S OWN validation states for a `@pattern`: the expression as ECR
+/// publishes it ([`as_stated`]), delimited unless the value class is one ECR states bare
+/// ([`EXPRESSIONS_STATED_BARE`]).
+fn stated_expression(pattern: &str) -> String {
+    let expression = as_stated(policed(pattern));
+    if EXPRESSIONS_STATED_BARE.contains(&expression.as_str()) {
+        return format!("must satisfy regular expression {expression}");
+    }
+    format!("must satisfy regular expression '{expression}'")
+}
+
+/// The list members this model marks `@deprecated`, which is ECR saying it acts on no
+/// value of them.
+///
+/// `smithy_query(query="operation", operation="GetAuthorizationToken")` shows
+/// `registryIds` carrying `@deprecated` — "This field is deprecated. The returned
+/// authorization token can be used to access any Amazon ECR registry that the IAM
+/// principal has access to, specifying a registry ID doesn't change the permissions scope
+/// of the authorization token." — and it is the only such list this model declares.
+const LISTS_ECR_ACTS_ON_NO_VALUE_OF: [&str; 1] = ["registryIds"];
+
+/// The clause's two halves for a violation at an ELEMENT of a list ECR acts on no value of
+/// ([`LISTS_ECR_ACTS_ON_NO_VALUE_OF`]): the LIST member, under the plural name it is
+/// declared with, and the element's requirement nested in the collection form
+/// `Member must satisfy constraint: [ … ]`.
+///
+/// Which half of a clause names WHAT follows from what ECR does with the value. A value
+/// ECR resolves to a resource is refused one value at a time, so the clause names that one
+/// value's parameter ([`member_at_fault`], the singular of the collection's name). A list
+/// ECR reads no value out of has no one value to refuse: the LIST is what it checks the
+/// shape of, so the clause names the list and states what each element has to satisfy
+/// inside it.
+///
+/// The nesting is [`::service_common::validation_message::element_set_requirement`], the
+/// tree's one spelling of that wrapper, so this cannot word it differently from the
+/// services that hand the whole refusal to that module. Inside it the requirement is the
+/// element's, in the `Member must …` wording ([`pattern_requirement`]) over the expression
+/// ECR publishes for the value class ([`as_stated`]) — ECR's own validation is still what
+/// caught the value, so the expression is ECR's published one rather than the model's
+/// source text.
+///
+/// `None` for every other violation — one at an element of a list ECR DOES resolve, one on
+/// a collection ITSELF (its `@length`, its `@uniqueItems`), one on a scalar member — each
+/// of which keeps its own clause.
+fn element_constraint(violation: &Violation) -> Option<(&str, String)> {
+    let collection = ::service_common::validation::list_of_element(&violation.path)?;
+    if !LISTS_ECR_ACTS_ON_NO_VALUE_OF.contains(&collection) {
+        return None;
+    }
+    let requirement = match &violation.kind {
+        ViolationKind::Pattern(pattern) => pattern_requirement(&as_stated(policed(pattern))),
+        kind => requirement(kind)?,
+    };
+    Some((
+        collection,
+        ::service_common::validation_message::element_set_requirement(&[requirement]),
+    ))
+}
+
+/// Whether `path` names a parameter the request CARRIES, which is what the API gives a
+/// label of its own: a top-level member (`repositoryName`), or an element of a top-level
 /// collection (`repositoryNames.2.member`), which is one value of that same parameter.
-/// A member of a structure NESTED in the request is not — nothing of ECR's own names it,
-/// and the model-driven walk reports it under the path it descended.
+/// A member of a structure NESTED in the request is not — the API names no such member on
+/// its own, and the model-driven walk reports it under the path it descended.
 fn carried_parameter(path: &str) -> bool {
     !named_member(path).contains('.')
 }
 
-/// The member a refusal names when ECR's own validation caught the value: the member at
-/// fault ITSELF, not the path the validating walk descended to reach it
+/// The member a refusal names when the API gives the value a label of its own: the member
+/// at fault ITSELF, not the path the validating walk descended to reach it
 /// (`signingProfileArn`, not `signingConfiguration.rules.1.member.signingProfileArn`).
 ///
 /// The steps from a collection into an element are dropped off the end first
@@ -341,16 +453,45 @@ const REPOSITORY_GLOB_EXPRESSION: &str =
 /// validator does not state back to a caller.
 const SEPARATOR_CLASS_GLOB_SPELLING: &str = r"^[a-z0-9*](?:[._\-/a-z0-9*]?[a-z0-9*]+)*$";
 
+/// The expression ECR PUBLISHES for a LAYER DIGEST — the `<algorithm>:<hex>` form a layer
+/// blob, and the manifest of an image, is addressed by.
+///
+/// `smithy_query(query="shape", shape="LayerDigest")` spells the class ANCHORED
+/// (`^[a-zA-Z0-9-_+.]+:[a-fA-F0-9]+$`); the expression ECR's own validator holds for it,
+/// and quotes back to a caller, carries no anchors. Both spellings admit the same values
+/// under a total match, so the expression a refusal quotes is the published one.
+const LAYER_DIGEST_EXPRESSION: &str = "[a-zA-Z0-9-_+.]+:[a-fA-F0-9]+";
+
+/// The spelling of the layer-digest class this model carries, which ECR's validator does
+/// not state back to a caller.
+const ANCHORED_LAYER_DIGEST_SPELLING: &str = "^[a-zA-Z0-9-_+.]+:[a-fA-F0-9]+$";
+
+/// The value classes whose expression ECR PUBLISHES differently from how this model spells
+/// it, as the pair (the model's spelling, the one ECR states).
+///
+/// Keyed on the EXPRESSION rather than on a member, an operation or a constraint, so the
+/// expression a refusal quotes belongs to the value class: every member targeting the
+/// class is refused with the same one. A class absent from this table is published exactly
+/// as the model spells it, which is what the recorded refusals of this service's other
+/// classes show.
+///
+/// The REPLICATION repository filter is in neither half of this table: ECR publishes a
+/// wider class for it than the model spells — one admitting the `*` wildcard — so what a
+/// caller is held to is not a constraint of the model at all and the walk never states it.
+/// That class is judged, and its refusal worded, in `crate::state::replication_filter`.
+const PUBLISHED_EXPRESSIONS: [(&str, &str); 2] = [
+    (SEPARATOR_CLASS_GLOB_SPELLING, REPOSITORY_GLOB_EXPRESSION),
+    (ANCHORED_LAYER_DIGEST_SPELLING, LAYER_DIGEST_EXPRESSION),
+];
+
 /// The expression ECR polices for the value class `pattern` constrains: `pattern` itself
-/// for all but the one class this model spells twice, where the spelling ECR publishes
-/// stands in for the equivalent one. Keyed on the expression, so it holds for every
-/// member targeting that shape rather than for one operation's member.
+/// for every class the model spells the way ECR publishes it, and the published spelling
+/// for the classes it does not ([`PUBLISHED_EXPRESSIONS`]).
 fn policed(pattern: &str) -> &str {
-    if pattern == SEPARATOR_CLASS_GLOB_SPELLING {
-        REPOSITORY_GLOB_EXPRESSION
-    } else {
-        pattern
-    }
+    PUBLISHED_EXPRESSIONS
+        .iter()
+        .find(|(modelled, _)| *modelled == pattern)
+        .map_or(pattern, |(_, published)| *published)
 }
 
 /// A `@pattern` expression as ECR'S OWN validation states it, which differs from how the
@@ -390,12 +531,27 @@ fn as_stated(pattern: &str) -> String {
 /// The suffix the name of a member holding an Amazon Resource Name ends in.
 const ARN_MEMBER_SUFFIX: &str = "Arn";
 
-/// The anchorless opening of a `@pattern` that describes an ARN.
-const ARN_PREFIX: &str = "arn:";
+/// The expressions of the ARN value classes whose `@pattern` refusal ECR words in PROSE
+/// rather than by quoting the expression, as THE MODEL spells them.
+///
+/// The recorded refusals show exactly one such class: the Amazon Web Services Signer
+/// signing profile ARN a signing rule carries, which ECR refuses with `The signing profile
+/// ARN '<value>' must be well formed`. Every OTHER ARN class this model carries is stated
+/// in the model-driven walk's wording over the expression the model spells — both the
+/// Secrets Manager secret a pull through cache rule's credential is read from and the IAM
+/// principal a pull time update exclusion is recorded for are recorded that way — so an ARN
+/// class absent from here keeps the walk's wording, whether or not ECR resolves the value.
+///
+/// Keyed on the EXPRESSION, exactly as [`EXPRESSIONS_ECR_POLICES_ITSELF`] and
+/// [`PUBLISHED_EXPRESSIONS`] are, so a class is worded the same way for every member
+/// targeting it and on every operation that carries one.
+/// `smithy_query(query="shape", shape="SigningProfileArn")` gives the spelling listed here.
+const ARN_EXPRESSIONS_ECR_WORDS_IN_PROSE: [&str; 1] =
+    [r"^arn:aws(-[a-z]+)*:signer:[a-z0-9-]+:[0-9]{12}:\/signing-profiles\/[a-zA-Z0-9_]{2,}$"];
 
-/// The constraint ECR states for a member holding an ARN IT RESOLVES, refused against its
-/// `@pattern`: prose naming the kind of ARN and the value that is not one, rather than the
-/// expression.
+/// The constraint ECR states for a member holding an ARN of a class it words itself,
+/// refused against its `@pattern`: prose naming the kind of ARN and the value that is not
+/// one, rather than the expression.
 ///
 /// For such an ARN ECR does not quote the member's expression back at the caller — it says
 /// the ARN is not well formed: `The signing profile ARN '<value>' must be well formed`.
@@ -403,57 +559,23 @@ const ARN_PREFIX: &str = "arn:";
 /// and its lowerCamel words separated (`signingProfileArn` -> `signing profile`), so every
 /// such member this service models is worded by the one rule and none is written out here.
 ///
-/// `None` — so the expression itself is stated — when the member is not ARN-valued: its
-/// name does not end in `Arn`, or the expression it failed does not describe an ARN. Also
-/// `None` for an ARN this registry does not resolve ([`names_an_iam_principal`]), and
-/// when the violation carries no value, which a `@pattern` failure always does (only an
-/// absent member has none) but which is not this function's to assume.
+/// `None` — so the expression itself is stated — for the expression of every other value
+/// class ([`ARN_EXPRESSIONS_ECR_WORDS_IN_PROSE`]), when the member is not ARN-valued (its
+/// name does not end in `Arn`), and when the violation carries no value, which a
+/// `@pattern` failure always does (only an absent member has none) but which is not this
+/// function's to assume.
 fn arn_constraint(member: &str, pattern: &str, value: Option<&str>) -> Option<String> {
+    if !ARN_EXPRESSIONS_ECR_WORDS_IN_PROSE.contains(&pattern) {
+        return None;
+    }
     let kind = member
         .strip_suffix(ARN_MEMBER_SUFFIX)
         .filter(|kind| !kind.is_empty())?;
-    if !unanchored(pattern).starts_with(ARN_PREFIX) || names_an_iam_principal(pattern) {
-        return None;
-    }
     let value = value?;
-    Some(format!(
-        "The {} ARN '{value}' must be well formed",
-        in_words(kind)
+    Some(crate::state::malformed_arn_constraint(
+        &in_words(kind),
+        value,
     ))
-}
-
-/// The namespace an ARN of the identity service carries, as a `@pattern` describing one
-/// spells its service segment.
-const IAM_SERVICE_NAMESPACE: &str = "iam";
-
-/// The resources of that namespace that are PRINCIPALS — the two kinds of identity a
-/// request is made by (`smithy_query(query="shape", shape="PrincipalArn")`, whose
-/// expression admits exactly these). An expression names one as the ALTERNATION the two of
-/// them form, ahead of the resource's own name.
-const IAM_PRINCIPAL_RESOURCE_ALTERNATION: &str = "(role|user)/";
-
-/// Whether `pattern` is the expression of an ARN naming an IAM PRINCIPAL: the identity
-/// service's namespace with a role or a user as the resource.
-///
-/// Such a value is one this registry RECORDS — the pull time update exclusion list is
-/// keyed by it — rather than one an operation has to resolve to a resource before it can
-/// do its work, the way a signing profile is signed with and a secret is read from. ECR
-/// has nothing of its own to check it against, so the model's constraint is what refuses
-/// it and the model-driven walk's wording is what states it.
-///
-/// Keyed on the expression, so it holds for every member targeting that value class
-/// rather than for one operation's member — and on the alternation the expression OPENS
-/// its resource segment with, so a resource whose NAME happens to spell one of the two
-/// kinds is not mistaken for the kind itself. An expression that is not an ARN's, or whose
-/// segments an ARN's six do not account for, is not one of these.
-fn names_an_iam_principal(pattern: &str) -> bool {
-    let segments: Vec<&str> = unanchored(pattern).split(':').collect();
-    // arn : <partition> : <service> : <region> : <account> : <resource>
-    let ["arn", _partition, service, _region, _account, resource] = segments[..] else {
-        return false;
-    };
-    service == IAM_SERVICE_NAMESPACE
-        && resource.starts_with(IAM_PRINCIPAL_RESOURCE_ALTERNATION)
 }
 
 /// A lowerCamel member name as the words it is made of: `signingProfile` -> `signing
@@ -535,11 +657,16 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         &self,
         req: &aws_smithy_runtime_api::http::Request,
     ) -> Option<&dyn ErasedOperation> {
-        // Return `Some(op)` to serve a request the model's routing key cannot name
-        // correctly; `None` (the default) lets the generated routing table resolve
-        // it. `req` is the whole request, so a decision that depends on the body —
-        // the `Action` form field on a query protocol, say — is reachable here.
-        let _ = req;
+        // A body the protocol cannot FRAME is refused FIRST, because deserialization
+        // precedes every later layer: the framework would otherwise report a framing
+        // failure as a constraint violation, which is a different error class and a
+        // different remediation for the caller ([`unreadable_body`]). This is NOT a
+        // re-route — the refusal answers for the operation the model's own routing key
+        // names, and a key the model does not name resolves to `None` here exactly as it
+        // does in the generated table, so the router's routing-error path is unchanged.
+        if unreadable_body::refuses(self.definition(), req) {
+            return Some(&unreadable_body::UNREADABLE_BODY);
+        }
         None
     }
 
@@ -582,7 +709,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
                         .iter()
                         .map(clause)
                         .collect::<Vec<String>>()
-                        .join("; ")
+                        .join(crate::state::CLAUSE_SEPARATOR)
                 },
             }),
             // Authentication is not this service's concern, and a refusal kind added

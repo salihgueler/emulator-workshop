@@ -21,7 +21,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-# The content digest a resource policy's `PolicyHash` is derived from, hex-rendered.
+# The content digest a workflow graph node's opaque id is derived from, hex-rendered.
 sha2 = { workspace = true }
 hex = { workspace = true }
 # The `Expression` filter of `GetTables` is a regular expression, matched here by the
@@ -63,6 +63,12 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-v
 # emulator (no network client feature is enabled: the transport is the emulator's own, so
 # no socket is opened and no host is resolved).
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+# The Amazon DynamoDB client a crawl of a `DynamoDBTarget` reads the table behind that
+# target through — its key attributes and the items a scan returns — over the in-process
+# callback into this same emulator, so a crawl classifies exactly the items a client's own
+# DynamoDB writes stored (no network client feature is enabled: the transport is the
+# emulator's own, so no socket is opened and no host is resolved).
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 # The AWS SDK for EventBridge, driven over the in-process callback into this same emulator:
 # a Glue job run that comes to rest is published onto the account's default event bus as a
 # `Glue Job State Change` event (`state::job_run_events`), through the ONE in-process
@@ -90,14 +96,26 @@ base64 = "0.22"
 # schema registry's compatibility modes ask of two versions of a schema set. Only the
 # schema algebra is used; no codec feature is enabled.
 apache-avro = { version = "0.17", default-features = false }
-# The CONTAINED Python interpreter a Glue job run's own script is executed by, and the AWS
-# SDK modules that interpreter puts on a script's import path — both reached through the
+# Parses a `.proto` source document — the text a PROTOBUF `SchemaDefinition` is written as
+# — so whether such a definition is a schema document at all is answered by a protobuf
+# parser rather than by scanning the text (`state::schema_definition_protobuf`). Pure Rust
+# and in-memory: it takes the definition as a string and compiles no native code.
+protox-parse = "0.10"
+# Reads the source SPAN a protobuf parse error carries (the diagnostic interface
+# `protox-parse` reports one through), so a definition fault is reported at the position in
+# the submitted definition the parse stopped at.
+miette = "7"
+# The CONTAINED Python interpreter the caller-supplied Python this service runs is executed
+# by — a Glue job run's own script, a session statement's code, and the LAYOUT published
+# inside a blueprint's archive — and the AWS SDK modules that interpreter puts on their
+# import path: both reached through the
 # Lambda service crate, which is where this workspace's ONE embedded Python execution
 # substrate lives (`state::execution::python`). Reused rather than stood up a second time
-# here, so a job script runs under exactly the containment and the bounds that engine
+# here, so each of those runs under exactly the containment and the bounds that engine
 # already enforces, and this crate adds no execution surface of its own: it supplies the
-# script's source, its command line and its ceilings
-# (`crate::state::job_script`) and nothing else.
+# source, its arguments and its ceilings
+# (`crate::state::job_script`, `crate::state::statement_execution`,
+# `crate::state::blueprint_layout`) and nothing else.
 #
 # Capability class: an execution substrate. What it re-opens is answered by that engine and
 # by this crate's own module docs — the interpreter is built with the engine crate's

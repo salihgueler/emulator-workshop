@@ -9,9 +9,13 @@
 //! Everything reported is computed from stored state: the index comes from the table
 //! `CreateTable`/`UpdateTable` wrote, the candidates are the table's own items (those the
 //! index covers, carrying a vector of the index's dimensions), and each result item is the
-//! entry the index REPORTS for it ([`crate::state::VectorIndex::reported_entry`]) — the
-//! attributes the index projects, without the vector it finds them by, so a search can
-//! report only what the index stores and never the embedding itself.
+//! entry the index HOLDS for it ([`crate::state::VectorIndex::index_entry`]) narrowed to
+//! what that index may hand back ([`crate::state::VectorIndex::retrieves`]) — "only
+//! attributes projected into the vector index can be retrieved"
+//! (`SearchVectors$ProjectionExpression`), so a search reports the attributes the index
+//! projects and nothing the table holds outside them; the vector it was found BY is not one
+//! of them — it reaches the index as the value it is built on rather than as an attribute
+//! copied into it — and what a result reports of it is the score computed from it.
 //!
 //! The refusals, each grounded in the operation's own contract:
 //!
@@ -27,8 +31,10 @@
 //!   `SearchConditionExpression` that reads an attribute outside the index's search
 //!   schema, reads a schema element any way other than by pinning it with `=`, or leaves
 //!   a `HASH` element unpinned, are refused as `ValidationException`s;
-//! * a table whose resource-based policy denies the caller `dynamodb:SearchVectors` is
-//!   answered `AccessDeniedException` instead of its items.
+//! * a caller the policies in force do not let read the vector index the request names — the
+//!   resource such a request acts on is that INDEX's own ARN
+//!   ([`crate::state::authorization::addressed_resource`]) — is answered
+//!   `AccessDeniedException` instead of its items.
 //!
 //! Every size one request can choose is bounded: the expression members by the shared
 //! expression ceilings ([`crate::state::tokenize_expression`]), the work by the number of
@@ -161,7 +167,7 @@ use super::types::*;
 /// it found; the results past the budget are left out, so a page that stops there is a
 /// SHORTER `SearchResults` list — this operation carries no continuation token to resume
 /// from.
-use crate::state::MAX_PAGE_BYTES;
+use crate::state::page_budget_spent;
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -237,7 +243,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let table_name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table whose vector index this read addresses, resolved in the Region the
+        // request reached. A DATA-plane operation states a refusal about a FIELD of the
+        // ARN as the table-name member's own constraint, the ARN echoed over the
+        // `tableName` path ([`crate::state::resolve_table_name_in_clause`] holds both
+        // forms).
+        let table_name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         // Everything that speaks only about the REQUEST is checked before any table is
         // looked up, the way the item writes order their validation.
@@ -285,10 +297,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .active_table(&region, &table_name, now)
             .map_err(lift)?;
         // A table the policies in force do not let this caller read answers the denial,
-        // not its items.
-        if let Some(denial) =
-            crate::state::policy_denial(&caller, table, "dynamodb:SearchVectors", now)
-        {
+        // not its items. A search reads ONE vector index, so it acts on that index's own
+        // ARN ([`crate::state::authorization::addressed_resource`]): a grant written about
+        // the table does not cover it, and the refusal names the index the request asked
+        // for.
+        if let Some(denial) = crate::state::authorization::denial_indexed(
+            &caller,
+            table,
+            Some(&input.index_name),
+            "dynamodb:SearchVectors",
+            now,
+            &crate::state::authorization::RequestKeys::addressing(
+                crate::state::authorization::AddressedKeys::whole_table(),
+            ),
+        ) {
             return Err(crate::scaffolded::Scaffolded::access_denied(denial));
         }
         // The items are stored ENCRYPTED under the table's KMS key, so a key KMS will not
@@ -402,7 +424,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The index holds an entry per item it covers, so the search reads those entries:
         // the vector each is found by, and the attributes the condition filters on "at the
         // storage layer during search" (`SearchSchemaElement$SearchSchemaElementType`).
-        let mut read_bytes: i64 = 0;
         let mut ranked: Vec<(f64, &crate::state::Item)> = Vec::new();
         for item in table.items.values() {
             if !index.covers(item) {
@@ -415,9 +436,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ) else {
                 continue;
             };
-            let entry = index.index_entry(item, &table.key_schema);
-            read_bytes = read_bytes.saturating_add(crate::state::item_size(&entry));
             if let Some(condition) = condition.as_ref() {
+                let entry = index.index_entry(item, &table.key_schema);
                 if !condition.evaluate(Some(&entry)).map_err(lift)? {
                     continue;
                 }
@@ -435,18 +455,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let top_k = usize::try_from(input.top_k).unwrap_or(0);
         let mut search_results: Vec<SearchResultItem> = Vec::new();
         let mut reported_bytes: i64 = 0;
+        // What the search METERS is the index ENTRIES it READ:
+        // `VectorSearchRequestBytes` is "the number of vector search request bytes
+        // consumed" (`VectorCapacity$VectorSearchRequestBytes`), and a similarity search
+        // walks the index to the most similar entries rather than reading every one of
+        // them — so the figure is what those entries carry, each sized as the index holds
+        // it ([`crate::state::Table::metered_item_size`], a vector at four bytes per
+        // dimension), whether or not the response hands every attribute back; it grows
+        // with the `TopK` the request asked for, with the index's `Dimensions` and with
+        // the attributes the projection reads, never with how many items the table
+        // happens to hold.
+        let mut metered_bytes: i64 = 0;
         for (score, item) in ranked.into_iter().take(top_k) {
-            if !search_results.is_empty() && reported_bytes >= MAX_PAGE_BYTES {
+            if !search_results.is_empty() && page_budget_spent(reported_bytes) {
                 break;
             }
-            let entry = index.reported_entry(item, &table.key_schema);
-            let projected = match requested_attributes.as_ref() {
+            // The entry the index HOLDS for the item is what this search read, with the
+            // vector as the index holds it — a list of 32-bit floats
+            // ([`crate::state::VectorIndex::index_entry`]) — narrowed by the projection
+            // the request named.
+            let entry = index.index_entry(item, &table.key_schema);
+            let read = match requested_attributes.as_ref() {
                 Some(requested) => crate::state::project_paths(&entry, requested),
                 None => entry,
             };
-            reported_bytes = reported_bytes.saturating_add(crate::state::item_size(&projected));
+            metered_bytes = metered_bytes.saturating_add(table.metered_item_size(&read));
+            // What a search HANDS BACK of that entry is narrower: "only attributes
+            // projected into the vector index can be retrieved"
+            // (`SearchVectors$ProjectionExpression`), and the vector the index finds an
+            // item BY is not one of the attributes projected into it
+            // ([`crate::state::VectorIndex::retrieves`]) — the score is what a result
+            // reports of it.
+            let reported = index.retrievable_entry(read);
+            reported_bytes = reported_bytes.saturating_add(crate::state::item_size(&reported));
             search_results.push(SearchResultItem {
-                item: Some(projected),
+                item: Some(reported),
                 score,
             });
         }
@@ -455,7 +498,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             search_results: Some(search_results),
             consumed_capacity: consumed_vector_capacity(
                 input.return_consumed_capacity.as_deref(),
-                read_bytes,
+                metered_bytes,
             ),
         })
     }
@@ -610,15 +653,19 @@ fn projected_attributes(
 ///
 /// `VectorCapacity` denominates a search in BYTES ("ConsumedCapacity … Contains
 /// VectorSearchRequestBytes, which represents the vector search capacity consumed" —
-/// `SearchVectors$ConsumedCapacity`), so what is reported is the index data this search
-/// read: the entries of every item the index holds that the search scored or filtered.
-/// Nothing was written, so the write figure is left out.
-fn consumed_vector_capacity(requested: Option<&str>, read_bytes: i64) -> Option<VectorCapacity> {
+/// `SearchVectors$ConsumedCapacity`), so what is reported is the data this search HANDED
+/// BACK: the bytes of each result as the index holds it, a vector at the four bytes per
+/// dimension it is stored as, held to the same one-kilobyte floor a vector write is held to
+/// ([`crate::state::MIN_VECTOR_REQUEST_BYTES`]) — a small search costs that minimum rather
+/// than its own few bytes. Nothing was written, so the write figure is left out.
+fn consumed_vector_capacity(requested: Option<&str>, metered_bytes: i64) -> Option<VectorCapacity> {
     match requested {
         Some("TOTAL" | "INDEXES") => Some(VectorCapacity {
             // Exact: the store admits far fewer bytes than an `f64` carries whole numbers
             // for, so the figure reported is the figure counted.
-            vector_search_request_bytes: Some(read_bytes.max(0) as f64),
+            vector_search_request_bytes: Some(
+                metered_bytes.max(crate::state::MIN_VECTOR_REQUEST_BYTES) as f64,
+            ),
             vector_write_request_bytes: None,
             vector_write_request_units: None,
         }),

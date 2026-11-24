@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! @op UpdateIntegrationResourceProperty
-//! SCAFFOLDED, NOT IMPLEMENTED: this operation answers HTTP 501 `NotImplemented` and
-//! asserts NOTHING about `UpdateIntegrationResourceProperty`'s real behaviour. Implement it here — this is
-//! the ONLY file to touch for this operation.
 //!
-//! A 501 from this operation means "nobody has written it yet", never "the emulator is
-//! broken". Replace the `Err(..)` in [`UpdateIntegrationResourceProperty::handle`] with real behaviour and
-//! delete the SCAFFOLDED marker line above; that line is the machine-readable record of
-//! which operations are still stubs (`grep -rl '^//! SCAFFOLDED, NOT IMPLEMENTED:' */src/ops/`),
-//! so leaving it on an implemented operation under-reports progress.
+//! Writes the processing properties of ONE resource of an integration: "this API can be used
+//! for updating the ResourceProperty of the Glue connection (for the source) or Glue database
+//! ARN (for the target)". The record is the one that resource keys in this account's
+//! per-resource namespace
+//! ([`crate::state::ComAmazonawsGlueAwsglueState::integration_resource_properties`]), reached
+//! through the one write path
+//! ([`crate::state::ComAmazonawsGlueAwsglueState::integration_resource_property_mut`]) the
+//! create of the same record goes through — so what this call stores is what
+//! `GetIntegrationResourceProperty` of that ARN reads back and what
+//! `DeleteIntegrationResourceProperty` of it removes. There is ONE record per resource, so a
+//! write for a resource that carries no record yet is that record's FIRST write and not a
+//! miss, under the `ResourcePropertyArn` that resource DERIVES.
+//!
+//! The side a call does not state is left as stored: "updating resource properties will
+//! impact all the integrations using it" is about the record this call states, and the two
+//! sides of an integration belong to two different resources written by two calls. So the
+//! two rules of this family order the call
+//! ([`crate::service::integration_properties`]): the sides stated are judged on the request
+//! BODY alone — a request stating BOTH, and a request stating NEITHER, are refused with the
+//! operation's modelled `ValidationException` and persist nothing — before `ResourceArn` is
+//! read at all; the member is then read as one of the integration's two legs, and a value
+//! that names neither is refused without the record namespace being touched.
+//!
+//! Where this write and the create of the same record DIFFER is what each of them resolves
+//! past that point, and each is as recorded. The create is stating the integration's target,
+//! so it resolves that resource in the catalog and refuses a connection or a database this
+//! account does not hold. This call resolves the `ResourceArn` only as far as the record's
+//! identity: the recorded lifecycle writes against the Glue database ARN of a target this
+//! account holds no database for and READS THE RECORD BACK, so the record namespace is the
+//! ARN's and not the catalog's, and asking the catalog here would refuse a write AWS serves.
+//!
+//! This is the ONLY file to touch for this operation.
 //!
 //! ## Shape of an operation
 //!
@@ -161,18 +185,164 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // The engine is reachable from `&self` (constructor-injected); `ctx` carries
-        // request metadata. Both are bound here so an implementer has them in scope.
-        let _ = (&input, ctx, &self.engine);
-        // Implement `UpdateIntegrationResourceProperty` here, then delete the SCAFFOLDED marker at the top of
-        // this file. Return modeled failures as
-        // `Err(UpdateIntegrationResourcePropertyErrorModeled::Variant(..).into())` — the `From` impl above lifts it.
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            // This operation models a server fault, so an unreachable store is reported
+            // as that rather than as a client error the caller could act on.
+            return Err(
+                UpdateIntegrationResourcePropertyErrorModeled::InternalServiceException(
+                    InternalServiceException {
+                        message: Some(
+                            "the Glue integration resource property store is unavailable".into(),
+                        ),
+                    },
+                )
+                .into(),
+            );
+        };
+        let region = crate::state::request_region(ctx.parts());
+
+        // What this call writes is a side of the integration: the source's processing
+        // properties or the target's, never both — the two sides belong to two different
+        // resources and are written by two calls, so a request stating BOTH addresses two
+        // resources at once and no `ResourceArn` can be the resource of both. Read from the
+        // same one sentence the write that opens a record reads it from
+        // ([`crate::ops::create_integration_resource_property`]), so the two writes of one
+        // record cannot disagree about which requests state a side at all, and decided on the
+        // request alone, before anything it addresses is resolved.
+        if input.source_processing_properties.is_some()
+            && input.target_processing_properties.is_some()
+        {
+            return Err(
+                UpdateIntegrationResourcePropertyErrorModeled::ValidationException(
+                    ValidationException {
+                        message: Some(
+                            crate::service::integration_properties::PROCESSING_PROPERTIES_SIDES_EXCLUSIVE
+                                .to_string(),
+                        ),
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // The model marks each side optional on its own, so a request that states NEITHER is
+        // refused here as the service's own requirement — it asks for no property to be
+        // written at all. Decided on the request alone, like the rule above, and before any
+        // write, so nothing is persisted for it and the record it named is left exactly as it
+        // was.
+        if input.source_processing_properties.is_none()
+            && input.target_processing_properties.is_none()
+        {
+            return Err(
+                UpdateIntegrationResourcePropertyErrorModeled::ValidationException(
+                    ValidationException {
+                        message: Some(
+                            crate::state::messages::INTEGRATION_PROCESSING_PROPERTIES_REQUIRED
+                                .to_string(),
+                        ),
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // "The connection ARN of the source, or the database ARN of the target": a value that
+        // names neither names no resource whose properties this call could write. The member
+        // is read as an ARN first, and the two classes of value that fail are answered
+        // differently
+        // ([`crate::service::integration_properties::updated_resource_property_target`]): one
+        // this call cannot read as an ARN at all is the input being invalid, while an ARN that
+        // names neither leg is the validation failure naming the value it was handed.
         //
-        // To refuse a bad request this operation models no error for, return
-        // `Err(crate::scaffolded::Scaffolded::validation("..."))` — a 400
-        // `ValidationException`. Do NOT answer 501 for it: 501 means "not written yet",
-        // not "bad request". Modeled constraints are already refused BEFORE this
-        // handler runs, so reaching here means the input satisfies every one of them.
-        Err(crate::scaffolded::Scaffolded::not_implemented("UpdateIntegrationResourceProperty"))
+        // The reading stops at the record's identity — the resource type and name the ARN
+        // carries — and resolves the resource no further: this write addresses the record
+        // namespace, so a leg this account holds no catalog record for still takes a record,
+        // which is what makes the read that follows this call report one.
+        let resource = match crate::service::integration_properties::updated_resource_property_target(
+            &input.resource_arn,
+        ) {
+            Ok(resource) => resource,
+            Err(crate::service::integration_properties::UpdatedResourceArnRefusal::NotAnArn) => {
+                return Err(
+                    UpdateIntegrationResourcePropertyErrorModeled::InvalidInputException(
+                        InvalidInputException {
+                            // RECORDED: the refusal is the code alone — it states no
+                            // sentence, so none is invented for it here.
+                            message: None,
+                            from_federation_source: None,
+                        },
+                    )
+                    .into(),
+                )
+            }
+            Err(crate::service::integration_properties::UpdatedResourceArnRefusal::NamesNoLeg(
+                message,
+            )) => {
+                return Err(
+                    UpdateIntegrationResourcePropertyErrorModeled::ValidationException(
+                        ValidationException {
+                            message: Some(message),
+                        },
+                    )
+                    .into(),
+                )
+            }
+        };
+
+        let mut store = state.lock();
+        // One record per resource: this write is that record's next one where the resource
+        // already has it, and its first where it does not — "these properties can include the
+        // role to access the connection or database", which a resource either carries or does
+        // not, so there is no second record for a write to make. The record is keyed by the
+        // `ResourceArn` as SENT, which is the key the create stores one under and the key the
+        // read and the delete address one by, so all four calls reach one record.
+        let stored_already = store
+            .integration_resource_properties
+            .contains_key(&input.resource_arn);
+        if !stored_already && !store.can_store_integration_resource_property() {
+            // The store is resident memory and this write is reachable by any caller, so the
+            // number of records one process will hold is bounded, exactly as the create
+            // bounds it. The refusal is the closest client error this operation models.
+            return Err(
+                UpdateIntegrationResourcePropertyErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(format!(
+                            "This account already holds the maximum of {} integration resource \
+                             properties",
+                            crate::state::MAX_INTEGRATION_RESOURCE_PROPERTIES
+                        )),
+                        from_federation_source: None,
+                    },
+                )
+                .into(),
+            );
+        }
+
+        // The side this request states replaces the stored one and the side it does not state
+        // is left as stored, under the `ResourcePropertyArn` the resource derives — exactly as
+        // the create derives it, through the store's one write path, so a record written by
+        // either call is addressed by the same ARN, and a client that wrote one side and then
+        // updates the other reads both back from one record.
+        let stored = store.integration_resource_property_mut(&input.resource_arn, &resource);
+        stored.apply_processing_properties(
+            input.source_processing_properties.clone(),
+            input.target_processing_properties.clone(),
+        );
+
+        ::tracing::info!(
+            operation = "UpdateIntegrationResourceProperty",
+            resource = %stored.resource_arn,
+            stored_already,
+            "wrote the processing properties of a Glue integration resource"
+        );
+
+        // Every member comes from the record that is now stored, so what this write reports
+        // is what a later read of that record reports.
+        Ok(UpdateIntegrationResourcePropertyOutput {
+            resource_arn: Some(stored.resource_arn.clone()),
+            resource_property_arn: Some(stored.arn(&region)),
+            source_processing_properties: stored.source_processing_properties.clone(),
+            target_processing_properties: stored.target_processing_properties.clone(),
+        })
     }
 }

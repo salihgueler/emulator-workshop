@@ -361,12 +361,13 @@ const MAX_BATCH_SPAN_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Bring the log group a delivering service publishes under its OWN name into existence,
 /// with no record delivered into it.
 ///
-/// A group of the delivering service's own is one it PUBLISHES, so it exists from the moment
-/// the configuration that turns its log on is accepted rather than from the first record
-/// written into it: a client reads such a group to confirm the log is on, and attaches a
-/// retention policy or a subscription filter to it, before anything has been logged. The
-/// records themselves go in through [`delivered`], which creates the group too, so a group
-/// provisioned here and one created by the first delivery are the same group.
+/// For a service whose OWN recorded behaviour is that the group is there once the
+/// configuration turning its log on is accepted — one whose clients read that group back to
+/// confirm the log is on, or attach a retention policy or a subscription filter to it, before
+/// anything has been logged. WHEN a group appears is each service's own fact, not a rule of
+/// this module: a service whose group appears only with the first record written into it does
+/// not call this at all and lets [`delivered`] create it. Either way it is the same group,
+/// because the records go in through [`delivered`], which creates it too.
 ///
 /// `true` once CloudWatch Logs holds the group — including a group it already held, which is
 /// the group this service has been writing to — and `false` when it could not be created.
@@ -388,6 +389,58 @@ pub async fn provisioned_over(
     log_group: &str,
 ) -> bool {
     created_group(&logs_client(callback, region), log_group).await
+}
+
+/// Keep the records of `log_group` for `retention_in_days`, the retention the delivering
+/// service's own configuration states for the group it publishes.
+///
+/// A service whose log configuration carries a retention period applies that period to the
+/// GROUP it publishes, so a client reading the group back sees it: the period is CloudWatch
+/// Logs' own property of a group (`DescribeLogGroups` reports it as `retentionInDays`), set
+/// through that service's own ingest path (`PutRetentionPolicy`) rather than kept beside the
+/// group in the delivering service's store, where no reader of the group would find it.
+///
+/// Call it on a group CloudWatch Logs already holds ([`provisioned`] or [`delivered`] put it
+/// there): a period cannot be attached to a group that is not there. Best effort, as every
+/// vended-logs write is — `true` once the period is on the group, `false` when it could not be
+/// set, and the configuration the caller is being answered for is not failed by it. Call it
+/// with NO state guard held: it awaits.
+pub async fn retention_set(
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    region: &str,
+    log_group: &str,
+    retention_in_days: i32,
+) -> bool {
+    retention_set_over(ctx.callback(), region, log_group, retention_in_days).await
+}
+
+/// [`retention_set`] for a deliverer that holds the in-process transport ITSELF rather than a
+/// request's context, as [`delivered_over`] is for [`delivered`].
+pub async fn retention_set_over(
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    log_group: &str,
+    retention_in_days: i32,
+) -> bool {
+    match logs_client(callback, region)
+        .put_retention_policy()
+        .log_group_name(log_group)
+        .retention_in_days(retention_in_days)
+        .send()
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            ::tracing::warn!(
+                log_group = %log_group,
+                retention_in_days,
+                error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
+                "the retention this service's log configuration states could not be set on the \
+                 log group it publishes"
+            );
+            false
+        }
+    }
 }
 
 /// Create `log_group` where CloudWatch Logs does not hold it, which is what a group the

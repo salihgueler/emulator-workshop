@@ -25,7 +25,9 @@
 //!   `ConditionalCheckFailed` for each predicate that was not met (with that statement's
 //!   item when its `ReturnValuesOnConditionCheckFailure` is `ALL_OLD`) and `None` for
 //!   the rest. An `INSERT` is a put that must not replace, so a primary key that already
-//!   holds an item is such an unmet condition.
+//!   holds an item is a collision on that key and reports `DuplicateItem` — the code the
+//!   batch surface reports for the same collision — rather than a condition the statement
+//!   never stated.
 //!
 //! The statements are parsed by [`crate::state::partiql`] and the writes land through
 //! the same store write sites `PutItem`, `UpdateItem` and `DeleteItem` use, so the
@@ -36,7 +38,13 @@
 //! so the transaction is cancelled and that statement's `CancellationReasons` entry
 //! carries `ResourceNotFound` ([`cancelled_absent_table`]); a table whose resource-based
 //! policy denies the caller the statement's own PartiQL action is `AccessDeniedException`,
-//! and a transaction addressing one item twice is a `ValidationException`.
+//! and a transaction addressing one item twice is a `ValidationException` — as is a
+//! statement whose change would leave an item past the documented item-size ceiling, which
+//! is the ITEM's ceiling and so is refused in the class and the sentence a single-item
+//! update of it is refused with. A statement run
+//! here performs its action INSIDE this operation, which is what a policy admitting an
+//! action only as part of a transaction tests
+//! ([`crate::state::authorization::EnclosingOperation`]).
 //!
 //! `ClientRequestToken` makes a write transaction idempotent: a repeat of a token
 //! inside the documented 10-minute window
@@ -50,8 +58,9 @@
 //!
 //! A transactional read or write costs twice what the same single-item one costs
 //! ([`crate::state::TRANSACTIONAL_CAPACITY_FACTOR`]); `ReturnConsumedCapacity` reports
-//! it as one entry per statement, "ordered according to the ordering of the statements",
-//! each figure read back from the table the statement reached.
+//! it as `ConsumedCapacityMultiple` does — ONE entry per table the transaction reached,
+//! whose figure is the SUM over the statements that reached it, each figure read back
+//! from that table.
 //!
 //! ## Shape of an operation
 //!
@@ -286,6 +295,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     ),
                 )));
             }
+            // A statement of a transaction reports no item of its own: "the entire
+            // transaction must succeed or fail", so a write of one commits with the rest
+            // and there is no per-statement image for a `RETURNING` clause to project.
+            // A clause that asks for one is refused BEFORE anything is applied, behind
+            // the slot that carried it, so the transaction commits nothing.
+            if statement.returning().is_some() {
+                return Err(lift(in_slot(
+                    slot,
+                    crate::state::RequestError::Validation(
+                        RETURNING_IN_TRANSACTION_MESSAGE.to_string(),
+                    ),
+                )));
+            }
             parsed.push(statement);
         }
 
@@ -364,9 +386,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // The repeat re-applies nothing, so no statement of it produced an
                     // item to report ([`reported_responses`]).
                     responses: reported_responses(parsed.iter().map(|_| None)),
-                    consumed_capacity: completed
-                        .ledger
-                        .consumed_capacity(requested_capacity, crate::state::CapacityKind::Read),
+                    consumed_capacity: completed.ledger.consumed_capacity(
+                        requested_capacity,
+                        crate::state::CapacityKind::Read,
+                        crate::state::KindReport::Named,
+                    ),
                 });
             }
         }
@@ -405,11 +429,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// This service's store, as the two transaction paths below take it.
 type Store = crate::state::ComAmazonawsDynamodbDynamodb20120810State;
 
-/// How a transaction that mixes reads and writes is refused: the rule the operation's
-/// own doc states.
+/// How a transaction that mixes reads and writes is refused: the fixed sentence DynamoDB
+/// states that rule with, which is NOT the prose the operation's doc explains it in.
+///
+/// The doc says what the rule IS ("The entire transaction must consist of either read
+/// statements or write statements, you cannot mix both in one transaction"); the refusal
+/// is one sentence about the REQUEST, naming the operation that does not support it and
+/// nothing of the statements, so no part of it comes from what the request carried.
 const MIXED_TRANSACTION_MESSAGE: &str =
-    "The entire transaction must consist of either read statements or write statements, you \
-     cannot mix both in one transaction";
+    "ExecuteTransaction API does not support both read and write operations in the same request.";
 
 /// How a `SELECT` that does not address ONE item of the table is refused.
 ///
@@ -430,6 +458,17 @@ const SINGLE_ITEM_READ_MESSAGE: &str = "Select statements within ExecuteTransact
 /// statement in the request.
 const INDEX_READ_IN_TRANSACTION_MESSAGE: &str =
     "Reads on indices are not supported within transactions.";
+
+/// How a statement whose `RETURNING` clause asks for an item image is refused.
+///
+/// A transaction answers `Responses` for the statements it ran and nothing else — it is
+/// applied as a whole, so no statement of it has an image of its own to project — and a
+/// `RETURNING` clause asks for exactly such an image. The sentence is fixed and names
+/// neither the clause nor the table; the slot it is stated behind ([`in_slot`]) is what
+/// locates the statement in the request, and the refusal precedes every write, so a
+/// transaction carrying one changes nothing.
+const RETURNING_IN_TRANSACTION_MESSAGE: &str =
+    "RETURNING clause is not supported in ExecuteTransaction.";
 
 /// One statement's refusal, reported against the slot the request sent that statement
 /// in.
@@ -504,12 +543,13 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     requested_capacity: Option<&str>,
 ) -> Result<ExecuteTransactionOutput, ExecuteTransactionError> {
     let mut responses: Vec<ItemResponse> = Vec::with_capacity(parsed.len());
-    let mut consumed: Vec<ConsumedCapacity> = Vec::new();
     let mut keyed: ::std::collections::BTreeSet<(String, crate::state::ItemKey)> =
         ::std::collections::BTreeSet::new();
-    // What each table this transaction reads would consume, totalled: the read is admitted
-    // ALL-OR-NOTHING below, once every table's share is known, because a transaction that
-    // is refused consumed nothing anywhere.
+    // What each table this transaction reads consumed, totalled per table: what the
+    // response REPORTS ([`ConsumedCapacityMultiple`] carries one entry per table, summed
+    // over the statements that reached it), and what the read is admitted
+    // ALL-OR-NOTHING against below, once every table's share is known, because a
+    // transaction that is refused consumed nothing anywhere.
     let mut per_table: ::std::collections::BTreeMap<String, f64> =
         ::std::collections::BTreeMap::new();
     for (at, statement) in parsed.iter().enumerate() {
@@ -525,14 +565,18 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         let table = store.active_table(region, &name, now).map_err(absent)?;
         // A table the policies in force do not let this caller act on with this
         // statement's own action is not read at all. PartiQL has its own four actions,
-        // and the partition the statement addresses is what a conditioned statement is
-        // decided against.
-        if let Some(denial) = crate::state::authorization::denial_addressing(
+        // and the partition the statement addresses — with whether it scans its whole
+        // source — is what a conditioned statement is decided against. A statement of a
+        // transaction performs that action INSIDE this operation, which is what a statement
+        // admitting it only as part of one tests.
+        if let Some(denial) = crate::state::authorization::denial_indexed(
             caller,
             table,
+            statement.index(),
             statement.action(),
             now,
-            &crate::state::authorization::AddressedKeys::of_statement(table, statement),
+            &crate::state::authorization::RequestKeys::of_statement(table, statement)
+                .within(crate::state::authorization::EnclosingOperation::ExecuteTransaction),
         ) {
             return Err(crate::scaffolded::Scaffolded::access_denied(denial));
         }
@@ -540,23 +584,35 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // not use leaves nothing this statement could decrypt — and a transaction is
         // served whole or not at all ([`crate::state::check_table_key_accessible`]).
         crate::state::check_table_key_accessible(engine, table).map_err(lift)?;
+        // Every refusal from here on is about THIS statement, so each is stated behind
+        // the slot the request sent it in ([`in_slot`]).
+        let refused = |message: &str| {
+            lift(in_slot(
+                at,
+                crate::state::RequestError::Validation(message.to_string()),
+            ))
+        };
         if select.order_by.is_some() {
-            return Err(crate::scaffolded::Scaffolded::validation(ORDER_BY_MESSAGE));
+            return Err(refused(ORDER_BY_MESSAGE));
+        }
+        // A projection item that is no document path is refused once the source it reads
+        // has been resolved ([`crate::state::projection_defect`]).
+        if let Some(defect) = crate::state::projection_defect(select.projection.as_ref()) {
+            return Err(lift(in_slot(at, defect)));
         }
         let Some(filter) = select.filter.as_ref() else {
-            return Err(crate::scaffolded::Scaffolded::validation(
-                SINGLE_ITEM_READ_MESSAGE,
-            ));
+            return Err(refused(SINGLE_ITEM_READ_MESSAGE));
         };
-        let condition = crate::state::parsed_condition(filter).map_err(lift)?;
+        let condition = crate::state::parsed_condition(filter)
+            .map_err(|error| lift(in_slot(at, error)))?;
         let key = crate::state::singleton_key(table, filter).map_err(|error| {
             // A `WHERE` clause that leaves a key attribute free addresses no ONE item of
             // the table, which this operation states in the sentence above rather than in
             // the one a single-statement write earns.
             if error.message() == crate::state::MANDATORY_KEY_EQUALITY_MESSAGE {
-                return crate::scaffolded::Scaffolded::validation(SINGLE_ITEM_READ_MESSAGE);
+                return refused(SINGLE_ITEM_READ_MESSAGE);
             }
-            lift(error)
+            lift(in_slot(at, error))
         })?;
         // "Transaction request cannot include multiple operations on one item."
         if !keyed.insert((name.clone(), key.clone())) {
@@ -574,17 +630,22 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // A key that holds no item still consumed the read it asked for, which is why
         // capacity is charged for every statement and only the ones that found an item
         // report one. "Transactional read requests require two read capacity units."
-        let units =
-            crate::state::read_capacity_units(found.as_ref().map_or(0, crate::state::item_size), true)
-                * crate::state::TRANSACTIONAL_CAPACITY_FACTOR;
-        consumed.extend(crate::state::consumed_capacity(
-            requested_capacity,
-            &name,
-            units,
-        ));
+        let units = crate::state::read_capacity_units(
+            found
+                .as_ref()
+                .map_or(0, |item| table.metered_item_size(item)),
+            true,
+        ) * crate::state::TRANSACTIONAL_CAPACITY_FACTOR;
         *per_table.entry(name.clone()).or_default() += units;
         responses.push(ItemResponse {
-            item: found.map(|item| crate::state::project_item(&item, select.projection.as_ref())),
+            // What a statement reports is the `ItemResponse` object, which carries the
+            // projected pairs the read came to and states both of the facts that leave it
+            // with none — no item at the key, and a projection that named nothing of the
+            // item it found — as the object with nothing in it
+            // ([`crate::state::item_response_item`]).
+            item: crate::state::item_response_item(
+                found.map(|item| crate::state::project_item(&item, select.projection.as_ref())),
+            ),
         });
     }
     // The read capacity each table is provisioned for bounds a PartiQL read transaction
@@ -615,11 +676,23 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             .map_err(lift)?
             .admit_read(*units, now);
     }
+    // "The capacity units consumed by the entire operation": `ConsumedCapacityMultiple`
+    // carries ONE entry per table the transaction reached, whose figure is the sum over
+    // the statements that reached it — not one entry per statement — and no member at all
+    // when the request asked for no capacity detail.
+    let consumed: Vec<ConsumedCapacity> = per_table
+        .iter()
+        .filter_map(|(name, units)| {
+            crate::state::consumed_capacity(
+                requested_capacity,
+                name,
+                *units,
+                crate::state::KindReport::Named,
+            )
+        })
+        .collect();
     Ok(ExecuteTransactionOutput {
         responses: Some(responses),
-        // "The values of the list are ordered according to the ordering of the
-        // statements": one entry per statement, and no member at all when the request
-        // asked for no capacity detail.
         consumed_capacity: (!consumed.is_empty()).then_some(consumed),
     })
 }
@@ -653,6 +726,22 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // item, so it cancels the transaction. A refusal about the VALUE the request
         // carried needs no table to decide, so it stays a request-level refusal.
         let keying = |error| cancelled_by_element(at, elements, error);
+        // The documented item-size ceiling is the ITEM's and does not move with the surface
+        // an update arrives through ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]):
+        // a statement whose result would not fit in an item asks for something that cannot
+        // be served however the rest of the transaction turns out, so it refuses the CALL in
+        // the class and the sentence a single-item update of it is refused with — a request
+        // to shrink rather than a transaction to retry — exactly as the `Update` action of a
+        // `TransactWriteItems` is. Every other failure applying the change finds stays that
+        // statement's own and cancels the transaction.
+        let unless_too_large = |error: crate::state::RequestError| match &error {
+            crate::state::RequestError::Validation(message)
+                if message == crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE =>
+            {
+                lift(error)
+            }
+            _ => keying(error),
+        };
         // A table a statement names that this region does not hold — or does not hold in a
         // status that serves items — is a failure OF THAT STATEMENT, so it cancels the
         // transaction with that statement's own reason ([`cancelled_absent_table`]).
@@ -663,12 +752,17 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             entry.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD");
         {
             let table = store.active_table(region, &name, now).map_err(absent)?;
-            if let Some(denial) = crate::state::authorization::denial_addressing(
+            // A statement of a transaction performs its own PartiQL action INSIDE this
+            // operation, which is what a statement admitting that action only as part of
+            // one tests.
+            if let Some(denial) = crate::state::authorization::denial_indexed(
                 caller,
                 table,
+                statement.index(),
                 statement.action(),
                 now,
-                &crate::state::authorization::AddressedKeys::of_statement(table, statement),
+                &crate::state::authorization::RequestKeys::of_statement(table, statement)
+                    .within(crate::state::authorization::EnclosingOperation::ExecuteTransaction),
             ) {
                 return Err(crate::scaffolded::Scaffolded::access_denied(denial));
             }
@@ -698,14 +792,24 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     ));
                 }
                 let table = store.active_table(region, &name, now).map_err(lift)?;
+                // The half of the item-size quota that needs the table: the entry a local
+                // secondary index of it would hold for this item is charged beside the
+                // item ([`crate::state::Table::item_size_exceeded`]).
+                if table.item_size_exceeded(&item) {
+                    return Err(crate::scaffolded::Scaffolded::validation(
+                        crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+                    ));
+                }
                 table.check_index_key_types(&item).map_err(keying)?;
                 table.check_index_key_values(&item).map_err(lift)?;
                 table.check_vector_attributes(&item).map_err(lift)?;
                 let key = table.key_of_item(&item).map_err(keying)?;
                 let before = table.items.get(&key).cloned();
                 // An `INSERT` is a put that must not replace, so a primary key that
-                // already holds an item is a condition this statement did not meet —
-                // which cancels the transaction rather than overwriting that item.
+                // already holds an item is a KEY COLLISION this statement cannot get
+                // past — which cancels the transaction, reporting the duplicate key
+                // rather than a condition the statement never stated
+                // ([`Planned::cancellation_code`]), instead of overwriting that item.
                 let satisfied = before.is_none();
                 Planned {
                     table: name,
@@ -717,9 +821,8 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     },
                     before,
                     satisfied,
+                    duplicate_key: !satisfied,
                     returns_old_on_failure,
-                    // An `INSERT` states no `RETURNING` clause, so it reports no item.
-                    reported: None,
                 }
             }
             crate::state::PartiqlStatement::Update(update) => {
@@ -757,12 +860,18 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                         write: PlannedWrite::Nothing,
                         before,
                         satisfied,
+                        duplicate_key: false,
                         returns_old_on_failure,
-                        reported: None,
                     }
                 } else {
                     let mut item = before.clone().unwrap_or_default();
-                    let touched = clauses.apply(&mut item).map_err(lift)?;
+                    // The change is APPLIED to the stored item here, so a defect found by
+                    // applying it is this statement's own failure and cancels the
+                    // transaction ([`cancelled_by_element`]), exactly as the same defect
+                    // does in a `TransactWriteItems` `Update` — except an item the change
+                    // grows past the documented 400 KB ceiling, which refuses the call
+                    // ([`unless_too_large`]).
+                    let touched = clauses.apply(&mut item).map_err(unless_too_large)?;
                     for attribute in touched.attributes() {
                         if attribute.as_str() == partition_key.as_str()
                             || Some(attribute.as_str()) == sort_key.as_deref()
@@ -777,40 +886,41 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     // of it would be: the documented nesting, the 400 KB item size, and
                     // the key limits of every index it is projected into. The size
                     // refusal is the one the UPDATE path states
-                    // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]).
+                    // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]), and it refuses
+                    // the CALL ([`unless_too_large`]); every other rule the applied item
+                    // breaks is this statement's own failure.
                     for (attribute, value) in &item {
                         crate::state::check_attribute_value(attribute, value)
                             .map_err(crate::state::stated_for_an_update)
-                            .map_err(lift)?;
+                            .map_err(unless_too_large)?;
                     }
+                    // Canonicalising the applied item stays the CALL's refusal, unlike the
+                    // rules above it: what is stored is already canonical (every write path
+                    // canonicalises, idempotently, at its write site), so the only values
+                    // this can refuse are the ones the STATEMENT spelled — a defect of the
+                    // request rather than something the transaction's change did.
                     crate::state::canonicalize_item(&mut item).map_err(lift)?;
-                    if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
-                        return Err(crate::scaffolded::Scaffolded::validation(
-                            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
-                        ));
-                    }
                     {
                         let table = store.active_table(region, &name, now).map_err(lift)?;
+                        if crate::state::update_size_exceeded(table, &item, 0) {
+                            return Err(lift(crate::state::RequestError::Validation(
+                                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string(),
+                            )));
+                        }
                         table.check_index_key_types(&item).map_err(keying)?;
-                        table.check_index_key_values(&item).map_err(lift)?;
+                        table
+                            .check_index_key_values_of_update(&item)
+                            .map_err(lift)?;
                         table.check_vector_attributes(&item).map_err(lift)?;
                     }
-                    let reported = crate::state::projected_return_values(
-                        update
-                            .returning
-                            .map(crate::state::ReturnedValues::as_return_value),
-                        before.as_ref(),
-                        Some(&item),
-                        &touched,
-                    );
                     Planned {
                         table: name,
                         key,
                         write: PlannedWrite::Put(item),
                         before,
                         satisfied,
+                        duplicate_key: false,
                         returns_old_on_failure,
-                        reported,
                     }
                 }
             }
@@ -819,7 +929,7 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     let table = store.active_table(region, &name, now).map_err(lift)?;
                     (
                         crate::state::singleton_key(table, &delete.filter).map_err(lift)?,
-                        crate::state::parsed_delete_condition(table, &delete.filter)
+                        crate::state::parsed_condition_beside_the_key(table, &delete.filter)
                             .map_err(lift)?,
                     )
                 };
@@ -838,13 +948,6 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     before.as_ref(),
                 )
                 .map_err(lift)?;
-                // A delete removes every attribute of the item, so the `MODIFIED OLD`
-                // projection of what it changed IS the item as it stood — both OLD forms
-                // report that item.
-                let reported = delete
-                    .returning
-                    .and_then(|_| before.clone())
-                    .filter(|item| satisfied && !item.is_empty());
                 Planned {
                     table: name,
                     key,
@@ -855,8 +958,73 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     },
                     before,
                     satisfied,
+                    duplicate_key: false,
                     returns_old_on_failure,
-                    reported,
+                }
+            }
+            // `EXISTS(<select>)`: the check holds when the ONE item its inner `SELECT`
+            // addresses is stored and satisfies whatever else that clause states. It
+            // writes nothing either way — it is the condition the writes beside it are
+            // applied under, so a check that does not hold cancels the transaction like
+            // any other unmet predicate.
+            crate::state::PartiqlStatement::Exists(select) => {
+                // A projection item that is no document path is refused once the source
+                // it reads has been resolved ([`crate::state::projection_defect`]).
+                if let Some(defect) = crate::state::projection_defect(select.projection.as_ref()) {
+                    return Err(lift(in_slot(at, defect)));
+                }
+                // The check must name the ONE item it is about and state something
+                // besides that item's key
+                // ([`crate::state::EXISTS_SINGLE_ITEM_MESSAGE`]).
+                let malformed = || {
+                    lift(in_slot(
+                        at,
+                        crate::state::RequestError::Validation(
+                            crate::state::EXISTS_SINGLE_ITEM_MESSAGE.to_string(),
+                        ),
+                    ))
+                };
+                let Some(filter) = select.filter.as_ref() else {
+                    return Err(malformed());
+                };
+                let (key, condition) = {
+                    let table = store.active_table(region, &name, now).map_err(lift)?;
+                    (
+                        crate::state::singleton_key(table, filter).map_err(|error| {
+                            if error.message() == crate::state::MANDATORY_KEY_EQUALITY_MESSAGE {
+                                return malformed();
+                            }
+                            lift(in_slot(at, error))
+                        })?,
+                        crate::state::parsed_condition_beside_the_key(table, filter)
+                            .map_err(|error| lift(in_slot(at, error)))?,
+                    )
+                };
+                let Some(condition) = condition else {
+                    return Err(malformed());
+                };
+                let before = store
+                    .active_table(region, &name, now)
+                    .map_err(lift)?
+                    .items
+                    .get(&key)
+                    .cloned();
+                // The check HOLDS when the item it names is stored and satisfies the
+                // condition the clause states besides its key; a key that holds nothing
+                // satisfies no condition, so the check does not hold and the transaction
+                // is cancelled like any other unmet predicate.
+                let satisfied = match before.as_ref() {
+                    Some(item) => condition.evaluate(Some(item)).map_err(lift)?,
+                    None => false,
+                };
+                Planned {
+                    table: name,
+                    key,
+                    write: PlannedWrite::Check,
+                    before,
+                    satisfied,
+                    duplicate_key: false,
+                    returns_old_on_failure,
                 }
             }
         };
@@ -892,8 +1060,7 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             .iter()
             .map(|statement| CancellationReason {
                 code: Some(statement.cancellation_code().to_string()),
-                message: (!statement.satisfied)
-                    .then(|| crate::state::CONDITION_FAILED_MESSAGE.to_string()),
+                message: statement.cancellation_detail().map(ToString::to_string),
                 item: (!statement.satisfied && statement.returns_old_on_failure)
                     .then(|| statement.before.clone())
                     .flatten(),
@@ -912,8 +1079,8 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
 
     // Pass two applies them. Each figure is read back from the table the write landed
     // in, so the capacity fan-out is computed from stored state rather than from the
-    // request.
-    let mut consumed: Vec<ConsumedCapacity> = Vec::new();
+    // request, and it is totalled PER TABLE: `ConsumedCapacityMultiple` carries one entry
+    // per table the transaction reached ([`crate::state::WriteLedger`]).
     let mut recorded = crate::state::WriteLedger::default();
     let mut undo: Vec<(String, crate::state::ItemKey, Option<crate::state::Item>)> = Vec::new();
     let mut refused: Option<ExecuteTransactionError> = None;
@@ -924,8 +1091,22 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     for statement in &planned {
         let after = match &statement.write {
             PlannedWrite::Put(item) => Some(item.clone()),
-            PlannedWrite::Delete | PlannedWrite::Nothing => None,
+            PlannedWrite::Delete | PlannedWrite::Check | PlannedWrite::Nothing => None,
         };
+        if matches!(statement.write, PlannedWrite::Check) {
+            // A check writes nothing, so it lands in no item collection; it is still part
+            // of the transactional write and it READ one item, so the table is charged
+            // for that item and no index is — exactly as the classic transactional
+            // condition check is charged ([`crate::ops::transact_write_items`]).
+            let capacity = crate::state::WriteCapacity {
+                table: crate::state::write_capacity_units(
+                    statement.before.as_ref().map_or(0, crate::state::item_size),
+                ),
+                ..crate::state::WriteCapacity::default()
+            };
+            recorded.record(&statement.table, &capacity);
+            continue;
+        }
         undo.push((
             statement.table.clone(),
             statement.key.clone(),
@@ -955,19 +1136,9 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             Ok(table) => {
                 let capacity = table.write_capacity(statement.before.as_ref(), after.as_ref());
                 // "Transactional write requests require two write capacity units": what
-                // this statement consumed is twice the same single-item write, reported
-                // in its own entry.
-                let mut per_statement = crate::state::WriteLedger::default();
-                per_statement.record(&statement.table, &capacity);
-                per_statement.scale(crate::state::TRANSACTIONAL_CAPACITY_FACTOR);
-                consumed.extend(
-                    per_statement
-                        .consumed_capacity(
-                            requested_capacity,
-                            crate::state::CapacityKind::Write,
-                        )
-                        .unwrap_or_default(),
-                );
+                // this statement consumed is twice the same single-item write, totalled
+                // into its table's own entry below
+                // ([`crate::state::WriteLedger::scale_table_units`]).
                 recorded.record(&statement.table, &capacity);
             }
             Err(error) => {
@@ -1003,7 +1174,7 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         return Err(refused);
     }
 
-    recorded.scale(crate::state::TRANSACTIONAL_CAPACITY_FACTOR);
+    recorded.scale_table_units(crate::state::TRANSACTIONAL_CAPACITY_FACTOR);
     // The transactional cost this statement set consumed is what the tables' throughput
     // series carry for it, the same figures the entries above report
     // ([`crate::state::charge_reported_ledger`]).
@@ -1013,6 +1184,15 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         &recorded,
         crate::state::Consumed::Write,
         now,
+    );
+    // "The capacity units consumed by the entire operation": ONE entry per table the
+    // transaction wrote to, whose figure is the sum over the statements that reached it,
+    // and no member at all when the request asked for no capacity detail. Projected here,
+    // before the ledger is handed to the token's record below.
+    let consumed_capacity = recorded.consumed_capacity(
+        requested_capacity,
+        crate::state::CapacityKind::Write,
+        crate::state::KindReport::Named,
     );
     if let Some(token) = token {
         store.record_transaction(
@@ -1027,10 +1207,12 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     }
 
     Ok(ExecuteTransactionOutput {
-        // A write reports what its `RETURNING` clause asked to see, and a statement that
-        // states no such clause produced nothing to report ([`reported_responses`]).
-        responses: reported_responses(planned.into_iter().map(|statement| statement.reported)),
-        consumed_capacity: (!consumed.is_empty()).then_some(consumed),
+        // A WRITE statement of a transaction produces no item to report: the transaction is
+        // applied as a whole, so no statement of it has an image of its own, and the clause
+        // that would ask for one is refused before anything is applied
+        // ([`RETURNING_IN_TRANSACTION_MESSAGE`]).
+        responses: reported_responses(planned.iter().map(|_| None)),
+        consumed_capacity,
     })
 }
 
@@ -1064,20 +1246,38 @@ struct Planned {
     /// against, what the capacity weighs, and what an unmet predicate reports.
     before: Option<crate::state::Item>,
     satisfied: bool,
+    /// Whether what this statement asked for was a key holding NO item — an `INSERT`,
+    /// which is a put that must not replace — rather than a condition the stored item
+    /// had to satisfy. The two are different failures and report different reasons.
+    duplicate_key: bool,
     returns_old_on_failure: bool,
-    /// What this statement's `RETURNING` clause asked to see, when it states one.
-    reported: Option<crate::state::Item>,
 }
 
 impl Planned {
     /// The `CancellationReason$Code` this statement reports when the transaction is
-    /// cancelled: the predicate it failed, or `None` for a statement nothing was wrong
-    /// with.
+    /// cancelled: the failure it had, or `None` for a statement nothing was wrong with.
+    ///
+    /// A statement that would store an item where one already stands collided on the
+    /// primary key, which is a different failure from a condition the stored item did not
+    /// satisfy — so it reports the key collision's own code
+    /// ([`crate::state::DUPLICATE_ITEM_CODE`]), the one the batch surface reports for the
+    /// same collision.
     fn cancellation_code(&self) -> &'static str {
-        if self.satisfied {
-            crate::state::CANCELLATION_CODE_NONE
-        } else {
-            crate::state::CANCELLATION_CODE_CONDITION_FAILED
+        match (self.satisfied, self.duplicate_key) {
+            (true, _) => crate::state::CANCELLATION_CODE_NONE,
+            (false, true) => crate::state::DUPLICATE_ITEM_CODE,
+            (false, false) => crate::state::CANCELLATION_CODE_CONDITION_FAILED,
+        }
+    }
+
+    /// The sentence that reason carries, or `None` for a statement nothing was wrong
+    /// with: each failure is stated in its own words, the same words the single-statement
+    /// and batch paths state it in.
+    fn cancellation_detail(&self) -> Option<&'static str> {
+        match (self.satisfied, self.duplicate_key) {
+            (true, _) => None,
+            (false, true) => Some(crate::state::DUPLICATE_ITEM_MESSAGE),
+            (false, false) => Some(crate::state::CONDITION_FAILED_MESSAGE),
         }
     }
 }
@@ -1088,6 +1288,9 @@ enum PlannedWrite {
     Put(crate::state::Item),
     /// A `DELETE`, which removes whatever its key held.
     Delete,
+    /// An `EXISTS` check, which writes nothing: it only has to HOLD for the writes
+    /// beside it to land.
+    Check,
     /// A statement whose predicate was not met, which writes nothing because the
     /// transaction carrying it is cancelled.
     Nothing,

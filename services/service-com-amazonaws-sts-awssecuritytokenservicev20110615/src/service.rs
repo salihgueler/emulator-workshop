@@ -29,9 +29,11 @@
 //!   before any handler ran. The default returns `None`, keeping the framework's
 //!   wording. See the inline note on that method for how to reword.
 //! - `override_routing_error` — how this service words a request that reached it
-//!   but named no modeled operation. The default returns `None`, so the entry
-//!   renders the protocol-correct default (query -> 400 InvalidAction, awsJson ->
-//!   404, …). Return `Some(resp)` to answer in your own envelope if desired.
+//!   but named no modeled operation. A call naming an `Action` this model has no
+//!   operation for is refused with AWS's own unresolvable-pair sentence, read from
+//!   wherever the request carries its call (see [`unresolved_action`]); anything
+//!   else keeps the entry's protocol-correct default (query -> 400 InvalidAction,
+//!   awsJson -> 404, …).
 //! - `override_framework_error` — how this service words a transport-level
 //!   failure the orchestrator detects up front (e.g. a malformed `aws-chunked`
 //!   body). The default returns `None`, keeping the entry's protocol-correct
@@ -61,6 +63,7 @@
 pub mod management_events;
 pub mod message_text;
 pub mod sensitive_members;
+pub mod unresolved_action;
 
 use smithy_server_runtime::{
     http, ErasedOperation, ErasedServiceDefinition, Refusal, Refused, Service,
@@ -74,6 +77,17 @@ use aws_smithy_schema::{Schema, ShapeId};
 use aws_smithy_schema_server::{
     ProtocolError, QueryServerProtocol, QueryShapeDeserializer, ServerProtocol,
 };
+
+// The claim on a request this service's own protocol addresses it by, read through the
+// tree's one copy of that rule (whose module docs state it). This service's
+// `AssumeRoleWithWebIdentity` and `AssumeRoleWithSAML` are modelled anonymous, so a
+// conforming client sends them UNSIGNED — no SigV4 credential scope to resolve a routing key
+// from — and a client pointed at this emulator's own endpoint (a loopback address) leaves
+// the host tier nothing to resolve either, so claiming by the signing name alone would leave
+// them to the router's `UnknownService` in an envelope an `awsQuery` client cannot parse. An
+// `X-Amz-Target` attached to a request of this protocol is read the same way: the operation
+// is the body's `Action`, so the header names no service this protocol routes on.
+use ::service_common::query_wire_form::addresses_query_request;
 
 /// The `awsQuery` field naming the operation a request is for.
 ///
@@ -229,85 +243,68 @@ const SIGNATURE_MISMATCH_CODE: &str = "SignatureDoesNotMatch";
 const SIGNATURE_MISMATCH_MESSAGE: &str =
     ::service_common::authentication_refusal::SIGNATURE_MISMATCH_MESSAGE;
 
-/// The media type an `awsQuery` request carries its form-encoded body in, which is the
-/// only body this service's protocol reads.
-const QUERY_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+/// The error code AWS answers a request that presented NO credential at all with: neither
+/// of SigV4's two presentations, so there was never a caller to look up. The ABSENCE of a
+/// credential is a class of its own — it is what tells a client whose credential chain came
+/// up EMPTY that credential discovery is what failed, where the code above says the
+/// credentials it found were rejected — and an `awsQuery` front door names it unqualified.
+const MISSING_CREDENTIAL_CODE: &str = "MissingAuthenticationToken";
+
+/// The codes this service answers the failures the emulator's AUTHENTICATION layer NAMED
+/// ITSELF with, which the seam below cannot see and so must not re-derive: a security token
+/// that resolves to no issued session, and a request that presented no credential at all.
+/// The rule, the precedence and the sentences are the tree's one copy
+/// ([`::service_common::authentication_refusal`]) and only the codes — this service's own —
+/// are named here.
+const AUTHENTICATION_REFUSAL:
+    ::service_common::authentication_refusal::StatedAuthenticationRefusal =
+    ::service_common::authentication_refusal::StatedAuthenticationRefusal {
+        unresolved_credential: UNRESOLVED_CREDENTIAL_CODE,
+        signature_mismatch: SIGNATURE_MISMATCH_CODE,
+        missing_credential: Some(MISSING_CREDENTIAL_CODE),
+    };
+
+/// WHAT a request presented to authenticate with: the access key id SigV4 carried, which is
+/// where a service reads WHICH credential signed (see [`PRESENTED_CREDENTIAL`]).
+#[derive(Debug, Clone)]
+struct PresentedCredential {
+    /// The access key id, read from wherever SigV4 put it.
+    access_key_id: String,
+}
 
 thread_local! {
-    /// The access key id the request this service is serving presented, for the length of
+    /// The credential the request this service is serving presented, for the length of
     /// that one request.
     ///
     /// Not state: a request-scoped note, needed because the two seams that decide an
     /// authentication refusal see different halves of it. [`Service::can_handle`] is
-    /// handed the request and records the key id here; [`Service::override_refusal`] is
+    /// handed the request and records the credential here; [`Service::override_refusal`] is
     /// handed only the STRUCTURAL refusal — `Refusal::Unauthenticated`, which says that
     /// authentication refused the caller and nothing about WHICH credential it refused —
-    /// and has to choose between the two refusals AWS words differently for it. The
+    /// and has to choose between the refusals AWS words differently for it. The
     /// framework calls both within one synchronous stretch of the one dispatch, on the
     /// thread that dispatch is running on, so the value a refusal reads is the one the
     /// claim of that same request recorded.
-    static PRESENTED_ACCESS_KEY_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PRESENTED_CREDENTIAL: RefCell<Option<PresentedCredential>> =
+        const { RefCell::new(None) };
 }
 
-/// Record the access key id `parts` presented as the one this thread is serving.
+/// Record the credential `parts` presented as the one this thread is serving.
 fn remember_presented_access_key_id(parts: &http::request::Parts) {
-    let access_key_id = ::service_common::request_access_key_id(parts);
-    PRESENTED_ACCESS_KEY_ID.with(|presented| {
-        *presented.borrow_mut() = Some(access_key_id);
+    let credential = PresentedCredential {
+        access_key_id: ::service_common::request_access_key_id(parts),
+    };
+    PRESENTED_CREDENTIAL.with(|presented| {
+        *presented.borrow_mut() = Some(credential);
     });
 }
 
-/// The access key id recorded by [`remember_presented_access_key_id`] for the request
+/// The credential recorded by [`remember_presented_access_key_id`] for the request
 /// this thread is serving, TAKEN: the note is request-scoped, so reading it is what ends
 /// it. A later refusal on this thread that was not preceded by this service's own claim
 /// then reads no credential at all rather than the previous request's.
-fn presented_access_key_id() -> Option<String> {
-    PRESENTED_ACCESS_KEY_ID.with(|presented| presented.borrow_mut().take())
-}
-
-/// Whether `parts` addresses this service's own wire form while naming NO service at all.
-///
-/// Every `awsQuery` operation is a `POST` of an `application/x-www-form-urlencoded` body
-/// to the ROOT path, with the operation in the body's `Action` field — the protocol
-/// publishes no `smithy.api#http` binding and no `X-Amz-Target`, so that is the whole
-/// signature such a request has.
-///
-/// It is the signature a request has to be claimed by when nothing else in it names a
-/// service: this service's `AssumeRoleWithWebIdentity` and `AssumeRoleWithSAML` are
-/// modelled anonymous (`auth: []`, `optionalAuth`), so a conforming client sends them
-/// UNSIGNED — no SigV4 credential scope to resolve a routing key from — and a client
-/// pointed at this emulator's own endpoint (a loopback address, which names no service)
-/// leaves the host tier nothing to resolve either. Claiming by the signing name alone
-/// therefore serves every signed call and leaves the anonymous ones unclaimed, which the
-/// router answers `UnknownService` in a JSON envelope an `awsQuery` client cannot even
-/// parse.
-///
-/// Nothing weaker is claimed: a request that resolves to SOME service's routing key is
-/// that service's however it is addressed, and a request on any other path or method, or
-/// carrying any other body type, reaches nobody exactly as before.
-fn addresses_unattributed_query_request(parts: &http::request::Parts) -> bool {
-    if ::emulator_server::resolve_route_key(parts).is_some() {
-        // SOMETHING in the request names a service — a SigV4 credential scope, an
-        // `X-Amz-Target`, or an endpoint host — and it is not this service's name (the
-        // claim's first conjunct asked that already). That request is its own service's,
-        // however it is addressed.
-        return false;
-    }
-    let form_encoded = parts
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or(value)
-                .trim()
-                .eq_ignore_ascii_case(QUERY_CONTENT_TYPE)
-        });
-    parts.method == http::Method::POST
-        && parts.uri.path().trim_matches('/').is_empty()
-        && form_encoded
+fn presented_credential() -> Option<PresentedCredential> {
+    PRESENTED_CREDENTIAL.with(|presented| presented.borrow_mut().take())
 }
 
 /// One modelled operation, served so that a refused request is stated the way AWS states
@@ -441,10 +438,15 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// dispatch path state their message as a text node too (see [`message_text`]) and name
     /// the request they answer in the `awsQuery` error envelope's `<RequestId>`, as every
     /// other error of this service does (see
-    /// [`::service_common::query_error_envelope`]). Identity, the protocol and the routing
-    /// table are the generated entry's untouched.
+    /// [`::service_common::query_error_envelope`]), and so that a failure the emulator's
+    /// AUTHENTICATION layer itself named is stated in this service's own vocabulary
+    /// ([`AUTHENTICATION_REFUSAL`]) rather than re-derived from the credential a refused
+    /// request presented. Identity, the protocol and the routing table are the generated
+    /// entry's untouched.
     entry: ::service_common::query_error_envelope::RequestIdEnvelopeDefinition<
-        message_text::StatedMessageDefinition<Eng>,
+        ::service_common::authentication_refusal::AuthenticationRefusalDefinition<
+            message_text::StatedMessageDefinition<Eng>,
+        >,
     >,
     /// The SAME shared engine the generated entry threaded into every operation, kept
     /// here too because the refusal wording below has to ask whether the account holds
@@ -475,7 +477,10 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         let stated = management_events::audited_table(&engine);
         Self {
             entry: ::service_common::query_error_envelope::RequestIdEnvelopeDefinition::new(
-                message_text::StatedMessageDefinition::new(Arc::clone(&engine)),
+                ::service_common::authentication_refusal::AuthenticationRefusalDefinition::new(
+                    message_text::StatedMessageDefinition::new(Arc::clone(&engine)),
+                    AUTHENTICATION_REFUSAL,
+                ),
             ),
             engine,
             protocol: QuerySignedCalls::new(),
@@ -506,12 +511,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         {
             return true;
         }
+        self.account_holds_session(access_key_id)
+    }
+
+    /// Whether `access_key_id` names a SESSION this emulator minted — a TEMPORARY
+    /// credential, which is served only with the session token minted beside it.
+    fn account_holds_session(&self, access_key_id: &str) -> bool {
         crate::state::service_state(&*self.engine)
             .is_some_and(|sts| sts.lock().session(access_key_id).is_some())
     }
 
-    /// How this service words a request authentication refused, which is TWO refusals AWS
-    /// words differently:
+    /// How this service words a request authentication refused for a reason the layer did
+    /// NOT name, which is TWO refusals AWS words differently:
     ///
     /// * a key id that resolves to no credential at all — never issued, or deleted — is
     ///   `InvalidClientTokenId`, the authentication failure an SDK's credential-refresh
@@ -524,9 +535,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// Which of the two it is follows from the credential the request presented
     /// ([`Self::account_holds_credential`]), because the framework's structural refusal
     /// does not carry it.
+    ///
+    /// Only that derivation is this seam's. A failure the authentication layer NAMED — the
+    /// request's security token resolving to no issued session, and a request presenting no
+    /// credential at all — is a verdict this seam is not handed and so cannot re-derive: a
+    /// token that belongs to no session is an unknown credential however well the request
+    /// was signed, and a request that presented nothing never named a credential to resolve.
+    /// Both are stated from the layer's own verdict and the request's presentation, by the
+    /// one layer that is handed them ([`AUTHENTICATION_REFUSAL`]), ahead of whatever this
+    /// derivation chose.
     fn unauthenticated_refusal(&self) -> Refused {
-        let resolves = presented_access_key_id()
-            .is_some_and(|access_key_id| self.account_holds_credential(&access_key_id));
+        let resolves = presented_credential()
+            .is_some_and(|presented| self.account_holds_credential(&presented.access_key_id));
         if resolves {
             return Refused {
                 code: SIGNATURE_MISMATCH_CODE.to_string(),
@@ -549,17 +569,25 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
     }
 
     fn can_handle(&self, parts: &http::request::Parts) -> bool {
-        // Claim a request whose resolved route key is this service's signing name, and —
-        // when NOTHING in the request names a service — one that addresses this
-        // service's own `awsQuery` wire form, which is what makes the operations the
-        // model marks anonymous reachable from a client holding no credential (see
-        // [`addresses_unattributed_query_request`]).
+        // Claim a request whose resolved route key is this service's signing name, and one
+        // addressed to this service's own `awsQuery` wire form by the signals that protocol
+        // carries — its credential scope and its endpoint host, with an `X-Amz-Target`
+        // neither routed on nor allowed to shadow them, and with a request that names no
+        // service at all claimed by the wire form alone (see
+        // [`addresses_query_request`]). The second claim is what makes the operations the
+        // model marks anonymous reachable from a client holding no credential, and what
+        // keeps a request carrying an `awsJson` target header — which this protocol has no
+        // use for — from reaching nobody.
         let claimed = ::service_common::routes_to(parts, self.entry.identity().signing_name())
-            || addresses_unattributed_query_request(parts);
+            || addresses_query_request(
+                parts,
+                self.entry.identity().signing_name(),
+                self.entry.identity().shape_id(),
+            );
         if claimed {
             // The credential this request presented, kept for the length of the request
             // so an authentication refusal can be worded for the credential it refused;
-            // see [`PRESENTED_ACCESS_KEY_ID`].
+            // see [`PRESENTED_CREDENTIAL`].
             remember_presented_access_key_id(parts);
         }
         claimed
@@ -613,12 +641,13 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // service reword it. Returning `None` keeps the framework's default
         // wording.
         match refusal {
-            // AWS answers a request authentication refused with ONE of two codes, and
+            // AWS answers a request authentication refused with ONE of several codes, and
             // which one it is depends on the credential the request presented, not on
             // the structure of the refusal — see [`Self::unauthenticated_refusal`]. The
             // framework collapses every pre-dispatch authentication refusal into one
-            // structural case, so this service states the two cases the way AWS states
-            // them.
+            // structural case, so this service states the cases it can tell apart from the
+            // credential presented; the ones the authentication layer NAMED are stated from
+            // that verdict, ahead of this choice ([`AUTHENTICATION_REFUSAL`]).
             Refusal::Unauthenticated => Some(self.unauthenticated_refusal()),
             // A refusal of the request's VALUES is stated the way AWS states one: the
             // framework's own envelope and member paths, with the code STS answers a
@@ -639,10 +668,17 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // modeled operation — neither `override_operation` nor the generated
         // routing table resolved it. Returning `None` renders the protocol-correct
         // default for this service's envelope (query -> 400 InvalidAction text/xml,
-        // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501). Return `Some(resp)` to
-        // word that routing failure in your own envelope instead.
-        let _ = req;
-        None
+        // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501).
+        //
+        // An `awsQuery` call naming an action this model has no operation for is refused
+        // with the sentence AWS words for an action/version pair it cannot resolve,
+        // naming the action it could not find and the version it looked for it in — read
+        // from wherever the request carries its CALL, which the framework's default
+        // renderer cannot do: it re-reads the routing key off the BODY alone, so a `GET`
+        // carrying its call in the query string is answered that it is missing the
+        // `Action` field it plainly sent. A request that names no action anywhere keeps
+        // the framework's own diagnostic (see [`unresolved_action`]).
+        unresolved_action::unresolved_action_response(req)
     }
 
     fn override_framework_error(
@@ -668,10 +704,13 @@ mod tests {
     //! these tables are the rules themselves, row by row.
 
     use super::{
-        addresses_unattributed_query_request, remember_presented_access_key_id, EmulatedService,
-        QUERY_CONTENT_TYPE, SIGNATURE_MISMATCH_CODE, SIGNATURE_MISMATCH_MESSAGE,
-        UNRESOLVED_CREDENTIAL_CODE, UNRESOLVED_CREDENTIAL_MESSAGE,
+        addresses_query_request, remember_presented_access_key_id, EmulatedService,
+        SIGNATURE_MISMATCH_CODE, SIGNATURE_MISMATCH_MESSAGE, UNRESOLVED_CREDENTIAL_CODE,
+        UNRESOLVED_CREDENTIAL_MESSAGE,
     };
+    /// The media type an `awsQuery` request carries its form-encoded body in, stated by the
+    /// module that owns the claim these rows drive.
+    use ::service_common::query_wire_form::QUERY_CONTENT_TYPE;
     use crate::state::{Identity, Session, SessionKind};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -679,6 +718,11 @@ mod tests {
     /// This service's SigV4 signing name, as the generated identity states it
     /// (`smithy_query(query="service_info")` -> `sigv4Name` `sts`).
     const SIGNING_NAME: &str = "sts";
+
+    /// This service's shape, as the model declares it
+    /// (`smithy_query(query="service_info")` -> the service shape id), which is the name an
+    /// `X-Amz-Target` attached to one of its requests spells.
+    const SERVICE_SHAPE_ID: &str = "com.amazonaws.sts#AWSSecurityTokenServiceV20110615";
 
     /// A credential scope naming `signing_name`, the primary routing signal.
     fn authorization(access_key_id: &str, signing_name: &str) -> String {
@@ -717,10 +761,16 @@ mod tests {
             .0
     }
 
-    /// A request naming no service is claimed by the `awsQuery` wire form, and only by it.
+    /// A request is claimed on this protocol's own wire form, by the signals this protocol
+    /// carries: a request naming no service at all, and one whose credential scope or
+    /// endpoint host names this service. An `X-Amz-Target` is not one of them — this
+    /// protocol takes the operation from the body's `Action` — so one naming this service is
+    /// carried along and one naming another service is left to it.
     #[test]
-    fn an_unattributed_request_is_claimed_only_on_this_protocol_s_wire_form() {
-        // One row: how the request is addressed, and whether the wire form claims it.
+    fn a_request_is_claimed_on_this_protocol_s_wire_form_whatever_target_it_carries() {
+        /// The target a client that attached one to this service's request writes.
+        const OWN_TARGET: &str = "AWSSecurityTokenServiceV20110615.GetCallerIdentity";
+        // One row: how the request is addressed, and whether this protocol's claim admits it.
         let rows: Vec<(&str, super::http::request::Parts, bool)> = vec![
             (
                 "unsigned form POST to the root path",
@@ -745,6 +795,25 @@ mod tests {
                 true,
             ),
             (
+                // The header an `awsJson` client names its operation in, attached to a
+                // request of this protocol: the call is still the body's `Action`.
+                "unsigned form POST carrying this service's own target",
+                parts("POST", "/", None, Some(OWN_TARGET), Some("127.0.0.1:9297"), Some(QUERY_CONTENT_TYPE)),
+                true,
+            ),
+            (
+                "the same POST with the target naming an operation no model binds",
+                parts(
+                    "POST",
+                    "/",
+                    None,
+                    Some("AWSSecurityTokenServiceV20110615.NotAnOperation"),
+                    Some("127.0.0.1:9297"),
+                    Some(QUERY_CONTENT_TYPE),
+                ),
+                true,
+            ),
+            (
                 // The credential scope names a service, so that service's claim decides.
                 "signed for another service",
                 parts("POST", "/", Some(("AKIDEXAMPLE", "iam")), None, None, Some(QUERY_CONTENT_TYPE)),
@@ -753,7 +822,19 @@ mod tests {
             (
                 "signed for this service",
                 parts("POST", "/", Some(("AKIDEXAMPLE", SIGNING_NAME)), None, None, Some(QUERY_CONTENT_TYPE)),
-                false,
+                true,
+            ),
+            (
+                "signed for this service, with a target attached beside the scope",
+                parts(
+                    "POST",
+                    "/",
+                    Some(("AKIDEXAMPLE", SIGNING_NAME)),
+                    Some(OWN_TARGET),
+                    None,
+                    Some(QUERY_CONTENT_TYPE),
+                ),
+                true,
             ),
             (
                 "targeted at an awsJson service",
@@ -768,8 +849,25 @@ mod tests {
                 false,
             ),
             (
-                "addressed by a service's endpoint host",
+                "addressed by this service's endpoint host",
                 parts("POST", "/", None, None, Some("sts.us-east-1.amazonaws.com"), Some(QUERY_CONTENT_TYPE)),
+                true,
+            ),
+            (
+                "addressed by this service's endpoint host, with a target attached",
+                parts(
+                    "POST",
+                    "/",
+                    None,
+                    Some(OWN_TARGET),
+                    Some("sts.us-east-1.amazonaws.com"),
+                    Some(QUERY_CONTENT_TYPE),
+                ),
+                true,
+            ),
+            (
+                "addressed by another service's endpoint host",
+                parts("POST", "/", None, None, Some("iam.amazonaws.com"), Some(QUERY_CONTENT_TYPE)),
                 false,
             ),
             (
@@ -795,7 +893,7 @@ mod tests {
         ];
 
         for (case, parts, expected) in rows {
-            let actual = addresses_unattributed_query_request(&parts);
+            let actual = addresses_query_request(&parts, SIGNING_NAME, SERVICE_SHAPE_ID);
             assert_eq!(
                 actual, expected,
                 "case {case:?}: expected the wire-form claim == {expected}, got {actual}"
@@ -854,58 +952,76 @@ mod tests {
         EmulatedService::new(engine)
     }
 
-    /// An authentication refusal is worded for the CREDENTIAL the request presented: a key
-    /// id the account holds is a signature mismatch, and one it does not hold is a
-    /// credential that resolves to nothing.
+    /// An authentication refusal the layer did not name is worded for the CREDENTIAL the
+    /// request presented: a key id the account holds is a signature mismatch, and a key id it
+    /// does not hold resolves to nothing.
+    ///
+    /// The rows differ along what the rule generalises over: which kind of credential the key
+    /// id names (an IAM user's long-term key, a session this service minted, a key id that
+    /// names nothing, one a character off a held one, no credential at all).
+    ///
+    /// The failures the authentication layer NAMES itself — a security token belonging to no
+    /// issued session, and a request presenting no credential at all — are not this seam's to
+    /// choose and are not rows here: their rule is tabled where it lives
+    /// (`service_common::authentication_refusal`) and driven over this service's wire by
+    /// `tests/all/sigv4_front_door_refusals.rs`.
     #[test]
     fn an_authentication_refusal_names_the_failure_the_presented_credential_had() {
         let service = service();
-        // One row: the access key id the refused request presented, and the code and
-        // message AWS words for that credential's failure.
-        let rows: Vec<(&str, Option<&str>, &str, &str)> = vec![
-            (
-                "an IAM user's own access key, which the account holds",
-                Some("AKIAEMULATORUSERKEY1"),
-                SIGNATURE_MISMATCH_CODE,
-                SIGNATURE_MISMATCH_MESSAGE,
-            ),
-            (
-                "a session this service minted",
-                Some("ASIAEMULATORSESSION1"),
-                SIGNATURE_MISMATCH_CODE,
-                SIGNATURE_MISMATCH_MESSAGE,
-            ),
-            (
-                "a syntactically valid key id that was never issued",
-                Some("AKIAIOSFODNN7EXAMPLE"),
-                UNRESOLVED_CREDENTIAL_CODE,
-                UNRESOLVED_CREDENTIAL_MESSAGE,
-            ),
-            (
-                "a key id one character off a held one",
-                Some("AKIAEMULATORUSERKEY2"),
-                UNRESOLVED_CREDENTIAL_CODE,
-                UNRESOLVED_CREDENTIAL_MESSAGE,
-            ),
-            (
+        /// One row: the access key id the refused request presented, and the code and
+        /// message AWS words for that credential's failure.
+        struct Row {
+            case: &'static str,
+            access_key_id: Option<&'static str>,
+            code: &'static str,
+            message: &'static str,
+        }
+        let rows: Vec<Row> = vec![
+            Row {
+                case: "an IAM user's own access key, which the account holds",
+                access_key_id: Some("AKIAEMULATORUSERKEY1"),
+                code: SIGNATURE_MISMATCH_CODE,
+                message: SIGNATURE_MISMATCH_MESSAGE,
+            },
+            Row {
+                case: "a session this service minted",
+                access_key_id: Some("ASIAEMULATORSESSION1"),
+                code: SIGNATURE_MISMATCH_CODE,
+                message: SIGNATURE_MISMATCH_MESSAGE,
+            },
+            Row {
+                case: "a syntactically valid key id that was never issued",
+                access_key_id: Some("AKIAIOSFODNN7EXAMPLE"),
+                code: UNRESOLVED_CREDENTIAL_CODE,
+                message: UNRESOLVED_CREDENTIAL_MESSAGE,
+            },
+            Row {
+                case: "a key id one character off a held one",
+                access_key_id: Some("AKIAEMULATORUSERKEY2"),
+                code: UNRESOLVED_CREDENTIAL_CODE,
+                message: UNRESOLVED_CREDENTIAL_MESSAGE,
+            },
+            Row {
                 // No credential scope at all: the framework reads the key id as the
                 // sentinel `default`, which names no credential.
-                "no credential at all",
-                None,
-                UNRESOLVED_CREDENTIAL_CODE,
-                UNRESOLVED_CREDENTIAL_MESSAGE,
-            ),
+                case: "no credential at all",
+                access_key_id: None,
+                code: UNRESOLVED_CREDENTIAL_CODE,
+                message: UNRESOLVED_CREDENTIAL_MESSAGE,
+            },
         ];
 
-        for (case, access_key_id, expected_code, expected_message) in rows {
-            let scope = access_key_id.map(|key| (key, SIGNING_NAME));
+        for row in rows {
+            let case = row.case;
+            let scope = row.access_key_id.map(|key| (key, SIGNING_NAME));
             let parts = parts("POST", "/", scope, None, None, Some(QUERY_CONTENT_TYPE));
             remember_presented_access_key_id(&parts);
             let refused = service.unauthenticated_refusal();
             assert_eq!(
                 (refused.code.as_str(), refused.message.as_str()),
-                (expected_code, expected_message),
-                "case {case:?}: expected {expected_code} with AWS's own wording, got {refused:?}"
+                (row.code, row.message),
+                "case {case:?}: expected {} with AWS's own wording, got {refused:?}",
+                row.code
             );
             // The note the wording is taken from is REQUEST-scoped: a refusal that this
             // service's own claim did not precede reads no credential at all, rather than

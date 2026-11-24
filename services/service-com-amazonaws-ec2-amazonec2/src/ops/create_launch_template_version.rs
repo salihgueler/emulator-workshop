@@ -7,7 +7,13 @@
 //!
 //! A WRITE: it stores one version and moves the template's `LatestVersionNumber`. The
 //! template's DEFAULT version is left where it is — a new version is not the default one
-//! until something makes it so.
+//! until something makes it so. The version keeps the launch parameters as given, an
+//! `ImageId` naming a Systems Manager parameter included: that "will resolve to an AMI ID on
+//! launch", so it is stored unresolved and read by the launch alone. An `InstanceType` the
+//! published catalog does not hold is kept too, and reported as one of the findings the
+//! response's `Warning` carries ([`crate::state::launch_template_warning`]): a version is a
+//! set of launch parameters rather than a launch, so the launch that tries to use such a type
+//! is what refuses it.
 //!
 //! ## Shape of an operation
 //!
@@ -168,8 +174,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::scaffolded::Scaffolded;
         use crate::state::{
-            launch_template_limit_exceeded, launch_template_version_payload_bytes,
-            require_service_state, resolve_launch_template_id, resolve_launch_template_version,
+            held_launch_template_version, launch_template_limit_exceeded,
+            launch_template_version_payload_bytes, require_service_state,
+            resolve_launch_template_id, source_launch_template_version_not_found,
             LaunchTemplateVersionSpec, MAX_CLIENT_TOKEN_CHARS, MAX_LAUNCH_TEMPLATE_VERSIONS,
             MAX_STORED_BYTES, MAX_USER_DATA_BYTES,
         };
@@ -233,7 +240,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // from the source version … If you omit this parameter, the new version contains
         // only the launch parameters that you specify for the new version"
         // (`SourceVersion`). The source has to be a version the template holds, so an alias
-        // or a number it cannot answer is refused before anything is stored.
+        // or a number it cannot answer is refused before anything is stored — with the
+        // sentence EC2 records for THIS validator
+        // ([`crate::state::source_launch_template_version_not_found`]), which states that the
+        // version does not exist and nothing else: the message a version it cannot resolve
+        // earns is a fact of the operation that asked rather than of the one code they all
+        // answer, so the lookup is shared and the wording is not.
         let record = store.launch_templates.get(&launch_template_id).ok_or_else(|| {
             Scaffolded::internal_error(format!(
                 "launch template '{launch_template_id}' is not stored"
@@ -242,7 +254,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let data = match input.source_version.as_deref() {
             None => input.launch_template_data.clone(),
             Some(source_version) => {
-                let number = resolve_launch_template_version(record, source_version)?;
+                let number = held_launch_template_version(record, source_version)?
+                    .ok_or_else(source_launch_template_version_not_found)?;
                 let source = record.versions.get(&number).ok_or_else(|| {
                     Scaffolded::internal_error(format!(
                         "launch template version '{number}' is not stored"
@@ -286,11 +299,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Every remaining check is READ-ONLY, and a replay clears them all by storing
         // nothing.
         if replayed.is_none() {
-            // "The Systems Manager parameter will resolve to an AMI ID on launch"
-            // (`RequestLaunchTemplateData$ImageId`) — and EC2 resolves it HERE, when the
-            // version is created, so a version that could never launch is refused where the
-            // caller can still correct the value. The one reader both template writers share.
-            store.require_resolvable_image_alias(spec.data.image_id.as_deref())?;
+            // An `ImageId` naming a Systems Manager parameter is stored AS GIVEN — "the
+            // Systems Manager parameter will resolve to an AMI ID on launch"
+            // (`RequestLaunchTemplateData$ImageId`), so a later launch resolves it again —
+            // but it is RESOLVED here, against the catalog that launch reads, exactly as
+            // `CreateLaunchTemplate` resolves the first version's: a value naming a
+            // parameter this account resolves no AMI for is refused now rather than stored
+            // for a launch that could never find an image behind it. The value judged is the
+            // one this version would STORE, so an inherited `ImageId` is judged too.
+            if let Some(refusal) = store.rejected_ssm_image_alias(
+                ::engine::emulator_account_id(),
+                spec.data.image_id.as_deref(),
+            ) {
+                return Err(refusal);
+            }
             if versions_held >= MAX_LAUNCH_TEMPLATE_VERSIONS {
                 return Err(launch_template_limit_exceeded(format!(
                     "Launch template '{launch_template_id}' holds \
@@ -354,19 +376,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "launch template version '{version_number}' was not stored"
             ))
         })?;
+        let launch_template_version =
+            crate::ops::describe_launch_template_versions::launch_template_version_view(
+                record, version,
+            );
+        // The version's own STORED parameters (which a `SourceVersion` may have contributed
+        // to), taken before this service's lock is released so that what is judged is what
+        // was stored.
+        let stored_data = version.data.clone();
+        drop(store);
         Ok(CreateLaunchTemplateVersionOutput {
-            launch_template_version: Some(
-                crate::ops::describe_launch_template_versions::launch_template_version_view(
-                    record, version,
-                ),
-            ),
+            launch_template_version: Some(launch_template_version),
             // "If the new version of the launch template contains parameters or parameter
             // combinations that are not valid, an error code and an error message are
             // returned for each issue that's found"
-            // (`CreateLaunchTemplateVersionResult$Warning`). Every parameter this handler
-            // checks is refused outright rather than warned about, so a stored version has no
-            // findings to report.
-            warning: None,
+            // (`CreateLaunchTemplateVersionResult$Warning`). A version is a set of launch
+            // PARAMETERS rather than a launch, so a parameter or a combination no launch
+            // could use is stored and reported as a finding — through the one reading of
+            // those findings `CreateLaunchTemplate` answers from as well, with this
+            // service's lock RELEASED because one finding asks the component that owns
+            // instance profiles whether the account has the one the version names.
+            warning: crate::state::launch_template_warning(&*self.engine, &stored_data),
         })
     }
 }

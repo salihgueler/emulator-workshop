@@ -43,6 +43,23 @@ pub const EVENT_SOURCE_MAPPING_STATE_DELETING: &str = "Deleting";
 /// currently UPDATING".
 pub const EVENT_SOURCE_MAPPING_STATE_UPDATING: &str = "Updating";
 
+/// See [`EVENT_SOURCE_MAPPING_STATE_CREATING`]: the state a mapping is in while it is
+/// being RESUMED, which is the only change either of the two transitional states the
+/// model enumerates beside `Creating`, `Updating` and `Deleting` can name.
+///
+/// `UpdateEventSourceMapping` is the call that can "pause invocation and resume later",
+/// and `Enabled` is what asks for it — "when true, the event source mapping is active.
+/// When false, Lambda pauses polling and invocation" — so an accepted update that turns
+/// polling ON is in force only once the mapping reports `Enabled`, and what it reports
+/// until then is this, while an accepted update that changes anything ELSE reports
+/// [`EVENT_SOURCE_MAPPING_STATE_UPDATING`]
+/// (see [`EventSourceMappingRecord::begin_update`]).
+pub const EVENT_SOURCE_MAPPING_STATE_ENABLING: &str = "Enabling";
+
+/// See [`EVENT_SOURCE_MAPPING_STATE_ENABLING`]: the same, for the accepted update that
+/// turns polling OFF — the PAUSE, which is in force once the mapping reports `Disabled`.
+pub const EVENT_SOURCE_MAPPING_STATE_DISABLING: &str = "Disabling";
+
 /// The `State` a mapping `CreateEventSourceMapping` has just accepted is in, from the
 /// `Enabled` setting the request asked for: "When true, the event source mapping is
 /// active. When false, Lambda pauses polling and invocation."
@@ -92,6 +109,9 @@ pub fn event_source_mapping_transition_reason(event_source_arn: Option<&str>) ->
 /// `LastProcessingResult` for a mapping on a shard source whose poller has not attempted a
 /// batch yet: "the result of the event source mapping's last processing attempt" is that no
 /// record has been processed, which is a reading of the mapping rather than an unknown.
+///
+/// It is also what a pass over a queue the broker DOES hold and that holds nothing comes to
+/// ([`crate::state::mq_poller`]): the pass read the source and processed no record.
 pub const LAST_PROCESSING_RESULT_NO_RECORDS: &str = "No records processed";
 
 /// The `ResourceInUseException` sentence `DeleteEventSourceMapping` refuses a mapping that
@@ -204,6 +224,18 @@ pub const LAST_PROCESSING_RESULT_OK: &str = "OK";
 /// is not checkpointed past it and a queue source deletes none of its messages.
 pub const LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED: &str = "PROBLEM: Function call failed";
 
+/// `LastProcessingResult` after a pass that could not REACH the event source at all, in that
+/// same `PROBLEM: <reason>` form — the sentence AWS Lambda words a mapping's failure to
+/// connect to its source in, naming the mapping's own source configuration as what to check.
+///
+/// It is a reading of the SOURCE and not of the function: a mapping whose source Lambda
+/// cannot consume from — a broker that is not there, or one holding no queue of the name the
+/// mapping consumes — has made no attempt at a batch, so this is what its last pass came to,
+/// and the mapping keeps polling, which is what lets the reading change by itself once the
+/// source is in place.
+pub const LAST_PROCESSING_RESULT_CONNECTION_ERROR: &str =
+    "PROBLEM: Connection error. Please check your event source connection configuration.";
+
 /// Where in ONE shard of a mapping's event source that mapping reads next.
 ///
 /// `StartingPosition` is "The position in a stream from which to start reading" — a
@@ -245,6 +277,27 @@ pub fn event_source_mapping_arn(region: &str, uuid: &str) -> String {
 #[must_use]
 pub fn mint_event_source_mapping_uuid() -> String {
     ::uuid::Uuid::new_v4().to_string()
+}
+
+/// The instant an event source mapping's `LastModified` reports for `at`.
+///
+/// `LastModified` is "The date that the event source mapping was last updated or that its
+/// state changed", and the model puts no `@timestampFormat` on
+/// `com.amazonaws.lambda#Date` (`smithy_query(query="shape",shape="Date")` reports a bare
+/// `timestamp`), so this member travels in the form this `restJson1` service's protocol
+/// gives a timestamp: the epoch-seconds NUMBER. What this adds is the RESOLUTION the
+/// service reports that date at — WHOLE seconds, which is what the recorded answers for a
+/// mapping carry — so the member is the date of the change and not a reading of the
+/// emulator's clock taken to the microsecond, which is a value no answer of the service
+/// has the precision to carry.
+///
+/// Truncating towards the epoch keeps the ORDER of two instants, so a client that compares
+/// the member across two reads, or across two mappings, still never sees it go backwards;
+/// two changes inside one second report the same date, exactly as the service's own
+/// resolution makes them.
+#[must_use]
+pub fn reported_date(at: SystemTime) -> ::aws_smithy_types::DateTime {
+    ::aws_smithy_types::DateTime::from_secs(::aws_smithy_types::DateTime::from(at).secs())
 }
 
 /// The service an `EventSourceArn` names, which is what the per-source defaults and
@@ -352,6 +405,22 @@ pub fn metrics_config_refusal(
     metrics::duplicate_metrics_refusal(metrics).or_else(|| {
         metrics::unsupported_metrics_refusal(metrics, is_kafka_source(vendor, self_managed))
     })
+}
+
+/// Whether `scaling_config` configures NO scaling limit at all — the value that REMOVES a
+/// mapping's scaling configuration: "(Amazon SQS only) The scaling configuration for the
+/// event source. To remove the configuration, pass an empty value" (`ScalingConfig`).
+///
+/// What a scaling configuration configures is the one member it carries —
+/// `ScalingConfig$MaximumConcurrency`, which "limits the number of concurrent instances that
+/// the Amazon SQS event source can invoke" — so one carrying no value for it limits nothing.
+/// The calls that STATE a scaling configuration read such a value as no configuration rather
+/// than storing a structure that limits nothing, and every reader of the mapping then reports
+/// the member not at all. The same rule `FilterCriteria` carrying no filter is held to
+/// ([`crate::state::criteria_carry_no_filter`]).
+#[must_use]
+pub fn scaling_config_sets_no_limit(scaling_config: &crate::ops::types::ScalingConfig) -> bool {
+    scaling_config.maximum_concurrency.is_none()
 }
 
 /// Whether the event source supports reading from a stated instant, from
@@ -663,9 +732,10 @@ pub struct EventSourceMappingRecord {
     pub shard_cursors: BTreeMap<String, ShardCursor>,
     /// `LastProcessingResult`: "The result of the event source mapping's last processing
     /// attempt" — `None` for a mapping whose poller has not had a batch to attempt yet,
-    /// which is every mapping at the instant it is created. Written only by the poller that
-    /// made the attempt; see [`crate::state::sqs_poller::poll_due`] and
-    /// [`crate::state::event_source_poller`].
+    /// which is every mapping at the instant it is created, and for one whose polling is
+    /// PAUSED, which has no poller making attempts at all ([`Self::begin_update`]).
+    /// Written only by the poller that made the attempt; see
+    /// [`crate::state::sqs_poller::poll_due`] and [`crate::state::event_source_poller`].
     pub last_processing_result: Option<String>,
 }
 
@@ -674,11 +744,11 @@ impl EventSourceMappingRecord {
     ///
     /// The ONLY transition it applies is the one the clock owed at `now`: a mapping whose
     /// poller has finished being stood up, or whose accepted change has finished being
-    /// applied, leaves `Creating` or `Updating` for the state its `Enabled` setting asks
-    /// for — "When true, the event source mapping is active. When false, Lambda pauses
-    /// polling and invocation." It would have been owed at the same instant even if nobody
-    /// had called, so applying it on a read reports the truth rather than inventing a
-    /// change.
+    /// applied, leaves the transitional state it was in ([`Self::is_settling`]) for the
+    /// state its `Enabled` setting asks for — "When true, the event source mapping is
+    /// active. When false, Lambda pauses polling and invocation." It would have been owed
+    /// at the same instant even if nobody had called, so applying it on a read reports the
+    /// truth rather than inventing a change.
     pub fn materialize(&mut self, now: SystemTime) {
         if self.is_settling() && now >= self.settled_due {
             self.state = if self.enabled {
@@ -695,8 +765,8 @@ impl EventSourceMappingRecord {
     }
 
     /// Whether this mapping is still moving into the state its settings ask for — the
-    /// window `Creating` and `Updating` name, which the clock closes at
-    /// [`Self::settled_due`].
+    /// window `Creating`, `Enabling`, `Disabling` and `Updating` name, which the clock
+    /// closes at [`Self::settled_due`].
     ///
     /// Read it only after [`Self::materialize`], so a window the clock has already closed
     /// is not reported as still open.
@@ -704,19 +774,71 @@ impl EventSourceMappingRecord {
     pub fn is_settling(&self) -> bool {
         matches!(
             self.state.as_str(),
-            EVENT_SOURCE_MAPPING_STATE_CREATING | EVENT_SOURCE_MAPPING_STATE_UPDATING
+            EVENT_SOURCE_MAPPING_STATE_CREATING
+                | EVENT_SOURCE_MAPPING_STATE_UPDATING
+                | EVENT_SOURCE_MAPPING_STATE_ENABLING
+                | EVENT_SOURCE_MAPPING_STATE_DISABLING
         )
     }
 
-    /// Accept an `UpdateEventSourceMapping` of this mapping.
+    /// Whether this mapping is still being STOOD UP by its own create — the `Creating`
+    /// window, which the clock closes at [`Self::settled_due`].
+    ///
+    /// What it is for: `ResourceInUseException` is "The operation conflicts with the
+    /// resource's availability. For example, you tried to update an event source mapping in
+    /// the CREATING state, or you tried to delete an event source mapping currently
+    /// UPDATING" — so the window a mapping is not available to be UPDATED in is the one its
+    /// create opens, while the one it is not available to be DELETED in is the one an
+    /// accepted update opens ([`Self::is_updating`]). A mapping that is applying a change it
+    /// already acknowledged still takes a further one, and the last change accepted is the
+    /// one that stands.
+    ///
+    /// Read it only after [`Self::materialize`], so a window the clock has already closed
+    /// is not read as still open.
+    #[must_use]
+    pub fn is_creating(&self) -> bool {
+        self.state == EVENT_SOURCE_MAPPING_STATE_CREATING
+    }
+
+    /// Accept an `UpdateEventSourceMapping` of this mapping, which found it polling (or
+    /// paused) as `polled_before` says.
     ///
     /// The operation answers 202 Accepted, so the change is not in effect at the instant
-    /// the call returns: the mapping moves into `Updating` and the move to the state its
-    /// `Enabled` setting asks for is owed by the CLOCK
-    /// ([`EVENT_SOURCE_MAPPING_SETTLE_DELAY`]) exactly as the move out of `Creating` is.
-    /// Nothing sleeps for it.
-    pub fn begin_update(&mut self, now: SystemTime) {
-        self.state = EVENT_SOURCE_MAPPING_STATE_UPDATING.to_string();
+    /// the call returns: the mapping moves into the transitional state of the change it
+    /// accepted and the move to the state its `Enabled` setting asks for is owed by the
+    /// CLOCK ([`EVENT_SOURCE_MAPPING_SETTLE_DELAY`]) exactly as the move out of `Creating`
+    /// is. Nothing sleeps for it.
+    ///
+    /// WHICH transitional state that is follows from what the update changes, because the
+    /// model enumerates one for each: `UpdateEventSourceMapping` is the call that can "pause
+    /// invocation and resume later", so an update that turns polling off is the PAUSE and
+    /// reports [`EVENT_SOURCE_MAPPING_STATE_DISABLING`] until it is in force, one that turns
+    /// it back on is the RESUME and reports [`EVENT_SOURCE_MAPPING_STATE_ENABLING`], and one
+    /// that leaves polling exactly as it found it changed the mapping's CONFIGURATION and
+    /// reports [`EVENT_SOURCE_MAPPING_STATE_UPDATING`]. So a client that paused a consumer
+    /// and is waiting for the pause to take hold reads the pause's own window rather than a
+    /// state that names an unrelated change.
+    ///
+    /// An update that leaves the mapping with polling PAUSED also leaves it with no
+    /// processing attempt to report: `LastProcessingResult` is "the result of the event
+    /// source mapping's last processing attempt", a reading of the poller that is making
+    /// those attempts, and "when false, Lambda pauses polling and invocation" — so the
+    /// attempt the stopped poller last made is no longer what the mapping reports, and the
+    /// member is absent until a resumed poller attempts a batch of its own. That is what
+    /// keeps a mapping nothing is polling from reporting the health of a poll it is no
+    /// longer making ([`Self::last_processing_result`]).
+    pub fn begin_update(&mut self, now: SystemTime, polled_before: bool) {
+        self.state = if self.enabled == polled_before {
+            EVENT_SOURCE_MAPPING_STATE_UPDATING
+        } else if self.enabled {
+            EVENT_SOURCE_MAPPING_STATE_ENABLING
+        } else {
+            EVENT_SOURCE_MAPPING_STATE_DISABLING
+        }
+        .to_string();
+        if !self.enabled {
+            self.last_processing_result = None;
+        }
         self.state_transition_reason = self.caller_transition_reason().to_string();
         // "The date that the event source mapping was last updated or that its state
         // changed": both happened now.
@@ -772,18 +894,28 @@ impl EventSourceMappingRecord {
         )
     }
 
-    /// Whether a change this mapping already accepted is still being applied — the
-    /// `Updating` window [`Self::begin_update`] opens and the clock closes at
-    /// [`Self::settled_due`].
+    /// Whether a change this mapping already accepted is still being applied — the window
+    /// [`Self::begin_update`] opens, whichever of its three transitional states names the
+    /// change, and the clock closes at [`Self::settled_due`].
     ///
-    /// What it is for: `ResourceInUseException` names that window as one a mapping is NOT
-    /// available in ("you tried to delete an event source mapping currently UPDATING"), so
-    /// a mapping inside it is immutable until the change it acknowledged has settled.
+    /// What it is for: `ResourceInUseException` names that window as the one a mapping is NOT
+    /// available to be DELETED in ("you tried to delete an event source mapping currently
+    /// UPDATING"), so a teardown asked for inside it is refused until the change the mapping
+    /// acknowledged has settled — and a mapping that is still pausing or resuming is applying
+    /// an accepted change exactly as one that is still taking a configuration change is, so
+    /// the window is the same one however the update was worded. A further UPDATE inside it is
+    /// accepted — the window an update is refused inside is the create's
+    /// ([`Self::is_creating`]).
     /// Read it only after [`Self::materialize`], so a window the clock has already closed
     /// is not read as still open.
     #[must_use]
     pub fn is_updating(&self) -> bool {
-        self.state == EVENT_SOURCE_MAPPING_STATE_UPDATING
+        matches!(
+            self.state.as_str(),
+            EVENT_SOURCE_MAPPING_STATE_UPDATING
+                | EVENT_SOURCE_MAPPING_STATE_ENABLING
+                | EVENT_SOURCE_MAPPING_STATE_DISABLING
+        )
     }
 
     /// Whether the clock has already made this mapping's removal due; see
@@ -820,7 +952,7 @@ impl EventSourceMappingRecord {
             metrics_config: self.metrics_config.clone(),
             logging_config: self.logging_config.clone(),
             scaling_config: self.scaling_config.clone(),
-            last_modified: Some(::aws_smithy_types::DateTime::from(self.last_modified)),
+            last_modified: Some(reported_date(self.last_modified)),
             // "The result of the event source mapping's last processing attempt": what
             // the mapping's poller recorded — and, until it has attempted a batch, that no
             // record has been processed, which is what the shard pollers report for a

@@ -178,10 +178,10 @@ pub struct UserPool {
     pub signing_keys: PoolSigningKeys,
     /// The X.509 certificate this pool signs its SAML 2.0 authentication
     /// requests with, as `GetSigningCertificate` reports it — issued to this
-    /// pool when the pool was created ([`issue_signing_certificate`]) and kept
-    /// for its lifetime, so every read of one pool answers the same certificate
-    /// and the identity provider an operator installed it at keeps verifying
-    /// against it.
+    /// pool when the pool was created ([`issue_signing_certificate`]), over one
+    /// of the signing keys its key set publishes, and kept for its lifetime, so
+    /// every read of one pool answers the same certificate and the identity
+    /// provider an operator installed it at keeps verifying against it.
     ///
     /// `None` only when the certificate did not issue, which the operation that
     /// reports it answers its modelled server error for rather than reporting a
@@ -304,6 +304,42 @@ fn sign_in_name_shape_message(username_attributes: &[String]) -> Option<String> 
         [] => None,
         [one] => Some(format!("Username should be {one}.")),
         _ => Some(format!("Username should be either {}.", wordings.join(" or "))),
+    }
+}
+
+/// The alias attribute whose values are NAMES a user signs in with rather than
+/// addresses: `preferred_username`, the third value of `AliasAttributeType`
+/// (`smithy_query(query="shape",shape="AliasAttributeType")`), beside the `email`
+/// and `phone_number` whose values have a format of their own
+/// ([`alias_format_wording`]).
+pub const PREFERRED_USERNAME_ATTRIBUTE: &str = "preferred_username";
+
+/// The sentence a request whose submitted `Username` has the FORM of a value of
+/// one of the pool's alias attributes is refused with, for the alias attribute
+/// `attribute`, or `None` for an attribute whose values have no form of their own.
+///
+/// Amazon Cognito states the format the name has and the alias the pool is
+/// configured for, both named by the attribute the pool configures: the whole
+/// sentence is built from the POOL's configuration, so it echoes nothing the
+/// caller sent.
+fn alias_format_username_message(attribute: &str) -> Option<String> {
+    let format = alias_format_wording(attribute)?;
+    Some(format!(
+        "Username cannot be of {format} format, since user pool is configured for {format} alias."
+    ))
+}
+
+/// The FORMAT `name`'s values have, as the refusal of a username of that format
+/// names it: `email` values are of email format and `phone_number` values of
+/// phone number format — the two `AliasAttributeType` values whose values carry a
+/// form of their own (`smithy_query(query="shape",shape="AliasAttributeType")`,
+/// whose third value `preferred_username` holds a name like any other) — and
+/// nothing for an attribute that is neither.
+fn alias_format_wording(name: &str) -> Option<&'static str> {
+    match name {
+        "email" => Some("email"),
+        "phone_number" => Some("phone number"),
+        _ => None,
     }
 }
 
@@ -499,14 +535,20 @@ impl UserPool {
     }
 
     /// Issue this pool's SAML 2.0 signing certificate, to the entity id its
-    /// CURRENT id implies and dated from its creation.
+    /// CURRENT id implies, dated from its creation and over this pool's own
+    /// signing key — the key pair its key set publishes — so the certificate and
+    /// that document describe one key pair.
     ///
     /// Called where a pool's id is settled — when the pool is built, and again
     /// when a minted id turned out to be taken ([`UserPool::with_new_id`]) —
     /// because the certificate is issued to the pool's SAML service-provider
     /// entity id, which is derived from that id.
     pub(super) fn issue_saml_signing_certificate(&mut self) {
-        self.saml_signing_certificate = issue_signing_certificate(&self.id, self.creation_date);
+        self.saml_signing_certificate = issue_signing_certificate(
+            &self.id,
+            self.creation_date,
+            self.signing_keys.saml_signing_key(),
+        );
     }
 
     /// This pool's JSON Web Key Set (RFC 7517 §5): the public half of every key
@@ -732,7 +774,16 @@ impl UserPool {
     /// attribute's values take ([`crate::state::attribute_value_defect`]): the
     /// submitted value is stored under the attribute, so it is judged as a value
     /// of it.
+    ///
+    /// And whatever the pool signs its users in with, a name that has the form of
+    /// one of its ALIAS attributes' values is no username of it at all
+    /// ([`UserPool::alias_format_username_defect`]).
     pub fn username_defect(&self, submitted: &str) -> Option<String> {
+        // The alias namespace is judged for every pool: a name of an aliased
+        // attribute's format is no username of this pool.
+        if let Some(defect) = self.alias_format_username_defect(submitted) {
+            return Some(defect);
+        }
         if self.username_attributes.is_empty() {
             return None;
         }
@@ -740,6 +791,43 @@ impl UserPool {
             Some(attribute) => attribute_value_defect(attribute, submitted).map(str::to_string),
             None => sign_in_name_shape_message(&self.username_attributes),
         }
+    }
+
+    /// Why `submitted` is no USERNAME of this pool because it has the format of a
+    /// value of one of the pool's ALIAS attributes, or `None` when it has no such
+    /// format or the pool aliases no attribute of that format.
+    ///
+    /// `AliasAttributes` are "attributes supported as an alias for this user
+    /// pool" (this service's model) and an alias value names ONE user of the pool
+    /// ([`UserPool::sign_in_name_holder_key`]), so in such a pool a value of that
+    /// attribute's format belongs to the ALIAS namespace: a name of the same
+    /// format would shadow the alias of whichever user holds that value. Amazon
+    /// Cognito therefore refuses such a value wherever a request submits a NAME a
+    /// user is to answer to — the `Username` a registration stores a user under,
+    /// and the `preferred_username` an attribute write stores for one
+    /// ([`PREFERRED_USERNAME_ATTRIBUTE`], itself an alias attribute, so its value
+    /// is a sign-in name too). A name that merely ADDRESSES a stored user is
+    /// unaffected: a `Username` "can be any of their alias attributes"
+    /// (`AdminGetUser.Username`), which is how an alias value resolves its holder.
+    ///
+    /// Only an alias attribute whose values have a format of their own can be
+    /// shadowed ([`alias_format_wording`]), and the format of a submitted value is
+    /// read the one way this service reads one
+    /// ([`crate::state::attribute_shape_of`]).
+    pub fn alias_format_username_defect(&self, submitted: &str) -> Option<String> {
+        let shape = attribute_shape_of(submitted)?;
+        // The pool's ALIAS attributes alone: a pool whose `UsernameAttributes`
+        // name the attribute signs its users in BY that value, so there the
+        // submitted name is the attribute's own value rather than a name
+        // shadowing it.
+        if !self
+            .alias_attributes
+            .iter()
+            .any(|attribute| attribute == shape)
+        {
+            return None;
+        }
+        alias_format_username_message(shape)
     }
 
     /// Whether this pool resolves a username it does not hold through its
@@ -1230,14 +1318,14 @@ impl UserPool {
 
     /// Whether this pool can send an SMS message at all.
     ///
-    /// A text message leaves the pool through the caller its `SmsConfiguration`
-    /// names — the Amazon SNS caller role or the Amazon Web Services End User
-    /// Messaging configuration — which is the ONE reading of that question
-    /// ([`names_an_sms_caller`]). A pool whose configuration names neither, and a
-    /// pool that stores no configuration at all, have nobody to send through, so
-    /// nothing they would deliver by SMS can be delivered.
+    /// A text message leaves the pool over one of the two paths a pool can
+    /// configure for one — the caller its `SmsConfiguration` names or the
+    /// function its `CustomSMSSender` names — which is the ONE reading of that
+    /// question ([`names_an_sms_delivery_path`]). A pool that configures neither
+    /// has nobody to send through and nobody to hand the message to, so nothing
+    /// it would deliver by SMS can be delivered.
     pub fn delivers_sms(&self) -> bool {
-        names_an_sms_caller(self.sms_configuration.as_ref())
+        names_an_sms_delivery_path(self.sms_configuration.as_ref(), Some(&self.lambda_config))
     }
 
     /// Whether `factor` is a first authentication factor this pool admits:
@@ -1569,8 +1657,8 @@ impl UserPool {
 
     /// The modelled view of the stored classic hosted UI branding
     /// `customization` of this pool, rendered from what is stored, with its
-    /// stored logo image located on the endpoint `host` the reading request
-    /// arrived at.
+    /// stored logo image and its stored stylesheet located on the endpoint
+    /// `host` the reading request arrived at.
     pub fn to_ui_customization_type(
         &self,
         customization: &UiCustomization,
@@ -1588,7 +1676,30 @@ impl UserPool {
             css_version: Some(customization.css_version.clone()),
             last_modified_date: Some(to_date_time(customization.last_modified_date)),
             creation_date: Some(to_date_time(customization.creation_date)),
+            // The locator addresses the CSS document THIS level has stored,
+            // under the version it is stored at, so a level holding no
+            // stylesheet publishes none to fetch.
+            css_url: customization.css.as_ref().and_then(|_| {
+                host.and_then(|host| {
+                    hosted_css_url(
+                        host,
+                        &self.id,
+                        &customization.client_id,
+                        &customization.css_version,
+                    )
+                })
+            }),
         }
+    }
+
+    /// The CSS document this pool publishes for `client_id` at version
+    /// `css_version`, which is the stylesheet stored for THAT level at THAT
+    /// version: the locator a read handed out names one level and one version,
+    /// so it serves that level's document and never another's, and never a
+    /// later write's.
+    pub fn hosted_css(&self, client_id: &str, css_version: &str) -> Option<&str> {
+        let stored = self.ui_customizations.get(client_id)?;
+        (stored.css_version == css_version).then_some(stored.css.as_deref()?)
     }
 
     /// The logo image this pool serves for `client_id`, which is the image

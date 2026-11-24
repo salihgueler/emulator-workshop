@@ -26,6 +26,7 @@ pub mod action_resource_types;
 pub mod authorization;
 pub mod credential_report;
 pub mod emulator_clock;
+pub mod entity_descriptions;
 pub mod entity_path;
 pub mod entity_references;
 pub mod identity_provider_metadata;
@@ -34,6 +35,8 @@ pub mod member_forms;
 pub mod mfa_devices;
 pub mod outbound_web_identity_federation;
 pub mod outbound_web_identity_keys;
+pub mod permissions_boundary;
+pub mod policy_arn_identity;
 pub mod policy_document_reports;
 pub mod policy_statement_grammar;
 pub mod reported_entities;
@@ -43,11 +46,18 @@ pub mod service_specific_credential_mint;
 pub mod simulated_decisions;
 pub mod ssh_public_keys;
 pub mod statement_positions;
+pub mod supplied_tags;
+/// The temporary credentials this account has minted and what their CLASS decides: which
+/// kind of credential an access key id names, read by this service's own gate.
+pub mod temporary_credentials;
 pub mod trust_policy;
 pub mod trust_policy_identity_principals;
+pub mod trust_policy_principal_forms;
 pub mod trust_policy_principals;
 pub mod virtual_mfa_devices;
 mod managed_policy_catalog;
+mod saml_metadata;
+pub use saml_metadata::*;
 pub use managed_policy_catalog::*;
 
 pub use account::*;
@@ -55,6 +65,7 @@ pub use account_summary::*;
 pub use action_resource_types::*;
 pub use credential_report::*;
 pub use emulator_clock::*;
+pub use entity_descriptions::*;
 pub use entity_path::*;
 pub use entity_references::*;
 pub use identity_provider_metadata::*;
@@ -63,6 +74,8 @@ pub use member_forms::*;
 pub use mfa_devices::*;
 pub use outbound_web_identity_federation::*;
 pub use outbound_web_identity_keys::*;
+pub use permissions_boundary::*;
+pub use policy_arn_identity::*;
 pub use policy_document_reports::*;
 pub use policy_statement_grammar::*;
 pub use reported_entities::*;
@@ -71,8 +84,11 @@ pub use role_templates::*;
 pub use service_specific_credential_mint::*;
 pub use ssh_public_keys::*;
 pub use statement_positions::*;
+pub use supplied_tags::*;
+pub use temporary_credentials::*;
 pub use trust_policy::*;
 pub use trust_policy_identity_principals::*;
+pub use trust_policy_principal_forms::*;
 pub use trust_policy_principals::*;
 pub use virtual_mfa_devices::*;
 
@@ -493,17 +509,6 @@ const SAML_KEY_USE_SIGNING: &str = "signing";
 /// §4.4.4), so a key's descriptor is exactly this far up and the walk that looks for it
 /// takes a fixed number of steps however deeply a document nests anything else around it.
 const SAML_KEY_DESCRIPTOR_ANCESTRY: usize = 4;
-
-/// How many distinct signing keys one SAML metadata document is read for.
-///
-/// Reading a document is work a REQUEST sizes — `SAMLMetadataDocumentType` admits ten
-/// million characters, which is room for a great many key elements — so the keys read out
-/// of one bound both the work the read costs and the state the provider holds for it. No
-/// published rule bounds how many keys a document may publish, and a deployment publishes
-/// one or two signing keys (a second while it rotates), so a document carrying more than
-/// this has the further ones left unread rather than letting one request choose how much
-/// work reading it is.
-pub const MAX_SIGNING_KEYS_PER_SAML_METADATA: usize = 10;
 
 /// The prefix of a minted `SAMLProviderUUID`. `privateKeyIdType` (which
 /// `GetSAMLProvider$SAMLProviderUUID` targets) is len 22..64 with pattern
@@ -1176,24 +1181,91 @@ impl ScopingPolicies {
     ///
     /// The ONE reading of a resolved scope, so this service's gate and every other service
     /// that decides a request signed with such a credential cannot cap one differently.
+    ///
+    /// For a gate that asks about SEVERAL resources of one request, ask through
+    /// [`Self::prepare`] instead: this reading parses the scope's documents each time it is
+    /// called, and a request addressing many resources would pay that parse per resource.
     #[must_use]
     pub fn decision(
         &self,
         request: &::service_common::iam_authorization::Request<'_>,
     ) -> ::service_common::iam_authorization::Decision {
-        use ::service_common::iam_authorization::{identity_decision, Decision};
+        self.prepare().decision(request)
+    }
 
-        let stated = identity_decision(&self.documents, request);
-        // A scope holding no document caps nothing — unless the mint it came from vends its
-        // permissions through session policies alone, where passing none left the credential
-        // with no permissions at all ([`SessionPolicies::none_means_no_permissions`]), which
-        // is an absence of grant rather than a deny.
-        let caps_nothing =
-            (self.documents.is_empty() && !self.none_means_no_permissions) || self.unreadable;
-        if stated != Decision::Denied && caps_nothing {
+    /// This scope with its documents PARSED ONCE, for a gate that reads it more than once
+    /// per request — the form [`::service_common::iam_authorization::prepare_documents`]
+    /// exists for.
+    #[must_use]
+    pub fn prepare(&self) -> PreparedScopingPolicies {
+        PreparedScopingPolicies {
+            documents: ::service_common::iam_authorization::prepare_documents(&self.documents),
+            caps_nothing: self.caps_nothing(),
+        }
+    }
+
+    /// Whether this scope caps NOTHING, so every reading of it allows the request: a scope
+    /// holding no document — unless the mint it came from vends its permissions through
+    /// session policies alone, where passing none left the credential with no permissions at
+    /// all ([`SessionPolicies::none_means_no_permissions`]), which is an absence of grant
+    /// rather than a deny — and a scope naming a managed session policy whose document this
+    /// emulator does not hold, where refusing on evidence it does not have would deny access
+    /// AWS permits ([`Self::unreadable`]).
+    #[must_use]
+    pub fn caps_nothing(&self) -> bool {
+        (self.documents.is_empty() && !self.none_means_no_permissions) || self.unreadable
+    }
+}
+
+/// A resolved scope whose documents are parsed once, for the gate that reads it several
+/// times while deciding ONE request — once per resource the request addresses.
+///
+/// Both readings a gate needs, in the one place the unprepared
+/// [`ScopingPolicies::decision`] states them, so neither can drift from it: what the scope
+/// says about a request on a NAMED resource ([`Self::decision`]), and whether it allows an
+/// action on any resource at all ([`Self::may_allow_action`]), which is the weaker question
+/// asked where the resource a statement must cover is not known.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedScopingPolicies {
+    /// Every scoping document that could be read, parsed, in the order the mint named them.
+    documents: Vec<::service_common::iam_authorization::PreparedDocument>,
+    /// Carried over from [`ScopingPolicies::caps_nothing`].
+    caps_nothing: bool,
+}
+
+impl PreparedScopingPolicies {
+    /// What this scope says about one request — [`ScopingPolicies::decision`], over the
+    /// documents already parsed.
+    #[must_use]
+    pub fn decision(
+        &self,
+        request: &::service_common::iam_authorization::Request<'_>,
+    ) -> ::service_common::iam_authorization::Decision {
+        use ::service_common::iam_authorization::{identity_decision_prepared, Decision};
+
+        let stated = identity_decision_prepared(&self.documents, request);
+        if stated != Decision::Denied && self.caps_nothing {
             return Decision::Allowed;
         }
         stated
+    }
+
+    /// Whether this scope allows `action` on ANY resource: the weaker question a gate asks
+    /// for a request whose resource it could not read, where a statement scoped to resource
+    /// ARNs may well cover whatever the request addresses
+    /// ([`::service_common::iam_authorization::identity_may_allow_action`]).
+    ///
+    /// A scope that caps nothing allows it, for the reason
+    /// [`ScopingPolicies::caps_nothing`] states; every other scope allows it only by stating
+    /// an `Allow` of the action, so an EMPTY scope on a credential that draws its
+    /// permissions from its session policies alone allows nothing.
+    #[must_use]
+    pub fn may_allow_action(&self, action: &str) -> bool {
+        self.caps_nothing
+            || ::service_common::iam_authorization::identity_may_allow_action(
+                &self.documents,
+                action,
+            )
     }
 }
 
@@ -1565,13 +1637,11 @@ pub const DEFAULT_MINIMUM_PASSWORD_LENGTH: i32 = 6;
 /// a character against: the characters `PasswordPolicy$RequireSymbols` itself lists.
 const PASSWORD_POLICY_SYMBOLS: &str = "!@#$%^&*()_+-=[]{}|'";
 
-/// The same set as the refusal SPELLS it — "! @ # $ % ^ & * ( ) _ + - = [ ] { } | '",
-/// space-separated, exactly as `PasswordPolicy$RequireSymbols` writes it out. Held beside
-/// [`PASSWORD_POLICY_SYMBOLS`] rather than rendered from it so the sentence is the
-/// documented one character for character; `tests/all/account_password_policy.rs` drives a
-/// password carrying each of these symbols and one carrying none, so the two cannot drift
-/// apart unnoticed.
-const PASSWORD_POLICY_SYMBOL_LIST: &str = "! @ # $ % ^ & * ( ) _ + - = [ ] { } | '";
+/// The whole sentence AWS names the `RequireSymbols` rule with. Fixed text: it states the
+/// rule and nothing else — neither the password nor the set of symbols that satisfies it,
+/// which `PasswordPolicy$RequireSymbols` documents and [`PASSWORD_POLICY_SYMBOLS`] decides
+/// the rule by.
+const PASSWORD_SHOULD_HAVE_A_SYMBOL: &str = "Password should have at least one symbol";
 
 impl AccountPasswordPolicy {
     /// The policy an `UpdateAccountPasswordPolicy` request sets, with every member the
@@ -1626,10 +1696,7 @@ impl AccountPasswordPolicy {
                 .chars()
                 .any(|character| PASSWORD_POLICY_SYMBOLS.contains(character))
         {
-            return Some(format!(
-                "Password should have at least one of the following symbols: \
-                 {PASSWORD_POLICY_SYMBOL_LIST}"
-            ));
+            return Some(PASSWORD_SHOULD_HAVE_A_SYMBOL.to_string());
         }
         if self.require_numbers && !password.chars().any(|character| character.is_ascii_digit()) {
             return Some("Password should have at least one numeric character (0 to 9)".to_string());
@@ -1896,8 +1963,20 @@ pub const POLICY_LANGUAGE_VERSION: &str = "2012-10-17";
 /// IAM model carries that label — `CreateServiceLinkedRole$CustomSuffix`'s
 /// documentation only says a suffix "is combined with the service-provided prefix to
 /// form the complete role name" — so the published names are listed here, and a
-/// principal this list does not name falls back to the name
-/// `CreateServiceLinkedRole` derives.
+/// principal this list does not name is one no service has registered a
+/// service-linked role under: `CreateServiceLinkedRole` refuses it rather than
+/// inventing a name AWS publishes for nothing.
+///
+/// This is therefore the REGISTRY of the services that have a service-linked role as
+/// well as the table of what each is called: the two are one fact, and the create
+/// resolves both from here.
+///
+/// It is also, deliberately, a PARTIAL mirror of what AWS publishes — the services this
+/// emulator has met, each with the name its own documentation gives. So a legitimate
+/// service principal this table does not carry yet is refused where AWS would mint, and
+/// that refusal is a MISSING ROW rather than modelled behaviour: the fix is to add the
+/// row, with the name that service's "Using service-linked roles for <service>" page
+/// publishes, in its sorted place — never to let the create invent a name for it.
 ///
 /// This is also the catalog of the roles the OWNING SERVICE keeps provisioned in
 /// the account ([`service_provisioned_role`]), which is why it lives beside the
@@ -2030,6 +2109,17 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
     ),
     ("lex.amazonaws.com", "AWSServiceRoleForLexBots"),
     ("macie.amazonaws.com", "AWSServiceRoleForAmazonMacie"),
+    // [model] service-com-amazonaws-mgn-applicationmigrationservice
+    // `src/state/account_initialization.rs`: an account initialization establishes
+    // this service's own service-linked role for the principal `mgn.amazonaws.com`
+    // before it will serve, which is the prerequisite "Using service-linked roles for
+    // Application Migration Service" names AWSServiceRoleForApplicationMigrationService
+    // — the service's own NAME in mixed case, which its `mgn` endpoint label is no
+    // transformation of.
+    (
+        "mgn.amazonaws.com",
+        "AWSServiceRoleForApplicationMigrationService",
+    ),
     // The AWS Migration Hub family. Each of these services is reached through a
     // HYPHENATED endpoint label (`migrationhub-orchestrator`,
     // `migrationhub-strategy` — the `cloudTrailEventSource` their own Smithy models
@@ -2270,7 +2360,10 @@ pub fn insert_service_linked_role(
         create_date: now(),
         // The service that the role is linked to is the one that can assume it.
         assume_role_policy_document: Some(service_linked_role_trust_policy(service_principal)),
-        description,
+        // The one spelling a record keeps for the absence of a description
+        // ([`held_description`]), so a create that supplied none and one that supplied no
+        // text leave the same record behind.
+        description: held_description(description),
         max_session_duration: Some(DEFAULT_MAX_SESSION_DURATION_SECONDS),
         // A brand-new role carries neither a boundary nor tags, and has never been assumed,
         // so there is no last-used activity to report; only a role created from a role
@@ -4145,6 +4238,35 @@ pub fn service_state<Eng: Send + Sync + 'static>(
         .map(::engine::InMemoryEngine::state::<ComAmazonawsIamAwsidentitymanagementv20100508State>)
 }
 
+/// Hand this service's store the handle to the store the AUTHORIZATION DETAILS of its
+/// refusals are filed in ([`authorization::details`]), which the service that serves
+/// `GetRequestAuthorizationDetails` owns.
+///
+/// Both stores live in the one engine, and this is where that engine is in reach, so the
+/// handle is taken here and held beside this service's own store for the gate — which is
+/// handed that state and no engine — to file a refusal's detail through.
+///
+/// Called ONCE, when the service is built from the engine (`crate::service::EmulatedService`),
+/// not per request: the attach takes this store's lock, and a request path that took it again
+/// while a handler held it would wedge that request. Idempotent — every touch resolves the
+/// same handle onto the same engine, so the first one is kept — and a no-op for an engine
+/// this store cannot be reached through.
+pub fn attach_authorization_details<Eng: Send + Sync + 'static>(engine: &Eng) {
+    let Some(engine) = (engine as &dyn ::std::any::Any).downcast_ref::<::engine::InMemoryEngine>()
+    else {
+        return;
+    };
+    let store =
+        ::engine::InMemoryEngine::state::<ComAmazonawsIamAwsidentitymanagementv20100508State>(
+            engine,
+        );
+    store.lock().authorization_details.attach(
+        ::engine::InMemoryEngine::state::<
+            ::service_com_amazonaws_iamtoolbox_authrequestservice::ComAmazonawsIamtoolboxAuthrequestserviceState,
+        >(engine),
+    );
+}
+
 /// How many characters an account property key may carry: `accountPropertyKeyType` is
 /// length 1..50 (`smithy_query(query="shape", shape="accountPropertiesMapType")`). A map
 /// KEY's own constraints are outside the framework's constraint walk, so the operation
@@ -4200,6 +4322,20 @@ pub fn account_property_namespace(key: &str) -> Option<&str> {
     let names_one_property =
         !namespace.is_empty() && !property_name.is_empty() && !property_name.contains('/');
     names_one_property.then_some(namespace)
+}
+
+/// How a write carrying a key that is not qualified as `Namespace/PropertyName` is refused:
+/// the `InvalidInputException` message, whose fixed text is `Property key must be in format
+/// Namespace/PropertyName: ` followed by the submitted key.
+///
+/// The key this names is one the model's own constraints ADMIT — the published pattern does
+/// not require the separator — so the rule it broke is the one
+/// [`account_property_namespace`] reads, which this operation states in prose rather than in
+/// a constraint, and the refusal is therefore the modelled one for "an invalid … value …
+/// supplied for an input parameter" rather than the code a value outside a modelled bound is
+/// answered under.
+pub fn unqualified_account_property_key(key: &str) -> String {
+    format!("Property key must be in format Namespace/PropertyName: {key}")
 }
 
 /// One account-property NAMESPACE this service serves, with the properties it carries and
@@ -4315,9 +4451,9 @@ fn held_tags(held: Option<&Vec<Tag>>) -> &[Tag] {
 /// (`TagRole`), so a supplied key REPLACES the held value in place — the held
 /// order is preserved and only a key the entity does not hold yet is appended.
 /// Keys compare exactly: "tag keys and values are case sensitive" ("Tagging IAM
-/// resources", IAM User Guide), so two spellings of one word are two tags. A key
-/// repeated inside one request settles on its LAST value, the same way a second
-/// call would overwrite the first.
+/// resources", IAM User Guide), so two spellings of one word are two tags. A list
+/// naming one key twice never reaches here: it is refused before anything is read
+/// or written ([`supplied_tags::has_duplicate_tag_key`]).
 ///
 /// The merged set is what the bound is taken against, so re-tagging a held key is
 /// never refused however many tags the entity already carries.
@@ -4641,11 +4777,13 @@ pub(crate) fn names_something(element: Option<&::serde_json::Value>) -> bool {
 /// policy document asks (`::service_common::iam_policy::PolicyValueDefect`), which carries
 /// the sentence AWS answers an INLINE policy write with. IAM words one of them differently
 /// for a MANAGED policy: an `Effect` the language does not define is reported as an error
-/// in the policy's syntax ([`SYNTAX_ERRORS_IN_POLICY`]) where the inline write is refused
-/// the parse-stage sentence — recorded behaviour for a `CreatePolicy` whose statement
-/// declares an effect outside the two the language defines, beside the recorded inline
-/// write that carries the other sentence for the same clause. Every other clause is worded
-/// alike for both, so this is the one mapping and not a second table.
+/// in the policy's syntax ([`SYNTAX_ERRORS_IN_POLICY`]) whichever way the document misses
+/// the two words it defines — where the inline write answers the parse-stage sentence for
+/// one of those words spelled in another case — recorded behaviour for a `CreatePolicy`
+/// whose statement declares an effect outside the two the language defines, beside the
+/// recorded inline write that carries the other sentence for the miscased spelling. Every
+/// other clause is worded alike for both, so this is the one mapping and not a second
+/// table.
 ///
 /// The ONE definition of that wording, shared by both operations that write a managed
 /// policy's document: `CreatePolicy` and `CreatePolicyVersion`.
@@ -4653,7 +4791,8 @@ pub fn managed_policy_value_message(
     defect: &::service_common::iam_policy::PolicyValueDefect,
 ) -> String {
     match defect {
-        ::service_common::iam_policy::PolicyValueDefect::UnreadableEffect => {
+        ::service_common::iam_policy::PolicyValueDefect::UnreadableEffect
+        | ::service_common::iam_policy::PolicyValueDefect::MiscasedEffect => {
             SYNTAX_ERRORS_IN_POLICY.to_string()
         }
         other => other.message(),
@@ -4674,159 +4813,6 @@ pub fn managed_policy_value_message(
 /// policy's document: `CreatePolicy` and `CreatePolicyVersion`.
 pub fn managed_policy_document_defect(document: &str) -> Option<PolicyDocumentDefect> {
     identity_policy_document_defect(document)
-}
-
-/// What IAM reads out of a SAML provider's metadata document.
-///
-/// `CreateSAMLProvider` has to READ the document rather than store it blindly, because
-/// what a provider reports about itself comes from it: "that document includes the
-/// issuer's name, expiration information, and keys" (`CreateSAMLProvider`), and the
-/// expiration is what `GetSAMLProvider$ValidUntil` answers.
-#[derive(Debug, Clone)]
-pub struct SamlMetadata {
-    /// The root descriptor's `validUntil`, when the document carries one: the instant
-    /// the metadata — and so the provider — stops being valid.
-    pub valid_until: Option<::aws_smithy_types::DateTime>,
-    /// "The issuer's name": the entity descriptor's `entityID`
-    /// (`CreateSAMLProvider$SAMLMetadataDocument`, OASIS "Metadata for SAML V2.0" §2.3),
-    /// which is the name the provider's own messages carry as their `Issuer`.
-    pub entity_id: String,
-    /// The "keys" the document publishes for SIGNING: the base64 of each DER X.509
-    /// certificate an `X509Certificate` element inside a signing `KeyDescriptor` carries,
-    /// in document order, once per distinct certificate and at most
-    /// [`MAX_SIGNING_KEYS_PER_SAML_METADATA`] of them. These are the certificates a reader
-    /// of this metadata checks a message from the provider against, so a document
-    /// publishing none can verify nothing.
-    pub signing_certificates: Vec<String>,
-}
-
-/// Read `document` as a SAML 2.0 metadata document, or `None` when it is not one.
-///
-/// A metadata document is "an XML document generated by an identity provider (IdP) that
-/// supports SAML 2.0" whose root is an entity (or entities) descriptor in the SAML
-/// metadata namespace ([`SAML_METADATA_NAMESPACE`]) and which "includes the issuer's
-/// name" — the entity descriptor's `entityID`
-/// (`CreateSAMLProvider$SAMLMetadataDocument`, OASIS "Metadata for SAML V2.0" §2.3).
-/// So a document that is not well-formed XML, is rooted at something else, or names no
-/// issuer describes no identity provider, and the operation taking it is refused as
-/// having been "supplied an invalid … value … for an input parameter"
-/// (`InvalidInputException`).
-///
-/// Validation deliberately stops there: the keys and endpoints BELOW the descriptor are
-/// not checked, so a 200 from an operation taking a metadata document is the claim
-/// "this is SAML 2.0 metadata for an issuer", not "every binding in it is usable".
-/// This is the ONE definition of the rule, shared by every operation that accepts a
-/// metadata document.
-///
-/// WHICH of those it was is deliberately not reported: the refusal is
-/// [`INVALID_SAML_METADATA_DOCUMENT`], one fixed sentence for every way a document can
-/// fail to be SAML 2.0 metadata, so no reader of the document can put its own diagnostics
-/// on the wire.
-pub fn parse_saml_metadata(document: &str) -> Option<SamlMetadata> {
-    let parsed = ::roxmltree::Document::parse(document).ok()?;
-    let root = parsed.root_element();
-    let in_metadata_namespace = |node: &::roxmltree::Node<'_, '_>, local: &str| {
-        node.tag_name().namespace() == Some(SAML_METADATA_NAMESPACE)
-            && node.tag_name().name() == local
-    };
-    // The descriptor that names the issuer: the root itself for a document describing
-    // one entity, or the first entity descriptor nested in a group of them.
-    let entity = if in_metadata_namespace(&root, SAML_ENTITY_DESCRIPTOR) {
-        root
-    } else if in_metadata_namespace(&root, SAML_ENTITIES_DESCRIPTOR) {
-        root.descendants()
-            .find(|node| in_metadata_namespace(node, SAML_ENTITY_DESCRIPTOR))?
-    } else {
-        return None;
-    };
-    if entity
-        .attribute(SAML_ENTITY_ID_ATTRIBUTE)
-        .is_none_or(str::is_empty)
-    {
-        return None;
-    }
-    let entity_id = entity
-        .attribute(SAML_ENTITY_ID_ATTRIBUTE)
-        .unwrap_or_default()
-        .to_string();
-    // The keys the document publishes for SIGNING, each an `X509Certificate` of the XML
-    // signature namespace (W3C "XML Signature Syntax and Processing" §4.4.4), with the
-    // whitespace a PEM-wrapped body carries removed so the value is the base64 the element
-    // means. A key published for ENCRYPTION only is not one of them: a reader of this
-    // metadata verifies a message from the provider against its SIGNING keys, and a
-    // `KeyDescriptor` says which a key is (OASIS "Metadata for SAML V2.0" §2.4.1.1) —
-    // where saying nothing means both. One key is one entry however many descriptors
-    // publish it, because what the entry identifies is the KEY.
-    //
-    // Reading one document is work a REQUEST sizes, so every step of it is bounded by the
-    // document rather than by the square of it: membership is asked of a set rather than of
-    // the keys collected so far, the set holds at most
-    // [`MAX_SIGNING_KEYS_PER_SAML_METADATA`] entries because the walk stops once that many
-    // distinct keys are read, and the descriptor above a key is looked for a fixed number
-    // of steps up ([`publishes_signing_key`]) rather than along however deep the document
-    // nests.
-    let mut read_keys: BTreeSet<String> = BTreeSet::new();
-    let signing_certificates: Vec<String> = entity
-        .descendants()
-        .filter(|node| {
-            node.tag_name().namespace() == Some(XML_SIGNATURE_NAMESPACE)
-                && node.tag_name().name() == XML_SIGNATURE_CERTIFICATE
-                && publishes_signing_key(node)
-        })
-        .filter_map(|node| node.text())
-        .map(|text| text.split_whitespace().collect::<String>())
-        .filter(|text| !text.is_empty())
-        // `contains` before `insert` so a key the document repeats is not COPIED again to
-        // be rejected: `insert` would answer the same, after cloning the whole body.
-        .filter(|text| !read_keys.contains(text.as_str()) && read_keys.insert(text.clone()))
-        .take(MAX_SIGNING_KEYS_PER_SAML_METADATA)
-        .collect();
-    // "Expiration information": `validUntil` on the root descriptor, or on the entity
-    // descriptor itself when the root is a group that carries none. It is an
-    // `xs:dateTime`, so it may state a UTC offset rather than `Z` (XML Schema Part 2,
-    // §3.2.7) — read through the ONE reader every service with a text timestamp shares.
-    let valid_until = match root
-        .attribute(SAML_VALID_UNTIL_ATTRIBUTE)
-        .or_else(|| entity.attribute(SAML_VALID_UNTIL_ATTRIBUTE))
-    {
-        None => None,
-        Some(text) => Some(parse_xs_date_time(text)?),
-    };
-    Some(SamlMetadata {
-        valid_until,
-        entity_id,
-        signing_certificates,
-    })
-}
-
-/// Whether the `X509Certificate` node `certificate` publishes one of the entity's SIGNING
-/// keys.
-///
-/// A key sits inside a `KeyDescriptor`, whose optional `use` says what the key is for, and
-/// "the absence of this attribute signifies that the contained key may be used for both
-/// encryption and signing" (OASIS "Metadata for SAML V2.0" §2.4.1.1) — so a descriptor
-/// saying nothing, or saying `signing`, publishes a signing key, and one saying anything
-/// else does not. A key published outside any descriptor is not one of the entity's
-/// published keys at all.
-///
-/// The descriptor is looked for a FIXED number of steps up
-/// ([`SAML_KEY_DESCRIPTOR_ANCESTRY`]), never along the whole ancestry: the vocabulary fixes
-/// how far above a key its descriptor sits, so the cost of reading a document stays
-/// proportional to the document rather than to the keys in it times the depth it nests
-/// them at — a product a request would otherwise choose both factors of.
-fn publishes_signing_key(certificate: &::roxmltree::Node<'_, '_>) -> bool {
-    certificate
-        .ancestors()
-        .take(SAML_KEY_DESCRIPTOR_ANCESTRY)
-        .find(|node| {
-            node.tag_name().namespace() == Some(SAML_METADATA_NAMESPACE)
-                && node.tag_name().name() == SAML_KEY_DESCRIPTOR
-        })
-        .is_some_and(|descriptor| {
-            descriptor
-                .attribute(SAML_KEY_USE_ATTRIBUTE)
-                .is_none_or(|purpose| purpose == SAML_KEY_USE_SIGNING)
-        })
 }
 
 /// The message IAM refuses an operation taking a `SAMLMetadataDocument` with when the

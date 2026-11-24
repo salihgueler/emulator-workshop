@@ -27,7 +27,7 @@
 //!   answered with a bare HTTP 413 instead of reaching a handler — and, for every other
 //!   request, [`QueryCompatibleErrors`], which is NOT a re-route: the key and the handler
 //!   stay the generated routing table's, and the wrapper only completes the error envelope
-//!   this `awsQueryCompatible` service owes a client that asked for the legacy query code.
+//!   this `awsQueryCompatible` service owes on every error it answers.
 //! - `override_refusal` — how this service words a request the framework refused
 //!   before any handler ran. The default returns `None`, keeping the framework's
 //!   wording. See the inline note on that method for how to reword.
@@ -49,7 +49,14 @@
 /// queue-level call it serves, and the routing table those calls are served through.
 pub mod management_events;
 
+/// The AWS Query protocol this endpoint serves the same API over, beside `awsJson1_0`.
+pub mod query_protocol;
+
+/// The answer to a request body this endpoint's JSON wire could not read at all.
+pub mod serialization_faults;
+
 use management_events::AuditedDefinition;
+use query_protocol::{QueryServedApi, QueryServedDefinition};
 use smithy_server_runtime::{
     http, BoxFuture, ErasedOperation, ErasedServiceDefinition, OperationContext, Refusal, Refused,
     Service, Violation, ViolationKind,
@@ -68,15 +75,21 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// onto the account's default event bus while a trail of the Region is logging calls
     /// of its kind (see [`management_events`]). Identity, the protocol and every framework
     /// error renderer stay the generated entry's.
-    entry: AuditedDefinition<crate::ServiceDefinition<Eng>>,
+    entry: QueryServedDefinition<AuditedDefinition<crate::ServiceDefinition<Eng>>>,
     /// The transport's answer to a request body above [`max_request_body_bytes`], held
     /// here because [`Service::override_operation`] hands back a reference borrowed from
     /// `&self`.
     oversized: RequestEntityTooLarge,
+    /// The answer to a request whose declared media type this endpoint reads no document in,
+    /// held here for the same reason.
+    unreadable: MediaTypeNotServed,
     /// Every other request's modelled operation, served through the wrapper that completes
     /// this service's error envelope ([`QueryCompatibleErrors`]), held here for the same
     /// reason.
     query_compatible: QueryCompatibleErrors<Eng>,
+    /// The same operations served in the AWS Query protocol, for a request that arrives in
+    /// it (see [`query_protocol`]), held here for the same reason.
+    query_served: QueryServedApi<Eng>,
 }
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
@@ -90,11 +103,13 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         // filed beside them unrecorded (see [`management_events::audited_table`]).
         let audited = management_events::audited_table(&engine);
         Self {
-            entry: AuditedDefinition::new(
+            entry: QueryServedDefinition::new(AuditedDefinition::new(
                 crate::ServiceDefinition::new(Arc::clone(&engine)),
                 audited,
-            ),
+            )),
             oversized: RequestEntityTooLarge,
+            unreadable: MediaTypeNotServed,
+            query_served: QueryServedApi::new(Arc::clone(&engine)),
             query_compatible: QueryCompatibleErrors { engine },
         }
     }
@@ -107,11 +122,23 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         &self,
         req: &aws_smithy_runtime_api::http::Request,
     ) -> Option<&dyn ErasedOperation> {
-        let key = self.entry.protocol().routing_key(req).ok()?;
+        let key = self.entry.wire_protocol(req).protocol().routing_key(req).ok()?;
         self.entry
             .routing_table()
             .get(key)
             .map(|_| &self.query_compatible as &dyn ErasedOperation)
+    }
+
+    /// The surface that serves `req` in the AWS Query protocol, or `None` when the
+    /// request's `Action` names no operation of this API — which is the framework's routing
+    /// failure, worded in that protocol's own envelope.
+    fn serving_the_query_api(
+        &self,
+        req: &aws_smithy_runtime_api::http::Request,
+    ) -> Option<&dyn ErasedOperation> {
+        self.query_served
+            .names_the_operation(req)
+            .then_some(&self.query_served as &dyn ErasedOperation)
     }
 }
 
@@ -225,14 +252,8 @@ impl ErasedOperation for RequestEntityTooLarge {
 }
 
 /// The response header a service whose model carries `awsQueryCompatible` reports the
-/// legacy query error code in, for a client that asked for it.
+/// legacy query error code in, on every error it answers.
 const QUERY_ERROR_HEADER: &str = "x-amzn-query-error";
-
-/// The request header a query-compatible SDK opts into that report with.
-const QUERY_MODE_HEADER: &str = "x-amzn-query-mode";
-
-/// The value that opt-in carries.
-const QUERY_MODE_ON: &str = "true";
 
 /// The fault side the report names for a refusal the CALLER caused — every 4xx.
 const SENDER_FAULT: &str = "Sender";
@@ -248,50 +269,31 @@ const FIRST_FAILURE_STATUS: u16 = 400;
 const FIRST_SERVER_FAULT_STATUS: u16 = 500;
 
 /// The modelled class this service words a refused attribute NAME with ([`refusal_for`]),
-/// and — because the model defaults that shape's `awsQueryError` binding — the legacy query
-/// code of the same class.
+/// whose legacy query code is that same name because the model defaults the shape's
+/// `awsQueryError` binding ([`modelled_query_error_code`]).
 const UNKNOWN_ATTRIBUTE_NAME: &str = "InvalidAttributeName";
 
-/// Every error class this service words a BOUNDARY refusal with: what [`refusal_for`] can
-/// answer, which is also the only error a response carries no legacy code for by the time
-/// it leaves the framework. Each entry is BOTH the shape name the renderer writes into
-/// `__type` and the legacy query code of that class, because the model defaults the
-/// `awsQueryError` binding of every shape named here.
-const BOUNDARY_REFUSAL_CLASSES: &[&str] = &[UNKNOWN_ATTRIBUTE_NAME];
-
-/// Whether `req` asked for the legacy query error report.
+/// The legacy query code of the error class the answer `resp` names, and `None` for an
+/// answer that names no class of this service's API.
 ///
-/// A query-compatible SDK sends the opt-in on every request it makes to this service; a
-/// native JSON client sends nothing, and gets the unadorned JSON error. The report is
-/// additive, so only the opt-in decides — nothing of the answer is withheld without it.
-fn asked_for_the_query_error(req: &aws_smithy_runtime_api::http::Request) -> bool {
-    req.headers()
-        .get(QUERY_MODE_HEADER)
-        .is_some_and(|value| value.eq_ignore_ascii_case(QUERY_MODE_ON))
-}
-
-/// The legacy query code the answer `resp` owes, when it is an error this service worded
-/// at the BOUNDARY — and `None` for every other answer.
-///
-/// Only the boundary refusal is read here, and that is the whole point of reading a
-/// response at all: every error the per-operation sequence renders states its own legacy
-/// code through the error channel ([`crate::scaffolded`]'s `query_error_code`), so the
-/// framework has already reported it. A refusal the constraint walk raised is rendered
-/// OUTSIDE that sequence, from a code and a message alone ([`refusal_for`]), with no error
-/// value left to ask — so the class is recovered from the `__type` the renderer wrote, and
-/// only for the classes that seam words ([`BOUNDARY_REFUSAL_CLASSES`]).
+/// The class is read from the `__type` the renderer wrote, which is the one name every layer
+/// that can answer an error states: a handler's modelled error, a refusal the constraint
+/// walk raised and this service reworded ([`refusal_for`]) — rendered OUTSIDE the
+/// per-operation sequence, from a code and a message alone, with no error value left to ask
+/// — and a parameter refusal of the request-validation framework in front of this service.
+/// The code itself comes from the MODEL for a class the model declares
+/// ([`modelled_query_error_code`]) and from the error channel that words the others
+/// ([`crate::scaffolded::legacy_query_code_of_shape`]) for the rest, so no name is invented
+/// here.
 ///
 /// A body naming anything else is left without a report rather than given a guessed one: the
-/// framework's own refusal classes (its generic validation failure, the scaffold's 501) are
-/// not error classes of this service's API, so they have no legacy code to name.
-fn boundary_refusal_code(resp: &aws_smithy_runtime_api::http::Response) -> Option<&'static str> {
+/// framework's own classes (its generic validation failure, the scaffold's 501) are not
+/// error classes of this service's API, so they have no legacy code to name.
+fn legacy_query_code(resp: &aws_smithy_runtime_api::http::Response) -> Option<&'static str> {
     let document: serde_json::Value = serde_json::from_slice(resp.body().bytes()?).ok()?;
-    let shape = document.get("__type")?.as_str()?;
-    let local = shape.split('#').next_back().unwrap_or(shape);
-    BOUNDARY_REFUSAL_CLASSES
-        .iter()
-        .find(|class| **class == local)
-        .copied()
+    let named = document.get(TYPE_MEMBER)?.as_str()?.trim();
+    modelled_query_error_code(named.split('#').next_back().unwrap_or(named))
+        .or_else(|| crate::scaffolded::legacy_query_code_of_shape(named))
 }
 
 /// The body member the JSON error renderers name the error shape in.
@@ -304,19 +306,42 @@ const TYPE_MEMBER: &str = "__type";
 /// COMPILE-TIME read of that file: a model that moves fails this crate's build.
 const MODEL: &str = include_str!("../smithy-model/com-amazonaws-sqs-amazonsqs.json");
 
-/// The fully qualified shape id this service's model declares for the error shape whose local
-/// name is `local`, or `None` when its model declares no error shape of that name.
+/// The trait a model binds an error shape's LEGACY query code with, and the member of that
+/// trait holding the code.
 ///
-/// The map is built once per process, out of the model's own shapes: every shape it marks
-/// with `@error`, under the local name the JSON renderer writes into `__type` and the
-/// qualified id the model gives it. A name the model declares no error shape for — the
-/// request-validation framework's own classes, which already name their own package, and the
-/// scaffold's synthetic signal — is not one of this service's classes and is answered as the
-/// layer that built it wrote it.
-fn modelled_error_id(local: &str) -> Option<&'static str> {
-    static IDS: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
+/// A class a query-era client knows by another name than its shape — a queue that does not
+/// exist — is bound here; a class the model leaves unbound is known by the error shape's own
+/// name, which is what [`ModelledClass::query_code`] falls back to.
+const QUERY_ERROR_TRAIT: &str = "aws.protocols#awsQueryError";
+const QUERY_ERROR_TRAIT_CODE: &str = "code";
+
+/// The trait a model marks an error shape with.
+const ERROR_TRAIT: &str = "smithy.api#error";
+
+/// One error class of this service's model, under the local name the JSON renderer writes
+/// into `__type`: the two names `awsQueryCompatible` makes a client know one class by.
+#[derive(Debug)]
+struct ModelledClass {
+    /// The fully qualified shape id the model declares for the class, which is what a modern
+    /// client resolves its typed exception from.
+    shape_id: String,
+    /// The legacy query code a query-era client knows the class by: the model's own
+    /// `awsQueryError` code where it binds one, and the error shape's own name where the
+    /// model defaults that binding.
+    query_code: String,
+}
+
+/// Every error class this service's model declares, built once per process out of the
+/// model's own shapes: every shape it marks with `@error`, under the local name the JSON
+/// renderer writes into `__type`.
+///
+/// A name the model declares no error shape for — the request-validation framework's own
+/// classes, which already name their own package, and the scaffold's synthetic signal — is
+/// not one of this service's classes and is answered as the layer that built it wrote it.
+fn modelled_classes() -> &'static std::collections::BTreeMap<String, ModelledClass> {
+    static CLASSES: std::sync::OnceLock<std::collections::BTreeMap<String, ModelledClass>> =
         std::sync::OnceLock::new();
-    IDS.get_or_init(|| {
+    CLASSES.get_or_init(|| {
         let shapes = serde_json::from_str::<serde_json::Value>(MODEL)
             .ok()
             .and_then(|document| document.get("shapes").cloned());
@@ -330,16 +355,44 @@ fn modelled_error_id(local: &str) -> Option<&'static str> {
                     && shape
                         .get("traits")
                         .and_then(serde_json::Value::as_object)
-                        .is_some_and(|traits| traits.contains_key("smithy.api#error"))
+                        .is_some_and(|traits| traits.contains_key(ERROR_TRAIT))
             })
-            .filter_map(|(id, _)| {
+            .filter_map(|(id, shape)| {
                 let name = id.split('#').next_back()?;
-                (!name.is_empty()).then(|| (name.to_string(), id.clone()))
+                if name.is_empty() {
+                    return None;
+                }
+                let bound = shape
+                    .get("traits")
+                    .and_then(|traits| traits.get(QUERY_ERROR_TRAIT))
+                    .and_then(|binding| binding.get(QUERY_ERROR_TRAIT_CODE))
+                    .and_then(serde_json::Value::as_str);
+                Some((
+                    name.to_string(),
+                    ModelledClass {
+                        shape_id: id.clone(),
+                        query_code: bound.unwrap_or(name).to_string(),
+                    },
+                ))
             })
             .collect()
     })
-    .get(local)
-    .map(String::as_str)
+}
+
+/// The fully qualified shape id this service's model declares for the error shape whose local
+/// name is `local`, or `None` when its model declares no error shape of that name.
+fn modelled_error_id(local: &str) -> Option<&'static str> {
+    modelled_classes()
+        .get(local)
+        .map(|class| class.shape_id.as_str())
+}
+
+/// The legacy query code this service's model gives the error shape whose local name is
+/// `local`, or `None` when its model declares no error shape of that name.
+pub(crate) fn modelled_query_error_code(local: &str) -> Option<&'static str> {
+    modelled_classes()
+        .get(local)
+        .map(|class| class.query_code.as_str())
 }
 
 /// `resp` with the error class its body names stated in FULL — the qualified shape id this
@@ -392,48 +445,51 @@ fn qualified_type_document(mut document: serde_json::Value) -> Option<Vec<u8>> {
     serde_json::to_vec(&document).ok()
 }
 
-/// `resp` as this `awsQueryCompatible` service answers it: the error class named in full in
-/// the body ([`naming_the_class_in_full`]), and its legacy query code reported in the header
-/// for a client that asked for one ([`reporting_the_query_error`]).
+/// `resp` as this `awsQueryCompatible` service answers it: a body the JSON wire could not
+/// read answered as the deserialization fault it is
+/// ([`serialization_faults::answering_a_deserialization_fault`]), the error class named in
+/// full in the body ([`naming_the_class_in_full`]) and its legacy query code reported in
+/// the header ([`reporting_the_query_error`]).
 ///
 /// A success names no class and passes through untouched.
 fn completing_the_envelope(
-    req: &aws_smithy_runtime_api::http::Request,
     resp: aws_smithy_runtime_api::http::Response,
 ) -> aws_smithy_runtime_api::http::Response {
     if resp.status().as_u16() < FIRST_FAILURE_STATUS {
         return resp;
     }
-    reporting_the_query_error(req, naming_the_class_in_full(resp))
+    let resp = serialization_faults::answering_a_deserialization_fault(resp);
+    reporting_the_query_error(naming_the_class_in_full(resp))
 }
 
-/// `resp` with the legacy query error report added, for a request that asked for one.
+/// `resp` with the legacy query error report added.
 ///
-/// `awsQueryCompatible` names an error class TWICE: the body's `__type` names the error
+/// `awsQueryCompatible` names an error class TWICE, and an error answer of such a service
+/// carries BOTH names whatever the request asked for: the body's `__type` names the error
 /// SHAPE, and this header reports the legacy query code of the same class beside the fault
 /// side — `Sender` for a refusal the caller caused, `Receiver` for a failure this service
 /// caused — which is the only place a client still speaking the query vocabulary can
-/// recover the code from, since the body carries a shape id instead.
+/// recover the code from, since the body carries a shape id instead. Nothing of the REQUEST
+/// decides it: a client that sends no opt-in reads the class out of the same two names as
+/// one that does, so two SDKs cannot disagree about one answer.
 ///
-/// The framework's own per-operation sequence already writes this header from the error
-/// value's own legacy code, so a response that carries one keeps it. What is left for this
-/// to complete is the refusal the framework renders OUTSIDE that sequence
-/// ([`boundary_refusal_code`]).
+/// The framework's own per-operation sequence writes this header from the error value's own
+/// legacy code for a request that opted in, so a response that already carries the report
+/// keeps it; every other error answer — including the refusal the framework renders OUTSIDE
+/// that sequence — is reported here, from the class its body names ([`legacy_query_code`]).
 ///
 /// A success is left alone (there is no class to name), and so is a header the HTTP layer
 /// will not carry: a report that could not be built costs the answer its header, never the
 /// answer.
 fn reporting_the_query_error(
-    req: &aws_smithy_runtime_api::http::Request,
     mut resp: aws_smithy_runtime_api::http::Response,
 ) -> aws_smithy_runtime_api::http::Response {
     if resp.status().as_u16() < FIRST_FAILURE_STATUS
         || resp.headers().get(QUERY_ERROR_HEADER).is_some()
-        || !asked_for_the_query_error(req)
     {
         return resp;
     }
-    let Some(code) = boundary_refusal_code(&resp) else {
+    let Some(code) = legacy_query_code(&resp) else {
         return resp;
     };
     let fault = if resp.status().as_u16() >= FIRST_SERVER_FAULT_STATUS {
@@ -500,7 +556,7 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for QueryCompatibleErrors<Eng> 
                 // claimed the key.
                 None => svc.definition().routing_error_response(req),
             };
-            let answered = completing_the_envelope(req, response);
+            let answered = completing_the_envelope(response);
             // Every response an AWS service sends NAMES the request it answered, in the
             // header this protocol reports that id in (`x-amzn-RequestId`) — on a success
             // exactly as on a failure, which is where an SDK reads the response's own
@@ -526,24 +582,150 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for QueryCompatibleErrors<Eng> 
     }
 }
 
+/// The error class this endpoint answers a JSON request whose target it cannot resolve to
+/// an operation, named by the shape id of the request framework in front of Amazon SQS —
+/// the same framework the parameter classes in [`crate::scaffolded`] are named by.
+const UNKNOWN_OPERATION_SHAPE_ID: &str = "com.amazon.coral.service#UnknownOperationException";
+
+/// The status that refusal carries: the caller named no operation of this API, which is a
+/// fault in the request.
+const UNKNOWN_OPERATION_STATUS: u16 = 400;
+
+/// The content type the `awsJson1_0` wire carries a document in, which this refusal is
+/// answered as.
+const JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
+
+/// The refusal of a JSON request this endpoint cannot resolve an operation for: the class
+/// alone, which is the whole document — no `message` member, because there is no parameter,
+/// value or header for one to be about.
+fn unknown_operation_response() -> aws_smithy_runtime_api::http::Response {
+    let body = ::serde_json::json!({ TYPE_MEMBER: UNKNOWN_OPERATION_SHAPE_ID }).to_string();
+    let mut resp = aws_smithy_runtime_api::http::Response::new(
+        aws_smithy_runtime_api::http::StatusCode::try_from(UNKNOWN_OPERATION_STATUS)
+            .expect("400 is a status code"),
+        aws_smithy_types::body::SdkBody::from(body),
+    );
+    let _ = resp.headers_mut().try_insert("content-type", JSON_CONTENT_TYPE);
+    resp
+}
+
+/// The media types this endpoint reads a request document in: its `awsJson1_0` wire's own
+/// (`application/x-amz-json-1.0`) and the AWS Query protocol's form encoding
+/// ([`query_protocol`]). A request DECLARING anything else carries no document either
+/// protocol of this endpoint can read ([`MediaTypeNotServed`]).
+///
+/// The JSON entry is the FAMILY and not the one version: `application/x-amz-json-1.1` names
+/// the same JSON document in the next version of the same protocol, which this codec reads
+/// unchanged — the version decides how an error is framed, not what a request document
+/// looks like — so a client of an adjacent version is served rather than refused. A media
+/// type from another protocol family (a plain JSON document, XML, CBOR, text) is a document
+/// neither of this endpoint's protocols carries, and is the refusal's subject.
+const READ_MEDIA_TYPES: &[&str] = &[
+    "application/x-amz-json",
+    ::service_common::query_wire_form::QUERY_CONTENT_TYPE,
+];
+
+/// Whether this endpoint reads a document in the media type `req` DECLARES.
+///
+/// A request that declares none has stated nothing to disagree with and is read in this
+/// service's own protocol, which is the only one its model declares; one that declares a
+/// media type neither of this endpoint's protocols carries a document in names no operation
+/// of this API, whatever its target header says.
+fn reads_the_declared_media_type(req: &aws_smithy_runtime_api::http::Request) -> bool {
+    let Some(declared) = req.headers().get("content-type") else {
+        return true;
+    };
+    let declared = declared.trim().to_ascii_lowercase();
+    READ_MEDIA_TYPES
+        .iter()
+        .any(|read| declared.starts_with(read))
+}
+
+/// The answer to a request whose declared media type carries no document this endpoint
+/// reads: HTTP 404 naming the class an AWS endpoint answers for a request it could resolve
+/// no operation for, as the ONE element that answer carries
+/// ([`UNKNOWN_OPERATION_DOCUMENT`]).
+///
+/// Nothing was read, so there is no operation to name and no parameter to report. It is
+/// shaped as an operation only because the router names one before anything can be
+/// answered; nothing of this service's model reaches it, it deserializes no input and it
+/// writes nothing.
+///
+/// [`ErasedOperation::auth_schemes`] is left at its default `None` for the same reason
+/// [`RequestEntityTooLarge`] leaves it there: routing a request here never weakens what
+/// must sign it.
+#[derive(Debug)]
+struct MediaTypeNotServed;
+
+/// The status that refusal carries.
+const MEDIA_TYPE_NOT_SERVED: u16 = 404;
+
+/// The whole document that refusal carries: the class as its own empty element, which is
+/// what an AWS endpoint answers a request it resolved no operation for in a media type it
+/// reads no document in — not the JSON envelope, because nothing said the caller would read
+/// one.
+const UNKNOWN_OPERATION_DOCUMENT: &str = "<UnknownOperationException/>\n";
+
+impl ErasedOperation for MediaTypeNotServed {
+    fn run<'r>(
+        &'r self,
+        _svc: &'r dyn Service,
+        _req: &'r aws_smithy_runtime_api::http::Request,
+        _ctx: &'r OperationContext<'r>,
+    ) -> BoxFuture<'r, aws_smithy_runtime_api::http::Response> {
+        Box::pin(async move {
+            let mut resp = aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(MEDIA_TYPE_NOT_SERVED)
+                    .expect("404 is a status code"),
+                aws_smithy_types::body::SdkBody::from(UNKNOWN_OPERATION_DOCUMENT),
+            );
+            let _ = resp.headers_mut().try_insert("content-type", "text/xml");
+            resp
+        })
+    }
+}
+
 /// The error Amazon SQS names for a value the boundary validator refused, or `None` to
 /// leave the framework's wording in place.
 ///
-/// One case, and it is model-driven rather than keyed to a member name: a value
-/// outside `QueueAttributeName`'s value set is an attribute name that does not exist,
-/// which this service's model has an error shape for — `InvalidAttributeName`, "The
-/// specified attribute doesn't exist." (HTTP 400, the same status the refusal already
-/// carries). Every operation that takes attribute names reaches it through the same
-/// enum, so matching on the refused value SET covers all of them without naming one.
+/// Two cases, both model-driven rather than keyed to a member name:
+///
+/// * A member the operation REQUIRES and the request did not supply. Amazon SQS answers that
+///   under the code its documentation carries for an absent parameter — `MissingParameter`,
+///   named in the body by the shape id of the request-validation framework in front of it
+///   ([`crate::scaffolded::MISSING_PARAMETER_SHAPE_ID`]) — with the one sentence this service
+///   words that class in ([`crate::state::missing_parameter_message`]), naming the member the
+///   MODEL declares ([`modelled_member_name`]). Without this the refusal would name
+///   `ValidationException`, a shape this model does not declare at all, so no client of this
+///   API could classify it. It covers every operation at once, because every required member
+///   of every operation reaches the walk the same way.
+/// * A value outside `QueueAttributeName`'s value set is an attribute name that does not
+///   exist, which this service's model has an error shape for — `InvalidAttributeName`, "The
+///   specified attribute doesn't exist." (HTTP 400, the same status the refusal already
+///   carries). Every operation that takes attribute names reaches it through the same enum,
+///   so matching on the refused value SET covers all of them without naming one.
 ///
 /// An attribute name supplied as a MAP KEY (`CreateQueue`/`SetQueueAttributes`
 /// `Attributes`) never arrives here: the constraint walk captures a map key rather than
 /// validating it, so those handlers refuse an unknown name themselves
 /// (`crate::state::validate_attributes`). This covers the LIST form
 /// (`GetQueueAttributes` `AttributeNames`), which the walk does validate.
+///
+/// A member that is PRESENT and carries no value is not a violation the walk can see — an
+/// absent string and an empty one are one value by the time it runs — so the handlers refuse
+/// that themselves, under this same class (`crate::state::absent_required_parameter`).
 fn refusal_for(violation: &Violation) -> Option<Refused> {
-    // The class below is the one [`BOUNDARY_REFUSAL_CLASSES`] holds, read from there so the
-    // refusal and the legacy report of that same refusal cannot name two different classes.
+    if matches!(violation.kind, ViolationKind::MissingRequiredMember) {
+        return Some(Refused {
+            code: crate::scaffolded::MISSING_PARAMETER_SHAPE_ID.to_string(),
+            message: crate::state::missing_parameter_message(&modelled_member_name(
+                &violation.path,
+            )),
+        });
+    }
+    // The class this service words the refusal with; the legacy query code reported beside
+    // it is read off the MODEL for this same class ([`modelled_query_error_code`]), so the
+    // refusal and the legacy report of it cannot name two different classes.
     let class = UNKNOWN_ATTRIBUTE_NAME;
     let ViolationKind::EnumValue(allowed) = &violation.kind else {
         return None;
@@ -559,6 +741,49 @@ fn refusal_for(violation: &Violation) -> Option<Refused> {
     Some(Refused {
         code: class.to_string(),
         message: format!("Unknown Attribute {name}."),
+    })
+}
+
+/// The member name this service's MODEL declares for the member a refusal `path` names, or
+/// that path's own last segment when the model declares no member of it.
+///
+/// A refusal path spells each step in lowerCamel (`receiptHandle`), which is the path's own
+/// casing and not the model's: a refusal names the parameter as the API publishes it
+/// (`ReceiptHandle`), so the spelling is read back out of the model rather than recased here.
+fn modelled_member_name(path: &str) -> String {
+    let step = path.rsplit('.').next().unwrap_or(path);
+    modelled_member_names()
+        .get(step)
+        .cloned()
+        .unwrap_or_else(|| step.to_string())
+}
+
+/// Every member name this service's model declares, keyed by the lowerCamel spelling a
+/// refusal path names it in, built once per process out of the model's own shapes.
+///
+/// Two shapes declaring the same member name agree on its spelling, so one entry per
+/// spelling is all a refusal needs.
+fn modelled_member_names() -> &'static std::collections::BTreeMap<String, String> {
+    static MEMBERS: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
+        std::sync::OnceLock::new();
+    MEMBERS.get_or_init(|| {
+        let shapes = serde_json::from_str::<serde_json::Value>(MODEL)
+            .ok()
+            .and_then(|document| document.get("shapes").cloned());
+        let Some(serde_json::Value::Object(shapes)) = shapes else {
+            return std::collections::BTreeMap::new();
+        };
+        shapes
+            .values()
+            .filter_map(|shape| shape.get("members").and_then(serde_json::Value::as_object))
+            .flat_map(|members| members.keys())
+            .map(|member| {
+                (
+                    ::aws_smithy_schema_server::constraints::path::member(member),
+                    member.clone(),
+                )
+            })
+            .collect()
     })
 }
 
@@ -606,6 +831,16 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // failure.
         match req.body().bytes() {
             Some(body) if body.len() > max_request_body_bytes() => Some(&self.oversized),
+            // A request DECLARING a media type neither of this endpoint's protocols reads a
+            // document in names no operation of this API: nothing of it is read, and the
+            // answer is the bare 404 ([`MediaTypeNotServed`]).
+            _ if !reads_the_declared_media_type(req) => Some(&self.unreadable),
+            // A request that arrives in the AWS Query protocol is served in it, out of the
+            // surface that holds this service's operations under that protocol's envelope
+            // ([`query_protocol`]). An `Action` this API does not publish resolves nothing
+            // here, so such a request falls through to the framework's routing failure,
+            // worded in that protocol's own envelope.
+            _ if query_protocol::addresses_the_query_api(req) => self.serving_the_query_api(req),
             Some(_) => self.serving_the_modelled_operation(req),
             // A body that is not in memory has no length to measure, so the ceiling
             // cannot be applied to it and this arm must not guess: it routes on. The
@@ -637,12 +872,27 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
     ) -> Option<aws_smithy_runtime_api::http::Response> {
         // The router calls this when a request reached this service but named no
         // modeled operation — neither `override_operation` nor the generated
-        // routing table resolved it. Returning `None` renders the protocol-correct
-        // default for this service's envelope (query -> 400 InvalidAction text/xml,
-        // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501). Return `Some(resp)` to
-        // word that routing failure in your own envelope instead.
-        let _ = req;
-        None
+        // routing table resolved it.
+        //
+        // A request in the AWS Query protocol that named no operation of this API is
+        // refused with the class and the sentence that protocol answers for one — the
+        // action it named and the statement that this web service does not have it, or the
+        // statement that it supplied no action at all
+        // ([`query_protocol::no_such_action_response`]). The framework's default renders
+        // the right envelope with a wording of its own.
+        //
+        // On the JSON wire the operation is named by `X-Amz-Target`, and a request whose
+        // target this endpoint cannot resolve to an operation — one that carries no target
+        // at all, or one whose target names nothing this API publishes — is refused with
+        // the class the endpoint answers for an unresolvable target:
+        // `UnknownOperationException`, named by the shape id of the request framework in
+        // front of Amazon SQS ([`UNKNOWN_OPERATION_SHAPE_ID`]). The default rendering
+        // states an emulator-authored sentence about a header instead, which is a class no
+        // client of this API can classify.
+        if query_protocol::addresses_the_query_api(req) {
+            return Some(query_protocol::no_such_action_response(req));
+        }
+        Some(unknown_operation_response())
     }
 
     fn override_framework_error(

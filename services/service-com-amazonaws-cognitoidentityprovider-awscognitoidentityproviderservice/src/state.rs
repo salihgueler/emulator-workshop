@@ -22,6 +22,12 @@ mod user_pool;
 /// The resources a pool holds beside its users: hosted domains, replicas and app
 /// clients.
 mod pool_resources;
+/// Which Region answers for a pool: what the Region a request reached is to the
+/// pool it names, and the refusal a Region that does not serve an operation
+/// answers.
+mod pool_region_role;
+/// The order a pool holds the OAuth scopes an app client may authorize in.
+mod scope_order;
 /// The cross-member preconditions a user-pool write has to satisfy before the
 /// pool is stored.
 mod pool_preconditions;
@@ -53,6 +59,9 @@ mod saml_signing_certificate;
 /// The form a refresh token travels in: the JWE compact serialization it is vended as,
 /// and the key this service seals one under.
 mod refresh_token_jwe;
+/// Whether a presented refresh token signs its user in again, and why it does not: the
+/// refusal order and the sentences every refresh surface of this service shares.
+mod refresh_token_auth;
 /// What a pool publishes about itself under its token issuer: its OpenID Connect
 /// discovery document and the paths it publishes its documents at.
 mod openid_discovery;
@@ -75,6 +84,18 @@ mod new_password_challenge;
 /// The second factor a sign-in presents: which MFA challenge a user owes, what
 /// answers it, and what satisfying it leaves behind.
 mod mfa_challenge;
+/// The proof of possession a remembered device owes before it stands in for the
+/// user's second factor: the device SRP exchange and the credentials it runs
+/// over.
+mod device_auth;
+mod feature_plan;
+/// Why a value presented as an `AccessToken` that no issuance record resolves is
+/// refused: whether its signature fails to check out against the key set the pool it
+/// names publishes, or it is no signed token of this service at all.
+mod access_token_signature;
+pub use access_token_signature::*;
+pub use device_auth::*;
+pub use feature_plan::*;
 pub use attributes::*;
 pub use client_preconditions::*;
 pub use new_password_challenge::*;
@@ -85,9 +106,12 @@ pub use identity_providers::*;
 pub use mfa_challenge::*;
 pub use openid_discovery::*;
 pub use pool_preconditions::*;
+pub use pool_region_role::*;
 pub use pool_resources::*;
 pub use refresh_token_jwe::*;
+pub use refresh_token_auth::*;
 pub use saml_signing_certificate::*;
+pub use scope_order::*;
 pub use sessions::*;
 pub use software_tokens::*;
 pub use token_validity::*;
@@ -289,6 +313,62 @@ pub fn exclusive_auth_flow_violation(flows: &[String]) -> Option<&'static str> {
     (names_exclusive_flow && names_another_flow).then_some(EXCLUSIVE_AUTH_FLOW_MESSAGE)
 }
 
+/// Whether `rotation` configures an app client that ROTATES its refresh tokens.
+///
+/// `RefreshTokenRotationType.Feature` is "the state of refresh token rotation for
+/// the current app client" and `FeatureType` carries one value for a setting that
+/// is switched on ([`FEATURE_ENABLED`], this service's model), so a configuration
+/// naming the other value — and a request or an app client carrying no rotation
+/// configuration at all — rotates nothing. The one reading of that question: the
+/// configuration rules below and the renewal path that consumes a rotated token
+/// ([`UserPoolClient::refresh_token_rotation_grace`]) both ask it here, so they
+/// cannot disagree about which app clients rotate.
+pub fn rotation_is_enabled(rotation: Option<&RefreshTokenRotationType>) -> bool {
+    rotation.is_some_and(|rotation| rotation.feature == FEATURE_ENABLED)
+}
+
+/// The message an app-client configuration owes when it switches refresh token
+/// rotation on while naming `flow`, the `ExplicitAuthFlows` value that enables the
+/// legacy refresh-token sign-in ([`REFRESH_TOKEN_AUTH_FLOWS`]).
+///
+/// One sentence whose only variable part is the flow NAME the request asked for, so
+/// the refusal states the value the caller has to drop and nothing else about the
+/// app client, the pool or the rotation settings.
+pub fn rotation_auth_flow_message(flow: &str) -> String {
+    format!(
+        "{flow} is not a permitted ExplicitAuthFlow when refresh token rotation is enabled."
+    )
+}
+
+/// [`rotation_auth_flow_message`] for a write whose `ExplicitAuthFlows` name the
+/// legacy refresh-token sign-in while its `RefreshTokenRotation` switches rotation
+/// on, and `None` for every configuration this service accepts.
+///
+/// Refresh token rotation replaces that legacy flow: "when enabled, your app client
+/// issues new ID, access, and refresh tokens when users renew their sessions with
+/// refresh tokens" (`RefreshTokenRotationType` in this service's model), and the
+/// renewal it describes is `GetTokensFromRefreshToken` rather than the
+/// `REFRESH_TOKEN_AUTH` sign-in `ALLOW_REFRESH_TOKEN_AUTH` enables — so the two
+/// together describe an app client that cannot exist, while either alone is a
+/// configuration an app client holds.
+///
+/// Asked of the members the REQUEST carries: the refusal names a flow the caller
+/// submitted, and a request that names no flows at all asks for none of them. Both
+/// the create and the update path ask this one function, so the two cannot disagree
+/// about what an app client may hold.
+pub fn rotation_auth_flow_violation(
+    flows: Option<&[String]>,
+    rotation: Option<&RefreshTokenRotationType>,
+) -> Option<String> {
+    if !rotation_is_enabled(rotation) {
+        return None;
+    }
+    flows?
+        .iter()
+        .find(|flow| REFRESH_TOKEN_AUTH_FLOWS.contains(&flow.as_str()))
+        .map(|flow| rotation_auth_flow_message(flow))
+}
+
 /// The message the ADMINISTRATIVE sign-in refuses with when the app client's
 /// stored `ExplicitAuthFlows` do not enable the requested flow.
 ///
@@ -486,7 +566,28 @@ pub const ACCESS_TOKEN_REVOKED_MESSAGE: &str = "Access Token has been revoked";
 /// this emulator never handed out among them — and it is told apart from the replay of a
 /// spent session ([`SESSION_ALREADY_USED_MESSAGE`]) and from a closed validity window
 /// ([`SESSION_EXPIRED_MESSAGE`]).
+///
+/// It is the sentence the SOFTWARE-TOKEN registration operations word such a session
+/// with; a CHALLENGE RESPONSE words it as a code/session mismatch instead
+/// ([`CHALLENGE_SESSION_MISMATCH_MESSAGE`]).
 pub const SESSION_NOT_FOR_THIS_REQUEST_MESSAGE: &str = "Invalid session for the user.";
+
+/// The message a challenge response owes a `Session` that resolves no outstanding
+/// challenge of its own: a value this service never handed out, one started for another
+/// pool or app client, or one started for another user than the response names.
+///
+/// A challenge response authenticates with the PAIR of the session and the response
+/// parameters the challenge requires, so a pair whose session half resolves no
+/// outstanding challenge is refused as the pair failing rather than as a session state
+/// this service can report: `CodeMismatchException` is "thrown if the provided code
+/// doesn't match what the server was expecting" and the model gives it HTTP 400 on both
+/// response operations
+/// (`smithy_query(query="operation",operation="AdminRespondToAuthChallenge,RespondToAuthChallenge")`).
+/// The sentence names code and session together and carries no value from the request, so
+/// every such refusal carries it in full; a session this service DID hand out for this
+/// request and has since spent ([`SESSION_ALREADY_USED_MESSAGE`]) or expired
+/// ([`SESSION_EXPIRED_MESSAGE`]) is a state of that session and keeps its own wording.
+pub const CHALLENGE_SESSION_MISMATCH_MESSAGE: &str = "Invalid code/session provided";
 
 /// The message a challenge response owes a `Session` this emulator handed out
 /// and an earlier response ALREADY answered.
@@ -817,11 +918,13 @@ pub const TERMS_NOT_FOUND_MESSAGE: &str = "Terms does not exist.";
 /// the requirement the password missed.
 ///
 /// Amazon Cognito does not word this refusal identically in every API that
-/// judges a password: the administrative password set, the administrative create
-/// and the paths where the user supplies its own password each answer their own
-/// sentence. The clause for the requirement is the same in all of them, so only
-/// the prefix is chosen here and every operation names the wording ITS OWN API
-/// answers.
+/// judges a password: the administrative password set, the administrative
+/// create, the confirmation of a forgotten-password reset, the answer to an
+/// authentication challenge and the self-service paths each answer their own
+/// sentence, and the model states none of them. The clause for the requirement
+/// is the same in all of them, so only the prefix is chosen here and every
+/// operation names the wording ITS OWN API answers — never the wording of
+/// another API that happens to judge a password the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordPolicyWording {
     /// The wording `AdminSetUserPassword` answers.
@@ -829,27 +932,32 @@ pub enum PasswordPolicyWording {
     /// The wording `AdminCreateUser` answers for a `TemporaryPassword` the
     /// policy refuses.
     AdminCreatesUser,
-    /// The wording the paths where the user itself supplies the password answer
-    /// — a sign-up, a forgotten-password confirmation, a self-service password
-    /// change.
-    UserSuppliesPassword,
+    /// The wording the self-service paths where the user supplies the password
+    /// of its OWN account answer — a sign-up, and a password change made with
+    /// the password that account already holds.
+    SignsUpOrChangesPassword,
     /// The wording the operations that answer an outstanding authentication
     /// challenge answer: a `NEW_PASSWORD_REQUIRED` response carries the chosen
     /// password in `ChallengeResponses`, and a policy the password misses is
     /// reported there in the same sentence the password-setting APIs use, not in
     /// the self-service one.
     AnswersChallenge,
+    /// The wording the confirmation of a forgotten-password reset answers: the
+    /// password replaces one the user could not present, which is the same
+    /// sentence the administrative password set answers and NOT the self-service
+    /// one.
+    ConfirmsPasswordReset,
 }
 
 impl PasswordPolicyWording {
     /// The prefix this wording carries ahead of the requirement's clause.
     fn prefix(self) -> &'static str {
         match self {
-            Self::AdminSetsPassword | Self::AnswersChallenge => {
+            Self::AdminSetsPassword | Self::AnswersChallenge | Self::ConfirmsPasswordReset => {
                 "Password does not conform to policy: "
             }
             Self::AdminCreatesUser => "Password did not conform with password policy: ",
-            Self::UserSuppliesPassword => "Password did not conform with policy: ",
+            Self::SignsUpOrChangesPassword => "Password did not conform with policy: ",
         }
     }
 }
@@ -945,170 +1053,6 @@ pub const MANAGED_LOGIN_VERSIONS: [i32; 2] = [HOSTED_UI_CLASSIC_BRANDING, MANAGE
 /// plan.
 pub const DEFAULT_MANAGED_LOGIN_VERSION: i32 = HOSTED_UI_CLASSIC_BRANDING;
 
-/// The feature plan managed login is NOT included in
-/// (`CreateUserPoolDomain.ManagedLoginVersion`); one of the modelled
-/// `UserPoolTierType` values.
-pub const LITE_USER_POOL_TIER: &str = "LITE";
-
-/// The feature plan email message MFA needs: `EmailMfaConfigType` is "To
-/// activate this setting, your user pool must be in the Essentials tier or
-/// higher" (this service's model); one of the modelled
-/// [`crate::ops::types::USER_POOL_TIER_TYPE_VALUES`].
-pub const ESSENTIALS_USER_POOL_TIER: &str = "ESSENTIALS";
-
-/// The modelled feature plans ([`crate::ops::types::USER_POOL_TIER_TYPE_VALUES`])
-/// in INCLUSION order, cheapest first: a plan includes every feature the plans
-/// before it include, which is what "the Essentials tier or higher"
-/// (`EmailMfaConfigType`) and "the Plus feature plan"
-/// (`LogConfigurationType.EventSource`) each name a floor of.
-const USER_POOL_TIER_ORDER: [&str; 3] = [
-    LITE_USER_POOL_TIER,
-    ESSENTIALS_USER_POOL_TIER,
-    PLUS_USER_POOL_TIER,
-];
-
-/// Whether a pool on `tier` includes a feature whose floor is the plan
-/// `minimum`: the plans are ordered by inclusion, so every plan from `minimum`
-/// upwards includes it and every plan below it does not. An unmodelled `tier`
-/// includes nothing beyond the cheapest plan, so a gated feature is refused
-/// rather than granted.
-#[must_use]
-pub fn user_pool_tier_includes(tier: &str, minimum: &str) -> bool {
-    let rank = |plan: &str| {
-        USER_POOL_TIER_ORDER
-            .iter()
-            .position(|known| *known == plan)
-            .unwrap_or(0)
-    };
-    rank(tier) >= rank(minimum)
-}
-
-/// The refusal a feature whose floor is the plan `minimum` owes a pool on
-/// `tier`, or `None` when that pool's plan includes the feature.
-///
-/// Every operation that configures a plan-gated feature asks this one question,
-/// so the boundary and the sentence it is reported with cannot disagree between
-/// them. `feature` is the feature's display name, as
-/// [`feature_unavailable_in_tier_message`] renders it.
-#[must_use]
-pub fn feature_plan_refusal(tier: &str, minimum: &str, feature: &str) -> Option<String> {
-    (!user_pool_tier_includes(tier, minimum))
-        .then(|| feature_unavailable_in_tier_message(tier, feature))
-}
-
-/// The message a `FeatureUnavailableInTierException` carries: a tier refusal
-/// reports the pool's configured feature plan and the feature that plan does not
-/// include, in one template, so a caller can parse the feature out of it and
-/// tell its operator what to upgrade.
-///
-/// `tier` is the pool's stored `UserPoolTier` (a `UserPoolTierType` value) and
-/// `feature` names the feature the request asked for.
-pub fn feature_unavailable_in_tier_message(tier: &str, feature: &str) -> String {
-    format!("The following feature is not available for the {tier} pricing tier configured: {feature}")
-}
-
-/// The message a `FeatureUnavailableInTierException` carries for a pool whose
-/// OWN configuration asks for a feature its feature plan excludes: the request
-/// sets the plan and the feature TOGETHER, so the refusal reports the features
-/// that have to be off for the plan it configured rather than a feature that is
-/// unavailable to configure.
-///
-/// `tier` is the plan the pool is left on and `feature` the feature's display
-/// name, as [`feature_unavailable_in_tier_message`] renders it for the
-/// operations that configure a feature on a pool whose plan is already set.
-pub fn features_need_disabling_message(tier: &str, feature: &str) -> String {
-    format!(
-        "The following features need to be disabled for the {tier} pricing tier configured: \
-         {feature}"
-    )
-}
-
-/// The feature a tier refusal names for user pool email message MFA: the
-/// `EmailMfaConfiguration` member of `SetUserPoolMfaConfig` configures "user
-/// pool email message MFA and sign-in with one-time passwords (OTPs)"
-/// (`EmailMfaConfigType`), reported through
-/// [`feature_unavailable_in_tier_message`] the way every other tier refusal is.
-pub const EMAIL_MFA_FEATURE: &str = "Email MFA";
-
-/// The feature name a tier refusal gives for a `ManagedLoginVersion` of
-/// `version`: the branding version is part of the feature asked for, since only
-/// managed login (version 2) needs a feature plan other than
-/// [`LITE_USER_POOL_TIER`].
-pub fn managed_login_feature_name(version: i32) -> String {
-    format!("Managed Login Version {version}")
-}
-
-/// The feature a tier refusal names for choice-based (selection-based) sign-in:
-/// the pool's `SignInPolicy` and the app client's `ALLOW_USER_AUTH` flow are the
-/// two halves of ONE feature, and each documents the same floor — "To activate
-/// this setting, your user pool must be in the Essentials tier or higher"
-/// (`SignInPolicyType`, and `ALLOW_USER_AUTH` under
-/// `CreateUserPoolClient.ExplicitAuthFlows`) — so both halves are refused under
-/// this one name.
-pub const CHOICE_BASED_SIGN_IN_FEATURE: &str = "Choice Based Authentication";
-
-/// The feature a tier refusal names for threat protection: `UserPoolAddOnsType`
-/// carries "settings for activation of threat protection" and "to activate this
-/// setting, your user pool must be on the Plus tier" (this service's model).
-pub const THREAT_PROTECTION_FEATURE: &str = "Threat Protection";
-
-/// Whether `policies` configures choice-based sign-in — a first authentication
-/// factor BEYOND username and password.
-///
-/// `SignInPolicyType.AllowedFirstAuthFactors` is "the sign-in methods that a
-/// user pool supports as the first factor. You can permit users to start
-/// authentication with a standard username and password, or with other one-time
-/// password and hardware factors" (this service's model), and a pool that
-/// configures no policy admits [`PASSWORD_AUTH_FACTOR`] alone
-/// ([`effective_policies`]) — so a policy naming only that factor asks for
-/// nothing beyond what every plan serves, while any other factor is the gated
-/// feature. Both the create and the update path ask this one function, so the
-/// two cannot disagree about which configuration needs which plan.
-#[must_use]
-pub fn configures_choice_based_sign_in(policies: Option<&UserPoolPolicyType>) -> bool {
-    policies
-        .and_then(|policies| policies.sign_in_policy.as_ref())
-        .and_then(|policy| policy.allowed_first_auth_factors.as_ref())
-        .is_some_and(|factors| factors.iter().any(|factor| factor != PASSWORD_AUTH_FACTOR))
-}
-
-/// Whether `flows` configures choice-based sign-in on an app client: the
-/// `ALLOW_USER_AUTH` flow "covers username-password, secure remote password
-/// (SRP), passwordless, and passkey authentication" and names the same floor
-/// ([`CHOICE_BASED_SIGN_IN_FEATURE`]). Asked by the create and the update path
-/// alike.
-#[must_use]
-pub fn configures_user_auth_flow(flows: &[String]) -> bool {
-    flows
-        .iter()
-        .any(|flow| USER_AUTH_FLOWS.contains(&flow.as_str()))
-}
-
-/// The refusal an APP CLIENT configuration owes the feature plan of the pool it
-/// belongs to, or `None` when that plan includes every feature the
-/// configuration asks for.
-///
-/// An app-client member whose own documentation names a feature plan is gated on
-/// it: `ALLOW_USER_AUTH` documents "the Essentials tier or higher"
-/// ([`CHOICE_BASED_SIGN_IN_FEATURE`]), which is the only such member of an app
-/// client's configuration (this service's model). The plan is the POOL's stored
-/// one, which the client request does not set, so the refusal reports the
-/// feature as unavailable ([`feature_unavailable_in_tier_message`]) rather than
-/// as one to disable. Both the create and the update path ask this one function.
-#[must_use]
-pub fn client_feature_plan_refusal(tier: &str, explicit_auth_flows: Option<&[String]>) -> Option<String> {
-    if explicit_auth_flows.is_some_and(configures_user_auth_flow) {
-        if let Some(message) = feature_plan_refusal(
-            tier,
-            ESSENTIALS_USER_POOL_TIER,
-            CHOICE_BASED_SIGN_IN_FEATURE,
-        ) {
-            return Some(message);
-        }
-    }
-    None
-}
-
 /// The message an app client that asks to propagate additional user context data
 /// without holding a client secret is refused with: "You can only activate
 /// `EnablePropagateAdditionalUserContextData` in an app client that has a client
@@ -1117,98 +1061,6 @@ pub fn client_feature_plan_refusal(tier: &str, explicit_auth_flows: Option<&[Str
 /// this one sentence, and both paths read it here.
 pub const CLIENT_SECRET_REQUIRED_FOR_CONTEXT_DATA_MESSAGE: &str =
     "Client Secret is required to set EnablePropagateAdditionalUserContextData as true";
-
-/// The refusal a USER POOL configuration owes the feature plan it is on, or
-/// `None` when that plan includes every feature the configuration asks for.
-///
-/// A member whose own documentation names a feature plan is gated on it, and
-/// each one states its own floor: `SignInPolicyType` ("the Essentials tier or
-/// higher") and `UserPoolAddOnsType` ("the Plus tier") are the two such members
-/// of a pool's configuration (this service's model). What each member asks FOR
-/// is what the gate reads, not whether the member is present: `UserPoolAddOns`
-/// asks for the gated feature in the mode that acts on traffic
-/// ([`ADVANCED_SECURITY_MODE_ENFORCED`]) and for neither logging-only threat
-/// protection ([`ADVANCED_SECURITY_MODE_OFF`] and `AUDIT`, which "take[s] no
-/// action") nor a `SignInPolicy` naming only [`PASSWORD_AUTH_FACTOR`], which
-/// configures no further factor.
-///
-/// The plan the pool is CONFIGURED on is what decides: an update is judged
-/// against the plan it leaves the pool on, and a create against the plan its own
-/// request names — a create that names none configures no plan and is put on one
-/// that includes its features instead
-/// ([`effective_user_pool_tier_for_configuration`]). Both paths ask this one
-/// function, so neither can gate a feature the other serves.
-#[must_use]
-pub fn pool_feature_plan_refusal(
-    tier: &str,
-    policies: Option<&UserPoolPolicyType>,
-    add_ons: Option<&UserPoolAddOnsType>,
-) -> Option<String> {
-    pool_configuration_feature_floors(policies, add_ons)
-        .into_iter()
-        .find(|(floor, _)| !user_pool_tier_includes(tier, floor))
-        .map(|(_, feature)| features_need_disabling_message(tier, feature))
-}
-
-/// Every plan-gated feature a pool configuration ASKS FOR, each with the plan
-/// floor its own documentation names and the name a refusal reports it under.
-///
-/// The two gated members of a pool's configuration are `SignInPolicyType` ("the
-/// Essentials tier or higher") and `UserPoolAddOnsType` ("the Plus tier") (this
-/// service's model), and what each asks FOR is what counts — not whether the
-/// member is present. Both the gate ([`pool_feature_plan_refusal`]) and the plan
-/// a create that names none is put on
-/// ([`effective_user_pool_tier_for_configuration`]) read this one table, so the
-/// plan a pool is given can never exclude a feature the same configuration is
-/// refused for.
-#[must_use]
-fn pool_configuration_feature_floors(
-    policies: Option<&UserPoolPolicyType>,
-    add_ons: Option<&UserPoolAddOnsType>,
-) -> Vec<(&'static str, &'static str)> {
-    let mut floors = Vec::new();
-    if configures_choice_based_sign_in(policies) {
-        floors.push((ESSENTIALS_USER_POOL_TIER, CHOICE_BASED_SIGN_IN_FEATURE));
-    }
-    if add_ons.is_some_and(|add_ons| add_ons.advanced_security_mode == ADVANCED_SECURITY_MODE_ENFORCED)
-    {
-        floors.push((PLUS_USER_POOL_TIER, THREAT_PROTECTION_FEATURE));
-    }
-    floors
-}
-
-/// The feature plan a pool whose configuration is `policies` and `add_ons` is
-/// created on when the request names `requested`.
-///
-/// A request that names a plan CONFIGURES it, so that plan is the pool's and
-/// [`pool_feature_plan_refusal`] judges the configuration against it. A request
-/// that names none configures no plan: "`UserPoolTier` ... determines the
-/// eligibility of the user pool for features like managed login, access-token
-/// customization, and threat protection" (`CreateUserPool.UserPoolTier` in this
-/// service's model), so the pool is created on the cheapest plan that includes
-/// every feature its configuration asks for — the documented
-/// [`DEFAULT_USER_POOL_TIER`] when it asks for none, and the highest floor among
-/// the features it does ask for otherwise.
-#[must_use]
-pub fn effective_user_pool_tier_for_configuration(
-    requested: Option<String>,
-    policies: Option<&UserPoolPolicyType>,
-    add_ons: Option<&UserPoolAddOnsType>,
-) -> String {
-    if let Some(requested) = requested {
-        return requested;
-    }
-    pool_configuration_feature_floors(policies, add_ons)
-        .into_iter()
-        .fold(DEFAULT_USER_POOL_TIER, |plan, (floor, _)| {
-            if user_pool_tier_includes(plan, floor) {
-                plan
-            } else {
-                floor
-            }
-        })
-        .to_string()
-}
 
 // ---------------------------------------------------------------------------
 // App client OAuth configuration
@@ -1329,13 +1181,23 @@ pub const NO_SUCH_DOMAIN_MESSAGE: &str = "No such domain or user pool exists.";
 /// so it discloses nothing about the pool that does hold the domain.
 pub const DOMAIN_OF_OTHER_POOL_MESSAGE: &str = "The domain is not configured for this user pool.";
 
-/// The message `CreateUserPoolDomain` carries when the `Domain` the request asks
-/// for is one some pool already holds.
+/// The message `CreateUserPoolDomain` carries when the domain configuration the
+/// request would add is one the pool it NAMES already has — the same domain
+/// string again, or a second domain of the same kind.
 ///
-/// Fixed text in full, with no variable part: the refusal reports that the name
-/// is taken and names neither the domain nor the pool holding it, so it
-/// discloses nothing about a pool the caller may not own.
+/// Fixed text in full, with no variable part: the request already carries the
+/// `UserPoolId` and the `Domain` that collided, so the refusal repeats neither.
 pub const DOMAIN_EXISTS_MESSAGE: &str = "Domain already exists.";
+
+/// The message `CreateUserPoolDomain` carries when the `Domain` the request asks
+/// for is one ANOTHER user pool already holds.
+///
+/// A domain string resolves to one pool, so the name is not free — but it is the
+/// configuration of a pool the caller may not own. The sentence is fixed text in
+/// full: it reports only that the name is held elsewhere, and names neither the
+/// domain nor the pool holding it, so it discloses nothing about that pool.
+pub const DOMAIN_OF_ANOTHER_POOL_EXISTS_MESSAGE: &str =
+    "Domain already associated with another user pool.";
 
 // ---------------------------------------------------------------------------
 // User pool replicas
@@ -1692,8 +1554,17 @@ pub const MAX_DEVICES_PER_USER: usize = 200;
 /// longest ago is dropped past the cap.
 pub const MAX_PASSWORD_HISTORY_PER_USER: usize = 24;
 
-/// The most resource servers one user pool holds.
-pub const MAX_RESOURCE_SERVERS_PER_POOL: usize = 1_000;
+/// The most resource servers one user pool holds: Amazon Cognito's published quota
+/// "Resource servers per user pool", whose AWS default value is this number and which an
+/// account can ask to have raised (Service Quotas' `cognito-idp` catalog, quota code
+/// `L-7CDAF993`). It is the limit this service ENFORCES, so the value a caller discovers
+/// before provisioning is the one a create past it is refused against.
+///
+/// No cross-crate dependency links the two, so keep it in step with the value that
+/// catalog publishes for that quota code in
+/// `services/service-com-amazonaws-servicequotas-servicequotasv20190624/src/state/quota_rows/cognito_idp.rs`
+/// (each side has a test pinning it).
+pub const MAX_RESOURCE_SERVERS_PER_POOL: usize = 25;
 
 /// The most identity providers one user pool holds.
 pub const MAX_IDENTITY_PROVIDERS_PER_POOL: usize = 1_000;
@@ -1749,6 +1620,14 @@ pub struct ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceS
     pub user_pools: HashMap<String, UserPool>,
     /// Challenge sessions, keyed by the opaque `Session` token handed to the caller.
     pub auth_sessions: HashMap<String, AuthSession>,
+    /// The server half of the device-authentication exchanges in flight
+    /// ([`DeviceSrpExchange`]), keyed by the `Session` token of the
+    /// `DEVICE_PASSWORD_VERIFIER` challenge each was served with: the claim is
+    /// answerable exactly while that session lasts, so an exchange is held
+    /// against the session rather than against the device
+    /// ([`Self::start_device_auth_exchange`] drops the ones whose session is
+    /// gone).
+    pub device_auth_exchanges: HashMap<String, DeviceSrpExchange>,
     /// Every token this emulator issued, keyed by the token string, so a later
     /// operation can resolve a token back to the stored user.
     pub issued_tokens: HashMap<String, TokenRecord>,
@@ -2148,10 +2027,14 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         access_token: &str,
         now: SystemTime,
     ) -> Result<(&UserPool, &User), TokenRejection> {
+        // A value no record resolves is still checked against the key the pool it names
+        // publishes, so a token rewritten after it was signed is refused as the signature
+        // this service could not verify rather than as a value it never issued
+        // ([`Self::unissued_access_token_rejection`]).
         let record = self
             .issued_tokens
             .get(access_token)
-            .ok_or(TokenRejection::NotAnAccessToken)?;
+            .ok_or_else(|| self.unissued_access_token_rejection(access_token))?;
         if !record.is_access_token() {
             return Err(TokenRejection::NotAnAccessToken);
         }
@@ -2238,6 +2121,9 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             Some(refresh_token),
             None,
             overrides,
+            // This sign-in authenticated no device of its own, so its access
+            // token states none.
+            None,
         )
     }
 
@@ -2268,6 +2154,7 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             Some(refresh_token),
             lineage,
             overrides,
+            None,
         )
     }
 
@@ -2299,6 +2186,7 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             None,
             lineage,
             overrides,
+            None,
         )
     }
 
@@ -2433,6 +2321,10 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// id render, so a token announces the same issuer however its holder
     /// addressed this emulator, and that issuer is the discovery root a verifier
     /// resolves the pool's key set from.
+    /// `device_key` is the device whose own proof of possession completed this
+    /// sign-in ([`Self::issue_tokens_for_device`]), which the access token
+    /// states as its `device_key` claim, and `None` for a sign-in no device
+    /// authenticated.
     #[allow(clippy::too_many_arguments)]
     fn mint_tokens(
         &mut self,
@@ -2443,6 +2335,7 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         refresh_token: Option<String>,
         lineage: Option<String>,
         overrides: &lambda_triggers::TokenOverrides,
+        device_key: Option<&str>,
     ) -> Option<AuthenticationResultType> {
         let TokenInputs {
             issuer,
@@ -2600,6 +2493,19 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
                 members.insert(
                     "cognito:preferred_role".to_string(),
                     serde_json::Value::String(preferred_role),
+                );
+            }
+        }
+
+        // The DEVICE this sign-in was authenticated by, where one proved itself
+        // for it: the access token of a device-authenticated sign-in states the
+        // device it came from, so a resource server reading that token knows
+        // which device holds it.
+        if let Some(device_key) = device_key {
+            if let Some(members) = access_claims.as_object_mut() {
+                members.insert(
+                    "device_key".to_string(),
+                    serde_json::Value::String(device_key.to_string()),
                 );
             }
         }
@@ -2818,6 +2724,18 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
 /// its `ManagedLoginBrandingId`, so the readers and the writers cannot disagree
 /// about what a missing style is.
 pub const BRANDING_NOT_FOUND_MESSAGE: &str = "ManagedLoginBranding does not exist.";
+
+/// The message a managed login branding request that asks for the
+/// service-managed default style AND supplies customizations of its own is
+/// refused with: "When you specify true for this option, you must also omit
+/// values for Settings and Assets in the request"
+/// (`UseCognitoProvidedValues`), so the two are mutually exclusive.
+///
+/// Fixed text in full, naming the members in the lowerCamelCase the service
+/// words this refusal in. Shared by every operation that takes the pair, so a
+/// create and an update cannot disagree about what the conflict is.
+pub const COGNITO_PROVIDED_VALUES_CONFLICT_MESSAGE: &str =
+    "useCognitoProvidedValues or settings should be specified (but not both)";
 
 /// AWS's refusal message for an app client that has no managed login branding
 /// style assigned, naming the app client from the request.
@@ -3470,11 +3388,6 @@ pub fn effective_user_pool_add_ons(
     Some(add_ons)
 }
 
-/// The feature plan a request leaves unset: "Defaults to `ESSENTIALS`".
-pub fn effective_user_pool_tier(requested: Option<String>) -> String {
-    requested.unwrap_or_else(|| DEFAULT_USER_POOL_TIER.to_string())
-}
-
 /// The MFA mode a request leaves unset: MFA is `OFF`.
 pub fn effective_mfa_configuration(requested: Option<String>) -> String {
     requested.unwrap_or_else(|| MFA_OFF.to_string())
@@ -3842,6 +3755,21 @@ pub fn desired_delivery_medium_unaddressed_message(medium: &str, attribute: &str
     format!("No {attribute} provided but desired delivery medium was {medium}")
 }
 
+/// The message an `InvalidParameterException` carries for a request that asks a
+/// message to be delivered over SMS by a pool that has no SMS delivery path at
+/// all ([`UserPool::delivers_sms`]).
+///
+/// A text message leaves a pool either through the caller its `SmsConfiguration`
+/// names or by being handed to the function its `CustomSMSSender` names, and a
+/// pool that configures neither can deliver nothing by SMS — so a request that
+/// asks it to is refused rather than answered with a message nobody could ever
+/// receive.
+///
+/// Fixed text: it names neither the pool nor the medium the request asked for,
+/// the missing configuration being the same one for every such request.
+pub const SMS_DELIVERY_UNCONFIGURED_MESSAGE: &str =
+    "User pool does not have SMS configuration to send messages.";
+
 /// What one submitted attribute does to a stored user
 /// ([`plan_attribute_update`]).
 #[derive(Debug)]
@@ -3907,16 +3835,19 @@ pub enum AttributeUpdateRefusal {
 /// Cognito then "doesn't send a verification message to your user" (this
 /// service's model), while the self-service `UpdateUserAttributes` documents no
 /// such clause: the caller of that one is the user whose value would be
-/// verified, so the flag it submits is not an assertion that it was.
+/// verified, so it has no authority over the flag at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifiedFlagAuthority {
     /// A submitted flag of [`FLAG_CONFIRMED`] asserts the value beside it is
     /// verified: that value is stored at once and no message is sent for it.
     Asserts,
-    /// A submitted flag is stored as the value of a `Boolean` attribute and
-    /// asserts nothing: the pool's own settings alone decide whether a new
-    /// value waits for a confirmation.
-    Records,
+    /// The flag is not the caller's to write: a verified flag records this
+    /// service's own confirmation of the value beside it, so the user it vouches
+    /// for cannot assert it — a request of such a caller that names one is
+    /// refused as a write of a non-mutable attribute
+    /// ([`non_mutable_attribute_message`]), whatever the pool's schema declares
+    /// about the flag.
+    NotTheirs,
 }
 
 /// The message a request refused because it would change an attribute the
@@ -3930,9 +3861,12 @@ pub enum VerifiedFlagAuthority {
 /// names neither the pool nor the user: the schema, not this user's state, is
 /// what refused it.
 ///
-/// This is the sentence a DELETION of such an attribute carries. A write that
-/// submits a VALUE for it is validated against the schema value by value, so it
-/// is refused with that report's own line for the finding
+/// This is the sentence a DELETION of such an attribute carries, and the one a
+/// write of a verified flag by the user it vouches for carries
+/// ([`VerifiedFlagAuthority::NotTheirs`]), neither of which is a value judged
+/// against the schema. A write that submits a VALUE for an attribute the schema
+/// itself freezes is validated against the schema value by value, so it is
+/// refused with that report's own line for the finding
 /// ([`schema_validation_report`]) rather than with this sentence.
 pub fn non_mutable_attribute_message(attribute_name: &str) -> String {
     format!("Cannot modify the non-mutable attribute {attribute_name}")
@@ -3946,21 +3880,42 @@ pub fn non_mutable_attribute_message(attribute_name: &str) -> String {
 /// attribute, under the `user.` prefix the schema gives a user's own attributes,
 /// then what is wrong with it, then the newline every line of that report ends
 /// with. [`schema_validation_report`] is the report those lines make up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// This is the report of the UPDATE stage of that validation
+/// ([`SchemaValidationStage::Update`]); the registration stage states its findings
+/// in one sentence of its own ([`schema_constraint_refusal`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaValidationFinding {
     /// The pool's schema declares no such attribute, so there is nothing to write.
     NotInSchema,
     /// The pool's schema declares the attribute immutable
     /// (`SchemaAttributeType.Mutable`), so its stored value cannot change.
     NotUpdatable,
+    /// The submitted value is outside a bound the pool's schema declares for the
+    /// attribute (`SchemaAttributeType.StringAttributeConstraints` /
+    /// `NumberAttributeConstraints`), carrying the sentence that states which
+    /// bound it missed and the bound as the schema declares it
+    /// ([`schema_constraint_refusal`]).
+    OutsideDeclaredBound(String),
+    /// The pool's schema declares the attribute `Boolean`
+    /// (`SchemaAttributeType.AttributeDataType`) and the submitted value is not
+    /// one of the two values a boolean has, so it is no value of that attribute.
+    NotABoolean,
+    /// The pool's schema marks the attribute required
+    /// (`SchemaAttributeType.Required`), so it has to keep a value: the blank
+    /// value the request submitted for it would delete it.
+    RequiredNotDeletable,
 }
 
 impl SchemaValidationFinding {
     /// The sentence this finding is reported with.
-    fn sentence(self) -> &'static str {
+    pub(crate) fn sentence(&self) -> &str {
         match self {
             Self::NotInSchema => "Attribute does not exist in the schema.",
             Self::NotUpdatable => "Attribute cannot be updated.",
+            Self::OutsideDeclaredBound(sentence) => sentence.as_str(),
+            Self::NotABoolean => "The attribute is not a valid boolean.",
+            Self::RequiredNotDeletable => "Required attribute cannot be deleted.",
         }
     }
 }
@@ -4010,9 +3965,9 @@ pub fn undetermined_attribute_type_message(attribute_name: &str) -> String {
 /// admitted the pool.
 ///
 /// The pool's SAML signing certificate IS issued here, once its id is settled:
-/// the certificate is issued to the SAML entity id that id implies, and the key
-/// pair it is signed with is an elliptic-curve one, generated in microseconds
-/// rather than in the milliseconds an RSA key pair costs.
+/// the certificate is issued to the SAML entity id that id implies, over the
+/// pool's own signing key — the RSA key pair its key set publishes — so the
+/// certificate and that document describe one key pair.
 pub fn new_user_pool(
     name: String,
     region: &str,
@@ -4279,6 +4234,49 @@ pub fn hosted_logo_url(host: &str, user_pool_id: &str, client_id: &str) -> Optio
         .then(|| format!("https://{host}/{user_pool_id}/{client_id}/{HOSTED_LOGO_FILE}"))
 }
 
+/// The path segment under a level's CSS VERSION that the classic hosted UI
+/// serves its stored stylesheet on. Shared by the locator [`hosted_css_url`]
+/// hands out and by the route that serves it (`crate::service`), so the two
+/// cannot drift.
+pub const HOSTED_CSS_FILE: &str = "assets/CSS/custom-css.css";
+
+/// Where a client fetches the CSS document stored for `client_id` of
+/// `user_pool_id` at version `css_version`: the `CSSUrl` a read or a write of a
+/// hosted UI customization reports beside the `CSSVersion` it is published
+/// under.
+///
+/// AWS publishes the stylesheet under the asset host that fronts the classic
+/// hosted UI, per pool, per app client and per CSS version. This emulator
+/// provisions no such host, so — exactly as the logo locator does
+/// ([`hosted_logo_url`]) — the URL names the document on the endpoint THIS
+/// REQUEST ARRIVED AT, which this service serves itself (see `crate::service`),
+/// and the version it names is the one the stored document was minted under, so
+/// a locator handed out before a later write still names the document it was
+/// handed out for. A request that names no host of its own gets no locator at
+/// all.
+///
+/// `host` is taken only when it LOOKS like a `host[:port]`, so a caller cannot
+/// get a string of its own into the value this service reports.
+pub fn hosted_css_url(
+    host: &str,
+    user_pool_id: &str,
+    client_id: &str,
+    css_version: &str,
+) -> Option<String> {
+    (is_host_shaped(host) && is_css_version_shaped(css_version)).then(|| {
+        format!("https://{host}/{user_pool_id}/{client_id}/{css_version}/{HOSTED_CSS_FILE}")
+    })
+}
+
+/// Whether `candidate` has the form of a `CSSVersionType` value this service
+/// mints ([`version_stamp`]): a non-empty run of digits, which is what the CSS
+/// locator carries as a path segment.
+pub fn is_css_version_shaped(candidate: &str) -> bool {
+    !candidate.is_empty()
+        && candidate.len() <= 64
+        && candidate.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// The endpoint host this request addressed — its `Host` header, or the
 /// authority of the request URI when it carries one — which is the endpoint a
 /// locator an operation hands out has to name. `None` when the request names no
@@ -4337,10 +4335,34 @@ pub fn new_uuid() -> String {
     ::emulator_telemetry::BatchId::random().as_str().to_string()
 }
 
-/// A fresh `Session` token: 64 characters, inside the modelled length 20..4096.
+/// A fresh `Session` token: an opaque blob of server-side material carried
+/// base64url, inside the modelled length 20..4096.
+///
+/// `SessionType` fixes no encoding, and the member's own description says what
+/// the value is FOR: "the session identifier that maintains the state of
+/// authentication requests and challenge responses"
+/// (`AdminInitiateAuth.Session` in this service's model), which the caller only
+/// ever hands back verbatim. Amazon Cognito vends that identifier as a long
+/// opaque token — several hundred base64url characters of encrypted challenge
+/// state — rather than as a short rendering of the state the server holds, so a
+/// client, proxy or store calibrated against an Amazon Cognito session accepts
+/// it and nothing reads structure out of it. It therefore carries
+/// [`SESSION_TOKEN_BYTES`] of the randomness every other minted value in this
+/// file draws on, encoded the way this service's other opaque blobs are
+/// ([`base64_url`]).
+///
+/// One token is minted per outstanding challenge and is the key that challenge
+/// is stored under ([`ServiceState::start_session`]), so the value a response
+/// publishes is the session the rest of the flow carries.
 fn new_session_token() -> String {
-    random_token(64)
+    base64_url(&random_bytes(SESSION_TOKEN_BYTES))
 }
+
+/// How many bytes of opaque material a minted `Session` carries: enough that
+/// its base64url encoding is the several-hundred-character token an Amazon
+/// Cognito challenge session is, and well inside `SessionType`'s modelled
+/// maximum of 4096 characters.
+const SESSION_TOKEN_BYTES: usize = 288;
 
 /// A fresh passkey registration challenge: the value the authenticator signs
 /// over, carried base64url as the creation options encode one (W3C Web
@@ -4411,13 +4433,18 @@ pub fn base64_url(bytes: &[u8]) -> String {
         .to_string()
 }
 
-/// `time` as the modelled timestamp type.
+/// `time` as the modelled timestamp type, at the resolution Amazon Cognito
+/// reports an instant in.
+///
+/// Every timestamp member of this service targets `DateType`, a plain
+/// `timestamp` with no format override, so the protocol renders it as a number
+/// of seconds since the epoch ("Amazon Cognito returns this timestamp in UNIX
+/// epoch time format", `UserPoolType.CreationDate`). The fraction carries whole
+/// milliseconds and nothing finer: the clock is read at whatever resolution the
+/// host offers, so the sub-millisecond digits are truncated here rather than
+/// emitted, and two reads of an unmodified resource render identically.
 pub fn to_date_time(time: SystemTime) -> ::aws_smithy_types::DateTime {
-    ::aws_smithy_types::DateTime::from_secs_f64(
-        time.duration_since(UNIX_EPOCH)
-            .map(|since| since.as_secs_f64())
-            .unwrap_or_default(),
-    )
+    ::aws_smithy_types::DateTime::from_millis(unix_millis(time))
 }
 
 /// `time` as whole seconds since the epoch, for a token claim.
@@ -4427,8 +4454,8 @@ fn unix_seconds(time: SystemTime) -> i64 {
         .unwrap_or_default()
 }
 
-/// `time` as whole milliseconds since the epoch, the unit a rendered linked
-/// identity reports its creation instant in.
+/// `time` as whole milliseconds since the epoch, the resolution a rendered
+/// timestamp and a rendered linked identity each report an instant at.
 fn unix_millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
@@ -4580,18 +4607,29 @@ impl LimitLookupFailure {
 }
 
 /// Why a requested rate is not one this account can provision for a limit.
+///
+/// Either the rate is OUTSIDE the account's range for the limit, or it repeats
+/// a rate this account already PROVISIONED for it — a request that would adjust
+/// nothing it had set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateRefusal {
+    /// The requested rate is the rate this account already provisioned for the
+    /// limit, so the request asks for no adjustment of what it set.
+    AlreadyInForce,
     /// The requested rate is below the rate the limit includes, which is the
     /// lowest rate it can hold.
     BelowFreeRate { requested: i32, free_rate: i32 },
     /// The requested rate is above the account's Service Quotas ceiling for
     /// this limit, so provisioning it would need a quota increase first.
     AboveQuotaCeiling { requested: i32, ceiling: i32 },
-    /// The requested rate is the one the limit already reports as in force, so
-    /// there is no adjustment to make.
-    AlreadyProvisioned,
 }
+
+/// What a refusal says for a rate this account already provisioned: fixed text
+/// in full, naming neither the rate asked for nor the one it matched.
+///
+/// The request carried the rate, and a read of the limit reports the rate in
+/// force, so the sentence states the rule and quotes nothing back.
+const RATE_ALREADY_IN_FORCE: &str = "Requested value is the same as the current provisioned limit";
 
 impl RateRefusal {
     /// What a refusal tells the caller.
@@ -4604,6 +4642,11 @@ impl RateRefusal {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
+            // The rate that adjusts nothing states the RULE and no value: the
+            // rate it asked for is the rate this account already provisioned,
+            // so a caller holds both numbers already and neither is quoted
+            // back.
+            Self::AlreadyInForce => RATE_ALREADY_IN_FORCE.to_string(),
             // The rate missing the floor states the rate that was asked for and
             // the floor it missed: the floor is the rate the limit includes at
             // no additional cost, which the limit reports as its
@@ -4621,13 +4664,6 @@ impl RateRefusal {
             // step for this sentence to name.
             Self::AboveQuotaCeiling { requested, ceiling } => {
                 format!("Requested value {requested} exceeds Service Quota ceiling of {ceiling}")
-            }
-            // A rate the limit already holds names no adjustment, so the
-            // sentence reports that the request asks for the limit in force and
-            // states no rate: both halves — what was asked for and what is
-            // provisioned — are the same value the caller sent.
-            Self::AlreadyProvisioned => {
-                "Requested value is the same as the current provisioned limit".to_string()
             }
         }
     }
@@ -4755,23 +4791,41 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// Provision `requested` requests per second for `category` and return the
     /// limit as it now stands.
     ///
-    /// Every rate in the account's range is stored but the rate the limit
-    /// already reports as IN FORCE: the range runs from the rate the category
-    /// includes up to the account's Service Quotas ceiling for that limit
-    /// ([`Self::api_category_quota_ceiling`]), a rate outside it is refused, and
-    /// so is the rate the limit already holds — "use this operation to adjust" a
-    /// limit (`UpdateProvisionedLimit` in this service's model), and a rate
-    /// equal to the one in force adjusts nothing. The rate in force is the one
-    /// every reader reports ([`Self::api_category_limit`]): the rate a previous
-    /// provisioning stored, or the rate the category includes while nothing has
-    /// provisioned it, so asking for the value a read just reported names no
-    /// adjustment either way. A refused call stores nothing, so the limit a
-    /// later read reports is the one that was already in force.
+    /// A rate inside the account's range for the limit is STORED, whatever rate
+    /// the limit reports: the range runs from the rate the category includes up
+    /// to the account's Service Quotas ceiling for that limit
+    /// ([`Self::api_category_quota_ceiling`]) — "the value must be between the
+    /// default limit and your account-level maximum limit in Service Quotas"
+    /// (`UpdateProvisionedLimit` in this service's model) — so a caller that
+    /// reads the limit and writes back the rate it reported provisions that
+    /// rate, which is what an apply of observed configuration does.
+    ///
+    /// The one rate this account cannot ask for is a repeat of a rate it
+    /// already PROVISIONED for the limit: the limit then holds the account's own
+    /// value, and a request for that same value adjusts nothing it set
+    /// ([`RateRefusal::AlreadyInForce`]). A limit nothing has provisioned holds
+    /// no value of this account's to collide with — the rate it reports in force
+    /// is the rate the category includes at no additional cost — so provisioning
+    /// that rate is an ordinary accepted write.
+    ///
+    /// A rate OUTSIDE the range is refused as well ([`RateRefusal`]), and every
+    /// refused call stores nothing, so the limit a later read reports is the one
+    /// that was already in force.
     pub fn set_api_category_limit(
         &mut self,
         category: &ApiCategory,
         requested: i32,
     ) -> Result<LimitType, RateRefusal> {
+        // What this account PROVISIONED for the limit is compared FIRST, so a
+        // request repeating the account's own value adjusts nothing and is
+        // refused before either bound is considered. The comparison is against
+        // the stored adjustment rather than against the rate a read reports:
+        // while the account has provisioned nothing there is no value of its
+        // own to repeat, and the included rate a read reports is a rate it may
+        // provision like any other in the range.
+        if self.provisioned_api_rates.get(category.name) == Some(&requested) {
+            return Err(RateRefusal::AlreadyInForce);
+        }
         if requested < category.free_rate {
             return Err(RateRefusal::BelowFreeRate {
                 requested,
@@ -4781,9 +4835,6 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         let ceiling = self.api_category_quota_ceiling(category);
         if requested > ceiling {
             return Err(RateRefusal::AboveQuotaCeiling { requested, ceiling });
-        }
-        if requested == self.api_category_limit(category).provisioned_limit_value {
-            return Err(RateRefusal::AlreadyProvisioned);
         }
         self.provisioned_api_rates
             .insert(category.name.to_string(), requested);

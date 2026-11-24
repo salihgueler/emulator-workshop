@@ -413,16 +413,16 @@ static DOCUMENTED_MESSAGE: Schema = Schema::new_member(
 ///   model_path="services/service-com-amazonaws-s3-amazons3/smithy-model/com-amazonaws-s3-amazons3.json")`),
 ///   HTML stripped — the sentence the model states for that condition.
 ///
+/// A code whose sentence S3 words from the REQUEST and the service's own state carries no
+/// row at all ([`WRITER_WORDED_ERROR_CODES`]): there is no constant to document, and the
+/// writer that knows those values words it.
+///
 /// `tests/all/error_message_envelope.rs` re-derives the key set from the model and fails
 /// if a row is stale or an error shape the model declares has no row, so a model update
 /// that adds an error code cannot silently go out message-less.
 pub const DOCUMENTED_ERROR_MESSAGES: &[(&str, &str)] = &[
     // [ErrorCodeList]
     ("AccessDenied", "Access Denied"),
-    (
-        "AnnotationLimitExceeded",
-        "The request would exceed the maximum number of annotations allowed per object.",
-    ),
     // The sentence S3 answers this code with, as recorded behaviour words it: fixed text
     // that states the rule rather than the bound (the model's own documentation of the shape
     // states the bound, and is not what reaches the wire).
@@ -586,6 +586,28 @@ pub const BUCKET_SCOPED_ERROR_CODES: &[&str] = &[
     crate::state::OWNERSHIP_CONTROLS_NOT_FOUND_CODE,
     crate::state::REPLICATION_CONFIGURATION_NOT_FOUND_CODE,
 ];
+
+/// The error codes whose `<Message>` is NOT a constant: S3 words the sentence for these from
+/// the request and from the service's own state, so [`DOCUMENTED_ERROR_MESSAGES`] documents
+/// no text for them and the writer that holds those values words the refusal.
+///
+/// [`crate::state::ANNOTATION_LIMIT_EXCEEDED_CODE`] is one: its sentence counts the
+/// annotations the refused write would have left the object version holding against the
+/// ceiling in force ([`crate::state::annotation_limit_exceeded_message`]), neither of which a
+/// constant can carry. The error shape's `@documentation` states the condition for the API
+/// reference and is NOT that sentence, so documenting it here would put the reference's prose
+/// on the wire in place of the message S3 sends.
+///
+/// `tests/all/error_message_envelope.rs` holds the catalog to this: a code named here must
+/// carry no row, and every other modeled code must carry one.
+pub const WRITER_WORDED_ERROR_CODES: &[&str] = &[crate::state::ANNOTATION_LIMIT_EXCEEDED_CODE];
+
+/// Whether the `<Message>` of an error document carrying `code` is worded by the writer from
+/// the request and the service's state rather than documented as a constant — see
+/// [`WRITER_WORDED_ERROR_CODES`].
+pub fn writer_words_its_message(code: &str) -> bool {
+    WRITER_WORDED_ERROR_CODES.contains(&code)
+}
 
 /// Whether an error document carrying `code` is about the bucket the request addressed, so
 /// a refusal that named no resource of its own is named by it — see
@@ -938,9 +960,11 @@ static TAG_VALUE: Schema = Schema::new_member(
 )
 .with_xml_name("TagValue");
 
-/// The `<Header>` of an S3 error document: the request HEADER whose functionality the
-/// service does not implement for the resource the request addressed.
-static UNIMPLEMENTED_HEADER: Schema = Schema::new_member(
+/// The `<Header>` of an S3 error document: the request HEADER the refusal is about — the one
+/// whose functionality the service does not implement for the resource the request
+/// addressed, or the one the request had to carry and did not. Either way the member is the
+/// header a caller drops or adds, which the sentence of such a class leaves to it.
+static REFUSED_HEADER: Schema = Schema::new_member(
     ShapeId::from_static(
         "smithy.framework#Unimplemented$header",
         "smithy.framework",
@@ -1010,6 +1034,37 @@ static LOCATION_CONSTRAINT: Schema = Schema::new_member(
     23,
 )
 .with_xml_name("LocationConstraint");
+
+/// The `<StorageClassRequested>` of an S3 error document: the storage class the refused
+/// request's `x-amz-storage-class` named, as it spelled it — the only place a storage-class
+/// refusal says WHICH class was rejected, since its sentence names none. See
+/// [`LOCATION_CONSTRAINT`], the same role for the location a create asked for.
+static STORAGE_CLASS_REQUESTED: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "smithy.framework#RefusedResource$storageClassRequested",
+        "smithy.framework",
+        "storageClassRequested",
+    ),
+    ShapeType::String,
+    "storageClassRequested",
+    26,
+)
+.with_xml_name("StorageClassRequested");
+
+/// The `<BucketNamespace>` of an S3 error document: the bucket NAME a create addressed the
+/// account regional namespace by, as the request spelled it — the only place such a refusal
+/// says which name, and which account id in it, was rejected. See [`BUCKET_NAME`].
+static BUCKET_NAMESPACE: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "smithy.framework#RefusedResource$bucketNamespace",
+        "smithy.framework",
+        "bucketNamespace",
+    ),
+    ShapeType::String,
+    "bucketNamespace",
+    27,
+)
+.with_xml_name("BucketNamespace");
 
 /// The `<Message>` S3 sends with [`crate::state::NOT_IMPLEMENTED_CODE`] when it is a QUERY
 /// PARAMETER that asked for functionality the service does not implement for the resource
@@ -1203,11 +1258,23 @@ pub enum ErrorDetail {
     /// value the request's own `CreateBucketConfiguration` carried, which is what says which
     /// location was rejected — the sentence of that class names none.
     LocationConstraint(String),
+    /// A refusal about the STORAGE CLASS a write asked for, named by
+    /// `<StorageClassRequested>`: the value the request's own `x-amz-storage-class` carried,
+    /// which is what says which class was rejected — the sentence of that class names none.
+    StorageClassRequested(String),
     /// A request asking for functionality the service does not implement for the resource it
     /// addressed, named by the `<Header>` or the `<QueryParameter>` that asked for it: the
     /// sentence of that class names only the KIND of thing that implied it, so the member is
     /// the only place the refusal says which one the caller must drop.
     Unimplemented(UnimplementedBy),
+    /// A request refused for a HEADER it had to carry and did not, named by `<Header>`: the
+    /// header the caller must add, which is the machine-readable half of such a refusal.
+    MissingHeader(String),
+    /// A refusal about the bucket NAMESPACE a create addressed, named by
+    /// `<BucketNamespace>`: the bucket name the request asked for, which is where the
+    /// namespace, and the account id a name in an account regional namespace embeds, are
+    /// spelled.
+    BucketNamespace(String),
 }
 
 /// What asked for functionality the service does not implement — see
@@ -1321,6 +1388,9 @@ impl ErrorDetail {
             }
             Self::Condition(condition) => s.write_string(&UNMET_CONDITION, condition),
             Self::LocationConstraint(location) => s.write_string(&LOCATION_CONSTRAINT, location),
+            Self::StorageClassRequested(requested) => {
+                s.write_string(&STORAGE_CLASS_REQUESTED, requested)
+            }
             Self::Size {
                 size,
                 max_size_allowed,
@@ -1328,9 +1398,9 @@ impl ErrorDetail {
                 s.write_long(&REFUSED_SIZE, *size)?;
                 s.write_long(&MAX_SIZE_ALLOWED, *max_size_allowed)
             }
-            Self::Unimplemented(UnimplementedBy::Header(header)) => {
-                s.write_string(&UNIMPLEMENTED_HEADER, header)
-            }
+            Self::Unimplemented(UnimplementedBy::Header(header))
+            | Self::MissingHeader(header) => s.write_string(&REFUSED_HEADER, header),
+            Self::BucketNamespace(bucket) => s.write_string(&BUCKET_NAMESPACE, bucket),
             Self::Unimplemented(UnimplementedBy::QueryParameter(parameter)) => {
                 s.write_string(&UNIMPLEMENTED_QUERY_PARAMETER, parameter)
             }
@@ -1350,7 +1420,10 @@ impl ErrorDetail {
             | Self::Argument { name, .. }
             | Self::Upload(name)
             | Self::Condition(name)
-            | Self::LocationConstraint(name) => name.clone(),
+            | Self::LocationConstraint(name)
+            | Self::StorageClassRequested(name)
+            | Self::MissingHeader(name)
+            | Self::BucketNamespace(name) => name.clone(),
             Self::Unimplemented(by) => by.name().to_string(),
             // The first of the series, which is the one such a refusal is reported by.
             Self::Arguments(arguments) => arguments
@@ -1926,6 +1999,28 @@ impl<E> Scaffolded<E> {
         )
     }
 
+    /// The refusal a write that would take an object version past the number of annotations
+    /// it may carry is answered with: [`crate::state::ANNOTATION_LIMIT_EXCEEDED_CODE`] at
+    /// [`crate::state::ANNOTATION_LIMIT_EXCEEDED_STATUS`], carrying the COUNTED sentence
+    /// ([`crate::state::annotation_limit_exceeded_message`]) filled from the count the write
+    /// would have produced and the ceiling in force.
+    ///
+    /// Through the unmodelled channel for the same reason
+    /// [`crate::state::ANNOTATION_NAME_TOO_LONG_CODE`] and
+    /// [`crate::state::INVALID_ANNOTATION_CODE`] travel on it: the sentence on the wire is
+    /// worded from what this call and this emulator's state say, so it cannot be a constant
+    /// row of [`DOCUMENTED_ERROR_MESSAGES`] — which is only ever the text for a code whose
+    /// sentence says the same thing about every request.
+    ///
+    /// ONE place, so every writer that reaches that ceiling reports it identically.
+    pub fn annotation_limit_exceeded(count: usize, limit: usize) -> Self {
+        Self::unmodeled(
+            crate::state::ANNOTATION_LIMIT_EXCEEDED_CODE,
+            crate::state::ANNOTATION_LIMIT_EXCEEDED_STATUS,
+            crate::state::annotation_limit_exceeded_message(count, limit),
+        )
+    }
+
     /// The refusal every operation that takes a canned ACL answers a request naming an ACL
     /// in BOTH header forms with: `InvalidRequest` at
     /// [`crate::state::INVALID_REQUEST_STATUS`] carrying the sentence that names the two
@@ -1938,6 +2033,27 @@ impl<E> Scaffolded<E> {
             crate::state::INVALID_REQUEST_CODE,
             crate::state::INVALID_REQUEST_STATUS,
             crate::state::BOTH_ACL_FORMS_MESSAGE,
+        )
+    }
+
+    /// The refusal every operation that takes an ACL answers a request carrying an
+    /// `AccessControlPolicy` BODY beside an ACL named in its headers with:
+    /// [`crate::state::UNEXPECTED_CONTENT_CODE`] at
+    /// [`crate::state::UNEXPECTED_CONTENT_STATUS`] carrying that code's own fixed sentence.
+    ///
+    /// A DIFFERENT class from [`Self::both_acl_forms`]: naming one ACL in two header forms is
+    /// a bad argument pair, while sending a payload where the headers already name the ACL is
+    /// content the call does not take — "you can choose to set the ACL on an object using
+    /// either the request body or the headers" (`PutObjectAcl`'s own documentation) — and a
+    /// client branching on the code has to be able to tell the two apart.
+    ///
+    /// One place beside [`Self::both_acl_forms`], so the writes that take an ACL cannot
+    /// disagree about either refusal of it.
+    pub fn unexpected_content() -> Self {
+        Self::unmodeled(
+            crate::state::UNEXPECTED_CONTENT_CODE,
+            crate::state::UNEXPECTED_CONTENT_STATUS,
+            crate::state::UNEXPECTED_CONTENT_MESSAGE,
         )
     }
 
@@ -1967,22 +2083,73 @@ impl<E> Scaffolded<E> {
         })
     }
 
-    /// The refusal every WRITE that carries `x-amz-object-lock-retain-until-date` answers a
-    /// date that does not end in the future with: the `InvalidArgument` above, naming that
-    /// header and rendering the date it rejected the way the service renders a refused
-    /// timestamp ([`crate::state::refused_timestamp_text`]; the sentence,
-    /// [`crate::state::RETAIN_UNTIL_DATE_NOT_IN_FUTURE_MESSAGE`], is shared with the
-    /// retention write that is refused the same value in its document).
-    pub fn retain_until_date_not_in_future(date: Option<&::aws_smithy_types::DateTime>) -> Self {
-        Self::invalid_argument(
-            crate::state::OBJECT_LOCK_RETAIN_UNTIL_DATE_HEADER,
-            Some(
-                &date
-                    .map(crate::state::refused_timestamp_text)
-                    .unwrap_or_default(),
-            ),
-            crate::state::RETAIN_UNTIL_DATE_NOT_IN_FUTURE_MESSAGE,
-        )
+    /// The refusal a call that names an OBJECT LOCK answers a lock its members cannot
+    /// describe with ([`crate::state::ObjectLockRequestRejection`] says which), or `None`
+    /// where the caller's own modelled `InvalidRequest` is the answer: a parameter that is
+    /// not valid for the request, which that error reports with no sentence of its own.
+    ///
+    /// `date_argument` is the field the refused retain-until date arrived in — the
+    /// `x-amz-object-lock-retain-until-date` header of an object write, or the
+    /// `RetainUntilDate` member of a `Retention` document — because the
+    /// `<ArgumentName>` / `<ArgumentValue>` pair names what the caller has to change, and
+    /// `date` is the value that field carried, rendered the way the refusal carrying it
+    /// renders a timestamp.
+    ///
+    /// The ONE place these rejections become wire refusals, so every call that can lock a
+    /// version — the one-shot write, the copy, the multipart initiation and the retention
+    /// write — answers the same code, status and sentence for the same cause.
+    pub fn object_lock_rejection(
+        rejection: crate::state::ObjectLockRequestRejection,
+        date_argument: &str,
+        date: Option<&::aws_smithy_types::DateTime>,
+    ) -> Option<Self> {
+        use crate::state::ObjectLockRequestRejection as Rejection;
+
+        let invalid_request = |message: &'static str| {
+            Self::unmodeled(
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::INVALID_REQUEST_STATUS,
+                message,
+            )
+        };
+        match rejection {
+            // Half a retention, a date outside the range this platform holds, and a duration
+            // naming no hold are each a parameter that is not valid for the request: the
+            // caller's own `InvalidRequest`, which carries no sentence of its own.
+            Rejection::IncompleteRetention
+            | Rejection::UnrepresentableRetainUntilDate
+            | Rejection::EventHoldDurationWithoutStatus => None,
+            // A date that does not end in the future is a bad VALUE in a named field, so it
+            // is that field's `InvalidArgument`, rendering the date the way the service
+            // renders a refused timestamp ([`crate::state::refused_timestamp_text`]).
+            Rejection::RetainUntilDateNotInFuture => Some(Self::invalid_argument(
+                date_argument,
+                Some(
+                    &date
+                        .map(crate::state::refused_timestamp_text)
+                        .unwrap_or_default(),
+                ),
+                crate::state::RETAIN_UNTIL_DATE_NOT_IN_FUTURE_MESSAGE,
+            )),
+            Rejection::EventHoldWithoutMode => {
+                Some(invalid_request(crate::state::EVENT_HOLD_REQUIRES_MODE_MESSAGE))
+            }
+            Rejection::EventHoldOnWithoutOneDuration => Some(invalid_request(
+                crate::state::EVENT_HOLD_ON_REQUIRES_ONE_DURATION_MESSAGE,
+            )),
+            // And a date that does not cover the hold beside it is a bad value in the same
+            // field, carrying the date as the calendar instant it names
+            // ([`crate::state::refused_timestamp_utc_text`]).
+            Rejection::RetainUntilDateUnderEventHoldFloor => Some(Self::invalid_argument(
+                date_argument,
+                Some(
+                    &date
+                        .map(crate::state::refused_timestamp_utc_text)
+                        .unwrap_or_default(),
+                ),
+                crate::state::RETAIN_UNTIL_DATE_UNDER_EVENT_HOLD_FLOOR_MESSAGE,
+            )),
+        }
     }
 
     /// The refusal S3 answers a tag set that breaks one of the published restrictions with:

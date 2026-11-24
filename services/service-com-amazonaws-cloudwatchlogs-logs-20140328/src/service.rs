@@ -83,7 +83,13 @@
 //! * the subject is `Value at '<member path>'` whether a value reached the member or not:
 //!   the recorded refusal for an ABSENT `@required` member states
 //!   `Value at 'storageTier' failed to satisfy constraint: Member must not be null`,
-//!   with no `null` in the subject, exactly as a present-but-invalid value's clause reads;
+//!   with no `null` in the subject, exactly as a present-but-invalid value's clause reads.
+//!   The ONE exception is a member the newer S3-table-source surface requires and the
+//!   BOUNDARY walk cannot see, because the model leaves it optional: the recorded refusal
+//!   of an associate carrying a data source with no type states
+//!   `Value null at 'sourceType' failed to satisfy constraint: Member must not be null`,
+//!   so that absent-member subject is worded by [`absent_member_clause`] and belongs to
+//!   that surface alone;
 //! * an enum's admissible set is listed in the order AWS PUBLISHES for that enum
 //!   ([`PUBLISHED_ENUM_ORDERS`]) — the order its own documentation and its model
 //!   declaration state the values in — and, for an enum this service publishes no order
@@ -158,6 +164,16 @@
 //! response names ONE request, so the message states no id of its own: it is worded with
 //! [`crate::state::REQUEST_ID_PLACEHOLDER`] and the report above writes the id it reports in
 //! its place ([`stated_request_id`]).
+//!
+//! # The usage this service publishes about itself
+//!
+//! An account's API usage is published in the reserved `AWS/Usage` namespace, per service and
+//! per operation, and CloudWatch Logs publishes its own there like every other service: one
+//! call count per call it serves, and one error count beside it for a call it answered as a
+//! failure, so a client can see how many CloudWatch Logs calls its account made and how many
+//! of them failed. The count is owed by every answer, whichever layer built it, so it is taken
+//! by [`api_usage::Metered`] — one wrapper round each dispatch below — rather than by any one
+//! handler, and the series it lands in belongs to [`crate::state::api_usage`].
 
 use service_common::event_stream::EventStreamRoute;
 use service_common::query_error_envelope::RequestIdEnvelopeDefinition;
@@ -179,6 +195,23 @@ pub mod identity_authorization;
 /// in, and the SDK envelope clause a refusal's message states it inside (see "Naming the
 /// request a response answers").
 pub mod stated_request_id;
+
+/// The HTTP ingestion endpoints: a bearer-token-authenticated POST of log records, which
+/// this service's model binds no operation for.
+pub mod http_ingestion;
+
+/// This front door's AUDIT leg: the routing table every request is served from, with each
+/// control-plane call recorded in the account's event history where CloudTrail's
+/// `LookupEvents` reads it.
+pub mod management_events;
+
+/// The layer that counts every call this service answers into the usage telemetry it
+/// publishes about its own API ([`crate::state::api_usage`]).
+pub mod api_usage;
+
+/// The members an integration response carries on the wire beside the ones its modelled
+/// output shape declares, each derived from the modelled members of the same response.
+pub mod integration_wire_members;
 
 /// The operations the generated routing table cannot serve: each one's output member
 /// targets a `@streaming` union (`StartLiveTail$responseStream`,
@@ -491,8 +524,27 @@ fn constraint_clause(violation: &Violation) -> Option<String> {
 /// The clause a member at `path` is refused with: the position and the requirement, with
 /// no value — the one subject form this service states, for a value it rejected and for a
 /// member the request never carried alike.
-fn clause_at(path: &str, requirement: &str) -> String {
+///
+/// `pub(crate)` for the refusals a HANDLER words itself: one of them states SEVERAL clauses
+/// in one envelope ([`crate::state::config_constraint_envelope`]), so it needs the clause
+/// without the envelope that [`one_violation_message`] wraps a single one in.
+pub(crate) fn clause_at(path: &str, requirement: &str) -> String {
     format!("{SUBJECT} '{path}' failed to satisfy constraint: {requirement}")
+}
+
+/// How the newer S3-table-source surface names the subject of a clause about a member the
+/// request did not carry: `Value null at '<member path>'`, the ONE place this service states
+/// a `null` in the subject (see "How this service words a refusal" for the recording).
+const ABSENT_MEMBER_SUBJECT: &str = "Value null at";
+
+/// The clause a member the request did NOT carry is refused with on that surface: the
+/// position, the `null` subject it states there, and the requirement.
+///
+/// `pub(crate)` for the same reason [`clause_at`] is: the handler words the refusal, because
+/// the member is modelled optional and the validating walk has nothing to report at it
+/// ([`crate::state::missing_data_source_type_message`]).
+pub(crate) fn absent_member_clause(path: &str, requirement: &str) -> String {
+    format!("{ABSENT_MEMBER_SUBJECT} '{path}' failed to satisfy constraint: {requirement}")
 }
 
 /// The envelope one clause is wrapped in.
@@ -637,16 +689,29 @@ pub(crate) fn constraint_envelope(violations: &[Violation]) -> Option<String> {
 /// Generic over the engine type `Eng` so this file names no concrete engine; the
 /// router builds one shared engine and hands it to `new`.
 pub struct EmulatedService<Eng: Send + Sync + 'static> {
-    /// The generated entry, with its three framework-level error renderers wrapped so a
+    /// The generated entry, routing through this service's AUDITED table (see
+    /// [`management_events`]) and with its three framework-level error renderers wrapped so a
     /// response no operation produced still names the request it answers (see "Naming the
-    /// request a response answers"). Identity, the protocol and the operations are the
-    /// generated entry's untouched.
-    entry: RequestIdEnvelopeDefinition<crate::ServiceDefinition<Eng>>,
+    /// request a response answers"). Identity and the protocol are the generated entry's
+    /// untouched, and every operation in the audited table is the generated one behind the
+    /// IAM decision and the audit recorder.
+    entry: RequestIdEnvelopeDefinition<
+        ::service_common::audited_operation::AuditedDefinition<crate::ServiceDefinition<Eng>>,
+    >,
     /// The dispatch `override_operation` hands back, which carries the served
-    /// operation's refusal code into [`Service::override_refusal`] — behind the IAM
-    /// decision, and under the layer that names the request its response answers. Held on
-    /// the service because that seam returns a borrow of `self`.
-    refusal_scope: Dispatch<Eng>,
+    /// operation's refusal code into [`Service::override_refusal`] — under the layer that
+    /// names the request its response answers, over the layer that counts the call into this
+    /// service's own usage telemetry ([`api_usage::Metered`]), over the layer that adds the
+    /// members an integration response carries on the wire beyond its modelled output shape
+    /// ([`integration_wire_members::WithWireMembers`]), and over the audited table whose
+    /// every row is served behind the IAM decision. Held on the service because that
+    /// seam returns a borrow of `self`.
+    refusal_scope: stated_request_id::StatedRequestIdOperation<
+        api_usage::Metered<
+            Eng,
+            integration_wire_members::WithWireMembers<OperationScopedRefusal>,
+        >,
+    >,
     /// One of this service's two event-stream operations, `StartLiveTail`. It is NOT in the
     /// entry's routing table in a servable form: the generated `ErasedOperation` shim of
     /// an operation whose output is a `@streaming` union declines the request (it cannot
@@ -660,15 +725,24 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// `@streaming` union, so the generated shim in the entry's routing table declines the
     /// request.
     get_log_object: Dispatch<Eng>,
+    /// The HTTP INGESTION endpoints, which no routing table of the model names: a POST of
+    /// log records authenticated by a bearer credential rather than by a SigV4 signature.
+    ///
+    /// Unmetered, unlike every dispatch above: such a request names no modelled operation, so
+    /// there is no API this account's usage of it would be counted against
+    /// ([`crate::state::api_usage`]).
+    http_ingestion: http_ingestion::HttpIngestion<Eng>,
 }
 
-/// One dispatch this service hands the router: whatever serves the request, behind the IAM
-/// decision taken in front of every operation
-/// ([`identity_authorization::IamAuthorized`]) and under the layer that names the request
-/// its response answers ([`stated_request_id::StatedRequestIdOperation`]) — so neither can be
-/// forgotten for one route and taken for another.
-type Dispatch<Eng> =
-    stated_request_id::StatedRequestIdOperation<identity_authorization::IamAuthorized<Eng>>;
+/// One dispatch this service hands the router for an operation the audited table cannot
+/// serve: whatever serves the request, behind the IAM decision taken in front of every
+/// operation ([`identity_authorization::IamAuthorized`]), counted into the usage telemetry
+/// this service publishes about its own API ([`api_usage::Metered`]) and under the layer that
+/// names the request its response answers ([`stated_request_id::StatedRequestIdOperation`]) —
+/// so none of the three can be forgotten for one route and taken for another.
+type Dispatch<Eng> = stated_request_id::StatedRequestIdOperation<
+    api_usage::Metered<Eng, identity_authorization::IamAuthorized<Eng>>,
+>;
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// Build this service from the shared engine. The engine is threaded into the
@@ -676,24 +750,52 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// operation's behaviour lives in that operation's own `impl Operation`.
     pub fn new(engine: Arc<Eng>) -> Self {
         // Each dispatch is built from the SAME shared engine, so the policies the decision
-        // reads and the state the operation serves from are the one store.
-        let authorized = |served: Box<dyn ErasedOperation>| {
-            stated_request_id::StatedRequestIdOperation::new(
-                identity_authorization::IamAuthorized::new(Arc::clone(&engine), served),
-            )
+        // reads and the state the operation serves from are the one store. The two
+        // event-stream routes below are the operations the audited table cannot serve, so
+        // each one carries the IAM decision itself; neither is a management event
+        // ([`management_events::NOT_A_MANAGEMENT_EVENT`]), which is what `None` states.
+        let authorized = |name: &'static str, served: Box<dyn ErasedOperation>| {
+            stated_request_id::StatedRequestIdOperation::new(api_usage::Metered::new(
+                Arc::clone(&engine),
+                identity_authorization::IamAuthorized::new(
+                    name,
+                    Arc::clone(&engine),
+                    None,
+                    served,
+                ),
+            ))
         };
+        // The table every request this service routes is served from: the generated
+        // operations, each behind the IAM decision and inside the audit recorder, so no
+        // request can be served by a path that records nothing (see [`management_events`]).
+        let audited = management_events::audited_table(&engine);
         Self {
             entry: RequestIdEnvelopeDefinition::reporting(
-                crate::ServiceDefinition::new(Arc::clone(&engine)),
+                ::service_common::audited_operation::AuditedDefinition::new(
+                    crate::ServiceDefinition::new(Arc::clone(&engine)),
+                    audited,
+                ),
                 stated_request_id::report,
             ),
-            refusal_scope: authorized(Box::new(OperationScopedRefusal)),
-            start_live_tail: authorized(Box::new(EventStreamRoute(
-                crate::ops::start_live_tail::StartLiveTail::new(Arc::clone(&engine)),
-            ))),
-            get_log_object: authorized(Box::new(EventStreamRoute(
-                crate::ops::get_log_object::GetLogObject::new(Arc::clone(&engine)),
-            ))),
+            refusal_scope: stated_request_id::StatedRequestIdOperation::new(
+                api_usage::Metered::new(
+                    Arc::clone(&engine),
+                    integration_wire_members::WithWireMembers::new(OperationScopedRefusal),
+                ),
+            ),
+            start_live_tail: authorized(
+                START_LIVE_TAIL_OPERATION,
+                Box::new(EventStreamRoute(
+                    crate::ops::start_live_tail::StartLiveTail::new(Arc::clone(&engine)),
+                )),
+            ),
+            get_log_object: authorized(
+                GET_LOG_OBJECT_OPERATION,
+                Box::new(EventStreamRoute(
+                    crate::ops::get_log_object::GetLogObject::new(Arc::clone(&engine)),
+                )),
+            ),
+            http_ingestion: http_ingestion::HttpIngestion::new(Arc::clone(&engine)),
         }
     }
 }
@@ -713,10 +815,16 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // Claim a request whose resolved route key is this service's signing
         // name. Edit this for anything the model does not express — a signing
         // name shared by several services, or access-key-id-based routing.
-        match smithy_server_runtime::resolve_route_key(parts) {
-            Some(key) => key == self.entry.identity().signing_name(),
-            None => false,
+        if let Some(key) = smithy_server_runtime::resolve_route_key(parts) {
+            if key == self.entry.identity().signing_name() {
+                return true;
+            }
         }
+        // And the HTTP INGESTION endpoints, which this service's model binds no operation
+        // for: such a request carries a bearer credential rather than a SigV4 one and
+        // addresses a path of its own, so the front door can resolve no target service for
+        // it (`crate::service::http_ingestion`).
+        http_ingestion::claims_parts(parts)
     }
 
     fn override_operation(
@@ -730,11 +838,16 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // itself is NOT overridden: the key is resolved by the model's own protocol, and a
         // request the table cannot serve is declined here so the framework's routing-error
         // path stays exactly as it was.
+        // The HTTP INGESTION endpoints first: such a request names no modelled operation
+        // at all, and the endpoint owns the whole request-to-response step.
+        if http_ingestion::claims_request(req) {
+            return Some(&self.http_ingestion as &dyn ErasedOperation);
+        }
         let operation = self.definition().protocol().routing_key(req).ok()?;
-        self.definition().routing_table().get(operation)?;
-        // The exceptions are the event-stream operations, whose generated shims in that
-        // table decline the request: each is served by its hand-authored operation, which
-        // owns the whole request-to-response step and therefore words its own refusals
+        // The event-stream operations first: the generated shim of an operation whose output
+        // is a `@streaming` union declines the request, so neither is in the audited table at
+        // all and each is served by its hand-authored operation, which owns the whole
+        // request-to-response step and therefore words its own refusals
         // (`crate::ops::start_live_tail`, `crate::ops::get_log_object`) rather than
         // reaching `override_refusal`.
         if operation == START_LIVE_TAIL_OPERATION {
@@ -743,6 +856,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         if operation == GET_LOG_OBJECT_OPERATION {
             return Some(&self.get_log_object as &dyn ErasedOperation);
         }
+        self.definition().routing_table().get(operation)?;
         Some(&self.refusal_scope)
     }
 

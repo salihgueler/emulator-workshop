@@ -92,7 +92,22 @@ pub const PREFIX_LIST_LIMIT_EXCEEDED: &str = "PrefixListLimitExceeded";
 /// EC2's error code for a request that named a prefix list id no prefix list of the account
 /// or of the Region has, spelled the way this service spells its other id-not-found codes
 /// ([`INVALID_VPC_ID_NOT_FOUND`], `InvalidSubnetID.NotFound`).
+///
+/// The legacy `DescribePrefixLists` surface — the read of the AWS SERVICE prefix lists a
+/// Region publishes — spells the id part of this code `Id` instead
+/// ([`INVALID_PREFIX_LIST_ID_NOT_FOUND_SERVICE_READ`]): EC2 is not uniform here, and each
+/// spelling is the one that surface's recorded refusals carry.
 pub const INVALID_PREFIX_LIST_ID_NOT_FOUND: &str = "InvalidPrefixListID.NotFound";
+
+/// EC2's error code for a prefix list id the legacy read of a Region's AWS SERVICE prefix
+/// lists (`DescribePrefixLists`) cannot resolve.
+///
+/// The SAME refusal class as [`INVALID_PREFIX_LIST_ID_NOT_FOUND`], spelled with the `Id` that
+/// surface's recorded refusals carry rather than the upper-case `ID` the managed-prefix-list
+/// and prefix-list-reference surfaces answer. Codes are compared exactly, so the two
+/// spellings are two different codes to every client and neither surface may answer the
+/// other's.
+pub const INVALID_PREFIX_LIST_ID_NOT_FOUND_SERVICE_READ: &str = "InvalidPrefixListId.NotFound";
 
 /// Refuse a request that named a prefix list id nothing the caller can see has: HTTP 400
 /// [`INVALID_PREFIX_LIST_ID_NOT_FOUND`].
@@ -103,7 +118,7 @@ pub const INVALID_PREFIX_LIST_ID_NOT_FOUND: &str = "InvalidPrefixListID.NotFound
 pub fn invalid_prefix_list_id_not_found<E>(prefix_list_id: &str) -> Scaffolded<E> {
     id_not_found(
         INVALID_PREFIX_LIST_ID_NOT_FOUND,
-        "prefix list ID",
+        PREFIX_LIST_ID_KIND,
         prefix_list_id,
     )
 }
@@ -113,10 +128,12 @@ pub fn invalid_prefix_list_id_not_found<E>(prefix_list_id: &str) -> Scaffolded<E
 /// [`INVALID_PREFIX_LIST_ID_NOT_FOUND`] with `The prefix list (<id>) does not exist.` — the
 /// id in parentheses, with the terminating full stop.
 ///
-/// The ONE place that sentence lives, for every operation recorded answering it: the delete
-/// of a list, the read of its entries, the describe that reports it, and the transit gateway
-/// reference that points at it. The id is the one the REQUEST named and nothing else is in
-/// the text.
+/// The ONE place that sentence lives, for every operation recorded answering it under this
+/// code: the delete of a list, the read of its entries, the describe that reports it, the
+/// restore of an earlier version of its entries, and the transit gateway reference that points
+/// at it. The id is the one the REQUEST named and nothing else is in the text. The legacy read
+/// of a Region's AWS SERVICE prefix lists answers the same sentence under its own code
+/// ([`service_prefix_list_does_not_exist`]).
 ///
 /// EC2 does NOT word this code one way everywhere, so an operation recorded answering another
 /// sentence keeps it rather than being moved here:
@@ -132,10 +149,40 @@ pub fn prefix_list_does_not_exist<E>(prefix_list_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_PREFIX_LIST_ID_NOT_FOUND,
         400,
-        format!(
-            "The prefix list ({echoed}) does not exist.",
-            echoed = echoed_resource_id(prefix_list_id),
-        ),
+        prefix_list_does_not_exist_message(prefix_list_id),
+    )
+}
+
+/// Refuse a prefix list id the legacy read of a Region's AWS SERVICE prefix lists
+/// (`DescribePrefixLists`) cannot resolve: HTTP 400
+/// [`INVALID_PREFIX_LIST_ID_NOT_FOUND_SERVICE_READ`] with the sentence every operation that
+/// resolves a prefix list to REPORT ON it answers ([`prefix_list_does_not_exist_message`]).
+///
+/// Same class and same sentence as [`prefix_list_does_not_exist`], under the CODE this surface
+/// is recorded answering — the `Id` spelling rather than the managed surface's `ID`. The
+/// sentence comes from the one place it lives, so the two cannot word one refusal differently.
+pub fn service_prefix_list_does_not_exist<E>(prefix_list_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PREFIX_LIST_ID_NOT_FOUND_SERVICE_READ,
+        400,
+        prefix_list_does_not_exist_message(prefix_list_id),
+    )
+}
+
+/// The kind of id a prefix list refusal names: the resource as EC2 names it in the sentence of
+/// the `Invalid<Kind>.NotFound` family, which is the ID rather than the list.
+pub const PREFIX_LIST_ID_KIND: &str = "prefix list ID";
+
+/// EC2's sentence for a prefix list id it cannot resolve for an operation that resolves one to
+/// REPORT ON it: `The prefix list (<id>) does not exist.`
+///
+/// The one place that sentence lives, for both codes it is answered under
+/// ([`prefix_list_does_not_exist`], [`service_prefix_list_does_not_exist`]). Fixed text around
+/// the id the REQUEST named, quoted through [`echoed_resource_id`].
+pub fn prefix_list_does_not_exist_message(prefix_list_id: &str) -> String {
+    format!(
+        "The prefix list ({echoed}) does not exist.",
+        echoed = echoed_resource_id(prefix_list_id),
     )
 }
 
@@ -143,6 +190,36 @@ pub fn prefix_list_does_not_exist<E>(prefix_list_id: &str) -> Scaffolded<E> {
 /// [`PREFIX_LIST_LIMIT_EXCEEDED`].
 pub fn prefix_list_limit_exceeded<E>(message: impl Into<String>) -> Scaffolded<E> {
     Scaffolded::service_error(PREFIX_LIST_LIMIT_EXCEEDED, 400, message)
+}
+
+/// EC2's error code for a modification whose entry set would not fit the maximum number of
+/// entries the prefix list may hold.
+///
+/// A class of its own, not the `InvalidParameterValue` a malformed CIDR block or an
+/// out-of-range size earns: the request is well formed and asks for more room than the list
+/// has, which is the one cause a caller answers by RAISING `MaxEntries` and asking again.
+/// `ModifyManagedPrefixList` declares no error in the model
+/// (`smithy_query(query="operation",operation="ModifyManagedPrefixList")` answers `errors:
+/// []`), so the code is a wire value.
+pub const PREFIX_LIST_MAX_ENTRIES_EXCEEDED: &str = "PrefixListMaxEntriesExceeded";
+
+/// Refuse a modification whose resulting entry set would not fit the maximum number of
+/// entries in effect for the list: HTTP 400 [`PREFIX_LIST_MAX_ENTRIES_EXCEEDED`].
+///
+/// The sentence is fixed and the two parenthesised numbers are the request's: how many
+/// entries the modification would leave the list holding (`entries_after`), and the maximum
+/// it would have to fit in (`max_entries`) — the list's stored `MaxEntries`, or the one the
+/// request asks for when it is the size that is being modified.
+pub fn prefix_list_max_entries_exceeded<E>(entries_after: usize, max_entries: i32) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        PREFIX_LIST_MAX_ENTRIES_EXCEEDED,
+        400,
+        format!(
+            "You've reached the maximum number of entries for the prefix list. This \
+             modification saves ({entries_after}) entries and the maximum number of entries \
+             for this prefix list is ({max_entries})."
+        ),
+    )
 }
 
 /// Does the Region `region` PUBLISH a prefix list carrying the id `prefix_list_id`?
@@ -222,6 +299,24 @@ pub enum ManagedPrefixListMove {
 /// [`ManagedPrefixListMove`].
 pub type ManagedPrefixListTransition = ClockTransition<ManagedPrefixListMove>;
 
+/// The entry set a modification or a restore has accepted for a managed prefix list, and the
+/// version it will be the entry set OF.
+///
+/// "Adding or removing entries in a prefix list creates a new version of the prefix list"
+/// (`ModifyManagedPrefixList`): the new version is created when the modification is CARRIED
+/// OUT, not when it is accepted, so the revision is held here while the list is
+/// `modify-in-progress` or `restore-in-progress` and applied by
+/// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`] at the instant the list
+/// settles. Until then the list stands at the version it was read at, which is what the
+/// `CurrentVersion` of a conditional revision is compared against.
+#[derive(Debug, Clone)]
+pub struct ManagedPrefixListRevision {
+    /// The entry set the list carries once the change is carried out.
+    pub entries: Vec<crate::ops::types::PrefixListEntry>,
+    /// The version that entry set belongs to (`ManagedPrefixList$Version`).
+    pub version: i64,
+}
+
 /// One stored managed prefix list: the modelled shape every operation that reports one
 /// answers with, plus the facts that shape carries no member for.
 #[derive(Debug, Clone)]
@@ -240,6 +335,10 @@ pub struct ManagedPrefixListRecord {
     /// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`] applies it. `None` on a
     /// list that has nothing owed.
     pub pending: Option<ManagedPrefixListTransition>,
+    /// The entry set and version a modification or a restore has accepted, which come into
+    /// force with the move above ([`ManagedPrefixListRevision`]). `None` on a list with no
+    /// change in progress.
+    pub pending_revision: Option<ManagedPrefixListRevision>,
 }
 
 /// The caller-chosen bytes one stored managed prefix list holds for the process's lifetime:
@@ -320,6 +419,7 @@ impl ComAmazonawsEc2Amazonec2State {
             pending: Some(ManagedPrefixListTransition::starting_now(
                 ManagedPrefixListMove::Settled(PREFIX_LIST_STATE_CREATE_COMPLETE),
             )),
+            pending_revision: None,
         };
         if let Some(token) = spec.client_token {
             self.managed_prefix_list_client_tokens
@@ -972,7 +1072,9 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// The caller-chosen bytes the record holds are charged here on top of the fixed
     /// [`STORED_RECORD_OVERHEAD_BYTES`] every stored record costs, so no path can store one
-    /// uncharged.
+    /// uncharged. The charge is of what the store HOLDS, so a write that replaces the
+    /// reference already stored for the pair gives the superseded record's charge back
+    /// ([`Self::release_stored_bytes`]) rather than charging the pair twice.
     pub fn insert_transit_gateway_prefix_list_reference(
         &mut self,
         route_table_id: &str,
@@ -997,7 +1099,7 @@ impl ComAmazonawsEc2Amazonec2State {
             route_table_id,
             prefix_list_id,
         ));
-        self.transit_gateway_prefix_list_references.insert(
+        let superseded = self.transit_gateway_prefix_list_references.insert(
             (route_table_id.to_string(), prefix_list_id.to_string()),
             TransitGatewayPrefixListReferenceRecord {
                 view: view.clone(),
@@ -1006,6 +1108,12 @@ impl ComAmazonawsEc2Amazonec2State {
                 )),
             },
         );
+        if superseded.is_some() {
+            self.release_stored_bytes(transit_gateway_prefix_list_reference_payload_bytes(
+                route_table_id,
+                prefix_list_id,
+            ));
+        }
         Some(view)
     }
 
@@ -1191,6 +1299,16 @@ pub const INVALID_HOST_ID_NOT_FOUND: &str = "InvalidHostID.NotFound";
 /// at all, so there is nothing to look up.
 pub const INVALID_HOST_ID_MALFORMED: &str = "InvalidHostID.Malformed";
 
+/// `Client.InvalidHost.Occupied`: the code a `ReleaseHosts` item carries for a host that still
+/// has instances on it.
+///
+/// "You must stop or terminate all instances on a host before it can be released"
+/// (`ReleaseHosts`), and a host that still runs them is reported in `Unsuccessful` under this
+/// code — the recorded code for that one cause, which is NOT the general
+/// [`INCORRECT_STATE`] the rest of this service answers a state that does not admit a request
+/// with.
+pub const HOST_OCCUPIED: &str = "Client.InvalidHost.Occupied";
+
 /// `InvalidHostReservationOfferingId.Malformed` (HTTP 400): the request named something that
 /// is not a Dedicated Host reservation OFFERING id at all, so there is nothing to look up —
 /// the `Invalid<Kind>.Malformed` half of the pair, refused before the published catalog is
@@ -1277,8 +1395,15 @@ pub fn instance_family_of(instance_type: &str) -> &str {
 /// The boundary's constraint walk reports a refused enum value as the value set it failed
 /// rather than as the shape that declared it, so the catalog IS how that type is recognised
 /// ([`is_caller_role_catalog`] records the rule in full). Keyed to the TYPE's catalog and not
-/// to the operation carrying it, so a launch, a Spot Instance request, a Spot Fleet pool and a
-/// launch template's own data are each refused an unpublished type in the same words.
+/// to the operation carrying it, so a launch, a Spot Instance request and a Spot Fleet pool are
+/// each refused an unpublished type in the same words.
+///
+/// The launch parameters a LAUNCH TEMPLATE holds are the one exception, and they are not
+/// refused here: a template stores PARAMETERS rather than placing anything, so an unpublished
+/// type is a finding on the write ([`launch_template_warning`]) and a refusal on the placement
+/// that tries to use it ([`unplaceable_instance_type`]). The member is taken off this walk
+/// where its shape is declared, and both halves are pinned together in
+/// `crate::service::launch_template_instance_types`.
 ///
 /// Compared as a SET rather than member by member in order: this catalog is the largest in the
 /// model, and [`offered_instance_types`] reports it sorted while the walk reports it in the
@@ -1295,6 +1420,25 @@ pub fn is_instance_type_catalog(allowed: &[String]) -> bool {
 /// value echoed back.
 pub fn instance_type_refusal_message(value: &str) -> String {
     format!("Invalid value '{}' for InstanceType.", echoed_resource_id(value))
+}
+
+/// Refuse a placement whose effective instance type the published catalog does not hold: HTTP
+/// 400 `InvalidParameterValue` with [`instance_type_refusal_message`] — or `None` when the
+/// type is one the catalog holds, and when there is no type to judge at all.
+///
+/// A request that names the type DIRECTLY is held to the catalog by the model's own value set,
+/// at the boundary, before any handler runs. A type that reaches a placement through a LAUNCH
+/// TEMPLATE is not: a template stores launch PARAMETERS rather than placing anything, so an
+/// unpublished type is a finding on the write that stored it ([`launch_template_warning`]) and
+/// this refusal on the placement that tries to use it — no instance of a type the catalog does
+/// not hold is ever placed. The ONE writer of that refusal, so a launch, a fleet and a Spot
+/// Fleet pool answer one code and one sentence for it, the same ones the boundary answers for a
+/// type a request named itself.
+pub fn unplaceable_instance_type<E>(instance_type: Option<&str>) -> Option<Scaffolded<E>> {
+    let instance_type = instance_type.filter(|instance_type| !instance_type.is_empty())?;
+    (!instance_type_is_modelled(instance_type)).then(|| {
+        Scaffolded::invalid_parameter_value(instance_type_refusal_message(instance_type))
+    })
 }
 
 /// EC2's error code for a request that names an instance type the catalog does not hold where
@@ -1337,17 +1481,18 @@ pub fn instance_type_is_modelled(instance_type: &str) -> bool {
 ///
 /// Source: "Encryption in transit" in the Amazon EC2 User Guide, which names them one by
 /// one beside the generations that all encrypt — C5a, C5ad, C5n, D3, D3en, G4 (the NVIDIA
-/// `g4dn` and the AMD `g4ad`), I3en, I4i, Im4gn, Is4gen, M5dn, M5n, M5zn, P3dn, P4d, R5dn,
-/// R5n, X2idn, X2iedn and X2iezn. The high-memory U family that page names as `U-*` is on
-/// the same list and is answered by [`HIGH_MEMORY_ROOT`] instead, because its names carry a
+/// `g4dn` and the AMD `g4ad`), I3en, I4g, I4i, Im4gn, Is4gen, M5dn, M5n, M5zn, P3dn, P4d,
+/// R5dn, R5n, X2idn, X2iedn and X2iezn. The high-memory U family that page names as `U-*` is
+/// on the same list and is answered by [`HIGH_MEMORY_ROOT`] instead, because its names carry a
 /// memory size where every entry here carries a generation.
 ///
 /// FAMILIES, not sizes: every size of a family carries the same network adapter, so an
 /// entry is compared against [`instance_family_of`] rather than against a whole instance
 /// type.
-pub const ENCRYPTING_INSTANCE_FAMILIES: [&str; 21] = [
-    "c5a", "c5ad", "c5n", "d3", "d3en", "g4ad", "g4dn", "i3en", "i4i", "im4gn", "is4gen",
-    "m5dn", "m5n", "m5zn", "p3dn", "p4d", "r5dn", "r5n", "x2idn", "x2iedn", "x2iezn",
+pub const ENCRYPTING_INSTANCE_FAMILIES: [&str; 22] = [
+    "c5a", "c5ad", "c5n", "d3", "d3en", "g4ad", "g4dn", "i3en", "i4g", "i4i", "im4gn",
+    "is4gen", "m5dn", "m5n", "m5zn", "p3dn", "p4d", "r5dn", "r5n", "x2idn", "x2iedn",
+    "x2iezn",
 ];
 
 /// The family root of the high-memory instance types — the `U-*` of the same published
@@ -1499,8 +1644,12 @@ pub fn host_payload_bytes(host: &Host) -> usize {
 ///
 /// A host id is `h-` followed by 8 or 17 lowercase hexadecimal digits — the short and the
 /// long id form, as the model's own `^h-([0-9a-f]{8}|[0-9a-f]{17})$` style id patterns
-/// read. EC2 answers `InvalidHostID.Malformed` for anything else, BEFORE it looks the id
-/// up.
+/// read — and it is not the all-zero placeholder ([`id_is_not_the_null_id`]), which the mint
+/// counting from one can never produce and which the recorded refusal of
+/// `crate::ops::get_host_reservation_purchase_preview` answers the MALFORMED half for: a
+/// value in the printed form that no host could ever hold is not a host id to look up. EC2
+/// answers the malformed code for anything else too, BEFORE it looks the id up, which is a
+/// different answer from the not-found one a well-formed id no host has gets.
 pub fn host_id_is_well_formed(id: &str) -> bool {
     let Some(suffix) = id.strip_prefix("h-") else {
         return false;
@@ -1509,6 +1658,7 @@ pub fn host_id_is_well_formed(id: &str) -> bool {
         && suffix
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && id_is_not_the_null_id("h", id)
 }
 
 /// Refuse a request that named a host id the account holds no such host for: HTTP 400
@@ -1594,6 +1744,12 @@ impl ComAmazonawsEc2Amazonec2State {
     /// [`STORED_RECORD_OVERHEAD_BYTES`] are charged beside its caller-chosen bytes, so a
     /// host with no
     /// tags and no client token is not free against the byte budget.
+    ///
+    /// The charge is of what the store HOLDS, so a write that replaces a host already
+    /// stored under this id gives the superseded record's charge back
+    /// ([`Self::release_stored_bytes`], the one definition of that) before charging the new
+    /// one: the budget counts the records that are there, and re-writing one id cannot run
+    /// it down.
     pub fn insert_dedicated_host(&mut self, host: Host) -> Option<String> {
         let host_id = host.host_id.clone().unwrap_or_default();
         // A write that REPLACES a host already stored under this id adds no record, so only
@@ -1604,7 +1760,11 @@ impl ComAmazonawsEc2Amazonec2State {
         self.add_stored_bytes(
             STORED_RECORD_OVERHEAD_BYTES.saturating_add(host_payload_bytes(&host)),
         );
-        self.dedicated_hosts.insert(host_id.clone(), host);
+        if let Some(superseded) = self.dedicated_hosts.insert(host_id.clone(), host) {
+            self.release_stored_bytes(
+                STORED_RECORD_OVERHEAD_BYTES.saturating_add(host_payload_bytes(&superseded)),
+            );
+        }
         Some(host_id)
     }
 }
@@ -2029,6 +2189,26 @@ pub const AWS_ENDPOINT_SERVICE_PREFIX: &str = "com.amazonaws.";
 /// "VPC endpoint policy size", which is what bounds the document a create reads and stores.
 pub const MAX_VPC_ENDPOINT_POLICY_CHARS: usize = 20_480;
 
+/// The code EC2 answers for a `PolicyDocument` it will not take as a VPC endpoint policy.
+///
+/// Its own code for the member rather than a generic parameter one, so a client that
+/// re-authors the policy can branch on it.
+pub const INVALID_POLICY_DOCUMENT: &str = "InvalidPolicyDocument";
+
+/// EC2's sentence for a VPC endpoint policy it will not take: fixed text with NO variable
+/// part, naming neither which clause failed nor the quota it is held to.
+pub const INVALID_VPC_ENDPOINT_POLICY_MESSAGE: &str = "Please provide a valid VPC Endpoint policy";
+
+/// Refuse a `PolicyDocument` that is not one EC2 takes as a VPC endpoint policy: HTTP 400
+/// [`INVALID_POLICY_DOCUMENT`] with [`INVALID_VPC_ENDPOINT_POLICY_MESSAGE`].
+pub fn invalid_vpc_endpoint_policy<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_POLICY_DOCUMENT,
+        400,
+        INVALID_VPC_ENDPOINT_POLICY_MESSAGE,
+    )
+}
+
 /// Read the `PolicyDocument` a request attaches to a VPC endpoint, or refuse it.
 ///
 /// "(Interface and gateway endpoints) A policy to attach to the endpoint that controls access
@@ -2040,6 +2220,11 @@ pub const MAX_VPC_ENDPOINT_POLICY_CHARS: usize = 20_480;
 /// the JSON parser this crate already depends on rather than a hand-rolled shape check, so
 /// "valid JSON format" means what JSON means.
 ///
+/// EVERY way the document fails — past the quota, or not JSON at all — is the one refusal EC2
+/// answers for a document it will not take as an endpoint policy
+/// ([`invalid_vpc_endpoint_policy`]): one code and one sentence, which states no clause and so
+/// publishes neither the quota nor which test the document failed.
+///
 /// `None` is a request that named no document. What that means is the CALLER's: the default
 /// full-access policy for a create, and "leave the attached one alone" for a modify.
 pub fn requested_vpc_endpoint_policy<E>(
@@ -2049,16 +2234,10 @@ pub fn requested_vpc_endpoint_policy<E>(
         return Ok(None);
     };
     if document.chars().count() > MAX_VPC_ENDPOINT_POLICY_CHARS {
-        return Err(invalid_parameter_value(format!(
-            "Invalid value for policyDocument: a VPC endpoint policy may carry at most {max} \
-             characters",
-            max = MAX_VPC_ENDPOINT_POLICY_CHARS,
-        )));
+        return Err(invalid_vpc_endpoint_policy());
     }
     if ::serde_json::from_str::<::serde_json::Value>(document).is_err() {
-        return Err(invalid_parameter_value(
-            "Invalid value for policyDocument: the policy must be in valid JSON format",
-        ));
+        return Err(invalid_vpc_endpoint_policy());
     }
     Ok(Some(document.to_string()))
 }
@@ -2102,7 +2281,8 @@ pub fn default_vpc_endpoint_policy(endpoint_type: &str) -> &'static str {
 }
 
 /// Whether `document` grants FULL ACCESS to the service — every action, by every principal, on
-/// every resource — whatever whitespace, key order or statement form it is written in.
+/// every resource, and nothing else stated — whatever whitespace, key order or statement form
+/// it is written in.
 ///
 /// "we attach a default policy that allows full access to the service"
 /// (`CreateVpcEndpointRequest$PolicyDocument`) is a question about what a document GRANTS, so it
@@ -2110,6 +2290,13 @@ pub fn default_vpc_endpoint_policy(endpoint_type: &str) -> &'static str {
 /// a caller that writes the full-access policy out itself has written the full-access policy.
 /// A statement's `Action`, `Principal` and `Resource` may each be the string `*` or a list whose
 /// only entry is, which are the same grant.
+///
+/// A statement that states anything BESIDE that grant grants less than full access, however
+/// wide its three members are — a `Condition` lets the grant through only for the requests it
+/// matches, a `Not…` member grants everything EXCEPT what it names, and a member this reader
+/// does not know is not one it may ignore — so only the keys that MAKE the grant, and the `Sid`
+/// that merely names the statement, are admitted. Either way such a document is a restriction,
+/// which is what a service supporting no endpoint policy would ignore.
 pub fn policy_document_grants_full_access(document: &str) -> bool {
     let Ok(parsed) = ::serde_json::from_str::<::serde_json::Value>(document) else {
         return false;
@@ -2134,10 +2321,21 @@ pub fn policy_document_grants_full_access(document: &str) -> bool {
         }
     };
     statements.iter().all(|statement| {
+        let Some(members) = statement.as_object() else {
+            return false;
+        };
         statement.get("Effect").and_then(::serde_json::Value::as_str) == Some("Allow")
             && grants_everything(statement.get("Action"))
             && grants_everything(statement.get("Principal"))
             && grants_everything(statement.get("Resource"))
+            // Nothing else is stated: the keys that make the grant, and the name a statement
+            // may carry. Anything further narrows it.
+            && members.keys().all(|member| {
+                matches!(
+                    member.as_str(),
+                    "Sid" | "Effect" | "Action" | "Principal" | "Resource"
+                )
+            })
     })
 }
 
@@ -2176,17 +2374,29 @@ pub const AWS_API_ENDPOINT_SERVICE_PREFIX: &str = "aws.api.";
 /// the service of the Region its name carries.
 pub const API_AWS_ENDPOINT_SERVICE_PREFIX: &str = "api.aws.";
 
-/// The DNS suffix of the endpoint-specific names an interface endpoint answers on, under
-/// which the Region's own label sits (`<endpoint>.<service>.<region>.vpce.amazonaws.com`).
-pub const ENDPOINT_DNS_SUFFIX: &str = "vpce.amazonaws.com";
+/// The DNS suffix of the PrivateLink endpoint names this emulator publishes, under which the
+/// Region's own label sits (`<endpoint>.<service>.<region>.vpce.localhost`): the base name of
+/// an endpoint service ([`endpoint_services_in_region`],
+/// [`account_endpoint_service_base_dns_name`]) and the endpoint-specific names an interface
+/// endpoint answers on.
+///
+/// A name published here is one a CONSUMER resolves and then dials to reach the endpoint, so it
+/// has to lead back to THIS process: the `vpce` label of the PrivateLink endpoint domain sits
+/// in the zone a resolver answers with the loopback interface — the interface the core binds
+/// its listeners on unless the operator names another address
+/// (`service_common::data_plane_addressing::LOOPBACK_ZONE`) — rather than in a zone Amazon Web
+/// Services serves, which resolves nowhere near this emulator or, worse, to genuine
+/// infrastructure.
+pub const ENDPOINT_DNS_SUFFIX: &str = "vpce.localhost";
 
 /// How many characters the per-endpoint suffix of an interface endpoint's own DNS names
 /// carries.
 ///
-/// An interface endpoint's names are `<vpce-id>-<suffix>.<service>.<region>.vpce.amazonaws.com`
-/// and one `<vpce-id>-<suffix>-<zone>.…` per Availability Zone it is served in: the service
-/// gives each endpoint a short suffix of its own beside the endpoint's id, so two endpoints of
-/// one service in one Region never answer on the same name even where an id is reused.
+/// An interface endpoint's names are `<vpce-id>-<suffix>.<service>.<region>.<endpoint domain>`
+/// ([`ENDPOINT_DNS_SUFFIX`]) and one `<vpce-id>-<suffix>-<zone>.…` per Availability Zone it is
+/// served in: the service gives each endpoint a short suffix of its own beside the endpoint's
+/// id, so two endpoints of one service in one Region never answer on the same name even where
+/// an id is reused.
 pub const VPC_ENDPOINT_DNS_SUFFIX_CHARS: usize = 8;
 
 /// The per-endpoint suffix the DNS names of the endpoint `endpoint_id` carry.
@@ -2531,10 +2741,12 @@ pub(super) struct AwsEndpointService {
     /// in `com.amazonaws.us-west-2.logs`, and the label [`parse_endpoint_service_name`] reads
     /// back out of that name.
     pub(super) label: &'static str,
-    /// The `ServiceType` enum members this service is reachable through
-    /// ([`crate::ops::types::SERVICE_TYPE_VALUES`]). A LIST, because `ServiceDetail$ServiceType`
-    /// is one: Amazon S3 is reachable both through a gateway endpoint and through an interface
-    /// endpoint under the one service name.
+    /// The `ServiceType` enum members this label is reachable through
+    /// ([`crate::ops::types::SERVICE_TYPE_VALUES`]). A LIST, because one label may carry more
+    /// than one endpoint service: Amazon S3 is reachable both through a gateway endpoint and
+    /// through an interface endpoint under the one service name. Each entry is a SEPARATE
+    /// endpoint service — its own id, its own DNS names, its own address types — so
+    /// [`endpoint_services_in_region`] builds one [`EndpointServiceRecord`] per entry.
     pub(super) types: &'static [&'static str],
 }
 
@@ -2545,8 +2757,8 @@ pub(super) const INTERFACE_ONLY: &[&str] = &[VPC_ENDPOINT_TYPE_INTERFACE];
 /// A service reachable only through a gateway endpoint.
 pub(super) const GATEWAY_ONLY: &[&str] = &[VPC_ENDPOINT_TYPE_GATEWAY];
 
-/// A service reachable through either, reported in the order the `ServiceType` enum declares
-/// its members.
+/// A label reachable through either, which is therefore TWO endpoint services: they are
+/// reported in the order the `ServiceType` enum declares its members.
 pub(super) const GATEWAY_AND_INTERFACE: &[&str] = &[VPC_ENDPOINT_TYPE_GATEWAY, VPC_ENDPOINT_TYPE_INTERFACE];
 
 /// What an endpoint service of the catalogue offers an endpoint to it BEYOND being reachable:
@@ -2579,12 +2791,22 @@ pub(super) const OFFERS_POLICY_AND_PRIVATE_DNS: EndpointServiceOffering =
 /// The AWS IoT Core DATA-plane service is one: a recorded `DescribeVpcEndpointServices` reports
 /// it with no private DNS name and no endpoint-policy support, which is why a narrowing policy
 /// cannot be written for it and why an endpoint to it is reached through the endpoint's own DNS
-/// names rather than through the service's public hostname. A label this table does not name
-/// keeps the default, so this is the one place a service's offering differs from it.
-pub(super) const ENDPOINT_SERVICE_OFFERINGS: &[(&str, EndpointServiceOffering)] = &[(
-    "iot.data",
-    EndpointServiceOffering { policy: false, private_dns: false },
-)];
+/// names rather than through the service's public hostname. The Amazon AppStream 2.0 STREAMING
+/// service is another: a recorded `DescribeVpcEndpointServices` reports it with
+/// `VpcEndpointPolicySupported` false — the streaming data plane carries sessions rather than
+/// API calls, so there is no request for a policy to allow or deny — which is why a custom
+/// endpoint policy on an endpoint to it is refused. A label this table does not name keeps the
+/// default, so this is the one place a service's offering differs from it.
+pub(super) const ENDPOINT_SERVICE_OFFERINGS: &[(&str, EndpointServiceOffering)] = &[
+    (
+        "appstream.streaming",
+        EndpointServiceOffering { policy: false, private_dns: true },
+    ),
+    (
+        "iot.data",
+        EndpointServiceOffering { policy: false, private_dns: false },
+    ),
+];
 
 /// What the service under `label` offers ([`ENDPOINT_SERVICE_OFFERINGS`]), or the default every
 /// other published service carries.
@@ -2649,6 +2871,9 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
     AwsEndpointService { label: "codeguru-profiler", types: INTERFACE_ONLY },
     AwsEndpointService { label: "codeguru-reviewer", types: INTERFACE_ONLY },
     AwsEndpointService { label: "codepipeline", types: INTERFACE_ONLY },
+    // The connections API of AWS CodeConnections, which the guide publishes under the
+    // `codestar-connections` name the service shipped as.
+    AwsEndpointService { label: "codestar-connections.api", types: INTERFACE_ONLY },
     AwsEndpointService { label: "cognito-identity", types: INTERFACE_ONLY },
     AwsEndpointService { label: "cognito-idp", types: INTERFACE_ONLY },
     AwsEndpointService { label: "comprehend", types: INTERFACE_ONLY },
@@ -2674,6 +2899,9 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
     AwsEndpointService { label: "eks-auth", types: INTERFACE_ONLY },
     AwsEndpointService { label: "elasticache", types: INTERFACE_ONLY },
     AwsEndpointService { label: "elasticbeanstalk", types: INTERFACE_ONLY },
+    // The DEDICATED service the health agent of an AWS Elastic Beanstalk environment reports
+    // to, which the guide publishes beside the plain `elasticbeanstalk` API service.
+    AwsEndpointService { label: "elasticbeanstalk-health", types: INTERFACE_ONLY },
     AwsEndpointService { label: "elasticfilesystem", types: INTERFACE_ONLY },
     AwsEndpointService { label: "elasticloadbalancing", types: INTERFACE_ONLY },
     AwsEndpointService { label: "elasticmapreduce", types: INTERFACE_ONLY },
@@ -2692,13 +2920,22 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
     AwsEndpointService { label: "guardduty-data", types: INTERFACE_ONLY },
     AwsEndpointService { label: "healthlake", types: INTERFACE_ONLY },
     AwsEndpointService { label: "identitystore", types: INTERFACE_ONLY },
+    // EC2 Image Builder, the service an image pipeline and its build are driven through: the
+    // guide publishes it, so a build network with no route to the internet reaches it through
+    // an interface endpoint beside the `ssm`, `ssmmessages`, `ec2messages` and `logs` ones its
+    // build instance needs.
+    AwsEndpointService { label: "imagebuilder", types: INTERFACE_ONLY },
     AwsEndpointService { label: "inspector2", types: INTERFACE_ONLY },
     AwsEndpointService { label: "iot.data", types: INTERFACE_ONLY },
     AwsEndpointService { label: "iotsitewise.api", types: INTERFACE_ONLY },
+    // The DATA plane of AWS IoT SiteWise, published beside its API service.
+    AwsEndpointService { label: "iotsitewise.data", types: INTERFACE_ONLY },
     AwsEndpointService { label: "kendra", types: INTERFACE_ONLY },
     AwsEndpointService { label: "kinesis-firehose", types: INTERFACE_ONLY },
     AwsEndpointService { label: "kinesis-streams", types: INTERFACE_ONLY },
     AwsEndpointService { label: "kms", types: INTERFACE_ONLY },
+    // The FIPS 140 endpoint of AWS KMS, which the guide publishes beside the plain `kms` one.
+    AwsEndpointService { label: "kms-fips", types: INTERFACE_ONLY },
     AwsEndpointService { label: "lakeformation", types: INTERFACE_ONLY },
     AwsEndpointService { label: "lambda", types: INTERFACE_ONLY },
     AwsEndpointService { label: "license-manager", types: INTERFACE_ONLY },
@@ -2724,13 +2961,20 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
     AwsEndpointService { label: "s3", types: GATEWAY_AND_INTERFACE },
     AwsEndpointService { label: "s3express", types: INTERFACE_ONLY },
     AwsEndpointService { label: "sagemaker.api", types: INTERFACE_ONLY },
+    // The runtime of the Amazon SageMaker feature store, published beside the control-plane
+    // `sagemaker.api` and the inference `sagemaker.runtime` services.
+    AwsEndpointService { label: "sagemaker.featurestore-runtime", types: INTERFACE_ONLY },
     AwsEndpointService { label: "sagemaker.runtime", types: INTERFACE_ONLY },
     AwsEndpointService { label: "scheduler", types: INTERFACE_ONLY },
+    // The Amazon EventBridge schema registry, which the guide publishes under its own label
+    // rather than under the `events` one of the event bus API.
+    AwsEndpointService { label: "schemas", types: INTERFACE_ONLY },
     AwsEndpointService { label: "secretsmanager", types: INTERFACE_ONLY },
     AwsEndpointService { label: "securityhub", types: INTERFACE_ONLY },
     AwsEndpointService { label: "serverlessrepo", types: INTERFACE_ONLY },
     AwsEndpointService { label: "servicecatalog", types: INTERFACE_ONLY },
     AwsEndpointService { label: "servicediscovery", types: INTERFACE_ONLY },
+    AwsEndpointService { label: "servicequotas", types: INTERFACE_ONLY },
     AwsEndpointService { label: "snow-device-management", types: INTERFACE_ONLY },
     AwsEndpointService { label: "sns", types: INTERFACE_ONLY },
     AwsEndpointService { label: "sqs", types: INTERFACE_ONLY },
@@ -2751,6 +2995,8 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
     AwsEndpointService { label: "textract", types: INTERFACE_ONLY },
     AwsEndpointService { label: "timestream", types: INTERFACE_ONLY },
     AwsEndpointService { label: "transcribe", types: INTERFACE_ONLY },
+    // The STREAMING transcription service, published beside the batch `transcribe` one.
+    AwsEndpointService { label: "transcribestreaming", types: INTERFACE_ONLY },
     AwsEndpointService { label: "transfer", types: INTERFACE_ONLY },
     AwsEndpointService { label: "translate", types: INTERFACE_ONLY },
     AwsEndpointService { label: "waf-regional", types: INTERFACE_ONLY },
@@ -2805,7 +3051,10 @@ pub struct EndpointServiceRecord {
     pub service_name: String,
     /// "The ID of the endpoint service" (`ServiceDetail$ServiceId`).
     pub service_id: String,
-    /// "The type of service" (`ServiceDetail$ServiceType`), as `ServiceType` enum members.
+    /// "The type of service" (`ServiceDetail$ServiceType`), as `ServiceType` enum members. One
+    /// entry for a service of the Region's catalogue, an endpoint service there being one
+    /// (name, endpoint type) pair; the entries the OWNER's load balancers decided for one of
+    /// the account's own configurations, which is one service whatever it carries.
     pub service_types: Vec<String>,
     /// "The Region where the service is hosted" (`ServiceDetail$ServiceRegion`), which is the
     /// Region the service's own NAME carries.
@@ -2847,6 +3096,24 @@ pub struct EndpointServiceRecord {
 }
 
 impl EndpointServiceRecord {
+    /// The key this endpoint service sits under in the report's order: its name, then the
+    /// endpoint types it is reported with.
+    ///
+    /// One NAME no longer names one reported service — a label reachable through more than one
+    /// endpoint type carries one endpoint service per type, each with its own id — so the order
+    /// `DescribeVpcEndpointServices` reports in, and the position a `NextToken` resumes at, is
+    /// a position in THIS key rather than in the name alone. Built with
+    /// [`ENDPOINT_SERVICE_KEY_SEPARATOR`], which is lower than every character a service name or
+    /// a `ServiceType` member carries, so ordering by the key is ordering by (name, types).
+    pub fn report_key(&self) -> String {
+        let mut key = self.service_name.clone();
+        for service_type in &self.service_types {
+            key.push(ENDPOINT_SERVICE_KEY_SEPARATOR);
+            key.push_str(service_type);
+        }
+        key
+    }
+
     /// This service as `DescribeVpcEndpointServices` reports it.
     pub fn to_service_detail(&self) -> ServiceDetail {
         ServiceDetail {
@@ -2888,10 +3155,19 @@ impl EndpointServiceRecord {
     }
 }
 
-/// The endpoint services Amazon Web Services offers in Region `region`, in `ServiceName`
-/// order — the order a `NextToken` walk of `DescribeVpcEndpointServices` resumes in, and
-/// unique by construction, one name per entry of [`AWS_ENDPOINT_SERVICES`], of
-/// [`AWS_API_ENDPOINT_SERVICES`] and of [`API_AWS_ENDPOINT_SERVICES`].
+/// The endpoint services Amazon Web Services offers in Region `region`, in
+/// [`EndpointServiceRecord::report_key`] order — the order a `NextToken` walk of
+/// `DescribeVpcEndpointServices` resumes in, and unique by construction, ONE RECORD PER
+/// (name, endpoint type) pair of [`AWS_ENDPOINT_SERVICES`], of [`AWS_API_ENDPOINT_SERVICES`]
+/// and of [`API_AWS_ENDPOINT_SERVICES`].
+///
+/// An endpoint service is one (name, endpoint type) pair, not one name: a label reachable both
+/// through a gateway endpoint and through an interface endpoint carries TWO endpoint services
+/// under the one name, each with its own id and each reached its own way, so a consumer picking
+/// an endpoint type reads them as the two separate services they are. Everything that follows
+/// from the type is therefore the record's own — the base endpoint DNS names, the default
+/// public DNS name and the address families it answers on — and nothing is merged across two
+/// of them.
 ///
 /// Every reported value is derived from the Region and the entry: the zones come from
 /// [`availability_zones_in_region`], so the service is available in exactly the zones the
@@ -2902,7 +3178,10 @@ impl EndpointServiceRecord {
 /// cannot disagree about what the service is called.
 pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
     let zones = availability_zones_in_region(region);
-    let record_of = |prefix: &str, service: &AwsEndpointService| -> EndpointServiceRecord {
+    let record_of = |prefix: &str,
+                     service: &AwsEndpointService,
+                     service_type: &str|
+     -> EndpointServiceRecord {
         let service_name = format!("{prefix}{region}.{}", service.label);
         // The DOMAIN this service's default public DNS name sits under follows the family
         // its name belongs to ([`public_dns_suffix`]): `com.amazonaws.<region>.<label>`
@@ -2916,32 +3195,19 @@ pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
         // endpoint policy or no default public DNS name is reported as offering neither
         // ([`endpoint_service_offering`]).
         let offering = endpoint_service_offering(service.label);
-        let interface = service.types.contains(&VPC_ENDPOINT_TYPE_INTERFACE);
-        let gateway = service.types.contains(&VPC_ENDPOINT_TYPE_GATEWAY);
-        // "The DNS names for the service": the base name an endpoint's own names sit
-        // under. An interface endpoint answers on
-        // `<endpoint>.<service>.<region>.vpce.amazonaws.com`, so the service's base name
-        // under that suffix is what a consumer resolves; a gateway endpoint mints no names
-        // of its own and is reached through the service's default public name.
-        let mut base_endpoint_dns_names = Vec::new();
-        if interface {
-            base_endpoint_dns_names.push(format!(
-                "{dns_label}.{region}.{ENDPOINT_DNS_SUFFIX}"
-            ));
-        }
-        if gateway {
-            base_endpoint_dns_names.push(format!(
-                "{dns_label}.{region}.{public_dns_suffix}"
-            ));
-        }
+        let interface = service_type == VPC_ENDPOINT_TYPE_INTERFACE;
+        // "The DNS names for the service" (`ServiceDetail$BaseEndpointDnsNames`): the base
+        // name the endpoint-specific names of an endpoint TO this service sit under — the
+        // PrivateLink endpoint domain this emulator publishes its endpoints in
+        // ([`ENDPOINT_DNS_SUFFIX`]) — which is published per SERVICE and is therefore the one
+        // name whichever endpoint type this record is. The service's own default public name
+        // is a different member (`ServiceDetail$PrivateDnsName`), so it is reported there and
+        // not here.
+        let base_endpoint_dns_names = vec![format!("{dns_label}.{region}.{ENDPOINT_DNS_SUFFIX}")];
         EndpointServiceRecord {
-            service_id: endpoint_service_id(&service_name),
+            service_id: endpoint_service_id(&service_name, service_type),
             service_name,
-            service_types: service
-                .types
-                .iter()
-                .map(|service_type| (*service_type).to_string())
-                .collect(),
+            service_types: vec![service_type.to_string()],
             service_region: region.to_string(),
             owner: AWS_ENDPOINT_SERVICE_OWNER_ALIAS.to_string(),
             availability_zones: zones
@@ -2973,66 +3239,109 @@ pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
             private_dns_name_verification_state: (interface && offering.private_dns)
                 .then(|| DNS_NAME_STATE_VERIFIED.to_string()),
             // "The supported IP address types" (`ServiceDetail$SupportedIpAddressTypes`) is
-            // about what the SERVICE answers on. An interface endpoint service answers on
-            // both IPv4 and IPv6, the interface endpoint's own addresses being what an
-            // endpoint of either type is created with; a gateway service is reached through
-            // its route-table entry, which is an IPv4 prefix list
-            // ([`service_prefix_lists_in_region`] publishes the IPv6 list separately, under
-            // its own name).
+            // about what the SERVICE answers on, and that follows the way THIS endpoint
+            // service is reached. An interface endpoint service answers on both IPv4 and
+            // IPv6, the interface endpoint's own addresses being what an endpoint of either
+            // type is created with; a gateway service is reached through its prefix list in a
+            // route table, so it answers on the address families the Region publishes a
+            // prefix list for it in ([`gateway_supported_ip_address_types`]).
             supported_ip_address_types: if interface {
                 vec![
                     IP_ADDRESS_TYPE_IPV4.to_string(),
                     IP_ADDRESS_TYPE_IPV6.to_string(),
                 ]
             } else {
-                vec![IP_ADDRESS_TYPE_IPV4.to_string()]
+                gateway_supported_ip_address_types(service.label)
             },
             // Nobody can tag a service Amazon Web Services offers, there being no resource
             // of the account to tag.
             tags: Vec::new(),
         }
     };
-    let mut records: Vec<EndpointServiceRecord> = AWS_ENDPOINT_SERVICES
-        .iter()
-        .map(|service| record_of(AWS_ENDPOINT_SERVICE_PREFIX, service))
-        .chain(
-            AWS_API_ENDPOINT_SERVICES
-                .iter()
-                .map(|service| record_of(AWS_API_ENDPOINT_SERVICE_PREFIX, service)),
-        )
-        .chain(
-            API_AWS_ENDPOINT_SERVICES
-                .iter()
-                .map(|service| record_of(API_AWS_ENDPOINT_SERVICE_PREFIX, service)),
-        )
-        .collect();
-    // The report is in `ServiceName` order whichever prefix a service's name sits under,
+    let mut records: Vec<EndpointServiceRecord> = Vec::new();
+    for (prefix, catalogue) in [
+        (AWS_ENDPOINT_SERVICE_PREFIX, AWS_ENDPOINT_SERVICES),
+        (AWS_API_ENDPOINT_SERVICE_PREFIX, AWS_API_ENDPOINT_SERVICES),
+        (API_AWS_ENDPOINT_SERVICE_PREFIX, API_AWS_ENDPOINT_SERVICES),
+    ] {
+        for service in catalogue {
+            // One record per endpoint type the label is reachable through: each is an
+            // endpoint service of its own.
+            for service_type in service.types {
+                records.push(record_of(prefix, service, service_type));
+            }
+        }
+    }
+    // The report is in name-then-type order whichever prefix a service's name sits under,
     // since that order is what a page cursor resumes in.
-    records.sort_by(|left, right| left.service_name.cmp(&right.service_name));
-    // `ServiceNames` selects by name and the page cursor names the service the next page
-    // starts at, so two services of one Region sharing a name would make both ambiguous. The
-    // catalog's labels are distinct, which keeps the names distinct; the assertion pins that
-    // invariant if the catalog grows.
+    records.sort_by_key(EndpointServiceRecord::report_key);
+    // `ServiceNames` selects by name and the page cursor names the endpoint service the next
+    // page starts at, so two endpoint services of one Region sharing a key would make both
+    // ambiguous. The catalog's labels are distinct and each names its types once, which keeps
+    // the keys distinct; the assertion pins that invariant if the catalog grows.
     debug_assert!(
         records
             .windows(2)
-            .all(|pair| pair[0].service_name < pair[1].service_name),
-        "the endpoint services of one Region must be distinct and sorted by name"
+            .all(|pair| pair[0].report_key() < pair[1].report_key()),
+        "the endpoint services of one Region must be distinct and sorted by name and type"
     );
     records
 }
 
-/// The id of the endpoint service named `service_name`.
+/// The IP address families a GATEWAY endpoint service of the label `label` answers on, as
+/// `IpAddressType` enum members ([`crate::ops::types::IP_ADDRESS_TYPE_VALUES`]).
 ///
-/// Derived from the name rather than stored, exactly as [`service_prefix_list_id`] derives a
-/// published prefix list's id: every read of one Region's service reports the same id, and two
-/// services with different names get different ids, without a store holding either. It carries
-/// 8 hexadecimal digits where [`ComAmazonawsEc2Amazonec2State::next_id`] mints 17, so a
-/// derived id can never collide with the id of a service configuration the account created.
-pub fn endpoint_service_id(service_name: &str) -> String {
+/// A gateway endpoint carries no addresses of its own: traffic to the service is routed by the
+/// prefix list the Region publishes for it, which a route of a route table names
+/// ([`service_prefix_lists_in_region`]). So the families the service answers on are the
+/// families of those lists — IPv4, and IPv6 where the Region publishes the service's IPv6 list
+/// beside it ([`AWS_MANAGED_PREFIX_LIST_SERVICES`], where such a list carries the label
+/// [`IPV6_PREFIX_LIST_LABEL_PREFIX`] ahead of the service's own) — reported in the order the
+/// `IpAddressType` enum declares its members.
+pub(super) fn gateway_supported_ip_address_types(label: &str) -> Vec<String> {
+    let ipv6_list = format!("{IPV6_PREFIX_LIST_LABEL_PREFIX}{label}");
+    let mut types = vec![IP_ADDRESS_TYPE_IPV4.to_string()];
+    if AWS_MANAGED_PREFIX_LIST_SERVICES
+        .iter()
+        .any(|entry| entry.ipv6 && entry.label == ipv6_list)
+    {
+        types.push(IP_ADDRESS_TYPE_IPV6.to_string());
+    }
+    types
+}
+
+/// What the label of a published prefix list carrying IPv6 ranges opens with, ahead of the
+/// service's own label: `com.amazonaws.<region>.ipv6.s3` is the IPv6 list of the service
+/// `com.amazonaws.<region>.s3`, the spelling the Amazon VPC User Guide's "AWS-managed prefix
+/// lists" page gives such a list.
+pub(super) const IPV6_PREFIX_LIST_LABEL_PREFIX: &str = "ipv6.";
+
+/// What separates the name of a reported endpoint service from its endpoint types in the key
+/// the report is ordered and paged by ([`EndpointServiceRecord::report_key`]).
+///
+/// Lower than every character a service name or a `ServiceType` member carries — both are made
+/// of letters, digits, `.` and `-` — so ordering by the key is ordering by the name and then
+/// the types, and no two keys can run together.
+pub const ENDPOINT_SERVICE_KEY_SEPARATOR: char = '\u{1}';
+
+/// The id of the endpoint service named `service_name` reached through `service_type`.
+///
+/// Derived from the pair rather than stored, the way [`service_prefix_list_id`] derives a
+/// published prefix list's id from its name: every read of one Region's endpoint service
+/// reports the same id, and two endpoint services get different ids — including the two a
+/// label reachable both ways carries, which share a name and are not one service, so the
+/// endpoint TYPE is part of what the id is derived from.
+///
+/// "The ID of the endpoint service" (`ServiceDetail$ServiceId`) takes the `vpce-svc-` prefix
+/// and 17 hexadecimal digits, so the derivation fills 17 of them, and its leading digit is
+/// never zero — which is what keeps a derived id clear of the 17-digit ids
+/// [`ComAmazonawsEc2Amazonec2State::next_id`] mints from a counter for the service
+/// configurations the account creates.
+pub fn endpoint_service_id(service_name: &str, service_type: &str) -> String {
+    let digest = stable_derived_id_hash(&format!("{service_name}/{service_type}"));
     format!(
-        "{VPC_ENDPOINT_SERVICE_ID_PREFIX}-{:08x}",
-        stable_derived_id_hash(service_name) & 0xffff_ffff
+        "{VPC_ENDPOINT_SERVICE_ID_PREFIX}-{leading:01x}{digest:016x}",
+        leading = 1 + digest % 15,
     )
 }
 
@@ -3083,42 +3392,53 @@ pub fn vpc_endpoint_service_limit_exceeded<E>() -> Scaffolded<E> {
 }
 
 /// Whether an endpoint service called `service_name` is one a caller of this account can
-/// create a VPC endpoint TO.
+/// create a VPC endpoint TO, resolved in `region` — the Region that HOSTS the service
+/// (`VpcEndpoint$ServiceRegion`), which is the Region the name itself carries unless the
+/// request named another one.
 ///
 /// ONE catalogue decides which service names exist, so the create and
 /// `DescribeVpcEndpointServices` cannot disagree: a name that describe refuses as naming no
 /// service ([`invalid_service_name`]) is not a name an endpoint can be created to either.
-/// The two sources are the same two that describe reports — the services Amazon Web Services
-/// publishes in the Region the NAME carries ([`endpoint_services_in_region`]), and the
-/// account's own stored service configurations
+/// The two sources are the same two that describe reports for a Region — the services Amazon
+/// Web Services publishes in it ([`endpoint_services_in_region`]), and the account's own stored
+/// service configurations hosted in it
 /// ([`ComAmazonawsEc2Amazonec2State::vpc_endpoint_services`], read through
 /// [`account_endpoint_service_record`] so one reading of "a service a caller can reach" serves
 /// both).
 ///
+/// An endpoint service is a resource OF the Region that publishes it, so a name is resolved in
+/// the Region said to host it and nowhere else: a name carrying a DIFFERENT Region than the one
+/// hosting it names no service at all. Which TYPES of endpoint can reach a service of another
+/// Region is a separate question, and [`endpoint_types_available`] answers it.
+///
 /// The PARTNER family (`com.amazonaws.vpce.<region>.<service-id>`,
-/// [`PARTNER_ENDPOINT_SERVICE_LABEL`]) is the exception, and it is one about this emulator's
+/// [`PARTNER_ENDPOINT_SERVICE_LABEL`]) is read differently, and it is about this emulator's
 /// knowledge rather than about the rule: such a name belongs to a service ANOTHER account or
 /// an Amazon Web Services Marketplace partner offers, which this service holds no catalogue of
 /// at all — only the account's own configurations and the Region's published services are
 /// enumerable here. So a name of that family is read for FORM: its service label has to be an
 /// endpoint service id ([`VPC_ENDPOINT_SERVICE_ID_PREFIX`]), which is what a service of another
 /// account is named by ([`account_endpoint_service_name`]), and anything else names no service.
+/// Its Region label is still the Region it is hosted in, so it is held to `region` like any
+/// other name.
 pub fn endpoint_service_name_is_offered(
     store: &ComAmazonawsEc2Amazonec2State,
+    region: &str,
     service_name: &str,
 ) -> bool {
     let Some(parsed) = parse_endpoint_service_name(service_name) else {
         return false;
     };
     // The account's own services first: the cheapest source, and the one a name of either
-    // family may sit in.
-    if store
-        .vpc_endpoint_services
-        .values()
-        .filter_map(account_endpoint_service_record)
-        .any(|service| service.service_name == service_name)
-    {
+    // family may sit in. A configuration is offered in the Region it is hosted in, which is the
+    // Region describe reports it for.
+    if account_endpoint_service_record_of(store, region, service_name).is_some() {
         return true;
+    }
+    // A name whose own Region label is not the Region hosting the service names nothing: the
+    // catalogue of a Region holds the names of that Region.
+    if parsed.region != region {
+        return false;
     }
     if service_name.starts_with(AWS_ENDPOINT_SERVICE_PREFIX)
         && service_name[AWS_ENDPOINT_SERVICE_PREFIX.len()..]
@@ -3126,14 +3446,21 @@ pub fn endpoint_service_name_is_offered(
     {
         return prefixed_id_is_well_formed(VPC_ENDPOINT_SERVICE_ID_PREFIX, &parsed.service);
     }
-    endpoint_services_in_region(&parsed.region)
+    endpoint_services_in_region(region)
         .iter()
         .any(|service| service.service_name == service_name)
 }
 
 /// The endpoint TYPES the endpoint service called `service_name` is reachable through — the
-/// `ServiceType` enum members `ServiceDetail$ServiceType` reports for it — or `None` for a
-/// name this service holds no catalogue entry for.
+/// `ServiceType` enum members `ServiceDetail$ServiceType` reports for it, across every endpoint
+/// service published under that name — or `None` for a name this service holds no catalogue
+/// entry for.
+///
+/// A name of the Region's catalogue may carry MORE THAN ONE endpoint service, one per type it
+/// is reachable through ([`endpoint_services_in_region`]), so the types of the name are the
+/// union of theirs, in the order the catalogue reports them. That is what a create of an
+/// endpoint is held to: the question it asks is whether the NAME it was given is reachable
+/// through the type it asked for.
 ///
 /// The two sources are the two [`endpoint_service_name_is_offered`] resolves a name against,
 /// read in the same order, so the types a create of an endpoint is held to are exactly the
@@ -3154,11 +3481,64 @@ pub fn endpoint_service_types(
     {
         return Some(service.service_types);
     }
-    endpoint_services_in_region(&parsed.region)
+    let types: Vec<String> = endpoint_services_in_region(&parsed.region)
         .into_iter()
-        .find(|service| service.service_name == service_name)
-        .map(|service| service.service_types)
+        .filter(|service| service.service_name == service_name)
+        .flat_map(|service| service.service_types)
+        .collect();
+    (!types.is_empty()).then_some(types)
 }
+
+/// The endpoint TYPES an endpoint created in `region` to the service called `service_name`,
+/// hosted in `service_region`, can be created as — or `None` for a name this service holds no
+/// catalogue entry for, which [`endpoint_service_types`] records the one exception for.
+///
+/// The types the SERVICE is available through are [`endpoint_service_types`]. What narrows them
+/// is the Region the endpoint is created in: an endpoint to a service hosted in ANOTHER Region
+/// reaches it ACROSS Regions, and the only type that does is the interface endpoint
+/// ([`CROSS_REGION_ENDPOINT_TYPES`]) — a gateway endpoint reaches its service through that
+/// service's prefix list in the route tables of its OWN Region
+/// ([`service_prefix_lists_in_region`], which publishes a list only for a service of that
+/// Region) and a Gateway Load Balancer endpoint through a load balancer of its own Region, so
+/// neither could carry traffic to a service of another one.
+///
+/// The ONE reading of "the types this endpoint may be created as", so the create holds one rule
+/// whether the service is of this Region or of another.
+///
+/// `None` is only ever answered for a service of THIS Region whose type list is not knowable here
+/// — the PARTNER family [`endpoint_service_types`] records, whose service belongs to another
+/// account — because the narrowing is a fact of the ENDPOINT rather than of the service: which
+/// types reach across Regions does not depend on knowing what the service itself offers, so a
+/// partner service of another Region is held to the cross-Region types all the same.
+pub fn endpoint_types_available(
+    store: &ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    service_region: &str,
+    service_name: &str,
+) -> Option<Vec<String>> {
+    let service_types = endpoint_service_types(store, service_name);
+    if service_region == region {
+        return service_types;
+    }
+    let across_regions = || {
+        CROSS_REGION_ENDPOINT_TYPES
+            .iter()
+            .map(|service_type| (*service_type).to_string())
+            .collect()
+    };
+    Some(match service_types {
+        Some(service_types) => service_types
+            .into_iter()
+            .filter(|service_type| CROSS_REGION_ENDPOINT_TYPES.contains(&service_type.as_str()))
+            .collect(),
+        None => across_regions(),
+    })
+}
+
+/// The endpoint types that reach a service hosted in ANOTHER Region: the interface endpoint
+/// alone ([`VPC_ENDPOINT_TYPE_INTERFACE`]), which reaches its service over endpoint network
+/// interfaces in this VPC's own subnets rather than over anything the Region publishes for it.
+pub const CROSS_REGION_ENDPOINT_TYPES: &[&str] = &[VPC_ENDPOINT_TYPE_INTERFACE];
 
 /// The DEFAULT PUBLIC DNS NAME of the endpoint service called `service_name` — the name a
 /// private hosted zone resolves inside the VPC — or `None` when the service publishes none,
@@ -3172,7 +3552,9 @@ pub fn endpoint_service_types(
 ///
 /// Read from the same two sources, in the same order, as [`endpoint_service_types`], so the
 /// name a create of an endpoint is held to is the one `DescribeVpcEndpointServices` reports
-/// for that service ([`EndpointServiceRecord::private_dns_name`]).
+/// for that service ([`EndpointServiceRecord::private_dns_name`]). A name of the catalogue may
+/// carry more than one endpoint service, and a private hosted zone is an INTERFACE endpoint's
+/// option, so the name reported is the one the endpoint service that publishes one carries.
 pub fn endpoint_service_private_dns_name(
     store: &ComAmazonawsEc2Amazonec2State,
     service_name: &str,
@@ -3188,8 +3570,8 @@ pub fn endpoint_service_private_dns_name(
     }
     endpoint_services_in_region(&parsed.region)
         .into_iter()
-        .find(|service| service.service_name == service_name)
-        .and_then(|service| service.private_dns_name)
+        .filter(|service| service.service_name == service_name)
+        .find_map(|service| service.private_dns_name)
 }
 
 /// EVERY default public DNS name of the endpoint service called `service_name` that private DNS
@@ -3229,7 +3611,9 @@ pub fn endpoint_service_private_dns_names(
 /// "Indicates whether the service supports endpoint policies"
 /// (`ServiceDetail$VpcEndpointPolicySupported`), read from the same two sources, in the same
 /// order, as [`endpoint_service_types`], so the answer a create is held to is the one
-/// `DescribeVpcEndpointServices` reports for that service.
+/// `DescribeVpcEndpointServices` reports for that service. Endpoint-policy support is a fact of
+/// the SERVICE rather than of the endpoint type ([`endpoint_service_offering`]), so every
+/// endpoint service published under one name answers the same and the first is read.
 pub fn endpoint_service_supports_endpoint_policy(
     store: &ComAmazonawsEc2Amazonec2State,
     service_name: &str,
@@ -3451,13 +3835,41 @@ pub fn account_endpoint_service_record(
     })
 }
 
+/// The account's OWN endpoint service called `service_name` and hosted in `region`, or `None`
+/// when no service configuration this account holds is that service.
+///
+/// The ONE resolution of "which of my endpoint services is this name", so the create that
+/// resolves a name against the account's own services
+/// ([`endpoint_service_name_is_offered`]) and the create that then records a connection to
+/// the service it named read exactly one record — and the owner, the id and the
+/// `AcceptanceRequired` the connection is recorded under are the ones describe reports.
+pub fn account_endpoint_service_record_of(
+    store: &ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    service_name: &str,
+) -> Option<EndpointServiceRecord> {
+    store
+        .vpc_endpoint_services
+        .values()
+        .filter_map(account_endpoint_service_record)
+        .find(|service| {
+            service.service_name == service_name && service.service_region.as_str() == region
+        })
+}
+
 /// An endpoint that is in service, as [`VPC_ENDPOINT_STATE_VALUES`] spells it.
 pub const VPC_ENDPOINT_STATE_AVAILABLE: &str = "available";
-
 /// An endpoint that has been created, or accepted, and is not in service yet: the
 /// non-terminal state the clock owes [`VPC_ENDPOINT_STATE_AVAILABLE`], as
 /// [`VPC_ENDPOINT_STATE_VALUES`] spells it.
 pub const VPC_ENDPOINT_STATE_PENDING: &str = "pending";
+
+/// An endpoint whose connection the owner of the service it is to REFUSED, as
+/// [`VPC_ENDPOINT_STATE_VALUES`] spells it.
+///
+/// TERMINAL: the refusal is the owner's answer rather than a span of the clock, so nothing is
+/// owed on a connection that reaches it and a later call finds it exactly here.
+pub const VPC_ENDPOINT_STATE_REJECTED: &str = "rejected";
 
 /// What one stored VPC endpoint connection is created with, beside the connection id the
 /// store mints itself.

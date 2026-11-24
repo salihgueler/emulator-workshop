@@ -15,8 +15,10 @@
 //! conditional one), with a multi-condition predicate that does not say whether all or any
 //! of them must hold, or with a `Schedule` that is no cron expression; and with
 //! `EntityNotFoundException` when no trigger of this Region has the requested name, or when
-//! an action or condition names a job or crawler this account does not hold (see
-//! [`crate::state::missing_trigger_reference`]). A refused update writes nothing.
+//! an action or condition names a crawler this account does not hold (see
+//! [`crate::state::missing_trigger_reference`]). A refused update writes nothing. The JOB an
+//! action runs, or a condition waits on, is resolved when the trigger FIRES rather than
+//! here, so an update may name a job the account does not hold yet.
 //!
 //! ## Shape of an operation
 //!
@@ -193,6 +195,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the trigger exactly as it was.
         let mut updated = stored.clone();
         updated.apply_update(update);
+        // The schedule the trigger fires on is one of the members this update overwrites, so
+        // the firing the clock owes it is re-armed on the replacement definition: the next
+        // firing is the first instant the schedule now in force names, and a replacement
+        // stating none leaves the trigger firing on no schedule at all.
+        updated.arm_schedule(::std::time::SystemTime::now());
 
         // The definition has to be one the service could fire, by the same rule the create
         // enforces on the definition it stores.
@@ -205,13 +212,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_input(message));
         }
 
-        // The entities the replacement definition runs and waits on have to exist for it to
-        // resolve, exactly as on the create: a trigger cannot be left running a job this
-        // Region does not hold. The workflow the trigger belongs to is NOT re-resolved —
+        // The entities the replacement definition waits on have to exist for it to resolve,
+        // exactly as on the create: a trigger cannot be left crawling with a crawler this
+        // account does not hold, while the JOB an action runs is resolved at fire time. The
+        // workflow the trigger belongs to is NOT re-resolved —
         // `TriggerUpdate` carries no `WorkflowName`, so this update does not move it.
         if let Some(missing) = crate::state::missing_trigger_reference(
             &store,
-            &region,
             None,
             &updated.actions,
             updated.predicate.as_ref(),
@@ -240,6 +247,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         );
         let trigger = updated.to_trigger();
         store.insert_trigger(&region, updated);
+        // The guard is released before the pump is started, because the pump takes it itself.
+        drop(store);
+
+        // An update that left a scheduled trigger armed has it owed its firings by the CLOCK,
+        // so the store's pump is started for it, exactly as the create and the start do: the
+        // firings then happen with no request waiting on any of them. It returns at once, and a
+        // store that owes nothing has the pump stand straight down again.
+        crate::state::drive_clock(ctx.callback(), &state);
 
         Ok(UpdateTriggerOutput {
             trigger: Some(trigger),

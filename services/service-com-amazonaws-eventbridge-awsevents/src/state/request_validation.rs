@@ -177,7 +177,8 @@ pub fn reserved_tag_key_removal_violation(keys: &[String]) -> Option<String> {
 /// target's own kind of resource can only be delivered to with, what that block
 /// itself states (an ECS task's definition, count, launch type and network
 /// configuration — [`ecs_parameters_violation`]), the service its dead-letter
-/// destination has to belong to, and the JSON paths it reshapes its input with.
+/// destination has to belong to, the JSON paths it reshapes its input with, and
+/// the placeholders the template it renders names.
 /// Each is a property of ONE target, so the request is refused whole
 /// before any of its targets is stored — a rule carrying a target EventBridge
 /// could never invoke would report back a healthy rule that delivers nothing.
@@ -196,6 +197,7 @@ pub fn target_violation(target: &Target) -> Option<String> {
                 .and_then(dead_letter_arn_violation)
         })
         .or_else(|| target_input_path_violation(target))
+        .or_else(|| target_input_template_violation(target))
 }
 
 /// The services EventBridge invokes exactly ONE kind of resource of, and the
@@ -265,8 +267,12 @@ fn ecs_parameters_violation(target: &Target) -> Option<String> {
 /// What the service states when the task a target names lives in another Region
 /// than the cluster it would run on: the two ARNs, cluster first, as the request
 /// gave them.
+///
+/// A whole sentence, so it carries the terminator the service writes after the
+/// second ARN: a caller comparing the sentence, or splitting it on that
+/// terminator to read the pair back out, reads the same bytes the service sends.
 fn region_mismatch(cluster_arn: &str, task_definition_arn: &str) -> String {
-    format!("Region of {cluster_arn} does not match region of {task_definition_arn}")
+    format!("Region of {cluster_arn} does not match region of {task_definition_arn}.")
 }
 
 /// Why the task a target names could not run on the cluster the target addresses,
@@ -699,11 +705,13 @@ fn missing_parameter_block(target: &Target) -> Option<&'static str> {
 /// carrying no `RoleArn` names nothing for EventBridge to assume, so the
 /// delivery it asks for could never be made.
 ///
-/// The classes are the ones that documentation ENUMERATES, read off the service
-/// and the resource type of the target's ARN ([`ROLE_INVOKED_TARGETS`]) — a
-/// target of any other service is one this operation accepts without a role,
-/// whether it is invoked under a resource-based policy or under a role the
-/// delivery assumes when one is given
+/// The classes are the ones EventBridge delivers to BY MAKING that API call on a
+/// resource of the account — the ones the sentence above enumerates, plus the
+/// Amazon ECS task target, whose delivery is an `ecs:RunTask` on the cluster the
+/// target names — read off the service and the resource type of the target's ARN
+/// ([`ROLE_INVOKED_TARGETS`]). A target of any other service is one this
+/// operation accepts without a role, whether it is invoked under a
+/// resource-based policy or under a role the delivery assumes when one is given
 /// ([`crate::ops::put_events`]'s own reading of the same sentence).
 fn target_role_violation(target: &Target) -> Option<String> {
     if target.role_arn.is_some() || !invoked_under_a_named_role(&target.arn) {
@@ -712,15 +720,15 @@ fn target_role_violation(target: &Target) -> Option<String> {
     Some(format!("RoleArn is required for target {}.", target.arn))
 }
 
-/// The target classes `PutTargets` documents as invoked under the role the target
-/// names: the SERVICE of the ARN, and the resource TYPE within it that names a
-/// target of that class (`None` where the service names one kind of target only).
+/// The target classes EventBridge invokes under the role the target names: the
+/// SERVICE of the ARN, and the resource TYPE within it that names a target of
+/// that class (`None` where the service names one kind of target only).
 ///
 /// An ARN of the same service naming another kind of resource is NOT one of them:
 /// an `arn:aws:events:…:api-destination/…` is an HTTP endpoint this service
 /// invokes through a connection's own credentials, not the event bus of another
 /// account the documentation is about.
-const ROLE_INVOKED_TARGETS: [(&str, Option<&str>); 5] = [
+const ROLE_INVOKED_TARGETS: [(&str, Option<&str>); 6] = [
     // "Step Functions state machines"
     ("states", Some("stateMachine")),
     // "Kinesis Data Streams"
@@ -731,6 +739,13 @@ const ROLE_INVOKED_TARGETS: [(&str, Option<&str>); 5] = [
     ("execute-api", None),
     // The event bus of another account or Region
     (ARN_NAMESPACE, Some("event-bus")),
+    // An Amazon ECS task, which EventBridge starts by calling Amazon ECS
+    // `RunTask` on the CLUSTER the target names ("contains the Amazon ECS task
+    // definition and task count to be used, if the event target is an Amazon ECS
+    // task", `Target$EcsParameters`): the call is made against a resource of the
+    // account, so it is made AS a role the account hands EventBridge, and a
+    // target naming none names nothing for EventBridge to call ECS as.
+    (ECS_ARN_NAMESPACE, Some(ECS_CLUSTER_RESOURCE)),
 ];
 
 /// Whether the target `arn` names a resource of one of [`ROLE_INVOKED_TARGETS`].
@@ -803,4 +818,40 @@ fn supported_path(path: &str) -> bool {
         .iter()
         .any(|bracketed| path.contains(bracketed))
         && ::service_common::json_reference_path::selection_segments(path).is_some()
+}
+
+/// Why a target's `InputTransformer` names a placeholder nothing fills, or
+/// `None` when every placeholder of its template has a value to carry.
+///
+/// `InputTemplate` is the text in which "you specify placeholders that will be
+/// filled with the values of the keys from `InputPathsMap`", each written
+/// `<key>` — so a placeholder whose key that map does not declare, and which is
+/// not one of the placeholders EventBridge fills from the delivery itself
+/// (`super::input_transform`), is an INVALID placeholder: it stands for nothing,
+/// so the target is refused where it is CONFIGURED rather than stored and found
+/// to deliver a payload carrying the template's own text.
+///
+/// The placeholders are read through the one reader a delivery renders with, so
+/// a target this operation accepts is one every delivery can render. The service
+/// words the refusal for the member, the target the template belongs to — by the
+/// `Id` the request gave it, as the other refusal of a target's input reshaping
+/// does ([`target_input_path_violation`]) — and the placeholder itself, named as
+/// the template wrote it and without its brackets, which is what a caller has to
+/// change.
+fn target_input_template_violation(target: &Target) -> Option<String> {
+    let transformer = target.input_transformer.as_ref()?;
+    let declared = |key: &str| {
+        transformer
+            .input_paths_map
+            .as_ref()
+            .is_some_and(|map| map.contains_key(key))
+    };
+    super::input_transform::unfilled_placeholder(&transformer.input_template, &declared).map(
+        |key| {
+            format!(
+                "InputTemplate for target {} contains invalid placeholder {key}.",
+                target.id
+            )
+        },
+    )
 }

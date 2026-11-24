@@ -10,9 +10,17 @@
 //! no `UserPoolId`. The two admin flows are refused as the model documents, and every
 //! remaining `AuthFlow` answers 501 until it is implemented.
 //!
+//! An app client that holds a client secret is a CONFIDENTIAL client, so each flow above
+//! first requires the `SECRET_HASH` parameter that secret produces over the username the
+//! flow signs in ([`SECRET_HASH`]), and refuses the sign-in when the parameter is absent
+//! or is not a tag the stored secret produces.
+//!
 //! On a user pool that carries a `DeviceConfiguration`, a completed password sign-in
 //! also records the device it came from and answers with that device's
-//! `NewDeviceMetadata` when the pool did not recognise it.
+//! `NewDeviceMetadata` when the pool did not recognise it. A pool that asks a remembered
+//! device to authenticate itself answers a sign-in presenting such a device's `DEVICE_KEY`
+//! with the `DEVICE_SRP_AUTH` challenge instead of the user's second factor
+//! ([`crate::state::device_auth`]): the key alone signs nobody in.
 //!
 //! A pool whose `LambdaConfig` names a `PreAuthentication` function has that function
 //! gate the password sign-in, and one that names a pre-token-generation function has it
@@ -490,23 +498,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> InitiateAuth<Eng>
             }
             USER_AUTH => {
                 // The code is minted under this service's lock, which this statement owns
-                // and releases: the pool's custom email sender is invoked on no lock at
-                // all, like every other trigger of this service.
+                // and releases: the pool's custom sender is invoked on no lock at all, like
+                // every other trigger of this service.
                 let (answer, issued) = email_otp_sign_in(
                     &mut state.lock(),
                     &input.client_id,
                     &auth_parameters,
                     now,
                 )?;
-                // A pool that routes its email to a custom sender delivers this one-time
-                // password by handing it to that function instead of mailing it.
+                // A pool that routes a medium's messages to a custom sender delivers this
+                // one-time password by handing it to that function instead of sending it.
                 if let Some(issued) = issued {
-                    crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+                    crate::state::lambda_triggers::custom_sender::fire_over_attribute(
                         ctx,
                         &state,
                         &issued.user_pool_id,
                         &issued.username,
-                        crate::state::lambda_triggers::custom_email::CustomEmailSource::Authentication,
+                        &issued.attribute,
+                        crate::state::lambda_triggers::custom_sender::Stage::Authentication,
                         caller,
                         client_metadata,
                         &issued.code,
@@ -578,6 +587,17 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> InitiateAu
             })
             .into()
         }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            InitiateAuthErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
     }
 }
 
@@ -623,6 +643,19 @@ const CODE_DELIVERY_DESTINATION: &str = crate::state::CODE_DELIVERY_DESTINATION;
 /// remembered device" (`InitiateAuth.AuthParameters` in this service's model).
 const DEVICE_KEY: &str = "DEVICE_KEY";
 
+/// The `AuthParameters` entry a CONFIDENTIAL app client's caller proves it holds
+/// the client secret with: "add a `SECRET_HASH` parameter if your app client has a
+/// client secret" (`InitiateAuth.AuthParameters` in this service's model), which
+/// the doc states for the parameter map as a whole rather than for one `AuthFlow`.
+///
+/// This operation is `@optionalAuth`, so the app client's secret is the only thing
+/// that authenticates a caller acting as that app client: every flow below asks for
+/// it through [`crate::state::UserPoolClient::secret_hash_defect`], over the
+/// username the flow signs in, before the credential the flow presents is checked.
+/// An app client that holds no secret has nothing to prove and is judged by neither
+/// sentence.
+const SECRET_HASH: &str = "SECRET_HASH";
+
 /// `AuthFlow=USER_PASSWORD_AUTH`: "Client-side username-password authentication with
 /// the password sent directly in the request" (`InitiateAuth.AuthFlow`), whose
 /// `AuthParameters` are `USERNAME` and `PASSWORD`, both documented "required".
@@ -657,6 +690,7 @@ async fn password_sign_in(
             client_id,
             username,
             password,
+            auth_parameters.get(SECRET_HASH).map(String::as_str),
             auth_parameters.get(DEVICE_KEY).map(String::as_str),
             now,
             true,
@@ -687,6 +721,7 @@ async fn password_sign_in(
                 client_id,
                 username,
                 password,
+                auth_parameters.get(SECRET_HASH).map(String::as_str),
                 auth_parameters.get(DEVICE_KEY).map(String::as_str),
                 now,
                 false,
@@ -781,7 +816,9 @@ async fn password_sign_in(
             let (challenge_name, challenge_parameters, code) =
                 crate::state::second_factor_challenge(&username, &factor)
                     .ok_or_else(internal_error)?;
-            let delivered = code.as_ref().map(|code| code.code.clone());
+            let delivered = code
+                .as_ref()
+                .map(|code| (code.code.clone(), code.attribute.clone()));
             let session = store.lock().start_session(
                 now,
                 crate::state::AuthSession {
@@ -800,18 +837,19 @@ async fn password_sign_in(
                     code,
                 },
             );
-            // A pool that routes its email to a custom sender delivers an emailed
-            // one-time password by handing it to that function instead of mailing
-            // it, as the email challenge of the choice-based flow does.
-            if let Some(delivered) =
-                delivered.filter(|_| challenge_name == crate::state::EMAIL_OTP_CHALLENGE)
-            {
-                crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+            // A pool that routes a medium's messages to a custom sender delivers
+            // a one-time password it sent over that medium by handing it to the
+            // configured function instead of sending it, as the challenge of the
+            // choice-based flow does. Which sender receives it is decided by the
+            // attribute the challenge addressed its message to.
+            if let Some((delivered, attribute)) = delivered {
+                crate::state::lambda_triggers::custom_sender::fire_over_attribute(
                     ctx,
                     store,
                     &user_pool_id,
                     &username,
-                    crate::state::lambda_triggers::custom_email::CustomEmailSource::Authentication,
+                    &attribute,
+                    crate::state::lambda_triggers::custom_sender::Stage::Authentication,
                     caller,
                     client_metadata,
                     &delivered,
@@ -888,6 +926,9 @@ enum Decided {
 /// Decide the password sign-in of `username` through `client_id` from the STORED state,
 /// before anything is written.
 ///
+/// `presented_secret_hash` is the request's [`SECRET_HASH`] parameter, which a
+/// confidential app client's caller proves it holds the client secret with.
+///
 /// `may_migrate` is whether a username the pool does not hold may still be migrated: the
 /// first pass of a pool that configures a migrate-user function asks for that migration, and
 /// the pass that follows it decides over the state the migration left.
@@ -901,6 +942,7 @@ fn decide_password_sign_in(
     client_id: &str,
     username: &str,
     password: &str,
+    presented_secret_hash: Option<&str>,
     presented_device_key: Option<&str>,
     now: ::std::time::SystemTime,
     may_migrate: bool,
@@ -917,6 +959,14 @@ fn decide_password_sign_in(
         return Err(invalid_parameter(
             crate::state::auth_flow_not_enabled_message(USER_PASSWORD_AUTH),
         ));
+    }
+    // A CONFIDENTIAL app client authenticates its caller by the secret it holds
+    // ([`SECRET_HASH`]), and the hash authenticates the username this flow signs in
+    // plus the app client. Asked before the pool is searched for that username and
+    // before the password is checked, so a caller that does not hold the secret
+    // learns nothing about the user it named and no stored state moves for it.
+    if let Some(defect) = client.secret_hash_defect(username, presented_secret_hash) {
+        return Err(not_authorized(&defect.message(client_id)));
     }
     let hides_user_existence = client.hides_user_existence();
     let session_validity = client.auth_session_validity();
@@ -1031,6 +1081,17 @@ fn email_otp_sign_in(
                 crate::state::auth_flow_not_enabled_message(USER_AUTH),
             ));
         }
+        // A CONFIDENTIAL app client authenticates its caller by the secret it
+        // holds ([`SECRET_HASH`]), over the username this flow signs in plus the
+        // app client. Asked before the pool is searched for that username and
+        // before any code is minted, so a caller that does not hold the secret
+        // starts no challenge and is delivered no one-time password.
+        if let Some(defect) = client.secret_hash_defect(
+            username,
+            auth_parameters.get(SECRET_HASH).map(String::as_str),
+        ) {
+            return Err(not_authorized(&defect.message(client_id)));
+        }
         // `SignInPolicyType.AllowedFirstAuthFactors` is what the POOL admits as a
         // first authentication factor, so a pool that does not list this one does
         // not offer it.
@@ -1072,12 +1133,14 @@ fn email_otp_sign_in(
     // second challenge gets its own session and its own code.
     let code = crate::state::VerificationCode::issued_email_otp(EMAIL, &destination, now);
     let delivery = code.delivery_details();
-    // The code itself is handed to the pool's custom email sender, which on a pool that
-    // configures one is the only place this one-time password is delivered at all.
+    // The code itself is handed to the custom sender of the medium it travelled over,
+    // which on a pool that configures one is the only place this one-time password is
+    // delivered at all.
     let issued = IssuedCode {
         user_pool_id: user_pool_id.clone(),
         username: stored_username.clone(),
         code: code.code.clone(),
+        attribute: code.attribute.clone(),
     };
     let session = state.start_session(
         now,
@@ -1121,11 +1184,15 @@ fn email_otp_sign_in(
     ))
 }
 
-/// One issued code and the stored user it was issued to.
+/// One issued code, the stored user it was issued to and the attribute its message was
+/// addressed to, which is what decides the custom sender it is handed to.
 struct IssuedCode {
     user_pool_id: String,
     username: String,
     code: String,
+    /// The user attribute the message was addressed to, whose medium names the sender
+    /// ([`crate::state::lambda_triggers::custom_sender::Sender::of_attribute`]).
+    attribute: String,
 }
 
 /// `AuthFlow=REFRESH_TOKEN_AUTH` and its `REFRESH_TOKEN` alias: "Receive new ID and
@@ -1133,13 +1200,14 @@ struct IssuedCode {
 /// as the value" (`InitiateAuth.AuthFlow`), whose one required `AuthParameter` is
 /// `REFRESH_TOKEN`.
 ///
-/// "Valid" is read off the token record this emulator wrote when it issued the token:
-/// it must be a refresh token, issued for the app client the request names, not revoked,
-/// and not past its expiry. A token that was issued for this app client and has since
-/// been REVOKED is refused as revoked, while one that resolves to no record of this app
-/// client at all is refused as invalid. `auth_flow` is the member the request actually
-/// named, so a refusal echoes `REFRESH_TOKEN_AUTH` or its `REFRESH_TOKEN` alias as
-/// submitted.
+/// "Valid" is read off the token record this emulator wrote when it issued the token,
+/// by the store's shared reading of a refresh
+/// ([`crate::state::ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::resolve_refresh_token`]):
+/// it must be a refresh token, issued for the app client the request names, whose user
+/// may sign in, not revoked, not past its expiry. Which of those it misses is what the
+/// refusal reports ([`refresh_refused`]), and `auth_flow` is the member the request
+/// actually named, so a refusal of the FLOW echoes `REFRESH_TOKEN_AUTH` or its
+/// `REFRESH_TOKEN` alias as submitted.
 ///
 /// A refresh mints tokens, so it reaches the pre-token-generation stage — "called when a
 /// user tries to refresh the identity and access tokens" is this generation's own
@@ -1195,39 +1263,26 @@ async fn refresh_sign_in(
         }
         let user_pool_id = pool.id.clone();
 
-        // A record this emulator issued for THIS app client of THIS pool is what
-        // the presented value has to resolve to; anything else — a value never
-        // issued, a token of another kind, or one issued elsewhere — resolves to
-        // nothing at all.
-        let presented = state.token(refresh_token).filter(|record| {
-            record.kind == crate::state::TokenKind::Refresh
-                && record.client_id == client_id
-                && record.user_pool_id == user_pool_id
-        });
-        // A resolved record that was REVOKED is refused as revoked, which is a
-        // different answer from the one a token the service cannot resolve gets:
-        // the caller holds a token this service did issue and has since
-        // invalidated, so the refusal reports that rather than denying the token
-        // was ever issued.
-        if presented.is_some_and(|record| record.revoked) {
-            return Err(refresh_token_revoked());
-        }
-        let (username, sub) = presented
-            .filter(|record| record.expires_at > now)
-            .map(|record| (record.username.clone(), record.sub.clone()))
-            .ok_or_else(invalid_refresh_token)?;
+        // Whether the presented value authorizes a refresh at all is the store's own
+        // reading ([`crate::state::ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::resolve_refresh_token`]),
+        // shared with the administrative sign-in and the token exchange, so one token
+        // is not told it is unknown here and refused for another reason there.
+        let refreshed = state
+            .resolve_refresh_token(&user_pool_id, client_id, refresh_token, now)
+            .map_err(refresh_refused)?;
 
-        // The record is only a pointer into the pool: the user it names may have been
-        // disabled, reset or deleted since the token was issued — and a user created
-        // later under that name carries a different id, so it is not the user this
-        // token was issued to.
-        let user = state
-            .pool(&user_pool_id)
-            .and_then(|pool| pool.user(&username))
-            .filter(|user| user.sub == sub)
-            .ok_or_else(invalid_refresh_token)?;
-        refuse_unusable_user(user)?;
-        (user_pool_id, user.username.clone())
+        // A CONFIDENTIAL app client authenticates its caller by the secret it
+        // holds ([`SECRET_HASH`]), over the username plus the app client. This
+        // flow names no username of its own — the user is the one the presented
+        // refresh token was issued to — so the gate is asked as soon as that
+        // username is known, before any token is minted for it.
+        if let Some(defect) = client.secret_hash_defect(
+            &refreshed.username,
+            auth_parameters.get(SECRET_HASH).map(String::as_str),
+        ) {
+            return Err(not_authorized(&defect.message(client_id)));
+        }
+        (refreshed.user_pool_id, refreshed.username)
     };
 
     let overrides = crate::state::lambda_triggers::fire_pre_token_generation(
@@ -1335,23 +1390,19 @@ fn incorrect_credentials() -> InitiateAuthError {
     not_authorized(crate::state::INCORRECT_CREDENTIALS_MESSAGE)
 }
 
-/// The refusal for a `REFRESH_TOKEN` this emulator cannot resolve to a live refresh
-/// token of the app client the request names.
+/// The refusal a presented `REFRESH_TOKEN` earns, as the store's shared reading of a
+/// refresh decided it ([`crate::state::RefreshTokenRefusal`], which states the order and
+/// the sentence): the modelled error of THIS operation for each, carrying that sentence.
 ///
-/// One fixed sentence, which names neither the value presented nor the app client it was
-/// presented to — and which ends in no period: this is the sentence Amazon Cognito denies
-/// a refresh token with, and a sentence's punctuation is as much its text as its words
-/// are.
-fn invalid_refresh_token() -> InitiateAuthError {
-    not_authorized("Invalid Refresh Token")
-}
-
-/// The refusal for a `REFRESH_TOKEN` this emulator issued for the app client the
-/// request names and has since revoked — a sign-out of its user, or a revocation
-/// of the token itself. Told apart from [`invalid_refresh_token`] because the
-/// token did authorize this app client until it was invalidated.
-fn refresh_token_revoked() -> InitiateAuthError {
-    not_authorized("Refresh Token has been revoked")
+/// A user that may not sign in is refused by the error its own state names — the two this
+/// operation declares for it — exactly as the password flows refuse it; everything else
+/// about a refresh token is `NotAuthorizedException`.
+fn refresh_refused(refusal: crate::state::RefreshTokenRefusal) -> InitiateAuthError {
+    match refusal {
+        crate::state::RefreshTokenRefusal::PasswordResetRequired => password_reset_required(),
+        crate::state::RefreshTokenRefusal::UserNotConfirmed => user_not_confirmed(),
+        other => not_authorized(other.message()),
+    }
 }
 
 /// This operation's `NotAuthorizedException`, carrying `message`.

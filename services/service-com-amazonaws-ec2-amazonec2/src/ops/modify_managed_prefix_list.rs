@@ -415,15 +415,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // "The maximum number of entries for the prefix list" is the most the list may
             // hold, so neither adding entries past it nor lowering it below the entries the
             // list already holds is applied. The two can never be asked for together (refused
-            // above), so the ceiling asked about is the one this request leaves in place.
+            // above), so the ceiling asked about is the one this request leaves in place. A
+            // well-formed request that asks for more room than the list has is its own error
+            // class — the one a caller answers by raising the maximum and asking again — so it
+            // is refused with [`state::PREFIX_LIST_MAX_ENTRIES_EXCEEDED`] rather than with the
+            // code a value the parameter cannot take earns.
             let max_entries = input.max_entries.unwrap_or(held_max_entries);
             if entries.len() > usize::try_from(max_entries).unwrap_or(usize::MAX) {
-                return Err(state::invalid_parameter_value(format!(
-                    "The prefix list '{prefix_list_id}' would carry {count} entries, which is \
-                     more than its maximum of {max_entries} entries",
-                    prefix_list_id = input.prefix_list_id,
-                    count = entries.len(),
-                )));
+                return Err(state::prefix_list_max_entries_exceeded(
+                    entries.len(),
+                    max_entries,
+                ));
             }
 
             // What this revision would retain, counted by the ONE definition of a prefix
@@ -478,13 +480,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     ))
                 })?;
             // "Adding or removing entries in a prefix list creates a new version of the prefix
-            // list": the revised entry set belongs to the NEXT version, and the one it
-            // replaced belongs to the version it was the entry set of, which comes back out of
-            // here to be kept.
+            // list": that version is created when the modification is CARRIED OUT, so the
+            // revised entry set and the version it belongs to are held against the list and
+            // come into force with the `modify-complete` the clock owes it — which is why this
+            // call answers the version the list still stands at. The entry set it replaces
+            // belongs to the version it was the entry set of, which comes back out of here to
+            // be kept.
             let superseded = if revises_entries {
-                let previous = ::std::mem::replace(&mut record.entries, entries);
-                record.view.version = Some(current_version.saturating_add(1));
-                Some((current_version, previous))
+                record.pending_revision = Some(state::ManagedPrefixListRevision {
+                    entries,
+                    version: current_version.saturating_add(1),
+                });
+                Some((current_version, record.entries.clone()))
             } else {
                 None
             };

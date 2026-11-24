@@ -12,7 +12,10 @@
 //! The readings a BROKER's own answer needs, each one concern, live in this
 //! module's own files: [`broker_published_values`] (what the service decides for a
 //! broker its create did not), [`broker_endpoints`] (where a client reaches a running
-//! broker) and [`broker_configuration`] (the configuration a broker runs). The form a
+//! broker) and [`broker_configuration`] (the configuration a broker runs). The DATA
+//! PLANE a running broker answers its clients on — the socket, and the wire each engine
+//! is served — lives in [`broker_data_plane`], with one module per wire
+//! ([`rabbitmq_plane`], [`activemq_plane`]). The form a
 //! configuration revision's document is stored in lives in
 //! [`configuration_document`], and whether such a document parses for the engine it was
 //! sent as — the question that decides whether a write is accepted at all — in
@@ -21,34 +24,40 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
+/// The STOMP wire an ActiveMQ broker's clients speak.
+mod activemq_plane;
+/// The probes of the AMQP data plane's clock-driven readings (tests only).
+#[cfg(test)]
+mod amqp_probe;
 /// Which configuration revision a broker runs, and where it comes from.
 mod broker_configuration;
-/// The form a configuration revision's document is stored in.
-mod configuration_document;
-/// Whether a configuration document parses for the engine it is sent as.
-mod configuration_syntax;
+/// The socket a broker's clients connect to, and the address published for it.
+mod broker_data_plane;
 /// Whether a broker takes part in cross-Region data replication, and in which role.
 mod broker_data_replication;
 /// Where a client reaches a running broker: its console and its wire endpoints.
 mod broker_endpoints;
 /// The values the service decides for a broker rather than echoing from its create.
 mod broker_published_values;
-/// The socket a RabbitMQ broker's clients connect to, and the message broker behind it.
-mod rabbitmq_plane;
-/// The probes of the AMQP data plane's clock-driven readings (tests only).
-#[cfg(test)]
-mod amqp_probe;
 /// Restarting a broker, and the user changes a restart applies.
 mod broker_restart;
+/// The form a configuration revision's document is stored in.
+mod configuration_document;
+/// Whether a configuration document parses for the engine it is sent as.
+mod configuration_syntax;
+/// The AMQP 0-9-1 wire a RabbitMQ broker's clients speak, and the message broker behind it.
+mod rabbitmq_plane;
 
+pub use activemq_plane::*;
 pub use broker_configuration::*;
+pub use broker_data_plane::*;
 pub use broker_data_replication::*;
 pub use broker_endpoints::*;
+pub use broker_published_values::*;
 pub use broker_restart::*;
 pub use configuration_document::*;
 pub use configuration_syntax::*;
 pub use rabbitmq_plane::*;
-pub use broker_published_values::*;
 
 /// Region used for an ARN when the request carries no SigV4 credential scope to
 /// read one from.
@@ -201,8 +210,11 @@ pub const ACTIVEMQ_ENGINE_VERSIONS: &[&str] = &["5.18", "5.19"];
 
 /// The engine versions Amazon MQ offers for RabbitMQ, oldest first — see
 /// [`ACTIVEMQ_ENGINE_VERSIONS`] for the granularity and where it comes from (the
-/// same recorded catalog carries `["3.13"]` for RabbitMQ).
-pub const RABBITMQ_ENGINE_VERSIONS: &[&str] = &["3.13"];
+/// recorded `DescribeBrokerEngineTypes` catalog carries `["4.3", "4.2", "3.13"]`
+/// for RabbitMQ, newest first, which is also the list the recorded
+/// `DescribeBrokerInstanceOptions` entries of that engine report and the one a
+/// create's refusal quotes back).
+pub const RABBITMQ_ENGINE_VERSIONS: &[&str] = &["3.13", "4.2", "4.3"];
 
 /// The engine versions published for `engine_type`, or none for a value outside
 /// the model's `EngineType` set — a handler refuses such a value before it gets
@@ -372,16 +384,17 @@ pub struct Broker {
     /// broker of a replication pair holds before any promotion is derived from the pair
     /// itself ([`Broker::data_replication_role`]).
     pub data_replication_role: Option<String>,
-    /// The host this emulator answered the create on, which is the address this
-    /// broker is published at ([`Broker::allocated_instances`]). Recorded at create
-    /// time so every read of the broker publishes the one address, whichever host a
-    /// later caller reached the emulator on.
+    /// The host THIS broker's console and endpoints are published under
+    /// ([`published_broker_host`]), which carries the broker's own id and Region so a
+    /// published address identifies the broker ([`Broker::allocated_instances`]).
+    /// Composed at create time so every read of the broker publishes the one host,
+    /// whichever host a later caller reached the emulator on.
     pub published_host: String,
     /// The address of the socket this emulator OPENED for the broker, when its engine is
     /// one this emulator serves a wire for ([`serve_broker`]). It is what the broker's
-    /// `amqps://` endpoint publishes, so what a client dials is where the broker really
+    /// endpoint for that wire publishes, so what a client dials is where the broker really
     /// answers; `None` for a broker this emulator opened no socket for.
-    pub served_amqps: Option<ServedAddress>,
+    pub served_endpoint: Option<ServedAddress>,
 }
 
 impl Broker {
@@ -922,20 +935,61 @@ pub fn fingerprint_of(parts: &[String]) -> String {
     parts.join("\u{1f}")
 }
 
+/// The sentence Amazon MQ states when it refuses a value outside an enumerated
+/// member's value set: fixed text per MEMBER, with the rejected value taken
+/// verbatim from the request, then the values the member does accept — for
+/// `engineType`, "Broker engine type [<value>] is invalid. Valid values are:
+/// [ACTIVEMQ, RABBITMQ]". See [`enum_subject`] for the subject each member is
+/// named by.
+///
+/// The CATALOG operations word the same member's refusal differently — see
+/// [`validate_engine_type_filter`], which is the sentence an engine-type FILTER
+/// earns.
+fn enum_refusal_message(attribute: &str, value: &str, allowed: &[&str]) -> String {
+    format!(
+        "{} [{value}] is invalid. Valid values are: [{}]",
+        enum_subject(attribute),
+        allowed.join(", ")
+    )
+}
+
+/// The wire name of the member that names a broker engine.
+const ENGINE_TYPE_ATTRIBUTE: &str = "engineType";
+
+/// Refuse an `engineType` FILTER — the query parameter the two catalog operations
+/// (`DescribeBrokerEngineTypes`, `DescribeBrokerInstanceOptions`) narrow their
+/// published catalog by — that names no engine the model enumerates.
+///
+/// Amazon MQ words this refusal per operation CLASS, not per member: a catalog
+/// filter earns "Broker engine [<value>] is invalid." — fixed text whose only
+/// variable part is the rejected value, with no list of accepted values appended
+/// — while a request naming the engine of a resource it would create or update
+/// earns the member's own sentence ([`enum_refusal_message`]). `errorAttribute`
+/// names the same member either way.
+pub fn validate_engine_type_filter(value: &str) -> Result<(), Invalid> {
+    if crate::ops::types::ENGINE_TYPE_VALUES.contains(&value) {
+        return Ok(());
+    }
+    Err(Invalid::new(
+        ENGINE_TYPE_ATTRIBUTE,
+        format!("Broker engine [{value}] is invalid."),
+    ))
+}
+
 /// The subject Amazon MQ names when it refuses a value outside an enumerated
 /// member's value set.
 ///
 /// MQ states such a refusal as one sentence built from the request and the
 /// model: the member's documented subject, the rejected value in brackets, then
-/// the values it does accept — for `engineType`, "Broker engine type
-/// [<value>] is invalid. Valid values are: [ACTIVEMQ, RABBITMQ]". The subject is
+/// the values it does accept — for `deploymentMode`, "Broker deployment mode
+/// [<value>] is invalid. Valid values are: [SINGLE_INSTANCE, …]". The subject is
 /// the member's own documented description, so it is held per member here rather
 /// than derived from the wire name; a member with no row falls back to its wire
 /// name, which keeps the sentence well-formed for any member added later.
 fn enum_subject(attribute: &str) -> &str {
     match attribute {
-        // "Required. The type of broker engine." (`CreateBrokerRequest$EngineType`)
-        "engineType" => "Broker engine type",
+        // "Required. The broker engine type." (`CreateBrokerRequest$EngineType`)
+        ENGINE_TYPE_ATTRIBUTE => "Broker engine type",
         // "Required. The broker's deployment mode." (`CreateBrokerRequest$DeploymentMode`)
         "deploymentMode" => "Broker deployment mode",
         // "The broker's storage type." (`CreateBrokerRequest$StorageType`)
@@ -964,11 +1018,7 @@ pub fn validate_enum(attribute: &str, value: &str, allowed: &[&str]) -> Result<(
     }
     Err(Invalid::new(
         attribute,
-        format!(
-            "{} [{value}] is invalid. Valid values are: [{}]",
-            enum_subject(attribute),
-            allowed.join(", ")
-        ),
+        enum_refusal_message(attribute, value, allowed),
     ))
 }
 

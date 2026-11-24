@@ -16,8 +16,8 @@
 //! * the CONTEXT the request carries — the condition keys a statement may be written over,
 //!   taken from the request's own members ([`ObjectWriteContext`]) and from the facts this
 //!   gate holds for every request ([`global_conditions`]: who the caller is, its unique id,
-//!   which account it and the resource belong to, and the Region the request addressed;
-//!   [`multi_factor_auth_conditions`]: whether the credential that
+//!   which account it and the resource belong to, the Region the request addressed and the
+//!   ADDRESS it was made from; [`multi_factor_auth_conditions`]: whether the credential that
 //!   signed was MFA-backed) — so a clause over one of them is DECIDED rather than
 //!   unknown, which is what makes a policy that conditions a write on an encryption header,
 //!   or a grant that conditions a read on the resource's owning account, enforceable at all;
@@ -39,8 +39,8 @@ use ::service_common::iam_authorization::{
 };
 
 use crate::state::{
-    caller_principal_arn, explicit_resource_policy_denial, ACCESS_DENIED_CODE,
-    ACCESS_DENIED_MESSAGE, ACCESS_DENIED_STATUS,
+    caller_principal_arn, explicit_resource_policy_denial, source_ip_conditions,
+    ACCESS_DENIED_CODE, ACCESS_DENIED_MESSAGE, ACCESS_DENIED_STATUS, SOURCE_IP_KEY,
 };
 
 /// The condition key saying whether the request arrived over a secure transport: "whether
@@ -80,6 +80,18 @@ const SSE_CUSTOMER_ALGORITHM_KEY: &str = "s3:x-amz-server-side-encryption-custom
 /// The condition key a copy's `x-amz-copy-source` header answers (`s3:x-amz-copy-source`,
 /// same published list).
 const COPY_SOURCE_KEY: &str = "s3:x-amz-copy-source";
+
+/// The condition keys a CONDITIONAL WRITE's entity-tag preconditions answer (`s3:if-match`
+/// and `s3:if-none-match`, same published list) — the keys a policy that makes overwrite
+/// protection mandatory is written over.
+///
+/// Each names the request header of the same name as the request sent it, so a clause asking
+/// whether the key is PRESENT is decided by whether the write carried that precondition at
+/// all: a `Deny` of a write "unless" it carries `If-None-Match` is a statement about the
+/// request's own head, exactly like the encryption-header clauses above.
+const IF_MATCH_KEY: &str = "s3:if-match";
+/// See [`IF_MATCH_KEY`].
+const IF_NONE_MATCH_KEY: &str = "s3:if-none-match";
 
 /// The condition key a copy's `x-amz-metadata-directive` header answers
 /// (`s3:x-amz-metadata-directive`, same published list).
@@ -121,6 +133,17 @@ const PRINCIPAL_ACCOUNT_KEY: &str = "aws:PrincipalAccount";
 /// unique id is the role id and the session name" — so a statement pinned to ONE named
 /// session is decided for that session and for no other.
 const USER_ID_KEY: &str = "aws:userid";
+
+/// The global condition key naming the CLASS of the principal that signed the request — the
+/// workspace's one spelling of it
+/// ([`::service_common::temporary_credential_classes::PRINCIPAL_TYPE_CONDITION_KEY`]).
+///
+/// It is answered from the CREDENTIAL presented rather than from the identity it speaks for:
+/// the same IAM user is behind a long-term key (`User`), a role session of a role it assumed
+/// (`AssumedRole`) and a federated-user session (`FederatedUser`), and a statement
+/// conditioned on this key selects exactly one of those.
+const PRINCIPAL_TYPE_KEY: &str =
+    ::service_common::temporary_credential_classes::PRINCIPAL_TYPE_CONDITION_KEY;
 
 /// The global condition key naming the Region the request was made TO: "aws:RequestedRegion
 /// — the Region that was called in the request" (AWS General Reference, *Global condition
@@ -229,6 +252,7 @@ const DATA_ACCESS_POINT_ACCOUNT_KEY: &str = "s3:DataAccessPointAccount";
 /// tests holds the two to that relation.
 pub const PUBLISHED_CONDITION_KEYS: &[&str] = &[
     SECURE_TRANSPORT_KEY,
+    SOURCE_IP_KEY,
     ACL_KEY,
     STORAGE_CLASS_KEY,
     SERVER_SIDE_ENCRYPTION_KEY,
@@ -236,6 +260,8 @@ pub const PUBLISHED_CONDITION_KEYS: &[&str] = &[
     SSE_CUSTOMER_ALGORITHM_KEY,
     COPY_SOURCE_KEY,
     METADATA_DIRECTIVE_KEY,
+    IF_MATCH_KEY,
+    IF_NONE_MATCH_KEY,
     MAX_KEYS_KEY,
     PREFIX_KEY,
     DELIMITER_KEY,
@@ -245,6 +271,7 @@ pub const PUBLISHED_CONDITION_KEYS: &[&str] = &[
     PRINCIPAL_ARN_KEY,
     PRINCIPAL_ACCOUNT_KEY,
     USER_ID_KEY,
+    PRINCIPAL_TYPE_KEY,
     REQUESTED_REGION_KEY,
     MULTI_FACTOR_AUTH_PRESENT_KEY,
     TOKEN_ISSUE_TIME_KEY,
@@ -261,6 +288,7 @@ pub const PUBLISHED_CONDITION_KEYS: &[&str] = &[
 /// decides one.
 pub const CALLER_FREE_CONDITION_KEYS: &[&str] = &[
     SECURE_TRANSPORT_KEY,
+    SOURCE_IP_KEY,
     ACL_KEY,
     STORAGE_CLASS_KEY,
     SERVER_SIDE_ENCRYPTION_KEY,
@@ -268,6 +296,8 @@ pub const CALLER_FREE_CONDITION_KEYS: &[&str] = &[
     SSE_CUSTOMER_ALGORITHM_KEY,
     COPY_SOURCE_KEY,
     METADATA_DIRECTIVE_KEY,
+    IF_MATCH_KEY,
+    IF_NONE_MATCH_KEY,
     MAX_KEYS_KEY,
     PREFIX_KEY,
     DELIMITER_KEY,
@@ -277,15 +307,16 @@ pub const CALLER_FREE_CONDITION_KEYS: &[&str] = &[
 ];
 
 /// The keys of [`PUBLISHED_CONDITION_KEYS`] that only the FULL gate can answer — who the
-/// caller is, which account it belongs to, its unique id, whether its credential was
-/// MFA-backed, and the Region the request addressed, which that gate reads off the request
-/// itself — which are the difference between the two lists above; see
-/// `the_two_published_lists_differ_by_the_caller_keys`.
+/// caller is, which account it belongs to, its unique id, the class of credential it signed
+/// with, whether that credential was MFA-backed, and the Region the request addressed, which
+/// that gate reads off the request itself — which are the difference between the two lists
+/// above; see `the_two_published_lists_differ_by_the_caller_keys`.
 #[cfg(test)]
 const CALLER_CONDITION_KEYS: &[&str] = &[
     PRINCIPAL_ARN_KEY,
     PRINCIPAL_ACCOUNT_KEY,
     USER_ID_KEY,
+    PRINCIPAL_TYPE_KEY,
     REQUESTED_REGION_KEY,
     MULTI_FACTOR_AUTH_PRESENT_KEY,
     TOKEN_ISSUE_TIME_KEY,
@@ -310,8 +341,10 @@ pub fn resource_conditions() -> Vec<(String, String)> {
 
 /// [`resource_conditions`] together with the keys naming the PRINCIPAL that signed the
 /// request — who it is ([`PRINCIPAL_ARN_KEY`]), which account it belongs to
-/// ([`PRINCIPAL_ACCOUNT_KEY`]) and its unique id ([`USER_ID_KEY`]) — and the Region the
-/// request addressed ([`REQUESTED_REGION_KEY`]).
+/// ([`PRINCIPAL_ACCOUNT_KEY`]) and its unique id ([`USER_ID_KEY`]) — the Region the
+/// request addressed ([`REQUESTED_REGION_KEY`]) and the ADDRESS it was made from
+/// ([`SOURCE_IP_KEY`], answered from the connection by
+/// [`crate::state::source_ip_conditions`]).
 ///
 /// `identity_arn` is the ARN of the identity whose policies are in force — the ROLE behind an
 /// assumed-role session, the user behind a long-term key (see [`PRINCIPAL_ARN_KEY`]) — and
@@ -330,6 +363,10 @@ pub fn global_conditions(
     requested_region: &str,
 ) -> Vec<(String, String)> {
     let mut context = resource_conditions();
+    // What the CONNECTION this request arrived on answers, which is a fact of the request
+    // alone like the endpoint it addressed: the address it was made from, against which a
+    // clause confining a grant — or a refusal — to a set of addresses is decided.
+    context.extend(source_ip_conditions());
     if !requested_region.is_empty() {
         context.push((
             REQUESTED_REGION_KEY.to_string(),
@@ -478,6 +515,11 @@ pub struct ObjectWriteContext<'a> {
     pub copy_source: Option<&'a str>,
     /// `x-amz-metadata-directive` — whether a copy keeps or replaces the source's metadata.
     pub metadata_directive: Option<&'a str>,
+    /// `If-Match` — the entity tag the write requires the addressed key to hold.
+    pub if_match: Option<&'a str>,
+    /// `If-None-Match` — the entity tag the write requires the addressed key NOT to hold,
+    /// which is `*` for the write that must not overwrite anything.
+    pub if_none_match: Option<&'a str>,
 }
 
 impl ObjectWriteContext<'_> {
@@ -496,6 +538,8 @@ impl ObjectWriteContext<'_> {
             (SSE_CUSTOMER_ALGORITHM_KEY, self.sse_customer_algorithm),
             (COPY_SOURCE_KEY, self.copy_source),
             (METADATA_DIRECTIVE_KEY, self.metadata_directive),
+            (IF_MATCH_KEY, self.if_match),
+            (IF_NONE_MATCH_KEY, self.if_none_match),
         ] {
             if let Some(value) = value {
                 context.push((key.to_string(), value.to_string()));
@@ -522,10 +566,11 @@ pub fn read_conditions() -> Vec<(String, String)> {
 /// nothing about the request leaves the bucket's own owner able to act on it.
 ///
 /// This decision does NOT resolve the signing identity — the principal above is this
-/// service's stand-in for the account itself — so it answers only the resource's owning
-/// account ([`resource_conditions`]) and publishes [`CALLER_FREE_CONDITION_KEYS`]: a clause
-/// over who the caller is stays undecided here rather than being decided against a principal
-/// nothing read off the request.
+/// service's stand-in for the account itself — so it answers only the facts of the request
+/// and of the resource: the resource's owning account ([`resource_conditions`]) and the
+/// address the request was made from ([`crate::state::source_ip_conditions`]). It publishes
+/// [`CALLER_FREE_CONDITION_KEYS`]: a clause over who the caller is stays undecided here
+/// rather than being decided against a principal nothing read off the request.
 pub fn policy_denial(
     policy: Option<&str>,
     action: &str,
@@ -538,6 +583,7 @@ pub fn policy_denial(
     principals.extend(account_principals(&caller));
     let mut context = conditions.to_vec();
     context.extend(resource_conditions());
+    context.extend(source_ip_conditions());
     let outcome = resource_outcome_prepared(
         &PreparedDocument::read(policy),
         &Request::new(action, resource, &principals)

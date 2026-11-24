@@ -16,6 +16,11 @@
 //! A pool whose `LambdaConfig` names a pre-token-generation function has that function
 //! gate the tokens the answered challenge mints ([`crate::state::lambda_triggers`]).
 //!
+//! A sign-in a remembered DEVICE has to authenticate for is answered here too, by the same
+//! exchange the client-side challenge response serves: `DEVICE_SRP_AUTH` starts it and
+//! `DEVICE_PASSWORD_VERIFIER` carries the claim the credentials `ConfirmDevice` registered
+//! check ([`crate::state::device_auth`]).
+//!
 //! Answering the challenge is what TERMINATES the sign-in attempt it belongs to, so this
 //! call is also the OBSERVATION of that attempt's outcome, published into the pool's
 //! `AWS/Cognito` sign-in series ([`crate::state::auth_metrics`]).
@@ -435,6 +440,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
             .clone()
             .ok_or_else(|| missing_parameter("Session"))?;
         let responses = input.challenge_responses.clone().unwrap_or_default();
+        // Every challenge response names the user it answers for: "all of the following
+        // challenges require USERNAME and, when the app client has a client secret,
+        // SECRET_HASH in the parameters" (`ChallengeName` in this service's model), so a
+        // response that names none answers no challenge whichever one is outstanding — and
+        // an entry carrying no text names nobody, so it is the same missing parameter as
+        // an entry that is not there. The presence of the entries a response has to carry
+        // is decided on the REQUEST, ahead of the stored session, the user it was started
+        // for and that user's own state — so a malformed request is reported as one rather
+        // than as something missing from the user it never named.
+        if !responses.contains_key(USERNAME) {
+            return Err(missing_parameter(USERNAME));
+        }
 
         // The response is checked against the stored session, and everything it leaves
         // behind is written, under ONE lock which this block RELEASES before the pool's own
@@ -562,9 +579,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
                 break 'answered Answered::Completed {
                     username,
                     generation: crate::state::lambda_triggers::TokenGeneration::Authentication,
+                    // The factor was presented by the user, not by a device.
+                    device_key: None,
                 };
             }
             if session.challenge_name == crate::state::MFA_SETUP_CHALLENGE {
+                // The setup challenge is answered with the setup itself: "the session ID
+                // from `VerifySoftwareToken`" (`ChallengeResponses` in this service's
+                // model), which the response either presents as the request's own
+                // `Session` or names in its `SESSION` entry
+                // ([`crate::state::mfa_setup_session_presented`]). A response carrying
+                // neither answers no setup, so it is refused as a session that is not this
+                // request's — the refusal every call of the software-token flow gives a
+                // session another call handed out — before anything about the user's own
+                // factors is read.
+                if !crate::state::mfa_setup_session_presented(
+                    &session,
+                    responses.get(crate::state::SETUP_SESSION_RESPONSE),
+                ) {
+                    return Err(setup_session_not_presented());
+                }
                 let username = usable_session_user(guard, &session)?;
                 match guard.complete_mfa_setup(&session, now) {
                     crate::state::MfaSetupCompletion::Activated(_) => {}
@@ -576,6 +610,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
                 break 'answered Answered::Completed {
                     username,
                     generation: crate::state::lambda_triggers::TokenGeneration::Authentication,
+                    // The setup was completed by the user, not by a device.
+                    device_key: None,
                 };
             }
             if session.challenge_name == crate::state::SELECT_MFA_TYPE_CHALLENGE {
@@ -596,9 +632,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
                     .ok_or_else(mfa_method_not_found)?;
                 let challenge_parameters =
                     crate::state::mfa_challenge_parameters(&username, &started);
-                let delivered = started.code.as_ref().map(|code| code.code.clone()).filter(
-                    |_| started.challenge_name == crate::state::EMAIL_OTP_CHALLENGE,
-                );
+                let delivered = started
+                    .code
+                    .as_ref()
+                    .map(|code| (code.code.clone(), code.attribute.clone()));
                 let validity = guard
                     .pool(&input.user_pool_id)
                     .and_then(|pool| pool.clients.get(&input.client_id))
@@ -633,7 +670,90 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
                         authentication_result: None,
                         available_challenges: None,
                     }),
-                    delivered: delivered.map(|code| (username, code)),
+                    delivered: delivered.map(|(code, attribute)| (username, code, attribute)),
+                };
+            }
+            // The two challenges of device authentication: `DEVICE_SRP_AUTH` is
+            // answered by starting the device's own exchange, and
+            // `DEVICE_PASSWORD_VERIFIER` by the claim that exchange's stored
+            // state checks — both held to the one rule both response operations
+            // ask ([`crate::state::DeviceAuthRefusal`]), over the credentials
+            // `ConfirmDevice` registered for the device.
+            if session.challenge_name == crate::state::DEVICE_SRP_AUTH_CHALLENGE {
+                // The user the session names may have been disabled, reset or
+                // deleted since the challenge was started, so the sign-in is
+                // refused on the stored user's own state before the response
+                // decides anything.
+                let username = usable_session_user(guard, &session)?;
+                let served = guard
+                    .answer_device_srp_auth(&session, &responses)
+                    .map_err(device_auth_refused)?;
+                let validity = guard
+                    .pool(&input.user_pool_id)
+                    .and_then(|pool| pool.clients.get(&input.client_id))
+                    .map_or(session.expires_at, |client| {
+                        now + client.auth_session_validity()
+                    });
+                let next = guard.start_session(
+                    now,
+                    crate::state::AuthSession {
+                        user_pool_id: input.user_pool_id.clone(),
+                        client_id: input.client_id.clone(),
+                        username: username.clone(),
+                        challenge_name: crate::state::DEVICE_PASSWORD_VERIFIER_CHALLENGE
+                            .to_string(),
+                        expires_at: validity,
+                        // Outstanding: this session has answered nothing yet.
+                        spent: false,
+                        // This challenge is answered with a claim the device
+                        // signs, not with a code anything delivered.
+                        code: None,
+                        // A response to one of the sign-in's challenges is what
+                        // handed it out.
+                        issued_by: crate::state::SessionIssuer::SignIn,
+                    },
+                );
+                // The exchange this answer served is bound to the session that
+                // carries the challenge it is answered on, so the claim is
+                // checked against the values THIS exchange served.
+                guard.start_device_auth_exchange(&next, served.exchange);
+                // The response answered the challenge it was outstanding for, so
+                // that session is spent and the device's claim is outstanding on
+                // a session of its own.
+                guard.end_session(&session_token);
+                break 'answered Answered::Next {
+                    output: Box::new(AdminRespondToAuthChallengeOutput {
+                        challenge_name: Some(
+                            crate::state::DEVICE_PASSWORD_VERIFIER_CHALLENGE.to_string(),
+                        ),
+                        session: Some(next),
+                        challenge_parameters: Some(served.challenge_parameters),
+                        authentication_result: None,
+                        available_challenges: None,
+                    }),
+                    delivered: None,
+                };
+            }
+            if session.challenge_name == crate::state::DEVICE_PASSWORD_VERIFIER_CHALLENGE {
+                let username = usable_session_user(guard, &session)?;
+                let device_key = guard
+                    .answer_device_password_verifier(&session_token, &session, &responses, now)
+                    .map_err(device_auth_refused)?;
+                // The device proved it holds its device password, so the
+                // challenge is answered and its session is spent: the same claim
+                // cannot complete a second sign-in.
+                guard.end_session(&session_token);
+                break 'answered Answered::Completed {
+                    username,
+                    // "Called at the end of the authentication of a user device" is this
+                    // generation's own documented trigger source: the proof a DEVICE gave
+                    // is what completed this sign-in, which is a stage of its own and not
+                    // the one a user's own factor completes.
+                    generation:
+                        crate::state::lambda_triggers::TokenGeneration::AuthenticateDevice,
+                    // The sign-in was completed BY this device, which is what its
+                    // access token states.
+                    device_key: Some(device_key),
                 };
             }
             if session.challenge_name != NEW_PASSWORD_REQUIRED {
@@ -667,26 +787,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
             Answered::Completed {
                 username,
                 generation: crate::state::lambda_triggers::TokenGeneration::NewPasswordChallenge,
+                // This challenge is answered by the user, not by a device.
+                device_key: None,
             }
         };
 
-        let (username, generation) = match answered {
+        let (username, generation, device_key) = match answered {
             Answered::Completed {
                 username,
                 generation,
-            } => (username, generation),
+                device_key,
+            } => (username, generation, device_key),
             Answered::Next { output, delivered } => {
-                // A pool that routes its email to a custom sender delivers the one-time
-                // password of the challenge this answer STARTED by handing it to that
-                // function instead of mailing it, as the sign-in does for the challenge it
-                // starts itself.
-                if let Some((username, code)) = delivered {
-                    crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+                // A pool that routes a medium's messages to a custom sender delivers the
+                // one-time password of the challenge this answer STARTED by handing it to
+                // that function instead of sending it, as the sign-in does for the
+                // challenge it starts itself. Which sender receives it is decided by the
+                // attribute the challenge addressed its message to.
+                if let Some((username, code, attribute)) = delivered {
+                    crate::state::lambda_triggers::custom_sender::fire_over_attribute(
                         ctx,
                         &state,
                         &input.user_pool_id,
                         &username,
-                        crate::state::lambda_triggers::custom_email::CustomEmailSource::Authentication,
+                        &attribute,
+                        crate::state::lambda_triggers::custom_sender::Stage::Authentication,
                         crate::state::lambda_triggers::Caller::of(ctx.parts(), None),
                         input.client_metadata.as_ref(),
                         &code,
@@ -718,16 +843,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminRespondToAut
         .map_err(trigger_failed)?;
 
         let guard = &mut *state.lock();
-        let mut authentication_result = guard
-            .issue_tokens(
+        // A sign-in a DEVICE authenticated states that device in its access
+        // token, which is the one thing the two issuances differ in.
+        let mut authentication_result = match device_key.as_deref() {
+            Some(device_key) => guard.issue_tokens_for_device(
+                &input.user_pool_id,
+                &input.client_id,
+                &username,
+                device_key,
+                now,
+                ctx.credential_store(),
+                &overrides,
+            ),
+            None => guard.issue_tokens(
                 &input.user_pool_id,
                 &input.client_id,
                 &username,
                 now,
                 ctx.credential_store(),
                 &overrides,
-            )
-            .ok_or_else(internal_error)?;
+            ),
+        }
+        .ok_or_else(internal_error)?;
         // The sign-in this response completed came from a device, so on a pool that
         // remembers devices that device is now part of this user's state and the key of one
         // the pool did not recognise is what the caller needs to confirm it:
@@ -759,13 +896,20 @@ enum Answered {
     Completed {
         username: String,
         generation: crate::state::lambda_triggers::TokenGeneration,
+        /// The device whose own proof of possession completed the sign-in, for a
+        /// response that answered a device-authentication challenge, and `None`
+        /// for every other challenge: the access token of a sign-in a device
+        /// authenticated states that device.
+        device_key: Option<String>,
     },
     /// The answer satisfied one challenge and left the NEXT one outstanding, so
     /// the caller gets that challenge rather than tokens — beside the one-time
-    /// password it delivered, if any, and the user it was delivered to.
+    /// password it delivered, if any, the user it was delivered to and the
+    /// attribute it was addressed to, which names the custom sender it is handed
+    /// to.
     Next {
         output: Box<AdminRespondToAuthChallengeOutput>,
-        delivered: Option<(String, String)>,
+        delivered: Option<(String, String, String)>,
     },
 }
 
@@ -826,11 +970,12 @@ fn challenge_refused(
         crate::state::NewPasswordChallengeRefusal::NewPasswordMissing
         | crate::state::NewPasswordChallengeRefusal::UsernameMissing
         | crate::state::NewPasswordChallengeRefusal::UnknownAttribute(_)
+        | crate::state::NewPasswordChallengeRefusal::AttributeOutsideDeclaredBound(_)
         | crate::state::NewPasswordChallengeRefusal::RequiredAttributeUnset(_) => {
             invalid_parameter(message)
         }
-        crate::state::NewPasswordChallengeRefusal::SessionNotApplicable
-        | crate::state::NewPasswordChallengeRefusal::UserDisabled => not_authorized(&message),
+        crate::state::NewPasswordChallengeRefusal::SessionNotApplicable => invalid_session(),
+        crate::state::NewPasswordChallengeRefusal::UserDisabled => not_authorized(&message),
         crate::state::NewPasswordChallengeRefusal::PasswordRejected(_) => {
             invalid_password(message)
         }
@@ -860,6 +1005,17 @@ fn trigger_failed(
         crate::state::lambda_triggers::Failure::NotInvokable(message) => {
             AdminRespondToAuthChallengeErrorModeled::UnexpectedLambdaException(
                 UnexpectedLambdaException {
+                    message: Some(message),
+                },
+            )
+            .into()
+        }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            AdminRespondToAuthChallengeErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
                     message: Some(message),
                 },
             )
@@ -914,12 +1070,37 @@ fn session_already_used() -> AdminRespondToAuthChallengeError {
     not_authorized(crate::state::SESSION_ALREADY_USED_MESSAGE)
 }
 
-/// The refusal for a stored `Session` that does not belong to this request: one
-/// started for another pool or app client, for another user than the response
-/// names, one whose challenge the stored user no longer owes, or a value that
-/// names no stored session at all.
-fn invalid_session() -> AdminRespondToAuthChallengeError {
+/// The refusal for an `MFA_SETUP` response that presents no software-token
+/// SETUP session — neither as the request's own `Session` nor in its `SESSION`
+/// entry ([`crate::state::mfa_setup_session_presented`]).
+///
+/// The value missing here is the registration session `VerifySoftwareToken`
+/// handed out, not the challenge-session half this request authenticates with,
+/// so it carries the sentence every call of the SOFTWARE-TOKEN flow gives a
+/// session another call handed out
+/// ([`crate::state::SESSION_NOT_FOR_THIS_REQUEST_MESSAGE`]), as
+/// `AssociateSoftwareToken` and `VerifySoftwareToken` do, rather than the
+/// code/session mismatch a challenge response's own session half earns.
+fn setup_session_not_presented() -> AdminRespondToAuthChallengeError {
     not_authorized(crate::state::SESSION_NOT_FOR_THIS_REQUEST_MESSAGE)
+}
+
+/// The refusal for a `Session` that resolves no outstanding challenge of this
+/// request: one started for another pool or app client, for another user than
+/// the response names, one whose challenge the stored user no longer owes, or a
+/// value that names no stored session at all.
+///
+/// The response authenticates with the PAIR of the session and the parameters
+/// the challenge requires, so a session half that resolves no outstanding
+/// challenge is a code/session mismatch — `CodeMismatchException`, HTTP 400,
+/// carrying [`crate::state::CHALLENGE_SESSION_MISMATCH_MESSAGE`] — and not a
+/// state of a session this service is holding for the caller, which is what the
+/// spent and expired refusals report.
+fn invalid_session() -> AdminRespondToAuthChallengeError {
+    AdminRespondToAuthChallengeErrorModeled::CodeMismatchException(CodeMismatchException {
+        message: Some(crate::state::CHALLENGE_SESSION_MISMATCH_MESSAGE.to_string()),
+    })
+    .into()
 }
 
 /// The refusal for a `Session` whose validity window has closed.
@@ -939,6 +1120,38 @@ fn not_authorized(message: &str) -> AdminRespondToAuthChallengeError {
 /// request did not carry.
 fn missing_parameter(parameter: &str) -> AdminRespondToAuthChallengeError {
     invalid_parameter(format!("Missing required parameter {parameter}"))
+}
+
+/// What a response that does not answer a device-authentication challenge is
+/// reported as by THIS operation ([`crate::state::DeviceAuthRefusal`]): the
+/// modelled error each refusal amounts to, carrying the one sentence it owes —
+/// the same reading the client-side challenge response gives such a response, so
+/// the two surfaces cannot refuse one claim differently.
+///
+/// A claim that does not verify against the device's stored verifier is the
+/// refusal a credential that does not check out earns anywhere in this API —
+/// `NotAuthorizedException` with [`crate::state::INCORRECT_CREDENTIALS_MESSAGE`]
+/// — and it carries no `AuthenticationResult`, since nothing was authenticated.
+fn device_auth_refused(
+    refusal: crate::state::DeviceAuthRefusal,
+) -> AdminRespondToAuthChallengeError {
+    match refusal {
+        crate::state::DeviceAuthRefusal::MissingResponse(entry) => missing_parameter(entry),
+        crate::state::DeviceAuthRefusal::UnknownDevice => device_not_found(),
+        crate::state::DeviceAuthRefusal::ClaimNotVerified => {
+            not_authorized(crate::state::INCORRECT_CREDENTIALS_MESSAGE)
+        }
+    }
+}
+
+/// This operation's `ResourceNotFoundException` for a response answering for a
+/// device this pool holds no proof-of-possession credentials of for the user its
+/// session was started for. The sentence names no value from the request.
+fn device_not_found() -> AdminRespondToAuthChallengeError {
+    AdminRespondToAuthChallengeErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
+        message: Some(crate::state::DEVICE_NOT_FOUND_MESSAGE.to_string()),
+    })
+    .into()
 }
 
 /// This operation's `InvalidPasswordException`, carrying `message`.

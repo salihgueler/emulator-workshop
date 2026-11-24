@@ -29,8 +29,8 @@
 //! THE INGESTION WINDOW is per event, not per batch: an event more than
 //! [`MAX_EVENT_FUTURE_MS`] in the future, older than [`MAX_EVENT_AGE_MS`], or preceding
 //! the log group's retention period is not stored — so it is not readable, does not move
-//! the stream's event-time summary and does not count towards the log group's
-//! `storedBytes` — and the batch's remaining events are processed as usual. The BATCH
+//! the stream's event-time summary and does not count towards the volume the log group
+//! holds — and the batch's remaining events are processed as usual. The BATCH
 //! constraints are the other half and are not reported that way: a batch out of
 //! chronological order, one carrying an event over the per-event size limit, one whose
 //! counted size exceeds [`MAX_BATCH_BYTES`], and one whose in-window events span more than
@@ -44,7 +44,9 @@
 //! service deletes events that have passed a log group's retention period, except that
 //! the ceiling here is a size rather than an age, because this emulator holds its state
 //! in memory. Only the discarded events become unreadable; nothing else about the call
-//! changes, and a log group's `storedBytes` always reports what is still held.
+//! changes. An ingested batch moves no `storedBytes` figure of its own: that member reports
+//! what the log group's metering last measured ([`crate::state::LOG_GROUP_METERING_INTERVAL_MS`]),
+//! and the next pass measures whatever is still held then.
 //!
 //! A 501 from this operation means "nobody has written it yet", never "the emulator is
 //! broken". Replace the `Err(..)` in [`PutLogEvents::handle`] with real behaviour and
@@ -245,7 +247,7 @@ enum Admission {
     /// Inside the ingestion horizon, but before the log group's retention period —
     /// `expiredLogEventEndIndex`.
     Expired,
-    /// Inside the window: stored, readable, and counted in `storedBytes`.
+    /// Inside the window: stored, readable, and counted in what the group holds.
     Accepted,
     /// Further ahead of the clock than [`MAX_EVENT_FUTURE_MS`] —
     /// `tooNewLogEventStartIndex`.
@@ -455,6 +457,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             .get(&input.log_group_name)
             .map(crate::state::metric_filters::CompiledFilters::of)
             .unwrap_or_default();
+        // The TRANSFORMER in force for this group, prepared for the batch on the same rule:
+        // "CloudWatch Logs performs the transformations at the time of log ingestion", so the
+        // pipeline each event of this batch is transformed through is the one the group (or the
+        // account policy selecting it) carried when the batch arrived
+        // ([`crate::state::active_transformer`]), and a put, reconfiguration or
+        // `DeleteTransformer` after this instant changes only what LATER batches are stored as.
+        let ingest_transformer = store
+            .log_groups
+            .get(&input.log_group_name)
+            .map(|group| crate::state::active_transformer::pipeline(&store, group))
+            .unwrap_or_default();
         // The DATA IDENTIFIERS the data protection policies in force for the group name are
         // read here for the same reason, and because masking is decided as the event is
         // stored: "sensitive data is detected and masked when it is ingested into the log
@@ -607,6 +620,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
                     &event.message,
                     &found,
                 ),
+                // The TRANSFORMED version this event is stored with, produced as it is
+                // ingested: "CloudWatch Logs performs the transformations at the time of log
+                // ingestion", and the ingested message stands beside it as `@message`.
+                transformed_message: ingest_transformer.transform(&event.message),
                 message: event.message.clone(),
                 ingestion_time,
                 ingestion_seq,
@@ -621,10 +638,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             .iter()
             .map(|event| (event.timestamp, event.message.clone()))
             .collect();
-        let added_bytes: i64 = batch
+        // The TRANSFORMED version each of those events was stored with, in the same order:
+        // the version a metric filter configured with `applyOnTransformedLogs` extracts from,
+        // taken from the event itself rather than transformed a second time here.
+        let stored_transformed: Vec<Option<String>> = batch
             .iter()
-            .map(crate::state::StoredEvent::stored_bytes)
-            .sum();
+            .map(|event| event.transformed_message.clone())
+            .collect();
         // A fresh token on every accepted batch, minted from the same counter so it is
         // unique for the life of the store, and persisted on the stream below.
         let next_sequence_token = crate::state::mint_sequence_token(store.take_ingestion_seq());
@@ -687,7 +707,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
         }
         // Keep the stream inside the emulator's storage ceiling by dropping its oldest
         // events, so repeated writes cannot grow the store without bound.
-        let discarded_bytes = stream.enforce_storage_ceiling();
+        stream.enforce_storage_ceiling();
         stream.refresh_event_times();
         // `lastIngestionTime` is "the time of the most recent log event ingested": a call
         // that ingested nothing did not move it.
@@ -695,14 +715,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             stream.last_ingestion_time = Some(ingestion_time);
         }
         stream.upload_sequence_token = Some(next_sequence_token.clone());
-        // The group's `storedBytes` reports what is held: this batch's bytes, less what
-        // the ceiling discarded. Written in one step, after the stream is settled, so no
-        // failure path can leave it half-applied.
-        group.stored_bytes = group
-            .stored_bytes
-            .saturating_add(added_bytes)
-            .saturating_sub(discarded_bytes)
-            .max(0);
+        // Nothing accounts for the batch's bytes here: what the group HOLDS is derived from
+        // its streams ([`crate::state::LogGroupRecord::held_bytes`]), so storing the events
+        // IS the accounting, and the figure `storedBytes` reports is what the group's next
+        // metering pass measures rather than anything this ingest writes.
 
         // The AUDIT half of the group's data protection policies: each detection this batch
         // made is delivered as a finding into the log group the policy's Audit action names,
@@ -738,7 +754,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
         // per-event ceiling bounds what the two publish BETWEEN them.
         let mut extracted: Vec<crate::state::emf::ExtractedDatapoint> =
             Vec::with_capacity(stored_messages.len());
-        for (timestamp, message) in &stored_messages {
+        for ((timestamp, message), transformed) in stored_messages.iter().zip(&stored_transformed) {
             let declared = if extract_emf_metrics {
                 crate::state::emf::extracted_datapoints(message, *timestamp)
             } else {
@@ -747,7 +763,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutLogEvents<Eng>
             let remaining = crate::state::emf::MAX_DATAPOINTS_PER_EVENT
                 .saturating_sub(declared.len());
             extracted.extend(declared);
-            extracted.extend(metric_filters.datapoints(message, *timestamp, remaining));
+            extracted.extend(metric_filters.datapoints(
+                message,
+                transformed.as_deref(),
+                *timestamp,
+                remaining,
+            ));
             // An event that WAS such a document and could not be read as one publishes no
             // metric of its own, so the count of the failure is the only trace it leaves —
             // which is what tells a client its producer is emitting documents the service

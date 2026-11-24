@@ -88,13 +88,19 @@ pub fn backup_path_acts_on(status: TableStatus) -> bool {
 
 /// How a backup-path operation refuses a table it has none of: the sentence
 /// `TableNotFoundException` carries, whose fixed text is `Table not found: ` and whose
-/// variable part is the table the request named.
+/// variable part is the value the request ADDRESSED the table by — the table's ARN where
+/// the member the request addressed it by IS an ARN
+/// (`ExportTableToPointInTime$TableArn`, `RestoreTableToPointInTime$SourceTableArn`),
+/// echoed exactly as it was sent, and otherwise the table the `TableName` member resolved
+/// to, that member carrying either documented form of the table. A caller reads back the
+/// value it addressed the table by, which is what lets it correlate the refusal with its
+/// own request.
 ///
 /// One wording for every operation that models that error, so a table the backup path
 /// cannot address is refused in the same words whether it was never there, has gone, or
 /// has not finished being created.
-pub fn table_not_found_message(table_name: &str) -> String {
-    format!("Table not found: {table_name}")
+pub fn table_not_found_message(addressed: &str) -> String {
+    format!("Table not found: {addressed}")
 }
 
 /// Whether a stored `BackupType` is one a request's `BackupTypeFilter` selects.
@@ -305,6 +311,13 @@ pub struct SourceTableSnapshot {
     /// The capacity the table was provisioned for, as a description reports it: zeroes
     /// for an on-demand table ([`reported_capacity`]).
     pub provisioned_throughput: ProvisionedThroughput,
+    /// The on-demand maximum-request-units SETTING the table carried then, as a
+    /// description reports it, and `None` for a table that had no such setting
+    /// ([`Table::reported_on_demand_throughput`]) — the same member
+    /// `SourceTableDetails$OnDemandThroughput` is reported from, so a backup of a capped
+    /// table reports the cap it recorded and a backup of an uncapped one reports no block
+    /// at all.
+    pub on_demand_throughput: Option<OnDemandThroughput>,
     pub item_count: i64,
     pub table_size_bytes: i64,
     pub global_secondary_indexes: Vec<GlobalSecondaryIndexInfo>,
@@ -444,7 +457,10 @@ impl Backup {
                     self.source.table_creation_date_time,
                 ),
                 provisioned_throughput: self.source.provisioned_throughput.clone(),
-                on_demand_throughput: None,
+                // The recorded setting, reported exactly as the source table's own
+                // description reported it: a maximum that was in force is carried, and a
+                // table with no maximum has no such setting to report.
+                on_demand_throughput: self.source.on_demand_throughput.clone(),
                 item_count: Some(self.source.item_count),
                 billing_mode: Some(self.source.billing_mode.clone()),
             }),

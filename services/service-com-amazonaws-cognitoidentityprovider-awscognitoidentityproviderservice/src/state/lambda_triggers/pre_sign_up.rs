@@ -17,7 +17,11 @@
 //! registration and the administrative create. Both model `ValidationData` as "temporary user
 //! attributes that contribute to the outcomes of your pre sign-up Lambda trigger … Your
 //! function can automatically confirm and verify select users" (this service's model), which
-//! is both why they are the stages that reach this trigger and what the answer decides.
+//! is both why they are the stages that reach this trigger and what the answer decides —
+//! about the registrant's OWN registration, so the bypass and the verifications an answer
+//! asks for are applied on the self-service registration alone and dropped on the
+//! administrative create ([`Registration::honours_asked_for`]), which gates on the invocation
+//! all the same.
 //!
 //! The work splits the way every other trigger of this service does ([`super`]):
 //! [`pre_sign_up`] resolves the member and builds the event from the pool read under the state
@@ -73,6 +77,30 @@ impl Registration {
         match self {
             Self::SignUp => "PreSignUp_SignUp",
             Self::AdminCreateUser => "PreSignUp_AdminCreateUser",
+        }
+    }
+
+    /// Whether what a returning function ASKED FOR is applied to the account this stage
+    /// stores ([`Decision::apply`]).
+    ///
+    /// What the answer asks for is about the registrant's own registration: the confirmation
+    /// a registrant owes for the account it signed itself up for, and the values that
+    /// registrant submitted being taken as already proven. Only the self-service
+    /// registration is such a registration, so only there is the answer applied. An
+    /// administratively created account owes a password change rather than a confirmation of
+    /// its own ("must change their password to complete sign-in", `UserStatusType` in this
+    /// service's model) and nothing has proven any value an administrator typed for it, so
+    /// the create stores the account exactly as the request stated it — an explicitly
+    /// submitted verified flag included — and what the function asked for is dropped.
+    ///
+    /// The function still RUNS on both stages and still GATES both ([`super::invoke_gating`]):
+    /// a function that reported an error registers nobody either way. Dropped is what it
+    /// asked FOR, not the invocation.
+    #[must_use]
+    pub fn honours_asked_for(self) -> bool {
+        match self {
+            Self::SignUp => true,
+            Self::AdminCreateUser => false,
         }
     }
 }
@@ -231,26 +259,46 @@ impl Decision {
     }
 
     /// What the function answered, read out of the event it returned.
-    #[must_use]
-    pub fn read(answered: &Value) -> Self {
-        let asked = |member: &str| {
-            answered
+    ///
+    /// Each member is read in the type it was DELIVERED in: the event handed the function a
+    /// boolean for every member this trigger reads back ([`delivered_response`]), so a
+    /// boolean is what an answer states one as. A member the answer states as anything else
+    /// asks for neither the bypass nor the verification: there is no verdict in it to read,
+    /// which is an answer Amazon Cognito cannot use at all
+    /// ([`Failure::Unrecognized`]), and a member the answer leaves out asks for nothing, as
+    /// it was delivered.
+    pub fn read(answered: &Value) -> Result<Self, Failure> {
+        let asked = |member: &str| -> Result<bool, Failure> {
+            match answered
                 .get("response")
                 .and_then(|response| response.get(member))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(asked)) => Ok(*asked),
+                Some(_) => Err(Failure::Unrecognized(
+                    super::UNRECOGNIZABLE_OUTPUT_MESSAGE.to_string(),
+                )),
+            }
         };
-        Self {
-            confirm_user: asked(AUTO_CONFIRM_USER),
-            verified_attributes: AUTO_VERIFY_MEMBERS
-                .iter()
-                .filter(|(member, _)| asked(member))
-                .map(|(_, attribute)| *attribute)
-                .collect(),
+        let confirm_user = asked(AUTO_CONFIRM_USER)?;
+        let mut verified_attributes = Vec::new();
+        for (member, attribute) in AUTO_VERIFY_MEMBERS {
+            if asked(member)? {
+                verified_attributes.push(attribute);
+            }
         }
+        Ok(Self {
+            confirm_user,
+            verified_attributes,
+        })
     }
 
-    /// Apply this decision to `user`, the account the registration is about to store.
+    /// Apply this decision to `user`, the account `registration` is about to store.
+    ///
+    /// What a function asked for is applied only on the stage that honours it
+    /// ([`Registration::honours_asked_for`]): the bypass and the verifications are about the
+    /// registrant's own registration, so an administrative create stores the account as the
+    /// request stated it and drops them.
     ///
     /// The confirmation that is bypassed is the REGISTRANT's own — the one a user that signed
     /// itself up answers with the code the sign-up sent — so it is the account still awaiting
@@ -262,7 +310,10 @@ impl Decision {
     /// A value is marked verified only where the account carries one: the flag records
     /// whether THAT value was confirmed, so there is nothing to record for an attribute the
     /// registration stores no value for.
-    pub fn apply(&self, user: &mut User) {
+    pub fn apply(&self, user: &mut User, registration: Registration) {
+        if !registration.honours_asked_for() {
+            return;
+        }
         if self.confirm_user && user.status == UserStatus::Unconfirmed {
             user.status = UserStatus::Confirmed;
         }
@@ -290,16 +341,18 @@ impl Decision {
 ///
 /// Every failure is the registering operation's to report, because this trigger GATES it: the
 /// function evaluates an account that does not exist yet, so an invocation that reached no
-/// function, one that was not answered inside the trigger budget, and a function that RAN AND
-/// REPORTED AN ERROR each leave the operation nothing to store ([`super::invoke_gating`]).
+/// function, one that was not answered inside the trigger budget, a function that RAN AND
+/// REPORTED AN ERROR ([`super::invoke_gating`]) and one that answered something there is no
+/// verdict to read in ([`Decision::read`]) each leave the operation nothing to store.
 pub async fn invoke_pre_sign_up(
     ctx: &::smithy_server_runtime::OperationContext<'_>,
     dispatch: Option<&Dispatch>,
 ) -> Result<Decision, Failure> {
     match dispatch {
-        Some(dispatch) => super::invoke_gating(ctx, dispatch)
-            .await
-            .map(|answered| Decision::read(&answered)),
+        Some(dispatch) => {
+            let answered = super::invoke_gating(ctx, dispatch).await?;
+            Decision::read(&answered)
+        }
         None => Ok(Decision::none()),
     }
 }
@@ -333,11 +386,11 @@ mod tests {
     type DecisionRow = (&'static str, Value, (bool, Vec<&'static str>));
 
     /// The decision read out of an answered event: what the function asked for, and nothing
-    /// for a member it did not state as a boolean.
+    /// for a member it did not state at all.
     #[test]
     fn the_decision_is_what_the_function_answered() {
         // (case, the response half the function answered with, expected decision)
-        let rows: [DecisionRow; 9] = [
+        let rows: [DecisionRow; 7] = [
             (
                 "a function that bypassed the confirmation alone",
                 ::serde_json::json!({ "autoConfirmUser": true }),
@@ -372,16 +425,6 @@ mod tests {
                 (false, vec![]),
             ),
             (
-                "a function that stated a member as text",
-                ::serde_json::json!({ "autoConfirmUser": "true" }),
-                (false, vec![]),
-            ),
-            (
-                "a function that stated a member as a number",
-                ::serde_json::json!({ "autoConfirmUser": 1 }),
-                (false, vec![]),
-            ),
-            (
                 "a function that answered an empty response half",
                 ::serde_json::json!({}),
                 (false, vec![]),
@@ -396,13 +439,50 @@ mod tests {
         for (case, response, (confirm_user, verified_attributes)) in rows {
             let answered = ::serde_json::json!({ "response": response });
             let read = Decision::read(&answered);
-            let expected = Decision {
+            let expected = Ok(Decision {
                 confirm_user,
                 verified_attributes,
-            };
+            });
             assert_eq!(
                 read, expected,
                 "case {case:?}: expected {expected:?}, got {read:?}"
+            );
+        }
+    }
+
+    /// A member answered in a type the event did not deliver it in carries no verdict, so
+    /// the answer is one this service cannot read at all.
+    #[test]
+    fn a_member_answered_in_another_type_is_an_answer_that_cannot_be_read() {
+        // The rows differ along WHICH member carries the wrong type and which JSON type it
+        // is, across every member this trigger reads back.
+        let rows = [
+            (
+                "the confirmation stated as text",
+                ::serde_json::json!({ "autoConfirmUser": "true" }),
+            ),
+            (
+                "the confirmation stated as a number",
+                ::serde_json::json!({ "autoConfirmUser": 1 }),
+            ),
+            (
+                "the email verification stated as an object",
+                ::serde_json::json!({ "autoVerifyEmail": { "asked": true } }),
+            ),
+            (
+                "the phone verification stated as a list",
+                ::serde_json::json!({ "autoVerifyPhone": [true] }),
+            ),
+        ];
+        for (case, response) in rows {
+            let answered = ::serde_json::json!({ "response": response });
+            let read = Decision::read(&answered);
+            assert_eq!(
+                read,
+                Err(Failure::Unrecognized(
+                    super::super::UNRECOGNIZABLE_OUTPUT_MESSAGE.to_string()
+                )),
+                "case {case:?}: expected an answer that cannot be read, got {read:?}"
             );
         }
     }
@@ -423,7 +503,7 @@ mod tests {
             let read = Decision::read(&answered);
             assert_eq!(
                 read,
-                Decision::none(),
+                Ok(Decision::none()),
                 "case {case:?}: expected nothing decided, got {read:?}"
             );
         }

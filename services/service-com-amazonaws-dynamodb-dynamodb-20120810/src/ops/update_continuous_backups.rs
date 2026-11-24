@@ -168,11 +168,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map_err(|error| lift(&input.table_name, error))?;
         let specification = &input.point_in_time_recovery_specification;
 
+        // WHO this request speaks for, resolved before this service's store is locked: a
+        // control-plane call on a table is authorized exactly as a read or a write of its
+        // items is ([`crate::state::authorization`]).
+        let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
         let table = store
             .table_mut(&region, &name)
             .map_err(|error| lift(&name, error))?;
+        // A caller the policies in force do not let change this setting is refused before
+        // anything is written.
+        if let Some(denial) = crate::state::authorization::control_denial(
+            &caller,
+            table,
+            "dynamodb:UpdateContinuousBackups",
+            now,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
         // A table the backup path cannot act on is reported as no table at all
         // ([`crate::state::backup_path_acts_on`]): recovery is a setting of a table that
         // exists, and a table that has not finished being created — or has started being
@@ -228,8 +242,10 @@ fn store_unavailable() -> UpdateContinuousBackupsError {
 /// source table with the name TableName does not currently exist within the
 /// subscriber's account or the subscriber is operating in the wrong Amazon Web Services
 /// Region" — which is the miss this operation models, rather than the control plane's
-/// `ResourceNotFoundException`, which it does not. The message is built from the
-/// request: the table it asked for.
+/// `ResourceNotFoundException`, which it does not. The message names the TABLE the
+/// request's `TableName` resolved to, for the reason `crate::ops::create_backup`'s does:
+/// that member carries either documented form of the table, so the refusal is about the
+/// table the value resolves to and not about the form it was sent in.
 fn lift(table_name: &str, error: crate::state::RequestError) -> UpdateContinuousBackupsError {
     match error {
         crate::state::RequestError::NotFound(_) => table_not_found(table_name),

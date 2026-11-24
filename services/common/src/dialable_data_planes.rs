@@ -41,6 +41,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -64,7 +65,35 @@ pub trait DialablePlane: Send + Sync + 'static {
     /// Open ONE connection to this plane: the stream answered is the CLIENT end of a pipe
     /// whose other end this plane's own handler is serving, so the bytes written to it are
     /// the bytes that handler reads, and the bytes it writes are the ones read back.
-    fn dial(&self) -> Pin<Box<dyn Future<Output = std::io::Result<ListenerConn>> + Send>>;
+    ///
+    /// `from` is the address the CLIENT reaches this plane from, which the plane's own handler
+    /// reads back with [`connected_from`] — the address a protocol that states who its client
+    /// is (an engine's own log of a command, a connection list) names. `None` for a client
+    /// with no such address, and then the handler is told nothing about where it is.
+    fn dial(
+        &self,
+        from: Option<SocketAddr>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<ListenerConn>> + Send>>;
+}
+
+::tokio::task_local! {
+    /// The address the client of the connection being served reaches this plane FROM, set
+    /// around the handler of an in-process connection ([`DialablePlane::dial`]).
+    ///
+    /// Per CONNECTION, which is what a task serves one of: the handler of a connection reads
+    /// its own client's address and no other's.
+    static CONNECTED_FROM: Option<SocketAddr>;
+}
+
+/// The address the client of the connection being served reaches this plane from, as the
+/// client stated it when it opened the connection ([`DialablePlane::dial`]).
+///
+/// `None` where nothing stated one: a connection the CORE accepted on the resource's own
+/// socket, whose peer the core does not hand its handlers, and a client that carries no
+/// address of its own.
+#[must_use]
+pub fn connected_from() -> Option<SocketAddr> {
+    CONNECTED_FROM.try_with(|from| *from).ok().flatten()
 }
 
 /// A plane served by the protocol handler of a core listener: the ONE kind this emulator has.
@@ -83,15 +112,20 @@ struct ServedInProcess<H> {
 }
 
 impl<H: NativeHandler> DialablePlane for ServedInProcess<H> {
-    fn dial(&self) -> Pin<Box<dyn Future<Output = std::io::Result<ListenerConn>> + Send>> {
+    fn dial(
+        &self,
+        from: Option<SocketAddr>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<ListenerConn>> + Send>> {
         let (client, served) = ::tokio::io::duplex(CONNECTION_BUFFER_BYTES);
         let handler = Arc::clone(&self.handler);
         let tls = self.tls.clone();
         Box::pin(async move {
             // The plane's end is served on a task of its own, exactly as the core serves one
             // accepted connection: the client's reads and writes are answered while it holds
-            // the stream, and dropping the stream ends the task's own.
-            ::tokio::spawn(async move {
+            // the stream, and dropping the stream ends the task's own. The task carries the
+            // address its client opened the connection from, so the handler can state who it
+            // is serving.
+            ::tokio::spawn(CONNECTED_FROM.scope(from, async move {
                 let served: ListenerConn = Box::new(served);
                 let served = match tls {
                     Some(upgrader) => match upgrader.accept(served, None).await {
@@ -103,7 +137,7 @@ impl<H: NativeHandler> DialablePlane for ServedInProcess<H> {
                     None => served,
                 };
                 handler.serve(served).await;
-            });
+            }));
             Ok(Box::new(client) as ListenerConn)
         })
     }
@@ -281,21 +315,23 @@ impl DialablePlanes {
     /// `None` when this emulator has opened no plane there.
     ///
     /// The address as written is resolved first. A client that reached one of this machine's
-    /// own LOOPBACK spellings (`localhost`, `127.0.0.1`, `::1`) is resolved against the other
-    /// spellings of the same interface too, because the listener was opened on one of them and
-    /// all of them name it: the port is what picks the plane out, and an address on another
-    /// host resolves only as itself.
+    /// own LOOPBACK spellings is resolved against the other spellings of the same interface
+    /// too (`crate::data_plane_addressing::names_the_loopback_interface`, the tree's one
+    /// reading of that question), because the listener was opened on one of them and all of
+    /// them name it: the port is what picks the plane out, and an address on another host
+    /// resolves only as itself.
     #[must_use]
     pub fn dialable(&self, host: &str, port: u16) -> Option<Dialed> {
+        let names_this_machine = crate::data_plane_addressing::names_the_loopback_interface;
         let asked = crate::data_plane_addressing::host_port_authority(host, port);
         let held = self.0.lock();
         let found = held.open.get_key_value(&key(&asked)).or_else(|| {
-            if !::emulator_server::is_loopback_host(trimmed(host)) {
+            if !names_this_machine(trimmed(host)) {
                 return None;
             }
             held.open.iter().find(|(authority, _open)| {
                 let (held_host, held_port) = split_authority(authority);
-                held_port == Some(port) && ::emulator_server::is_loopback_host(trimmed(held_host))
+                held_port == Some(port) && names_this_machine(trimmed(held_host))
             })
         });
         found.map(|(authority, open)| Dialed {
@@ -413,9 +449,10 @@ mod tests {
     ///
     /// The rows span what the reading generalises over: the address shapes a core listener is
     /// published at (an IPv4 literal, a bracketed IPv6 one), the case a client writes one in,
-    /// the other spellings of the SAME loopback interface, two planes of two services on one
-    /// engine, and the addresses that resolve to nothing (another port of the same host, a
-    /// routable host nothing was opened at).
+    /// the other spellings of the SAME loopback interface — including a name a service
+    /// ANNOUNCED under the loopback zone, which RFC 6761 reserves for that interface — two
+    /// planes of two services on one engine, and the addresses that resolve to nothing
+    /// (another port of the same host, a routable host nothing was opened at).
     #[tokio::test]
     async fn a_connection_to_a_recorded_address_is_served_by_that_planes_handler() {
         let engine = ::engine::InMemoryEngine::new();
@@ -429,6 +466,18 @@ mod tests {
             ("an address recorded in another case", "localhost", 8443, Some("localhost:8443")),
             ("the loopback name for an IPv4 listener", "localhost", 37333, Some("127.0.0.1:37333")),
             ("the IPv4 literal for an IPv6 listener", "127.0.0.1", 40127, Some("[::1]:40127")),
+            (
+                "a name announced in the loopback zone",
+                "db.cluster-ro-abcdefghijkl.us-west-2.rds.localhost",
+                37333,
+                Some("127.0.0.1:37333"),
+            ),
+            (
+                "an announced name on a port nothing was opened on",
+                "db.cluster-abcdefghijkl.us-west-2.rds.localhost",
+                37334,
+                None,
+            ),
             ("another port of the same host", "127.0.0.1", 37334, None),
             ("a routable host nothing was opened at", "10.0.0.1", 37333, None),
         ];
@@ -445,7 +494,11 @@ mod tests {
             };
             // And the plane really is reached: the bytes written to the connection are the
             // bytes its handler read, and the answer is the one that handler wrote.
-            let mut conn = dialed.plane.dial().await.expect("the plane opens a connection");
+            let mut conn = dialed
+                .plane
+                .dial(None)
+                .await
+                .expect("the plane opens a connection");
             conn.write_all(b"ping").await.expect("the plane reads what is written");
             let mut answered = [0_u8; 64];
             let read = conn.read(&mut answered).await.expect("the plane answers");
@@ -500,5 +553,55 @@ mod tests {
             DialablePlanes::of(&Elsewhere).is_none(),
             "expected no records for an engine of another kind"
         );
+    }
+
+    /// RULE: the handler serving an in-process connection reads back the address its client
+    /// opened that connection FROM, and reads none where the client stated none — which is
+    /// what lets a plane state who it is serving.
+    ///
+    /// The rows span what the reading generalises over: an IPv4 client address, an IPv6 one,
+    /// and a client that stated none.
+    #[tokio::test]
+    async fn a_plane_reads_back_the_address_its_client_dialled_from() {
+        /// A plane that answers with the address its client was recorded as reaching it from.
+        struct Stating;
+
+        impl NativeHandler for Stating {
+            fn serve(&self, conn: ListenerConn) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                let stated = connected_from()
+                    .map(|from| from.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                Box::pin(async move {
+                    let mut conn = conn;
+                    let _ = conn.write_all(stated.as_bytes()).await;
+                })
+            }
+        }
+
+        let plane = served_in_process(Arc::new(Stating), None);
+        let rows: &[(&str, Option<&str>)] = &[
+            ("an IPv4 client", Some("10.42.1.7:41234")),
+            ("an IPv6 client", Some("[fd00::7]:41235")),
+            ("a client that stated no address", None),
+        ];
+        for (case, from) in rows {
+            let dialled = from.map(|from| {
+                from.parse::<SocketAddr>()
+                    .unwrap_or_else(|error| panic!("case {case:?}: {from} is an address: {error}"))
+            });
+            let mut conn = plane
+                .dial(dialled)
+                .await
+                .unwrap_or_else(|error| panic!("case {case:?}: the plane opens one: {error}"));
+            let mut stated = String::new();
+            conn.read_to_string(&mut stated)
+                .await
+                .unwrap_or_else(|error| panic!("case {case:?}: the plane answers: {error}"));
+            assert_eq!(
+                stated,
+                from.unwrap_or("none"),
+                "case {case:?}: expected the plane to be told {from:?}, got {stated:?}"
+            );
+        }
     }
 }

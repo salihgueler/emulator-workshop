@@ -341,18 +341,99 @@ pub fn instance_id_filter_value_is_readable(
     store: &ComAmazonawsEc2Amazonec2State,
     value: &str,
 ) -> bool {
-    instance_id_is_well_formed(value)
-        && !long_form_identifier(value)
+    instance_id_decodes_as_one(store, value)
+}
+
+/// Whether the service's id DECODER can READ `instance_id` at all: the value is inside one of
+/// the two published forms ([`instance_id_is_well_formed`]) and — for the LONG form, which EC2
+/// hands out as an OBFUSCATED identifier — it carries an identifier this service has issued
+/// rather than one merely spelled in that form.
+///
+/// The ONE statement of the MALFORMED half the decoding readers answer, so the per-id resolver
+/// ([`require_decoded_instance_record_fully_worded`]), the whole-list check a describe makes
+/// before it resolves anything ([`require_decoded_instance_ids_worded`]) and the filter-value
+/// parser ([`instance_id_filter_value_is_readable`]) cannot disagree about which values this
+/// service can read as an instance id.
+pub fn instance_id_decodes_as_one(
+    store: &ComAmazonawsEc2Amazonec2State,
+    instance_id: &str,
+) -> bool {
+    instance_id_is_well_formed(instance_id)
+        && !long_form_identifier(instance_id)
             .is_some_and(|identifier| identifier > u128::from(store.next_instance))
+}
+
+/// Refuse the first id of `instance_ids` this service cannot READ, BEFORE any id of the
+/// request is RESOLVED.
+///
+/// A request's resource ids are checked against the form the service issues as a WHOLE, and
+/// only then resolved: syntax is a fact of the request, where existence is a fact of the
+/// account, so an id the service cannot decode is answered as malformed wherever it sits
+/// among ids that merely name nothing. Resolving id by id instead would report the first id
+/// that is absent and hand a caller a `NotFound` — which reads as eventual consistency, and so
+/// as worth retrying — for a request that can never succeed.
+///
+/// The MALFORMED sentence is the caller's to choose, for the reason
+/// [`require_decoded_instance_record_worded`] states: EC2's per-operation validators do not
+/// agree about how they word an id they cannot read, so the RULE lives here once.
+///
+/// WHICH values an operation can read as an instance id is the reading it was recorded taking
+/// ([`instance_id_reads_as_one`]), so the reading is passed in as `readable` and the ORDER
+/// stays here once: the readers that DECODE a long-form id pass
+/// [`instance_id_decodes_as_one`], the ones that LOOK an id UP pass the id FORM alone.
+pub fn require_readable_instance_ids_worded<E>(
+    instance_ids: &[String],
+    readable: impl Fn(&str) -> bool,
+    malformed: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
+) -> Result<(), crate::scaffolded::Scaffolded<E>> {
+    match instance_ids
+        .iter()
+        .find(|instance_id| !readable(instance_id))
+    {
+        Some(unreadable) => Err(malformed(unreadable)),
+        None => Ok(()),
+    }
+}
+
+/// [`require_readable_instance_ids_worded`] for the describes that DECODE a long-form id
+/// before any lookup ([`require_decoded_instance_record`]), worded the way they word a value
+/// they cannot read ([`crate::scaffolded::Scaffolded::invalid_instance_id_malformed`]).
+pub fn require_decoded_instance_ids<E>(
+    store: &ComAmazonawsEc2Amazonec2State,
+    instance_ids: &[String],
+) -> Result<(), crate::scaffolded::Scaffolded<E>> {
+    require_readable_instance_ids_worded(
+        instance_ids,
+        |instance_id| instance_id_decodes_as_one(store, instance_id),
+        crate::scaffolded::Scaffolded::invalid_instance_id_malformed,
+    )
+}
+
+/// [`require_readable_instance_ids_worded`] for the describes that LOOK an id UP rather than
+/// decoding it ([`require_known_instance`]): only a value outside the FORM EC2 issues is
+/// unreadable there, and the sentence is the one those operations answer
+/// ([`crate::scaffolded::Scaffolded::instance_id_is_malformed`]).
+pub fn require_well_formed_instance_ids<E>(
+    instance_ids: &[String],
+) -> Result<(), crate::scaffolded::Scaffolded<E>> {
+    require_readable_instance_ids_worded(
+        instance_ids,
+        instance_id_is_well_formed,
+        crate::scaffolded::Scaffolded::instance_id_is_malformed,
+    )
 }
 
 /// Refuse an instance id the request named that this service cannot resolve: a
 /// malformed one before an unknown one, the way the service orders the two.
+///
+/// The malformed half is worded [`crate::scaffolded::Scaffolded::instance_id_is_malformed`],
+/// the sentence [`require_instance_record`] beneath it answers.
 pub fn require_known_instance<E>(
     store: &ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
 ) -> Result<(), crate::scaffolded::Scaffolded<E>> {
-    require_instance_record(store, instance_id).map(|_| ())
+    require_instance_record(store, region, instance_id).map(|_| ())
 }
 
 /// The stored instance `instance_id` names for an operation that DECODES a long-form id
@@ -389,10 +470,12 @@ pub fn require_known_instance<E>(
 ///   malformed there would contradict a recording.
 pub fn require_decoded_instance_record<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
 ) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
     require_decoded_instance_record_worded(
         store,
+        region,
         instance_id,
         crate::scaffolded::Scaffolded::invalid_instance_id_malformed,
     )
@@ -409,29 +492,64 @@ pub fn require_decoded_instance_record<'store, E>(
 /// this service never issued.
 pub fn require_decoded_instance_record_worded<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
     malformed: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
 ) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
-    if long_form_identifier(instance_id)
-        .is_some_and(|identifier| identifier > u128::from(store.next_instance))
-    {
+    require_decoded_instance_record_fully_worded(
+        store,
+        region,
+        instance_id,
+        malformed,
+        crate::scaffolded::Scaffolded::invalid_instance_id_not_found,
+    )
+}
+
+/// [`require_decoded_instance_record_worded`] with the NOT-FOUND half worded by `not_found`
+/// as well.
+///
+/// The same reason the malformed half takes its sentence from the caller: EC2's
+/// per-operation validators do not agree about how they WORD an instance id that resolves to
+/// nothing either — the two sentences are [`crate::scaffolded::Scaffolded`]'s
+/// `invalid_instance_id_not_found` and `instance_id_does_not_exist`, which differ in the full
+/// stop — and which one an operation answers is a fact of that operation, recorded by its
+/// caller. `DescribeInstanceImageMetadata` is recorded answering the second. The RULE both
+/// halves follow stays here once, so no operation re-spells it to change a sentence.
+pub fn require_decoded_instance_record_fully_worded<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+    malformed: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
+    not_found: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    if !instance_id_decodes_as_one(store, instance_id) {
         return Err(malformed(instance_id));
     }
-    require_instance_record_worded(store, instance_id, malformed)
+    require_instance_record_fully_worded(store, region, instance_id, malformed, not_found)
 }
 
 /// The stored instance `instance_id` names, refusing an id this service cannot resolve
 /// exactly as [`require_known_instance`] does — the ONE reading of those two refusals,
 /// for a caller that needs the record it resolved and not only the fact that it
 /// resolves, so no handler has to look the same id up twice.
+///
+/// The malformed half is worded with the resource KIND —
+/// [`crate::scaffolded::Scaffolded::instance_id_is_malformed`], "The instance ID '<id>' is
+/// malformed" — the sentence an operation that resolves the ONE instance it was given
+/// answers: the recorded refusals of `StopInstances` and `GetPasswordData` carry it, and it
+/// is the shape every other id kind of this crate words an unreadable value with. The
+/// describes that DECODE a long-form id before any lookup keep the request boundary's own
+/// template instead ([`require_decoded_instance_record`]), on their own recorded refusals.
 pub fn require_instance_record<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
 ) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
     require_instance_record_worded(
         store,
+        region,
         instance_id,
-        crate::scaffolded::Scaffolded::invalid_instance_id_malformed,
+        crate::scaffolded::Scaffolded::instance_id_is_malformed,
     )
 }
 
@@ -447,13 +565,36 @@ pub fn require_instance_record<'store, E>(
 /// no instance is the not-found half.
 pub fn require_instance_record_worded<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
     malformed: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    require_instance_record_fully_worded(
+        store,
+        region,
+        instance_id,
+        malformed,
+        crate::scaffolded::Scaffolded::invalid_instance_id_not_found,
+    )
+}
+
+/// [`require_instance_record_worded`] with the NOT-FOUND half worded by `not_found` as well
+/// — see [`require_decoded_instance_record_fully_worded`] for why that sentence is the
+/// caller's to choose. The RULE lives here once: an id outside the form EC2 issues, and a
+/// long-form id whose identifier this service spent on another kind of resource, are
+/// malformed before any lookup; anything else that resolves to no instance is the not-found
+/// half.
+pub fn require_instance_record_fully_worded<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+    malformed: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
+    not_found: impl Fn(&str) -> crate::scaffolded::Scaffolded<E>,
 ) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
     if !instance_id_is_well_formed(instance_id) {
         return Err(malformed(instance_id));
     }
-    store.instances.get(instance_id).ok_or_else(|| {
+    instance_record_in_region(store, region, instance_id).ok_or_else(|| {
         // The long form is an identifier the service DECODES before it looks anything up, so
         // one it spent on another kind of resource is no instance id and is refused as
         // malformed; one it has issued to nothing, or issued as an instance's own, names an
@@ -461,9 +602,114 @@ pub fn require_instance_record_worded<'store, E>(
         if store.instance_id_identifies_another_resource(instance_id) {
             malformed(instance_id)
         } else {
-            crate::scaffolded::Scaffolded::invalid_instance_id_not_found(instance_id)
+            not_found(instance_id)
         }
     })
+}
+
+/// The stored instance `instance_id` names for an operation that LOOKS an id UP rather than
+/// DECODING it first: a value outside the id form `in_form` reads is
+/// `InvalidInstanceID.Malformed` — worded with the resource KIND, the sentence an operation
+/// that resolves the ONE instance it was given answers
+/// ([`crate::scaffolded::Scaffolded::instance_id_is_malformed`]) — and EVERY value inside that
+/// form the account holds no instance under is `InvalidInstanceID.NotFound`.
+///
+/// The same two refusals in the same order as [`require_instance_record`], differing in that
+/// the long-form identifier this service spent on a resource of ANOTHER KIND is reported as an
+/// instance that is not there rather than as an id that cannot be read: an id space is
+/// per-kind, so what some other kind of resource was given says nothing about whether a value
+/// reads as an instance id. WHICH reading of the id FORM decides the first half is the
+/// caller's to pass, because that too is a fact of the operation, recorded by its caller
+/// ([`instance_id_reads_as_one`] states the split): the RULE both readings follow lives here
+/// once, so no operation re-spells it.
+pub fn require_instance_record_in_form<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+    in_form: impl Fn(&str) -> bool,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    if !in_form(instance_id) {
+        return Err(crate::scaffolded::Scaffolded::instance_id_is_malformed(
+            instance_id,
+        ));
+    }
+    instance_record_in_region(store, region, instance_id)
+        .ok_or_else(|| crate::scaffolded::Scaffolded::invalid_instance_id_not_found(instance_id))
+}
+
+/// The stored instance `instance_id` names, for an operation whose validator takes the
+/// WEAKER of the two readings of an instance id ([`instance_id_reads_as_one`]): a value
+/// outside both published forms is malformed, and every value INSIDE one of them is looked
+/// up — so a long-form id in the gap between what EC2 can read and what it has issued (a
+/// leading digit above zero, the all-zero placeholder) is answered
+/// `InvalidInstanceID.NotFound` rather than as an id that cannot be read.
+///
+/// [`require_instance_record_in_form`] under that reading. Which reading an operation takes is
+/// a fact of that operation, recorded by its caller — the split
+/// [`instance_id_reads_as_one`] states for the `InstanceIds` readers, and the one
+/// `ModifyInstanceMaintenanceOptions` is recorded taking — so neither reading is generalised
+/// to the other's operations.
+pub fn require_readable_instance_record<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    require_instance_record_in_form(store, region, instance_id, instance_id_reads_as_one)
+}
+
+/// The stored instance `instance_id` names, for an operation that looks an id up under the
+/// STRICTER reading of the form ([`instance_id_is_well_formed`]): a value EC2 never issued as
+/// an instance id — outside both published forms, the all-zero placeholder, or a long form
+/// whose leading digit is above zero — is malformed, and every id inside the issued form the
+/// account holds no instance under is `InvalidInstanceID.NotFound`.
+///
+/// [`require_instance_record_in_form`] under that reading, which is the one
+/// `GetInstanceUefiData` is recorded taking: its recorded contract probes ids DERIVED from the
+/// instance it launched — the issued form with a digit moved on — and requires such an id to be
+/// reported as an instance that does not exist.
+pub fn require_looked_up_instance_record<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    require_instance_record_in_form(store, region, instance_id, instance_id_is_well_formed)
+}
+
+/// The stored instance `instance_id` names, for an operation whose validator draws NO
+/// distinction between an id it cannot read and one that resolves to nothing: every value
+/// that does not name an instance of the signed Region — a value in no published form, the
+/// all-zero placeholder, a long form the service never issued, and an id another Region's
+/// instance holds — is `InvalidInstanceID.Malformed` with
+/// [`crate::scaffolded::Scaffolded::instance_id_is_malformed`]'s sentence, so the
+/// not-found half is never reached at all.
+///
+/// The reading of the operations whose recorded refusals carry that one code for an id that
+/// resolves to nothing, whatever its form: `CreateReplaceRootVolumeTask`
+/// (`ec2-instance-dependent-ops-error-paths#task#4`, a 17-hexadecimal-digit id of the issued
+/// shape) and the two Mac modification task creates ([`require_mac_instance`], whose own
+/// recorded refusals carry it for the all-zero placeholder AND for an unallocated id of the
+/// issued form). Such an operation tells only "this id names no instance I can act on" from
+/// "this instance cannot do what you asked" — the second being a refusal about the instance
+/// itself ([`instance_type_is_ineligible`], reached only for an id that DID resolve) — which
+/// is the distinction a caller branches on there.
+///
+/// WHICH reading an operation takes is a fact of that operation, recorded by its caller
+/// ([`instance_id_reads_as_one`] states the split), so this one is not generalised to the
+/// operations recorded telling an unreadable id from an absent instance
+/// ([`require_instance_record`] and the two readings beside it). The ONE statement of it, so
+/// no handler re-spells the refusal.
+///
+/// An instance of ANOTHER Region is as absent as an id the account holds no instance under,
+/// EC2 being reached through a regional endpoint, so it is answered the same way — through
+/// the crate's one reading of which Region holds an instance
+/// ([`instance_record_in_region`]).
+pub fn require_resolved_instance_record<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
+    instance_id: &str,
+) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
+    instance_record_in_region(store, region, instance_id)
+        .ok_or_else(|| crate::scaffolded::Scaffolded::instance_id_is_malformed(instance_id))
 }
 
 /// The id prefix of an EC2 instance, as [`instance_id_is_well_formed`] reads one and as a
@@ -494,6 +740,7 @@ pub const INSTANCE_IDS_PARAMETER: &str = "instanceId";
 /// a value inside it is looked up.
 pub fn require_instance_record_by_parameter<'store, E>(
     store: &'store ComAmazonawsEc2Amazonec2State,
+    region: &str,
     instance_id: &str,
 ) -> Result<&'store InstanceRecord, crate::scaffolded::Scaffolded<E>> {
     if !instance_id_is_well_formed(instance_id) {
@@ -505,7 +752,7 @@ pub fn require_instance_record_by_parameter<'store, E>(
             INSTANCE_ID_PREFIX,
         ));
     }
-    store.instances.get(instance_id).ok_or_else(|| {
+    instance_record_in_region(store, region, instance_id).ok_or_else(|| {
         crate::scaffolded::Scaffolded::invalid_instance_id_not_found(instance_id)
     })
 }
@@ -612,6 +859,55 @@ pub fn public_dns_name(public_ip: &str, region: &str) -> String {
     format!("ec2-{host}.{domain}", domain = public_dns_domain(region))
 }
 
+/// The public DNS name a public IPv4 address has where the VPC holding it hands out public
+/// hostnames (`hands_out`), and the EMPTY name where it does not.
+///
+/// The one place that choice is made, so every report of such a name — an instance's own
+/// `dnsName`, an interface's `publicDnsName` and the association on the interface and on the
+/// private address the public one is bound to — carries the same name for one address.
+/// [`ComAmazonawsEc2Amazonec2State::public_dns_name_in_vpc`] is this applied to one VPC's own
+/// attribute, which is how a caller asks for it.
+pub fn public_hostname(hands_out: bool, public_ip: &str, region: &str) -> String {
+    if hands_out {
+        public_dns_name(public_ip, region)
+    } else {
+        String::new()
+    }
+}
+
+/// `PublicIpDnsOption`'s `public-ipv4-dns-name` member — the public hostname type of an
+/// IPv4-only resource, which is every resource of this store: "an IPv4-enabled public
+/// hostname for a network interface" (`PublicIpDnsNameOptions$PublicIpv4DnsName`) is the only
+/// public hostname anything here holds, no launch path of this crate asking for IPv6 space.
+/// One of the catalog `crate::ops::types::PUBLIC_IP_DNS_OPTION_VALUES` holds, so only a
+/// modelled option word can reach a response.
+pub const PUBLIC_IP_DNS_OPTION_IPV4: &str = "public-ipv4-dns-name";
+
+/// The `PublicIpDnsNameOptions` a resource holding the public IPv4 hostname
+/// `public_dns_name` reports, and `None` for one holding no public hostname at all.
+///
+/// "Public hostname type options" (`PublicIpDnsNameOptions`) NAME the public hostname a
+/// resource holds, so the options are a function of that hostname rather than a second
+/// record of it: the type is the IPv4 one ([`PUBLIC_IP_DNS_OPTION_IPV4`]) and the name is the
+/// hostname itself. A resource that holds no public address has the EMPTY hostname
+/// ([`public_hostname`], which is also what a VPC handing out no public hostnames gives one),
+/// and there is then no hostname for the options to name — so the structure is left out
+/// rather than naming an empty one.
+///
+/// The ONE derivation of those options this crate has, so an interface reported on its own
+/// (`NetworkInterface$PublicIpDnsNameOptions`) and the same interface reported under the
+/// instance holding it cannot disagree about them.
+pub fn public_ip_dns_name_options(public_dns_name: &str) -> Option<PublicIpDnsNameOptions> {
+    (!public_dns_name.is_empty()).then(|| PublicIpDnsNameOptions {
+        dns_hostname_type: Some(PUBLIC_IP_DNS_OPTION_IPV4.to_string()),
+        public_ipv4_dns_name: Some(public_dns_name.to_string()),
+        // An IPv6 and a dual-stack public hostname name an IPv6 Global Unicast Address the
+        // interface holds, and no launch path of this crate assigns one.
+        public_ipv6_dns_name: None,
+        public_dual_stack_dns_name: None,
+    })
+}
+
 /// The processor architecture an instance type runs on.
 ///
 /// AWS names an instance type `<family><generation><capabilities>.<size>` and
@@ -646,9 +942,47 @@ pub fn architecture_for(instance_type: &str) -> String {
 
 /// The reason EC2 records on a state change a caller asked for, naming the
 /// instant it happened.
+///
+/// "The reason for the most recent state transition. This might be an empty string"
+/// (`Instance$StateTransitionReason`), which the `reason` filter documents EC2 wording as
+/// `User Initiated [date]` for a stop or a terminate
+/// (`smithy_query(query="doc",shape="DescribeInstancesRequest",member="Filters")`). The DATE
+/// in it is a civil UTC date and time with the zone spelled out, not the ISO 8601 instant the
+/// timestamp members of this surface carry — [`USER_INITIATED_REASON_TIME_FORMAT`] — so a
+/// consumer that parses the reason reads the one form every state change of this crate words
+/// it in. The instant is the caller's own; only its rendering lives here.
 pub fn user_initiated_reason(at: SystemTime) -> String {
-    format!("User initiated ({})", iso8601_utc(at))
+    format!(
+        "User initiated ({})",
+        civil_utc(at, USER_INITIATED_REASON_TIME_FORMAT)
+    )
 }
+
+/// `at` rendered on the CIVIL calendar in UTC, in the `strftime` form `format`.
+///
+/// The ONE such rendering in this crate, so every surface that writes a civil date — the
+/// reason above and the times a Client VPN connection carries
+/// (`super::client_vpn_connections`) — handles the epoch and the conversion the same way and
+/// differs only in the form it asks for. An instant the calendar cannot carry renders as the
+/// EMPTY string rather than panicking.
+///
+/// The calendar conversion is `chrono`'s, as every civil-calendar rendering of this crate's
+/// is; the ISO 8601 rendering of the same instant is [`iso8601_utc`], which the modelled
+/// timestamp members take.
+pub fn civil_utc(at: SystemTime, format: &str) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    ::chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|at| at.format(format).to_string())
+        .unwrap_or_default()
+}
+
+/// The `strftime` form of the date [`user_initiated_reason`] carries: `YYYY-MM-DD HH:MM:SS`
+/// in UTC, named by its zone.
+const USER_INITIATED_REASON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S GMT";
 
 /// The `StateReason$Code` EC2 records on an instance a caller asked to shut down.
 pub const INSTANCE_STATE_REASON_USER_INITIATED_SHUTDOWN: &str = "Client.UserInitiatedShutdown";
@@ -823,21 +1157,25 @@ impl AvailabilityZoneRecord {
 
 /// The Availability Zones Region `region` has.
 ///
-/// Zone `n` (counting from 1) is named `<region><letter>` with the letters running
-/// from `a` — `us-east-1a` — and carries the zone id `<prefix>-az<n>` built from
-/// [`zone_id_prefix`]; both forms are the ones the operation's `Filters` doc gives
-/// for the `zone-name` and `zone-id` filters. Every zone is an
+/// The zones a Region exposes are the ones AWS publishes for it, read off the one table this
+/// tree keeps them in (`service_common::aws_availability_zones`): most Regions expose three,
+/// several expose more, and a Region's zone letters are not always the first letters of the
+/// alphabet. Zone `n` (counting from 1) is named `<region><letter>` with that Region's `n`th
+/// published letter — `us-east-1a`, `ap-northeast-1c` — and carries the zone id
+/// `<prefix>-az<n>` built from [`zone_id_prefix`]; both forms are the ones the operation's
+/// `Filters` doc gives for the `zone-name` and `zone-id` filters. Every zone is an
 /// `availability-zone`, which is `opt-in-not-required`, so it is reported whether or
 /// not the request sets `AllAvailabilityZones`.
 pub fn availability_zones_in_region(region: &str) -> Vec<AvailabilityZoneRecord> {
     let prefix = zone_id_prefix(region);
     let display = region_display(region);
-    (0..AVAILABILITY_ZONES_PER_REGION)
-        .map(|index| {
-            let letter = char::from(b'a' + u8::try_from(index).unwrap_or(0));
-            // The model's `group-name` filter doc gives the zone group of an
-            // Availability Zone as `<region>-zg-1` (its example: `us-east-1-zg-1`).
-            let group_name = format!("{region}-zg-1");
+    ::service_common::aws_availability_zones::zone_letters(region)
+        .iter()
+        .enumerate()
+        .map(|(index, letter)| {
+            // The zone group a Region's standard zones belong to, named the way every
+            // report of one names it (`service_common::aws_availability_zones`).
+            let group_name = ::service_common::aws_availability_zones::zone_group(region);
             AvailabilityZoneRecord {
                 zone_name: format!("{region}{letter}"),
                 zone_id: format!("{prefix}-az{}", index + 1),
@@ -1393,6 +1731,21 @@ pub(super) const PREVIOUS_GENERATION_FAMILIES: [&str; 16] = [
     "r3", "t1",
 ];
 
+/// The PREVIOUS generation families AWS offers IPv6 addresses on: "IPv6 is supported on all
+/// current generation instance types" and on these alone, which is a shorter list than the
+/// previous generation families offered Amazon EBS encryption ([`FIRST_EBS_ENCRYPTION_GENERATION`]
+/// reads that one) — so a previous generation family of the same age as one of these, M3
+/// among them, has no IPv6 address to report while its volumes can still be encrypted.
+///
+/// The dense HDD storage family `d2` is on it beside the three the page names, as are the
+/// families the recorded catalog reports as previous generation while still reporting IPv6
+/// addresses per interface for them — the fourth generation general purpose and memory
+/// optimized families, the fifth generation general purpose one and the fifth generation
+/// graphics one: those two facts are read apart
+/// here the way the doc comment above says.
+pub(super) const IPV6_PREVIOUS_GENERATION_FAMILIES: [&str; 8] =
+    ["c3", "d2", "g5", "i2", "m4", "m5", "r3", "r4"];
+
 /// The families that run on the Nitro System from BEFORE their fifth generation, as the
 /// EC2 User Guide's list of "instances built on the Nitro System" names them. The
 /// Graviton families, the EC2 Macs and the burstable families from T3 on are answered by
@@ -1503,6 +1856,10 @@ pub(super) const NITRO_ATTACHMENT_LIMIT: i32 = 28;
 /// own rather than one shared with its interfaces (same page).
 pub(super) const XEN_EBS_VOLUME_LIMIT: i32 = 27;
 
+/// The IPv6 addresses one network interface of a type that does not support IPv6 can have:
+/// none at all, which `NetworkInfo$Ipv6AddressesPerInterface` reports as the figure it is.
+pub(super) const NO_IPV6_ADDRESSES_PER_INTERFACE: i32 = 0;
+
 /// The default connection tracking idle timeouts, in seconds, that a Nitro instance
 /// type reports — the values the EC2 User Guide publishes under "Connection tracking
 /// timeouts": 432,000 s for an established TCP connection, 30 s for UDP and 180 s for
@@ -1514,16 +1871,32 @@ pub(super) const CONNECTION_TRACKING_TIMEOUTS: (i32, i32, i32) = (432_000, 30, 1
 pub(super) const FREE_TIER_INSTANCE_TYPES: [&str; 2] = ["t2.micro", "t3.micro"];
 
 /// The instance types that run 32-bit AMIs, each of which also runs 64-bit ones: the
-/// four previous generation sizes the EC2 User Guide lists for `i386`.
-pub(super) const I386_INSTANCE_TYPES: [&str; 4] = ["c1.medium", "m1.medium", "m1.small", "t1.micro"];
+/// sizes the EC2 User Guide lists for `i386` — the four previous generation ones and the
+/// four smallest sizes of the long-lived burstable family, which is current generation and
+/// still offered them.
+pub(super) const I386_INSTANCE_TYPES: [&str; 8] = [
+    "c1.medium",
+    "m1.medium",
+    "m1.small",
+    "t1.micro",
+    "t2.medium",
+    "t2.micro",
+    "t2.nano",
+    "t2.small",
+];
 
 /// The previous generation families whose AMIs are paravirtual and never HVM (EC2 User
 /// Guide, "Linux AMI virtualization types").
-pub(super) const PARAVIRTUAL_ONLY_FAMILIES: [&str; 4] = ["c1", "m1", "m2", "t1"];
+pub(super) const PARAVIRTUAL_ONLY_FAMILIES: [&str; 2] = ["c1", "t1"];
 
 /// The previous generation families that run both paravirtual and HVM AMIs (same page).
-pub(super) const PARAVIRTUAL_AND_HVM_FAMILIES: [&str; 10] = [
-    "c3", "cc1", "cc2", "cg1", "cr1", "g2", "hi1", "hs1", "i2", "m3",
+///
+/// The storage optimized `i2` family is NOT among them: its AMIs are HVM ones alone, the
+/// family's own page saying so, while its root device may still be an instance store — which
+/// is the other fact this list is read for, and which the catalog publishes per type
+/// ([`crate::state::PublishedInstanceTypeFacts::root_device_types`]) for the family.
+pub(super) const PARAVIRTUAL_AND_HVM_FAMILIES: [&str; 11] = [
+    "c3", "cc1", "cc2", "cg1", "cr1", "g2", "hi1", "hs1", "m1", "m2", "m3",
 ];
 
 /// The family letters whose instance storage IS the family: the storage optimized
@@ -1542,9 +1915,10 @@ pub(super) const LOCAL_STORAGE_FAMILIES: [&str; 23] = [
 
 /// The families whose instance store is magnetic rather than solid state — the dense
 /// HDD storage families and the oldest general purpose and compute families (same
-/// page). Every other instance store is `ssd`.
-pub(super) const HDD_STORAGE_FAMILIES: [&str; 9] =
-    ["c1", "d2", "d3", "d3en", "h1", "hs1", "m1", "m2", "m3"];
+/// page). Every other instance store is `ssd`, which the M3 family's published devices
+/// are: it is the generation that moved the general purpose store onto solid state.
+pub(super) const HDD_STORAGE_FAMILIES: [&str; 8] =
+    ["c1", "d2", "d3", "d3en", "h1", "hs1", "m1", "m2"];
 
 /// The vCPUs and memory (GiB) of each EC2 Mac host, whose only size is `metal` so the
 /// size ladder gives neither: the configurations published in "Amazon EC2 Mac
@@ -1946,17 +2320,21 @@ pub struct InstanceStorageFacts {
     pub disk_type: &'static str,
     /// Is the store presented as NVMe devices?
     pub nvme: bool,
+    /// Is the store encrypted with a key the host holds?
+    pub encrypted: bool,
 }
 
 impl InstanceStorageFacts {
     /// This instance store as the modelled `InstanceStorageInfo` shape.
     ///
     /// "Instance store volumes on Nitro-based instances are encrypted" with a key the
-    /// host holds and the caller never sees, so encryption is `required` exactly where
-    /// the devices are NVMe, and not offered at all on the older SATA and magnetic
-    /// stores.
+    /// host holds and the caller never sees, which is why the NVMe stores are the encrypted
+    /// ones by derivation; the two members are read APART, because whether a store is
+    /// encrypted is a fact AWS publishes per type ([`crate::state::published_instance_storage`])
+    /// while whether its devices are NVMe ones is a fact of the device model, and a type can
+    /// publish an encrypted store on devices that are not NVMe.
     pub fn to_instance_storage_info(&self) -> InstanceStorageInfo {
-        let support = if self.nvme { "required" } else { "unsupported" };
+        let support = |offered: bool| if offered { "required" } else { "unsupported" };
         InstanceStorageInfo {
             total_size_in_gb: Some(self.total_size_gb),
             disks: Some(vec![DiskInfo {
@@ -1964,8 +2342,8 @@ impl InstanceStorageFacts {
                 count: Some(self.disk_count),
                 r#type: Some(self.disk_type.to_string()),
             }]),
-            nvme_support: Some(support.to_string()),
-            encryption_support: Some(support.to_string()),
+            nvme_support: Some(support(self.nvme).to_string()),
+            encryption_support: Some(support(self.encrypted).to_string()),
         }
     }
 }
@@ -2008,6 +2386,7 @@ pub(super) fn instance_storage_facts(
         disk_size_gb: i64::try_from(disk_size_gb).unwrap_or(i64::MAX),
         disk_type,
         nvme,
+        encrypted: nvme,
     })
 }
 
@@ -2168,7 +2547,12 @@ pub fn instance_type_record(instance_type: &str) -> Option<InstanceTypeRecord> {
     let memory_mib = facts
         .and_then(|facts| facts.memory_mib)
         .unwrap_or(derived_memory_mib);
-    let default_threads_per_core = default_threads_per_core(&name, &architecture, default_vcpus);
+    // The threads each core runs: the published figure where the catalog holds the type's row
+    // — a type whose hardware runs, or ships with, one thread per core publishes its vCPUs as
+    // that many cores — else the one its processor's architecture gives.
+    let default_threads_per_core = facts
+        .and_then(|facts| facts.threads_per_core)
+        .unwrap_or_else(|| default_threads_per_core(&name, &architecture, default_vcpus));
     let derived_storage = instance_storage_facts(&name, sixteenths);
     let instance_storage = published_instance_storage(facts, &name, derived_storage);
     let (derived_interfaces, derived_ipv4) = network_limits(sixteenths);
@@ -2280,8 +2664,8 @@ pub(super) fn supported_root_device_types(name: &InstanceTypeName<'_>) -> Vec<St
 }
 
 /// The virtualization types the instance type supports: HVM everywhere, paravirtual on
-/// the previous generation families that predate it — four of which run paravirtual
-/// AMIs only.
+/// the previous generation families that predate it — among which the two oldest
+/// ([`PARAVIRTUAL_ONLY_FAMILIES`]) run paravirtual AMIs only.
 pub(super) fn supported_virtualization_types(name: &InstanceTypeName<'_>) -> Vec<String> {
     if PARAVIRTUAL_ONLY_FAMILIES.contains(&name.family) {
         return vec!["paravirtual".to_string()];
@@ -2447,14 +2831,19 @@ pub(super) fn supported_boot_modes(architecture: &str, nitro: bool) -> Vec<Strin
 ///
 /// The count is a property of the whole instance rather than of its family's ladder — only
 /// the size that has the whole host's cards carries more than one — so the entries name full
-/// instance types, not families.
-pub(super) const MULTI_NETWORK_CARD_TYPES: [(&str, i32); 17] = [
+/// instance types, not families: the bare metal size of a host whose widest virtualized size
+/// carries two cards IS that whole host, so it carries the same two.
+pub(super) const MULTI_NETWORK_CARD_TYPES: [(&str, i32); 21] = [
     ("c6in.32xlarge", 2),
     ("c6in.metal", 2),
     ("c8gb.48xlarge", 2),
     ("dl1.24xlarge", 4),
+    ("g6e.24xlarge", 2),
+    ("g6e.48xlarge", 4),
+    ("g7.48xlarge", 2),
     ("m6idn.32xlarge", 2),
     ("m6in.32xlarge", 2),
+    ("m6in.metal", 2),
     ("p4d.24xlarge", 4),
     ("p4de.24xlarge", 4),
     ("p5.48xlarge", 32),
@@ -2535,6 +2924,13 @@ pub(super) fn network_bandwidth_centi_gbps(
     (baseline, baseline.max(burst))
 }
 
+/// `gbps` Gigabit as the hundredths of a Gbps the figures above are counted in, which is the
+/// unit [`network_performance`] writes a figure from: a published figure that carries a
+/// fraction of a Gbps (3.125) is exact in those hundredths to the digits the text needs.
+pub(super) fn centi_gbps(gbps: f64) -> i64 {
+    (gbps * CENTI_GBPS as f64).round() as i64
+}
+
 /// `centi` hundredths of a Gbps as the published tables write the figure: a whole number of
 /// Gigabit without a fraction, and a fraction to the digits it needs (`12.5`).
 pub(super) fn gigabit_figure(centi: i64) -> String {
@@ -2564,24 +2960,47 @@ pub(super) fn network_performance(baseline_centi: i64, peak_centi: i64) -> Strin
 /// what may be attached to a card: an ordinary network interface, plus the Elastic Fabric
 /// Adapter on a type that is offered one.
 ///
-/// `published_performance` is the network performance AWS publishes for the type, where the
-/// catalog holds it: a type with ONE card reports that figure on the card too, the single
-/// card carrying the whole instance's network.
+/// `facts` is the published row the catalog holds for the type, where it holds one: its
+/// network performance as the published table writes that column, that same figure in Gbps
+/// ([`PublishedInstanceTypeFacts::network_bandwidth_gbps`]) and the ENA queues one interface
+/// of the type is given. A card reports the
+/// figures it CARRIES and the text of those same figures, so the two readings of one card
+/// cannot disagree: a card of a type whose row publishes the Gbps figure carries that whole
+/// figure — a card is the instance's network adapter rather than a share of it — and so does
+/// the single card of a type whose row publishes only the text, while a card of a multi-card
+/// type the catalog holds no published figure for carries its share of this size's host and
+/// reports that share both ways.
 pub(super) fn network_cards(
     name: &InstanceTypeName<'_>,
     sixteenths: u32,
     cards: i32,
     maximum_network_interfaces: i32,
     efa_interfaces: i32,
-    published_performance: Option<&'static str>,
+    facts: Option<&'static PublishedInstanceTypeFacts>,
 ) -> Vec<NetworkCardInfo> {
+    let published_performance =
+        facts.and_then(PublishedInstanceTypeFacts::published_network_performance);
+    let published_performance = published_performance.as_deref();
+    let published_bandwidth = facts.and_then(|facts| facts.network_bandwidth_gbps);
     let (baseline, peak) = network_bandwidth_centi_gbps(name, sixteenths);
     let count = i64::from(cards.max(1));
     let per_card_baseline = (baseline / count).max(1);
     let per_card_peak = (peak / count).max(per_card_baseline);
     let interfaces_per_card = (maximum_network_interfaces / cards.max(1)).max(1);
+    // The bandwidth of ONE card: the figure the catalog publishes for the type, which is what
+    // EACH of its cards carries — a card of a multi-card type is the whole instance's network
+    // adapter rather than a share of it — else this size's share of its host.
+    let (per_card_baseline_gbps, per_card_peak_gbps) = match published_bandwidth {
+        Some((baseline_gbps, peak_gbps)) => (baseline_gbps, peak_gbps),
+        None => (
+            per_card_baseline as f64 / CENTI_GBPS as f64,
+            per_card_peak as f64 / CENTI_GBPS as f64,
+        ),
+    };
+    // And the text of the figures that card just reported: the published column's own text
+    // where the card carries the published figure, else the text of the share it carries.
     let per_card_performance = match published_performance {
-        Some(performance) if cards <= 1 => performance.to_string(),
+        Some(performance) if cards <= 1 || published_bandwidth.is_some() => performance.to_string(),
         _ => network_performance(per_card_baseline, per_card_peak),
     };
     let mut interface_types = vec!["interface".to_string()];
@@ -2594,9 +3013,15 @@ pub(super) fn network_cards(
             network_performance: Some(per_card_performance.clone()),
             maximum_network_interfaces: Some(interfaces_per_card),
             additional_flexible_network_interfaces: None,
-            baseline_bandwidth_in_gbps: Some(per_card_baseline as f64 / CENTI_GBPS as f64),
-            peak_bandwidth_in_gbps: Some(per_card_peak as f64 / CENTI_GBPS as f64),
-            default_ena_queue_count_per_interface: None,
+            baseline_bandwidth_in_gbps: Some(per_card_baseline_gbps),
+            peak_bandwidth_in_gbps: Some(per_card_peak_gbps),
+            // "The default number of the ENA queues for each interface"
+            // (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`): the figure the catalog
+            // publishes for the type's adapter, and nothing at all for a type whose published
+            // queue counts this emulator does not hold — an absent member rather than an
+            // invented one.
+            default_ena_queue_count_per_interface: facts
+                .and_then(|facts| facts.ena_queues_per_interface),
             maximum_ena_queue_count: None,
             maximum_ena_queue_count_per_interface: None,
             interface_types: Some(interface_types.clone()),
@@ -2706,7 +3131,7 @@ pub(super) fn maximum_ebs_attachments(nitro: bool, instance_store_disks: i32) ->
 /// host features it is offered with. Those are facts AWS publishes per instance type, held
 /// row by row in [`published_instance_type_facts`], and this reports what the type's row
 /// carries wherever it carries it. A member neither the row nor the derivation answers (the
-/// media and Neuron device inventories) is reported absent rather than
+/// media device inventory) is reported absent rather than
 /// invented, and a filter naming one therefore selects nothing.
 pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
     let name = InstanceTypeName::parse(instance_type)?;
@@ -2716,27 +3141,29 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
     // The published facts of this type, where the catalog holds its row.
     let facts = published_instance_type_facts(instance_type);
 
-    // Amazon EBS encryption, and IPv6, reach every current generation instance type and
-    // the previous generation ones from the generation that introduced them on; the
-    // oldest families predate both.
+    // Amazon EBS encryption reaches every current generation instance type and the previous
+    // generation ones from the generation that introduced it on; the oldest families predate
+    // it. IPv6 reaches FEWER of them — AWS names the previous generation families offered each,
+    // and the two lists differ ([`IPV6_PREVIOUS_GENERATION_FAMILIES`]) — so the two are read
+    // apart rather than from one flag.
     let modern = record.current_generation
         || name
             .generation
             .is_some_and(|generation| generation >= FIRST_EBS_ENCRYPTION_GENERATION);
-    let ipv6_supported = modern;
+    let ipv6_supported = record.current_generation
+        || IPV6_PREVIOUS_GENERATION_FAMILIES.contains(&name.family);
     let efa_interfaces = facts
         .and_then(|facts| facts.efa_interfaces)
         .unwrap_or_else(|| efa_interfaces(&name, sixteenths));
     let (tcp_established, udp, udp_stream) = CONNECTION_TRACKING_TIMEOUTS;
-    // The network cards the instance has, and the bandwidth its size's share of the host
-    // carries: the per-card figures are derived from those two facts, so the cards of one
-    // instance cannot disagree with each other. A type whose row publishes a network
-    // performance reports THAT figure as its own, and its ONE card reports it too — a single
-    // card carries the whole instance's network — while the per-card bandwidth of a type with
-    // several cards stays this share until AWS's published per-card figures are recorded in
-    // the row too.
+    // The network cards the instance has, and the bandwidth AWS publishes for it: a type
+    // whose row publishes a network figure reports THAT figure as its own — as the text of
+    // the published column, and on its ONE card, which carries the whole instance's network —
+    // and a type the catalog holds no row for reports its size's share of its host, from
+    // which the per-card figures are derived so the cards of one instance cannot disagree
+    // with each other or with the instance.
     let cards = network_card_count(instance_type);
-    let published_performance = facts.and_then(|facts| facts.network_performance);
+    let published_performance = facts.and_then(PublishedInstanceTypeFacts::published_network_performance);
     let (baseline_centi, peak_centi) = network_bandwidth_centi_gbps(&name, sixteenths);
     let instance_store_disks = record
         .instance_storage
@@ -2751,19 +3178,45 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
     let secondary_network = facts
         .and_then(|facts| facts.secondary_network_supported)
         .unwrap_or(nitro_clock);
+    // "Indicates whether NitroTPM is supported" (`InstanceTypeInfo$NitroTpmSupport`): the
+    // published answer where the catalog holds the type's row, else the virtual device the Nitro
+    // hypervisor presents to the guest, which a bare metal instance has no hypervisor for. Read
+    // once, because it is also what says whether there is a `NitroTpmInfo` to report at all.
+    let nitro_tpm = facts
+        .and_then(|facts| facts.nitro_tpm_supported)
+        .unwrap_or(nitro && !record.bare_metal);
     let supported_or_not = |supported: bool| {
         if supported { "supported" } else { "unsupported" }.to_string()
     };
     let manufacturer = facts
         .and_then(|facts| facts.processor_manufacturer)
         .unwrap_or_else(|| processor_manufacturer(&name, &record.architecture));
+    // Whether the type has an EBS-optimized mode: the published answer where the catalog holds
+    // the type's row, else the mode its hardware generation gives. Read once, because it is also
+    // what says whether there is an `EbsInfo$EbsOptimizedInfo` to report at all.
+    let ebs_optimized = facts
+        .and_then(|facts| facts.ebs_optimized_support)
+        .unwrap_or_else(|| ebs_optimized_support(&name));
+    // A list a row publishes is the type's own; `strings` reads it as the modelled member's
+    // values.
+    let strings = |list: &'static [&'static str]| -> Vec<String> {
+        list.iter().map(|value| (*value).to_string()).collect()
+    };
 
     Some(InstanceTypeInfo {
         instance_type: Some(record.instance_type.clone()),
         current_generation: Some(record.current_generation),
         free_tier_eligible: Some(FREE_TIER_INSTANCE_TYPES.contains(&instance_type)),
-        supported_usage_classes: Some(supported_usage_classes(&name)),
-        supported_root_device_types: Some(supported_root_device_types(&name)),
+        supported_usage_classes: Some(
+            facts
+                .and_then(|facts| facts.usage_classes)
+                .map_or_else(|| supported_usage_classes(&name), strings),
+        ),
+        supported_root_device_types: Some(
+            facts
+                .and_then(|facts| facts.root_device_types)
+                .map_or_else(|| supported_root_device_types(&name), strings),
+        ),
         supported_virtualization_types: Some(supported_virtualization_types(&name)),
         bare_metal: Some(record.bare_metal),
         // A bare metal instance runs the caller's own software on the host with no
@@ -2778,7 +3231,11 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
             sustained_clock_speed_in_ghz: facts
                 .and_then(|facts| facts.sustained_clock_speed_ghz)
                 .or_else(|| sustained_clock_speed_ghz(manufacturer, &name)),
-            supported_features: Some(processor_features(&name)),
+            supported_features: Some(
+                facts
+                    .and_then(|facts| facts.processor_features)
+                    .map_or_else(|| processor_features(&name), strings),
+            ),
             manufacturer: Some(manufacturer.to_string()),
         }),
         v_cpu_info: Some(VCpuInfo {
@@ -2797,16 +3254,28 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
             .as_ref()
             .map(InstanceStorageFacts::to_instance_storage_info),
         ebs_info: Some(EbsInfo {
-            ebs_optimized_support: Some(ebs_optimized_support(&name).to_string()),
+            ebs_optimized_support: Some(ebs_optimized.to_string()),
+            // "Indicates whether Amazon EBS encryption is supported"
+            // (`EbsInfo$EncryptionSupport`): the published answer where the catalog holds the
+            // type's row, else the support its generation gives — the oldest families predate
+            // it.
             encryption_support: Some(
-                if modern { "supported" } else { "unsupported" }.to_string(),
+                if facts
+                    .and_then(|facts| facts.ebs_encryption_supported)
+                    .unwrap_or(modern)
+                {
+                    "supported"
+                } else {
+                    "unsupported"
+                }
+                .to_string(),
             ),
             // "Describes the optimized EBS performance for the instance type"
             // (`EbsInfo$EbsOptimizedInfo`): reported for every type that HAS an
             // EBS-optimized mode, and absent for one whose `EbsOptimizedSupport` is
             // `unsupported`, which has no such performance to describe. The four figures
             // are the type's own where the catalog publishes them.
-            ebs_optimized_info: (ebs_optimized_support(&name) != EBS_OPTIMIZED_UNSUPPORTED)
+            ebs_optimized_info: (ebs_optimized != EBS_OPTIMIZED_UNSUPPORTED)
                 .then(|| match facts.and_then(|facts| facts.ebs_performance) {
                     Some(published) => published.to_ebs_optimized_info(),
                     None => ebs_optimized_info(sixteenths, nitro),
@@ -2851,9 +3320,8 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
             // type the catalog holds no row for — the instance's share of its host's
             // bandwidth, or the ceiling a size below that share bursts to.
             network_performance: Some(
-                published_performance.map_or_else(
+                published_performance.clone().unwrap_or_else(
                     || network_performance(baseline_centi, peak_centi),
-                    str::to_string,
                 ),
             ),
             maximum_network_interfaces: Some(record.maximum_network_interfaces),
@@ -2868,11 +3336,19 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
                 cards,
                 record.maximum_network_interfaces,
                 efa_interfaces,
-                published_performance,
+                facts,
             )),
             ipv4_addresses_per_interface: Some(record.ipv4_addresses_per_interface),
-            ipv6_addresses_per_interface: ipv6_supported
-                .then_some(record.ipv4_addresses_per_interface),
+            // "The maximum number of IPv6 addresses per network interface"
+            // (`NetworkInfo$Ipv6AddressesPerInterface`), reported for every instance type: an
+            // interface of a type that supports IPv6 takes as many of them as it takes private
+            // IPv4 addresses, and one of a type that does not takes NONE — which is a figure,
+            // not an absence.
+            ipv6_addresses_per_interface: Some(if ipv6_supported {
+                record.ipv4_addresses_per_interface
+            } else {
+                NO_IPV6_ADDRESSES_PER_INTERFACE
+            }),
             ipv6_supported: Some(ipv6_supported),
             ena_support: Some(
                 facts
@@ -2961,7 +3437,11 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
             .and_then(|facts| facts.fpga_devices)
             .map(PublishedFpgaDevices::to_fpga_info),
         placement_group_info: Some(PlacementGroupInfo {
-            supported_strategies: Some(placement_group_strategies(&name)),
+            supported_strategies: Some(
+                facts
+                    .and_then(|facts| facts.placement_group_strategies)
+                    .map_or_else(|| placement_group_strategies(&name), strings),
+            ),
         }),
         inference_accelerator_info: facts
             .and_then(|facts| facts.inference_devices)
@@ -2989,7 +3469,7 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
                 .and_then(|facts| facts.supported_boot_modes)
                 .map_or_else(
                     || supported_boot_modes(&record.architecture, nitro),
-                    |modes| modes.iter().map(|mode| (*mode).to_string()).collect(),
+                    strings,
                 ),
         ),
         // "Indicates whether Nitro Enclaves is supported" (`$NitroEnclavesSupport`): an
@@ -3009,13 +3489,22 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
         )),
         // NitroTPM is a virtual device the Nitro hypervisor presents to the guest, so a
         // bare metal instance — which has no hypervisor under it, and reports none
-        // ([`InstanceTypeInfo$Hypervisor`] above) — does not have one.
-        nitro_tpm_support: Some(supported_or_not(nitro && !record.bare_metal)),
-        nitro_tpm_info: (nitro && !record.bare_metal).then(|| NitroTpmInfo {
+        // ([`InstanceTypeInfo$Hypervisor`] above) — does not have one, and neither does a type
+        // whose own hardware the published list of the types offered NitroTPM leaves out, which
+        // the catalog holds per type.
+        nitro_tpm_support: Some(supported_or_not(nitro_tpm)),
+        nitro_tpm_info: nitro_tpm.then(|| NitroTpmInfo {
             supported_versions: Some(vec![NITRO_TPM_VERSION.to_string()]),
         }),
         media_accelerator_info: None,
-        neuron_info: None,
+        // "Describes the Neuron accelerator settings for the instance type"
+        // (`InstanceTypeInfo$NeuronInfo`): the Neuron devices the catalog publishes for the
+        // type — how many, how many NeuronCores each carries and of which version, and the
+        // memory of one — and nothing at all for a type that carries none, which is what AWS
+        // reports for one.
+        neuron_info: facts
+            .and_then(|facts| facts.neuron_devices)
+            .map(PublishedNeuronDevices::to_neuron_info),
         // "Indicates whether a local Precision Time Protocol (PTP) hardware clock (PHC) is
         // supported" (`$PhcSupport`): the clock the type's own hardware carries where the
         // catalog publishes it, else a clock of the Nitro hardware generation named by

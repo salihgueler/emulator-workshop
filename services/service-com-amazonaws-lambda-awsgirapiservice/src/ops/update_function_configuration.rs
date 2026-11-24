@@ -408,6 +408,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(message.to_string()));
         }
 
+        // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
+        // value one branch matches end to end, which the boundary walk cannot judge for an
+        // expression anchored at its two ends alone — so the members carrying this model's
+        // "an ARN, or nothing at all" expression are judged here (see
+        // [`crate::state::arn_or_empty_refusal`]), on the REQUEST and before the record is
+        // read or touched. A value that could never be valid is then the validation error it
+        // is, rather than whatever refusal this function's current state would have produced.
+        if let Some(message) = crate::state::arn_or_empty_refusal(&[
+            (&["KMSKeyArn"], input.kms_key_arn.as_deref()),
+            (
+                &["DeadLetterConfig", "TargetArn"],
+                input
+                    .dead_letter_config
+                    .as_ref()
+                    .and_then(|config| config.target_arn.as_deref()),
+            ),
+            (
+                &["DurableConfig", "KMSKeyArn"],
+                input
+                    .durable_config
+                    .as_ref()
+                    .and_then(|config| config.kms_key_arn.as_deref()),
+            ),
+        ]) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
         let now = ::std::time::SystemTime::now();
         let region = crate::state::request_region(ctx);
 
@@ -445,6 +472,70 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 return Err(invalid_parameter(
                     crate::state::ROLE_NOT_ASSUMABLE_MESSAGE.to_string(),
                 ));
+            }
+        }
+
+        // A request that SETS or REPLACES the function's environment key resolves that key
+        // exactly as creation resolves the first one: the variables are stored ENCRYPTED
+        // under it, so a key the key service holds no record of is refused with the
+        // function's configuration left exactly as it was (see
+        // [`crate::state::absent_environment_key_refusal`], including the answers that
+        // establish nothing about the key and refuse nothing). The function has to exist for
+        // its configuration to be updated at all, so that is settled first, under a guard
+        // scoped to the read so none is held across the in-process hop to the key service.
+        if let Some(kms_key_arn) = input.kms_key_arn.as_deref() {
+            let stored = {
+                let store = state.lock();
+                store
+                    .functions
+                    .get(&reference.name)
+                    .map(|record| record.config.environment.clone())
+            };
+            let Some(stored_variables) = stored else {
+                return Err(not_found(&region, &reference.name));
+            };
+            if let Some(message) = crate::state::absent_environment_key_refusal(
+                ctx.callback(),
+                &region,
+                Some(kms_key_arn),
+            )
+            .await
+            {
+                return Err(invalid_parameter(message));
+            }
+            // The key this update puts on the function has to be able to PERFORM that
+            // encryption, not merely exist: applying it re-encrypts the variables the function
+            // will hold — the ones this request states, or the ones already stored when it
+            // states none — so a key the key service holds that cannot encrypt under the
+            // default symmetric algorithm is an encryption that fails and an update that is
+            // not applied (see [`crate::state::unencryptable_environment_refusal`]). A set of
+            // variables the environment rule itself refuses is left to the refusal it already
+            // gets below.
+            let variables = match input.environment.as_ref() {
+                Some(environment) => {
+                    crate::state::environment_variables(Some(environment)).ok()
+                }
+                None => Some(stored_variables),
+            };
+            if let Some(variables) = variables {
+                if let Some(message) = crate::state::unencryptable_environment_refusal(
+                    ctx.callback(),
+                    &region,
+                    Some(kms_key_arn),
+                    &variables,
+                )
+                .await
+                {
+                    return Err(
+                        UpdateFunctionConfigurationErrorModeled::ServiceException(
+                            ServiceException {
+                                r#type: None,
+                                message: Some(message.to_string()),
+                            },
+                        )
+                        .into(),
+                    );
+                }
             }
         }
 
@@ -614,12 +705,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a configuration whose policy is `Enforce` has layers Lambda cannot attribute to
         // one of that configuration's allowed publishers BLOCKED, with nothing stored, and
         // the same change lands under the `Warn` policy ([`crate::state::DeployedArtifact`]).
-        // A request that names no layers mounts none and deploys nothing.
-        if layers.as_ref().is_some_and(|layers| !layers.is_empty()) {
+        // A request that names no layers mounts none and deploys nothing. The versions
+        // handed over are the RESOLVED ones, because each of them is the package whose
+        // signature was verified when that version was published and whose own ARN the
+        // refusal names.
+        if let Some(layers) = layers.as_deref().filter(|layers| !layers.is_empty()) {
             if let Some(config) = &signing_config {
                 if let Some(message) = crate::state::untrusted_deployment_refusal(
                     config,
-                    crate::state::DeployedArtifact::Layers,
+                    crate::state::DeployedArtifact::Layers(layers),
                     &record.arn,
                 ) {
                     return Err(code_verification_failed(message));

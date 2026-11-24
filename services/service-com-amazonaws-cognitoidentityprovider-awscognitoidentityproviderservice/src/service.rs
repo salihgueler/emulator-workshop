@@ -41,14 +41,15 @@
 //!   but named no modeled operation. The default returns `None`, so the entry
 //!   renders the protocol-correct default (query -> 400 InvalidAction, awsJson ->
 //!   404, …). Return `Some(resp)` to answer in your own envelope if desired. This
-//!   service answers three such requests itself: a GET of a pool's
+//!   service answers four such requests itself: a GET of a pool's
 //!   `/<UserPoolId>/.well-known/jwks.json`, the public key set its tokens are
 //!   verified against, a GET of its
 //!   `/<UserPoolId>/.well-known/openid-configuration`, the OpenID Connect
-//!   discovery document naming its endpoints, and a GET of a level's
+//!   discovery document naming its endpoints, a GET of a level's
 //!   `/<UserPoolId>/<ClientId>/assets/login_logo.png`, the classic hosted UI logo
-//!   image `SetUICustomization` stored — neither of which the Smithy model
-//!   describes.
+//!   image `SetUICustomization` stored, and a GET of a level's
+//!   `/<UserPoolId>/<ClientId>/<CSSVersion>/assets/CSS/custom-css.css`, the
+//!   stylesheet it stored — none of which the Smithy model describes.
 //! - `override_framework_error` — how this service words a transport-level
 //!   failure the orchestrator detects up front (e.g. a malformed `aws-chunked`
 //!   body). The default returns `None`, keeping the entry's protocol-correct
@@ -91,7 +92,7 @@
 //! the body stay as the renderer wrote them.
 
 use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse};
-use aws_smithy_schema_server::constraints::{self, Violation, ViolationKind};
+use aws_smithy_schema_server::constraints::{Violation, ViolationKind};
 use aws_smithy_schema_server::ProtocolError;
 // The shared naming of the two documents every OIDC issuer this emulator serves publishes,
 // which this service's own well-known routes answer with.
@@ -101,8 +102,8 @@ use service_common::validation::{
     refusing_violations_with_declared_echoes_quoting_up_to, unanchored, SubmittedEcho,
 };
 use service_common::validation_message::{
-    in_hashed_enum_order, in_pattern_first_order, quoting_the_submitted_collection,
-    quoting_the_whole_submitted_value,
+    envelope_over, in_hashed_enum_order, in_pattern_first_order, quoting_the_submitted_collection,
+    quoting_the_whole_submitted_value, valueless_clause,
 };
 use smithy_server_runtime::{
     http, BoxFuture, DeserializableStruct, ErasedOperation, ErasedServiceDefinition, Operation,
@@ -207,6 +208,28 @@ const USER_POOL_ID_MEMBER_PATH: &str = "userPoolId";
 /// carrying no pool to address names it ([`absent_user_pool_id_sentence`]). Held beside the
 /// path it is cased from, and checked against the model by this file's own test.
 const USER_POOL_ID_MEMBER: &str = "UserPoolId";
+
+/// The operations that UPDATE the attributes of a user the pool already holds, as against
+/// the registrations that submit a new account's attributes: the administrative write and
+/// the self-service one
+/// (`smithy_query(query="operation",operation="AdminUpdateUserAttributes,UpdateUserAttributes")`,
+/// both carrying `UserAttributes` as an `AttributeListType`). Amazon Cognito states the
+/// ceiling on an attribute VALUE in its own per-attribute sentence at that stage, which the
+/// handler builds from the attribute the request named
+/// ([`crate::state::attribute_value_too_long_message`]), so a value past the modelled
+/// maximum is served through to the handler rather than refused by the constraint walk (see
+/// [`served_despite`]).
+const ATTRIBUTE_UPDATE_OPERATIONS: [&str; 2] =
+    ["AdminUpdateUserAttributes", "UpdateUserAttributes"];
+
+/// The validation path of the `UserAttributes` member those operations submit the
+/// name/value pairs in, as the framework spells a member path.
+const USER_ATTRIBUTES_MEMBER_PATH: &str = "userAttributes";
+
+/// The validation path segment of the `Value` member of one `AttributeType` entry of that
+/// list (`smithy_query(query="shape",shape="AttributeType")`: `Value` targets
+/// `AttributeValueType`, `@length` max 2048), as the framework spells a member path.
+const ATTRIBUTE_VALUE_MEMBER_PATH: &str = "value";
 
 /// The `com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice` emulated service: the generated [`ServiceDefinition`] plus
 /// the behavioral seams this file owns.
@@ -343,8 +366,9 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for BehindWebAcl<Eng> {
 ///
 /// Nothing else is re-implemented, and no check is repeated with different words: the
 /// violations come from the framework's own machinery (the protocol's deserializer and
-/// `constraints::validate` over the built input), the sentence from the framework's own
-/// `constraints::envelope`, and the status from the framework's refusal channel. A request
+/// `constraints::validate` over the built input), the envelope the sentence is stated in
+/// from the framework's own `constraints::envelope` ([`stated_report`]), and the status from
+/// the framework's refusal channel. A request
 /// this wrapper does not refuse is handed to the generated [`ErasedOperation::run`], which
 /// owns deserialize -> validate -> handle -> serialize, telemetry and every modelled
 /// error. The cost is DELIBERATE: a valid request's body is read twice, once here and once
@@ -438,7 +462,8 @@ fn requirement_as_stated(violation: &Violation) -> Violation {
 
 /// The clauses of one refusal in the order this endpoint states them: the members in the
 /// order the validating walk found them, and within ONE member the EXPRESSION its value has
-/// to match ahead of that member's other requirements.
+/// to match ahead of that member's other requirements — except for the floor an EMPTY value
+/// falls short of, which is stated ahead of that expression.
 ///
 /// Amazon Cognito reports the form of a value before any bound on it — a pool id that is
 /// both outside `UserPoolIdType`'s `@pattern` and past its `@length` maximum is reported as
@@ -447,15 +472,92 @@ fn requirement_as_stated(violation: &Violation) -> Violation {
 /// order is [`in_pattern_first_order`], the tree's one statement of it; only the owned
 /// vector the renderers take is rebuilt here.
 ///
+/// A member the request submitted EMPTY is the one exception, and the recorded refusal of an
+/// empty `Username` is where it comes from: a value with no text at all is reported as
+/// missing the `@length` floor FIRST and as outside the expression second — the value that
+/// is not there before the form it does not have — which is also the clause pair that states
+/// no value at all ([`stated_clause`]). The lift is over that one clause of that one member,
+/// so every other member and every other requirement keep the order above.
+///
 /// Nothing but the order changes: each clause, its member path, the value it quotes and its
 /// requirement stay the ones [`requirement_as_stated`] and the framework's own walk wrote,
 /// and the set of clauses is the same one, so a request is never refused for more or fewer
 /// rules than it broke.
 fn in_stated_clause_order(violations: &[Violation]) -> Vec<Violation> {
-    in_pattern_first_order(violations)
+    let expression_first = in_pattern_first_order(violations);
+    // Each member's clauses sit together in that order already, so remembering where each
+    // member was first stated is enough to lift one clause WITHIN its own member: the sort
+    // is stable, so every clause this key cannot separate keeps the place the order above
+    // gave it.
+    let mut first_stated_at: ::std::collections::HashMap<&str, usize> =
+        ::std::collections::HashMap::with_capacity(expression_first.len());
+    let mut keyed: Vec<((usize, bool), &Violation)> = expression_first
+        .iter()
+        .enumerate()
+        .map(|(position, violation)| {
+            let member = *first_stated_at
+                .entry(violation.path.as_str())
+                .or_insert(position);
+            ((member, !states_an_empty_value_floor(violation)), *violation)
+        })
+        .collect();
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed
         .into_iter()
-        .cloned()
+        .map(|(_, violation)| violation.clone())
         .collect()
+}
+
+/// Whether `violation` is the `@length` FLOOR clause an EMPTY submitted value earns, which
+/// is the one clause [`in_stated_clause_order`] lifts ahead of its member's expression.
+///
+/// Decided from the violation itself — the constraint it broke and the value it was found
+/// on — so no member, operation or request shape is named here.
+fn states_an_empty_value_floor(violation: &Violation) -> bool {
+    matches!(violation.kind, ViolationKind::MinLength(_)) && submitted_nothing(violation)
+}
+
+/// Whether the value `violation` was found on is one with no text at all.
+///
+/// A member the request left out is NOT one: the walk hands such a violation over with no
+/// value, which the clause states as the `null` it was, and this is about a member that WAS
+/// submitted, carrying the empty string.
+fn submitted_nothing(violation: &Violation) -> bool {
+    violation.value.as_deref().is_some_and(str::is_empty)
+}
+
+/// The report this endpoint states over `violations`: the framework's own envelope
+/// ([`envelope_over`]) over the clause each violation is stated as ([`stated_clause`]).
+///
+/// The one place both of this service's refusal paths render their message, so a request
+/// refused before a handler ran and one refused by the walk behind this file's own wrapper
+/// cannot be worded two ways.
+fn stated_report(violations: &[Violation]) -> Option<String> {
+    let clauses: Vec<String> = violations.iter().map(stated_clause).collect();
+    envelope_over(&clauses)
+}
+
+/// The clause `violation` is stated as: the framework's own, with the VALUE half dropped
+/// where the request submitted no text to quote.
+///
+/// Amazon Cognito's clause quotes the value a request carried at the refused member, and a
+/// member submitted EMPTY has none to quote: the recorded refusal of an empty `Username`
+/// states `Value at '<member>' failed to satisfy constraint: <requirement>`, with no `''`
+/// between them. The drop is [`valueless_clause`], which takes that half off the
+/// framework's own clause rather than spelling one here, so the requirement, the member path
+/// and the punctuation stay single-homed; a clause whose value half it cannot find keeps the
+/// framework's text rather than losing the clause.
+///
+/// Every other clause is untouched: a value with text is quoted as this service quotes one
+/// ([`quoting_the_submitted_value`]), and an ABSENT member keeps the `Value null at …` the
+/// framework states an absence with.
+fn stated_clause(violation: &Violation) -> String {
+    if submitted_nothing(violation) {
+        if let Some(stated) = valueless_clause(violation) {
+            return stated;
+        }
+    }
+    violation.message()
 }
 
 /// The members of this model whose clause quotes the modelled `@pattern` CHARACTER FOR
@@ -626,6 +728,17 @@ fn absent_user_pool_id_sentence<'v>(
 /// the items a page of that size holds. Only the floor is served: a page size over the
 /// declared maximum asks for more than the listing serves at once, which is not a page it
 /// has, and keeps the framework's refusal.
+///
+/// A fourth is the VALUE of one submitted user attribute, past the maximum an attribute
+/// value may have, on an operation that updates a stored user's attributes
+/// ([`ATTRIBUTE_UPDATE_OPERATIONS`]): Amazon Cognito refuses that request too, but states
+/// the ceiling per ATTRIBUTE — the attribute the request named and the maximum its value
+/// may have — where the constraint walk can only state the member position and quote the
+/// rejected value back. The attribute's NAME is a sibling of the refused value, which no
+/// violation carries, so the request is served through to the handler and refused there
+/// (`crate::state::plan_attribute_update`), which has the submitted pairs and the pool's
+/// schema. Only that one member of those operations: every other value past a declared
+/// maximum keeps the constraint report.
 fn served_despite(operation: &str, violation: &Violation) -> bool {
     let presented_value = !matches!(violation.kind, ViolationKind::MissingRequiredMember);
     (operation == DESCRIBE_USER_POOL_DOMAIN
@@ -637,6 +750,21 @@ fn served_despite(operation: &str, violation: &Violation) -> bool {
         || (operation == LIST_USER_POOL_CLIENTS
             && violation.path == MAX_RESULTS_MEMBER_PATH
             && matches!(violation.kind, ViolationKind::MinValue(_)))
+        || (ATTRIBUTE_UPDATE_OPERATIONS.contains(&operation)
+            && matches!(violation.kind, ViolationKind::MaxLength(_))
+            && states_a_submitted_attribute_value(&violation.path))
+}
+
+/// Whether `path` is the position of the VALUE of one entry of a submitted user-attribute
+/// list, whatever position in the list that entry sat at.
+///
+/// Read off the path's two ends — the member the list arrived in and the member of the
+/// entry the value sat in — so the element's own 1-based position and the collection step
+/// between them belong to the framework's spelling rather than to this rule.
+fn states_a_submitted_attribute_value(path: &str) -> bool {
+    let mut segments = path.split('.');
+    segments.next() == Some(USER_ATTRIBUTES_MEMBER_PATH)
+        && segments.next_back() == Some(ATTRIBUTE_VALUE_MEMBER_PATH)
 }
 
 impl<O> WithSubmittedValues<O>
@@ -752,7 +880,7 @@ where
                     .map(|(violation, echo)| quoting_the_submitted_value(violation, echo))
                     .collect::<Vec<Violation>>(),
             );
-            if let Some(message) = prose.or_else(|| constraints::envelope(&refused)) {
+            if let Some(message) = prose.or_else(|| stated_report(&refused)) {
                 // The framework renders the refusal in this service's own envelope; the
                 // one thing it does not state on an awsJson error is the error shape in
                 // `x-amzn-errortype`, which this service answers on EVERY error, so the
@@ -838,6 +966,12 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             // still needs one of the two routing keys above.
             || (parts.method == http::Method::GET
                 && hosted_logo_route(&parts.uri.to_string()).is_some())
+            // The stylesheet of a level of a pool is fetched by the same
+            // anonymous browser, at the path `UICustomizationType.CSSUrl`
+            // published for it, so a GET of exactly that path is claimed here
+            // too.
+            || (parts.method == http::Method::GET
+                && hosted_css_route(&parts.uri.to_string()).is_some())
             // A pool's well-known documents are fetched by whatever verifier or
             // relying party holds a token this service minted, or bootstraps
             // from the pool's discovery document, which follows the token's
@@ -914,8 +1048,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
                             .map(requirement_as_stated)
                             .collect::<Vec<Violation>>(),
                     );
-                    ::aws_smithy_schema_server::constraints::envelope(&violations)
-                        .unwrap_or_else(|| "invalid request".to_string())
+                    stated_report(&violations).unwrap_or_else(|| "invalid request".to_string())
                 });
                 Some(Refused {
                     code: INVALID_PARAMETER_EXCEPTION.to_string(),
@@ -1042,6 +1175,30 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             response.headers_mut().insert("content-type", media_type);
             return Some(response);
         }
+        if let Some((user_pool_id, client_id, css_version)) = hosted_css_route(req.uri()) {
+            // A path naming no stored stylesheet of that level AT THAT VERSION
+            // is not this route: it falls through to the framework's refusal
+            // rather than answering an empty document. Rendering the STORED
+            // document is a pure read.
+            let css = {
+                let guard = state.lock();
+                guard
+                    .pool(user_pool_id)?
+                    .hosted_css(client_id, css_version)?
+                    .to_string()
+            };
+            let mut response = aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(200).ok()?,
+                ::aws_smithy_types::body::SdkBody::from(css),
+            );
+            // The document is "a plaintext CSS file"
+            // (`SetUICustomization.CSS`), which is the media type a browser
+            // applies a stylesheet from.
+            response
+                .headers_mut()
+                .insert("content-type", "text/css; charset=utf-8");
+            return Some(response);
+        }
         let (user_pool_id, document) = well_known_route(req.uri())?;
         let rendered = {
             let guard = state.lock();
@@ -1142,6 +1299,28 @@ fn hosted_logo_route(uri: &str) -> Option<(&str, &str)> {
         && is_user_pool_id_shaped(user_pool_id)
         && is_client_id_shaped(client_id))
     .then_some((user_pool_id, client_id))
+}
+
+/// The pool, the level and the CSS version whose hosted UI stylesheet `uri`
+/// addresses, for a request path of the form
+/// `/<UserPoolId>/<ClientId>/<CSSVersion>/assets/CSS/custom-css.css`, and `None`
+/// for every other path.
+///
+/// This is the path [`crate::state::hosted_css_url`] builds — the two read the
+/// same [`crate::state::HOSTED_CSS_FILE`], so a locator this service hands out
+/// and the route that serves it cannot drift. Every segment has to have the FORM
+/// this service mints it in, so a path of the same shape addressed to another
+/// mounted service is not mistaken for a locator this service published.
+fn hosted_css_route(uri: &str) -> Option<(&str, &str, &str)> {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let (user_pool_id, tail) = path.strip_prefix('/')?.split_once('/')?;
+    let (client_id, tail) = tail.split_once('/')?;
+    let (css_version, file) = tail.split_once('/')?;
+    (file == crate::state::HOSTED_CSS_FILE
+        && is_user_pool_id_shaped(user_pool_id)
+        && is_client_id_shaped(client_id)
+        && crate::state::is_css_version_shaped(css_version))
+    .then_some((user_pool_id, client_id, css_version))
 }
 
 /// The pool and the job whose user-import CSV upload target `uri` addresses, for
@@ -1275,6 +1454,7 @@ mod tests {
     //! One more thing a wire test cannot see lives here: that the hand-maintained
     //! `wrap_operations!` list is the WHOLE surface.
 
+    use aws_smithy_schema_server::constraints;
     use super::{
         hosted_logo_route, logo_media_type, routes_to_signing_name, unsigned_target_names_shape,
         well_known_route, EmulatedService, ErasedServiceDefinition, WellKnownDocument,
@@ -1709,7 +1889,7 @@ mod tests {
                 .filter(|shape| shape["type"] == "structure")
                 .filter_map(|shape| shape["members"].as_object())
                 .flat_map(|members| members.iter())
-                .filter(|(name, _)| super::constraints::path::member(name) == *member)
+                .filter(|(name, _)| constraints::path::member(name) == *member)
                 .filter_map(|(_, declaration)| {
                     declared_pattern(shapes, declaration["target"].as_str()?)
                 })
@@ -1778,11 +1958,11 @@ mod tests {
             super::USER_POOL_ID_MEMBER
         );
         assert_eq!(
-            super::constraints::path::member(super::USER_POOL_ID_MEMBER),
+            constraints::path::member(super::USER_POOL_ID_MEMBER),
             super::USER_POOL_ID_MEMBER_PATH,
             "the path the sentence keys on must be the one the framework spells {:?} as, got {:?}",
             super::USER_POOL_ID_MEMBER,
-            super::constraints::path::member(super::USER_POOL_ID_MEMBER)
+            constraints::path::member(super::USER_POOL_ID_MEMBER)
         );
     }
 }

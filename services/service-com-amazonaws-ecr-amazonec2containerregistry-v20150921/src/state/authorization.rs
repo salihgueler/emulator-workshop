@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! Who a request to this registry speaks for, and whether a policy in force lets it reach
-//! the images and layers of the repository it names.
+//! the repository it names.
 //!
 //! A private registry's contents are private: every operation of this service is signed
 //! (`smithy_query(query="service_info")`: `authSchemes: [sigv4]`), so every call is made by
 //! a principal, and a principal may only perform an action some policy in force ALLOWS.
-//! Two documents can allow one — the calling principal's identity-based policies, and the
+//! That holds for EVERY request scoped to one repository, whichever part of it the request
+//! reaches — its images and layers, its tags, the documents and configuration it carries,
+//! and the repository itself — and whether the request names that repository by
+//! `repositoryName` or by the `resourceArn` of ECR's tagging operations. Two documents can
+//! allow one — the calling principal's identity-based policies, and the
 //! repository's own resource-based policy, which is what shares a repository's images with a
 //! principal that has no identity-based grant — and with neither the call is refused with
 //! the AWS-common `AccessDeniedException` BEFORE the operation reads or writes anything. So
@@ -57,6 +61,19 @@
 //! decision never depends on whether that repository exists, which is what keeps a refused
 //! caller from learning what this registry holds.
 //!
+//! ## A call addressed to ANOTHER account's registry
+//!
+//! `registryId` is how a request names the registry it addresses, and an Amazon ECR registry
+//! belongs to ONE account: a call naming an account other than this one's reaches into a
+//! registry whose contents that account shares only through its own resource-based policy,
+//! which no identity-based policy written by the caller's account can substitute for. So that
+//! too is an authorization question — a well-formed account id is not a malformed parameter —
+//! and it is refused with the same common error, naming the action asked for and the resource
+//! in the registry that was ADDRESSED: the repository's ARN there, or the wildcard for a
+//! registry-scoped call that names no repository ([`registry_refusal`]). This emulator serves
+//! exactly one account, so no other account's registry is here to carry a policy that could
+//! allow such a call.
+//!
 //! ## The two callers the identity decision cannot refuse
 //!
 //! * **The account's own published credential.** A request whose access key id neither STS
@@ -88,6 +105,12 @@ use std::time::SystemTime;
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
 use ::service_common::iam_authorization::{self as iam, Decision};
+
+/// The decision about WHOSE registry a request addresses, in
+/// `state/authorization/registry_account.rs`: re-exported here, so a handler reaches it as
+/// `crate::state::authorization::…` like the rest of this gate.
+mod registry_account;
+pub use registry_account::*;
 
 /// This service's IAM action prefix: an action is `ecr:<OperationName>` ("Actions defined by
 /// Amazon Elastic Container Registry", IAM Service Authorization Reference), which is also

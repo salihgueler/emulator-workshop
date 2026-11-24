@@ -82,30 +82,55 @@ use crate::ops::describe_host_reservation_offerings::{
 };
 use crate::scaffolded::Scaffolded;
 use crate::state::{
-    MAX_RESOURCE_IDS, deduplicate_ids, host_id_is_well_formed,
+    INVALID_HOST_ID_NOT_FOUND, MAX_RESOURCE_IDS, deduplicate_ids, host_id_is_well_formed,
     host_instance_family, host_is_released, invalid_parameter_value, missing_parameter,
     require_service_state, unresolvable_host_ids_message,
 };
 
-/// `InvalidHostId.Malformed` (HTTP 400): the request named a Dedicated Host id this operation
-/// cannot resolve, so there is nothing to price a reservation for.
+/// The code THIS operation is recorded answering a host id EC2 never issued to the account:
+/// `InvalidHostId.Malformed`.
 ///
-/// ONE code and ONE wording for both halves of an unresolvable id — a value that is not a
-/// host id at all, and one inside the host id form the account holds no host under — because
-/// the recorded contract for the purchase PREVIEW answers the malformed half for an id it
-/// cannot resolve: to this validator an id it never issued this account is not an id,
-/// whatever its shape. The same reading `crate::ops::move_capacity_reservation_instances` is
-/// recorded making of a Capacity Reservation id.
+/// A spelling of its own beside [`crate::state::INVALID_HOST_ID_MALFORMED`]'s
+/// `InvalidHostID.Malformed`, named here rather than written at the call site because which of
+/// the two an operation answers is a fact OF that operation: the Dedicated Host operations
+/// themselves answer the crate constant, while this preview's recorded refusals carry this
+/// one, in the set sentence ([`unresolvable_host_ids_message`]). The same per-operation split
+/// `crate::ops::purchase_host_reservation` records for its own not-found half.
+const INVALID_HOST_ID_MALFORMED_IN_PREVIEW: &str = "InvalidHostId.Malformed";
+
+/// HTTP 400 [`INVALID_HOST_ID_MALFORMED_IN_PREVIEW`]: the request named a value this account
+/// was never issued as a Dedicated Host id, so validation has nothing to price a reservation
+/// for.
 ///
-/// The preview prices a reservation for the whole `HostIdSet`, so the sentence names that SET
-/// — the wording the recorded refusal carries, through the crate's one sentence for it
-/// ([`unresolvable_host_ids_message`]), which `crate::ops::purchase_host_reservation` answers
-/// for the same member. The CODE is this operation's own spelling:
-/// `crate::ops::purchase_host_reservation` is recorded answering `InvalidHostID.Malformed`
-/// for a value outside the id form, so each operation answers the one it was recorded with.
-fn host_ids_not_valid(host_id_set: &[String]) -> GetHostReservationPurchasePreviewError {
+/// The VALIDATION half of an id this preview cannot accept, which is a different answer from
+/// the existence half ([`hosts_not_found`]): a value EC2 could never have issued — one outside
+/// the published digit counts or alphabet ([`host_id_is_well_formed`]) — and a value in the
+/// printed form that this account was never handed are both request defects, and that is all
+/// this refusal says.
+///
+/// The sentence names that SET, through the crate's one sentence for a set of ids it could not
+/// resolve ([`unresolvable_host_ids_message`]) — which
+/// `crate::ops::purchase_host_reservation` answers for the same member.
+fn host_ids_malformed(host_id_set: &[String]) -> GetHostReservationPurchasePreviewError {
     Scaffolded::service_error(
-        "InvalidHostId.Malformed",
+        INVALID_HOST_ID_MALFORMED_IN_PREVIEW,
+        400,
+        unresolvable_host_ids_message(host_id_set.iter().map(String::as_str)),
+    )
+}
+
+/// `InvalidHostID.NotFound` (HTTP 400): every id the request named is one this account WAS
+/// issued, and at least one of them names no host it still holds — a host it has given back,
+/// whose id "can no longer be specified in another request" (`ReleaseHosts`).
+///
+/// The EXISTENCE half, reached only once validation above has passed: an id this account was
+/// handed and has released is a host that is GONE rather than an input a caller got wrong —
+/// which is what this operation's recorded refusal of a released host answers, under the code
+/// EC2 publishes for it ([`INVALID_HOST_ID_NOT_FOUND`]). The sentence is the SET's, like the
+/// validation half's, because the preview prices the whole `HostIdSet`.
+fn hosts_not_found(host_id_set: &[String]) -> GetHostReservationPurchasePreviewError {
+    Scaffolded::service_error(
+        INVALID_HOST_ID_NOT_FOUND,
         400,
         unresolvable_host_ids_message(host_id_set.iter().map(String::as_str)),
     )
@@ -201,36 +226,45 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         }
         // A value that is not a Dedicated Host id at all names no host in ANY account, so it
-        // is refused for its FORM before anything is looked up — with the same code and the
-        // same sentence an id the account holds no host under gets, since this operation's
-        // validator does not tell the two apart.
+        // is refused by VALIDATION — before anything is looked up, because there is no id to
+        // look up. The rest of validation needs the account's hosts, so it is taken below.
         if input
             .host_id_set
             .iter()
             .any(|host_id| !host_id_is_well_formed(host_id))
         {
-            return Err(host_ids_not_valid(&input.host_id_set));
+            return Err(host_ids_malformed(&input.host_id_set));
         }
         let host_ids = deduplicate_ids(&input.host_id_set);
 
         let state = require_service_state(&*self.engine)?;
         let store = state.lock();
 
-        // "You must have ACTIVE Dedicated Hosts in your account before you purchase a
-        // reservation": a host the account does not hold, and one it has given back — whose
-        // id "can no longer be specified in another request" (`ReleaseHosts`) — is not one a
-        // reservation can be priced for, and each is answered the same code and sentence a
-        // value outside the host id form gets ([`host_ids_not_valid`]). Asked BEFORE the
-        // offering is read, because a preview for a host that is not there cannot be priced
-        // whatever offering it names — which is the order this operation's recorded refusal
-        // shows.
-        if host_ids.iter().any(|host_id| {
-            store
-                .dedicated_hosts
-                .get(host_id.as_str())
-                .is_none_or(host_is_released)
-        }) {
-            return Err(host_ids_not_valid(&input.host_id_set));
+        // ONE decision per id, over the record the store holds for it — the two halves of this
+        // operation's contract read off the same lookup, so they cannot disagree about which
+        // ids the account was issued. Taken BEFORE the offering is read, because a preview for
+        // a host that is not there cannot be priced whatever offering it names.
+        //
+        // * NO RECORD AT ALL: the second half of validation. An id in the printed form that
+        //   this account was NEVER ISSUED is still a value EC2's own id validation does not
+        //   accept — there is nothing whose state could be reported — so it is answered the
+        //   same way as a value outside the form, which is what this operation's recorded
+        //   refusal of a made-up `h-` id carries.
+        // * A RECORD THE ACCOUNT GAVE BACK: "you must have ACTIVE Dedicated Hosts in your
+        //   account before you purchase a reservation". A released host — whose id "can no
+        //   longer be specified in another request" (`ReleaseHosts`), while a describe still
+        //   reports the record, which is what keeps this half reachable — is not one a
+        //   reservation can be priced for, and it is answered the not-found half, since the id
+        //   itself is one this account really held.
+        let mut released_host = false;
+        for host_id in &host_ids {
+            match store.dedicated_hosts.get(host_id.as_str()) {
+                None => return Err(host_ids_malformed(&input.host_id_set)),
+                Some(host) => released_host |= host_is_released(host),
+            }
+        }
+        if released_host {
+            return Err(hosts_not_found(&input.host_id_set));
         }
 
         // "The offering ID of the reservation" (`$OfferingId`): an id no entry of the

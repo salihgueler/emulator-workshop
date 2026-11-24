@@ -76,6 +76,64 @@ impl Catalog {
     }
 }
 
+/// The name of the database an account's Data Catalog HAS: a Data Catalog holds a
+/// `default` database that no `CreateDatabase` wrote — it is part of what a Data Catalog
+/// is, and it is where a query layer resolves a name that qualifies no database (Athena's
+/// `QueryExecutionContext$Database` "if none is specified" case).
+pub const CATALOG_DEFAULT_DATABASE: &str = "default";
+
+/// The Data Catalogs this store holds, keyed by `CatalogId` — the account's own already
+/// holding its [`CATALOG_DEFAULT_DATABASE`] database.
+///
+/// That database is part of the store's INITIAL state rather than something a request
+/// brings into existence: a Data Catalog HAS it, so it is written when the store is
+/// materialised — the way the store's own migration stamp takes its instant then
+/// ([`CatalogStatusStamp`]) — and by no operation afterwards, so no read has to write
+/// anything to answer for it and every reader sees the same record. It is a stored
+/// [`DatabaseEntry`] like any other database's, which is what keeps one catalog ONE
+/// record: the reads report it, a `CreateTable` may write a table into it, a delete
+/// removes it, and it occupies one of the catalog's database slots
+/// ([`Catalog::can_store_database`]) — no path has to know that this database came from
+/// anywhere else.
+#[derive(Debug)]
+pub struct Catalogs(HashMap<String, Catalog>);
+
+impl Default for Catalogs {
+    fn default() -> Self {
+        let catalog_id = resolve_catalog_id(None);
+        let entry = DatabaseEntry::from_input(
+            &DatabaseInput {
+                name: CATALOG_DEFAULT_DATABASE.to_string(),
+                ..DatabaseInput::default()
+            },
+            &catalog_id,
+            None,
+            SystemTime::now(),
+        );
+        let catalog = Catalog {
+            databases: HashMap::from([(fold_name(CATALOG_DEFAULT_DATABASE), entry)]),
+            ..Catalog::default()
+        };
+        Self(HashMap::from([(catalog_id, catalog)]))
+    }
+}
+
+/// The map itself, so every reader and writer of the catalogs reaches it exactly as it did
+/// when the field was the map: this type adds the store's initial content, not an API.
+impl ::std::ops::Deref for Catalogs {
+    type Target = HashMap<String, Catalog>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ::std::ops::DerefMut for Catalogs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// `CatalogImportStatus$ImportedBy` of a Data Catalog: the service's own marker, reported
 /// in place of "the name of the person who initiated the migration" because the migration
 /// status of a Data Catalog this service serves is one the SERVICE set — no request it
@@ -182,9 +240,9 @@ pub struct CatalogDefinition {
     pub update_time: SystemTime,
     /// The create's `Tags`, which the `Catalog` shape does not carry.
     ///
-    /// Kept so the create does not discard what the client sent, but not yet reachable
-    /// through the tagging operations: [`TaggedResourceKind`] carries no catalog variant,
-    /// and that table is what every tag lookup resolves an ARN against.
+    /// This is the record the TAGGING operations resolve a catalog resource's ARN to
+    /// ([`TaggedResourceKind::Catalog`]), so the tags a create recorded are the ones
+    /// `GetTags` reports for it.
     pub tags: HashMap<String, String>,
 }
 
@@ -277,6 +335,49 @@ impl CatalogDefinition {
             CATALOG_TYPE_NATIVE
         }
     }
+
+    /// Whether this catalog's databases live in a source OUTSIDE the Glue Data Catalog,
+    /// i.e. its definition names a `FederatedCatalog`.
+    ///
+    /// Narrower than [`Self::catalog_type`] on purpose: a catalog that names a
+    /// `TargetRedshiftCatalog` holds RESOURCE LINKS to another catalog's databases — its own
+    /// definition is still this Data Catalog's record — while a federated catalog's
+    /// definition is the federation's, which is what the write of a catalog's properties is
+    /// refused against ([`messages::FEDERATED_CATALOG_NOT_UPDATABLE`]).
+    pub fn is_federated(&self) -> bool {
+        self.federated_catalog.is_some()
+    }
+
+    /// Apply an `UpdateCatalog` request's `CatalogInput` to this stored catalog, as served
+    /// at `now`.
+    ///
+    /// `CatalogInput` is "a `CatalogInput` object specifying the new properties of an
+    /// existing catalog" (`UpdateCatalogRequest$CatalogInput`) — the WHOLE client-settable
+    /// definition, the same shape the create submitted — so the update STATES the definition
+    /// rather than merging into it: every member it carries is written and every member it
+    /// omits is cleared, which is the one way a caller takes a description or a property map
+    /// off a catalog. A connection update reads its own whole-definition input the same way
+    /// ([`ConnectionEntry::apply_input`]).
+    ///
+    /// The members no `CatalogInput` carries are not this request's to change: the catalog's
+    /// `Name` and `CatalogId` address it, `CreateTime` is the instant of the create and never
+    /// moves, and the create's tags are written through the tagging operations.
+    /// `UpdateTime` becomes `now`, since it is "the time at which the catalog was last
+    /// updated" (`Catalog$UpdateTime`).
+    pub fn apply_input(&mut self, input: &CatalogInput, now: SystemTime) {
+        self.description = input.description.clone();
+        self.parameters = input.parameters.clone();
+        self.federated_catalog = input.federated_catalog.clone();
+        self.target_redshift_catalog = input.target_redshift_catalog.clone();
+        self.catalog_properties = input.catalog_properties.clone();
+        self.create_table_default_permissions = input.create_table_default_permissions.clone();
+        self.create_database_default_permissions =
+            input.create_database_default_permissions.clone();
+        self.allow_full_table_external_data_access = input
+            .allow_full_table_external_data_access
+            .clone();
+        self.update_time = now;
+    }
 }
 
 /// The Lake Formation default-permission grants a READ reports, from what is stored.
@@ -341,10 +442,12 @@ pub fn to_catalog_properties_output(
 /// answered and the one a later read reports are the same string.
 #[derive(Debug, Clone)]
 pub struct ResourcePolicyEntry {
-    /// `PolicyInJson`: "the requested policy document, in JSON format", exactly as the
-    /// write carried it \u2014 a policy is reported as stored, never re-serialised.
+    /// `PolicyInJson`: "the requested policy document, in JSON format" — the document the
+    /// write carried, in the layout the service reports it in
+    /// ([`render_policy_document`]), so every read of this attachment reports one text.
     pub policy_in_json: String,
-    /// `PolicyHash`: the hash of [`Self::policy_in_json`], from [`policy_hash`].
+    /// `PolicyHash`: the token minted for the write that stored this document, from
+    /// [`new_policy_hash`].
     pub policy_hash: String,
     /// `CreateTime`: "the date and time at which the policy was created" \u2014 the instant the
     /// FIRST write attached a policy to this resource, kept across later writes.
@@ -358,7 +461,7 @@ impl ResourcePolicyEntry {
     /// same.
     pub fn new(policy_in_json: String, now: SystemTime) -> Self {
         Self {
-            policy_hash: policy_hash(&policy_in_json),
+            policy_hash: new_policy_hash(),
             policy_in_json,
             create_time: now,
             update_time: now,
@@ -367,33 +470,47 @@ impl ResourcePolicyEntry {
 
     /// Replace this record's document with the one a later write carried, at `now`.
     ///
-    /// The document is replaced whole and the hash recomputed from it, while
+    /// The document is replaced whole and a new `PolicyHash` minted for the write, while
     /// [`Self::create_time`] stays where the first write put it: the policy is the same
     /// attachment, rewritten.
     pub fn replace_document(&mut self, policy_in_json: String, now: SystemTime) {
-        self.policy_hash = policy_hash(&policy_in_json);
+        self.policy_hash = new_policy_hash();
         self.policy_in_json = policy_in_json;
         self.update_time = now;
     }
 }
 
-/// The `PolicyHash` of a policy document: the SHA-256 of the document, lowercase
-/// hexadecimal.
-///
-/// Derived from the document's CONTENT, which is what the member is for: it is "the hash
-/// value returned when the previous policy was set using `PutResourcePolicy`", whose
-/// "purpose is to prevent concurrent modifications of a policy"
-/// (`PutResourcePolicyRequest$PolicyHashCondition`) \u2014 so the same document always hashes
-/// to the same value, and a document changed in any way hashes to a different one. Glue
-/// publishes no digest for it, so the algorithm is this emulator's; the 64 hexadecimal
-/// characters are inside `HashString`'s `length 1..255` and match its pattern.
-///
-/// This is not a per-run value and not a credential: it is computed from the request's
-/// own document, so two runs that attach the same policy report the same hash.
-pub fn policy_hash(policy_in_json: &str) -> String {
-    use ::sha2::Digest;
+/// How many `PolicyHash` tokens this process has minted. A nonce source for
+/// [`new_policy_hash`], exactly as the counters beside it are for the other ids this crate
+/// mints.
+static MINTED_POLICY_HASHES: ::std::sync::atomic::AtomicU64 =
+    ::std::sync::atomic::AtomicU64::new(0);
 
-    ::hex::encode(::sha2::Sha256::digest(policy_in_json.as_bytes()))
+/// How many 64-bit words a `PolicyHash` carries: two, i.e. 128 bits.
+const POLICY_HASH_WORDS: usize = 2;
+
+/// A fresh `PolicyHash`: the OPAQUE token identifying the policy a write has just attached.
+///
+/// It is what the member is for — "the hash value returned when the previous policy was set
+/// using `PutResourcePolicy`", whose "purpose is to prevent concurrent modifications of a
+/// policy" (`PutResourcePolicyRequest$PolicyHashCondition`) — so what it has to satisfy is
+/// that a client holding it can tell whether the policy has been written since: it is minted
+/// per WRITE, stored on the attachment, reported unchanged by every read of that attachment
+/// until the next write, and never minted twice. Glue publishes no algorithm behind the
+/// member, and a token the service mints is not something a client can compute, so nothing
+/// here is derived from the document; the value is the 128 bits [`super::mint_hex_id`] draws,
+/// base64-encoded the way this service's own token is spelled, which is inside
+/// `HashString`'s `length 1..255` and matches its pattern.
+///
+/// This names a RESOURCE's version, not a credential: a credential would come from the
+/// credential store, never from here.
+pub fn new_policy_hash() -> String {
+    let drawn = super::mint_hex_id(&MINTED_POLICY_HASHES, POLICY_HASH_WORDS);
+    // The draw is rendered hexadecimal, so its bytes are read back before they are spelled
+    // again; a draw this crate made is always valid hexadecimal, and the fallback keeps a
+    // request path alive rather than panicking on something unreachable.
+    let bytes = ::hex::decode(&drawn).unwrap_or_else(|_| drawn.clone().into_bytes());
+    ::base64::Engine::encode(&::base64::engine::general_purpose::STANDARD, bytes)
 }
 
 /// The resource whose policy a resource-policy request addresses: the `ResourceArn` it
@@ -682,6 +799,16 @@ pub struct TableEntry {
     /// same type is a duplicate rather than an overwrite, and why dropping the table drops
     /// its optimizers with it. Ordered by type, so a reader has one deterministic order.
     pub optimizers: BTreeMap<String, TableOptimizerEntry>,
+    /// The business glossary terms the business catalog holds against this table, in the
+    /// order the associations added them.
+    ///
+    /// A Data Catalog table is indexed as an ASSET of the business catalog, addressed by its
+    /// own ARN, so `AssociateGlossaryTerms` against that ARN writes here and a read of that
+    /// asset reports them ([`ComAmazonawsGlueAwsglueState::catalog_entity_asset`]). They live
+    /// ON the table because the table is the entity the terms are attached to: dropping the
+    /// table drops its associations with it, and a write of its definition leaves them where
+    /// they are ([`Self::apply_input`] does not touch them).
+    pub glossary_terms: Vec<String>,
 }
 
 /// One stored table optimizer: the configuration a create or update wrote for one
@@ -931,6 +1058,11 @@ pub enum PartitionCreateRefusal {
     /// name a slice of this table. Carries neither count, because the refusal discloses
     /// neither ([`messages::PARTITION_KEYS_DO_NOT_MATCH_VALUES`]).
     ValuesDoNotMatchPartitionKeys,
+    /// The table declares NO partition keys, so it holds no partitions at all and no value
+    /// list can name a slice of it. Worded apart from the arity mismatch above
+    /// ([`messages::PARTITIONS_IN_UNPARTITIONED_TABLE`]), because the service states the
+    /// two conditions in two sentences.
+    TableHasNoPartitionKeys,
     /// The table already holds a partition with those values.
     AlreadyExists,
     /// The store cannot hold another partition ([`MAX_PARTITIONS_PER_TABLE`],
@@ -947,7 +1079,9 @@ impl PartitionCreateRefusal {
     /// raises.
     pub fn error_code(&self) -> &'static str {
         match self {
-            Self::ValuesRequired | Self::ValuesDoNotMatchPartitionKeys => "InvalidInputException",
+            Self::ValuesRequired
+            | Self::ValuesDoNotMatchPartitionKeys
+            | Self::TableHasNoPartitionKeys => "InvalidInputException",
             Self::AlreadyExists => "AlreadyExistsException",
             Self::LimitExceeded { .. } => "ResourceNumberLimitExceededException",
         }
@@ -961,6 +1095,9 @@ impl PartitionCreateRefusal {
             Self::ValuesDoNotMatchPartitionKeys => {
                 messages::PARTITION_KEYS_DO_NOT_MATCH_VALUES.to_string()
             }
+            Self::TableHasNoPartitionKeys => {
+                messages::PARTITIONS_IN_UNPARTITIONED_TABLE.to_string()
+            }
             Self::AlreadyExists => messages::PARTITION_ALREADY_EXISTS.to_string(),
             Self::LimitExceeded { limit } => {
                 format!("the Data Catalog already holds the maximum of {limit} partitions")
@@ -971,6 +1108,26 @@ impl PartitionCreateRefusal {
     /// This refusal as the per-item error shape a batch reports it in.
     pub fn to_error_detail(self) -> ErrorDetail {
         catalog_error_detail(self.error_code(), self.message())
+    }
+
+    /// The refusal a list of `values` values earns on a table declaring `partition_keys`
+    /// partition keys, or `None` where the two line up and the list names a slice of that
+    /// table.
+    ///
+    /// The ONE place the two arity refusals are told apart, so the single-partition create
+    /// and the batch create — which judges every item before it applies any of them —
+    /// answer the same sentence for the same table: a table declaring no partition keys
+    /// holds no partitions at all, whatever was sent, while a partitioned table refuses the
+    /// lists whose length is not its key count.
+    pub fn for_value_count(partition_keys: usize, values: usize) -> Option<Self> {
+        if values == partition_keys {
+            return None;
+        }
+        Some(if partition_keys == 0 {
+            Self::TableHasNoPartitionKeys
+        } else {
+            Self::ValuesDoNotMatchPartitionKeys
+        })
     }
 }
 
@@ -1157,9 +1314,9 @@ impl PartitionEntry {
             // descriptor the same way.
             storage_descriptor: self.storage_descriptor.as_ref().map(to_storage_descriptor),
             // Reported the way a table's own properties are
-            // ([`to_definition_parameters`]): a partition is a definition the catalog
-            // holds, so the properties it declares none of are an empty set.
-            parameters: to_definition_parameters(self.parameters.as_ref()),
+            // ([`stored_definition_parameters`]): a partition is a definition the catalog
+            // holds as it was written, so a partition that declares no property has none.
+            parameters: stored_definition_parameters(self.parameters.as_ref()),
             last_analyzed_time: self.last_analyzed_time,
             catalog_id: Some(table.catalog_id.clone()),
         }
@@ -1237,6 +1394,9 @@ impl TableEntry {
             // Nor any optimizer: an optimizer of a table arrives through
             // `CreateTableOptimizer`, which addresses a table that already exists.
             optimizers: BTreeMap::new(),
+            // Nor any glossary term: the business catalog attaches one to the table a
+            // caller names, so a freshly created table carries none.
+            glossary_terms: Vec::new(),
         }
     }
 
@@ -1319,8 +1479,10 @@ impl TableEntry {
         if values.is_empty() {
             return Err(PartitionCreateRefusal::ValuesRequired);
         }
-        if values.len() != self.partition_key_count() {
-            return Err(PartitionCreateRefusal::ValuesDoNotMatchPartitionKeys);
+        if let Some(refusal) =
+            PartitionCreateRefusal::for_value_count(self.partition_key_count(), values.len())
+        {
+            return Err(refusal);
         }
         if self.partitions.contains_key(&values) {
             return Err(PartitionCreateRefusal::AlreadyExists);
@@ -1510,8 +1672,9 @@ impl TableEntry {
     /// what a read of a table whose history restarted (a `DeleteTable` and a create under
     /// the same name) addresses with an id of the old history.
     ///
-    /// Shared by every operation that resolves one version by id, so the read and the
-    /// single-version delete cannot word one miss two ways.
+    /// Shared by both operations that raise a version miss as an EXCEPTION, so the read and
+    /// the single-version delete cannot word one miss two ways; the batch, which reports it
+    /// in band instead, goes through [`Self::batch_version_miss_message`].
     ///
     /// Both sentences are RECORDED, on two reads of the SAME table in one wire fixture
     /// (`glue-table-versioning-and-column-statistics`, its two version reads): the one that
@@ -1520,14 +1683,43 @@ impl TableEntry {
     /// A later recording that showed the split anywhere else is the first thing to re-check
     /// here.
     pub fn version_miss_message(&self, version: Option<u64>) -> &'static str {
-        let minted = version.is_some_and(|wanted| {
-            parse_version_counter(&self.version_id).is_some_and(|current| wanted <= current)
-        });
-        if minted {
+        if self.minted_version(version) {
             messages::TABLE_VERSION_NOT_FOUND
         } else {
             messages::VERSION_NOT_FOUND
         }
+    }
+
+    /// How this table words the miss of ONE of its versions INSIDE the batch delete, whose
+    /// per-item record reports the failure in band at 200
+    /// (`TableVersionError$ErrorDetail$ErrorMessage`).
+    ///
+    /// The same split [`Self::version_miss_message`] makes, over the same two conditions, so
+    /// the batch cannot disagree with the single-version operations about WHICH miss an id
+    /// earns. What differs is the sentence a version the table once MINTED earns: the batch
+    /// states the version it is about ([`messages::batch_table_version_not_found`], over the
+    /// `VersionId` the item sent, exactly as sent), where the single-version read and delete
+    /// answer their constant. An id the table NEVER minted earns the one sentence both
+    /// forms word that condition with.
+    pub fn batch_version_miss_message(&self, version: Option<u64>, requested: &str) -> String {
+        if self.minted_version(version) {
+            messages::batch_table_version_not_found(requested)
+        } else {
+            messages::VERSION_NOT_FOUND.to_string()
+        }
+    }
+
+    /// Whether `version` is an id this table ever MINTED: "Each version is incremented by 1"
+    /// (`GetTableVersionRequest$VersionId`), so an id at or below the counter the live
+    /// definition carries stood for a definition of this table, and one above it never did.
+    ///
+    /// The ONE place that condition is read, so every wording of a version miss
+    /// ([`Self::version_miss_message`], [`Self::batch_version_miss_message`]) tells the two
+    /// apart the same way.
+    fn minted_version(&self, version: Option<u64>) -> bool {
+        version.is_some_and(|wanted| {
+            parse_version_counter(&self.version_id).is_some_and(|current| wanted <= current)
+        })
     }
 
     /// The key material the write that stored the definition of ONE of this table's
@@ -1634,8 +1826,8 @@ impl TableEntry {
             view_expanded_text: self.view_expanded_text.clone(),
             table_type: self.table_type.clone(),
             // The table's own key-value properties, reported the way the catalog reports
-            // the properties of any definition it holds ([`to_definition_parameters`]).
-            parameters: to_definition_parameters(self.parameters.as_ref()),
+            // the properties of any definition it holds ([`stored_definition_parameters`]).
+            parameters: stored_definition_parameters(self.parameters.as_ref()),
             created_by: self.created_by.clone(),
             is_registered_with_lake_formation: false,
             target_table: self.target_table.clone(),
@@ -1701,10 +1893,10 @@ pub fn database_identity(answered: &Database) -> Database {
 /// table" — both are part of the definition the catalog holds, so a descriptor that lists
 /// no column and defines no sort order has an EMPTY list of each rather than an unknown
 /// one, and the catalog reports `[]`. A client that iterates either then loops zero times
-/// instead of having to handle an absent member. The same holds for the two key-value
-/// PROPERTY maps of a stored descriptor — `StorageDescriptor$Parameters` "the
-/// user-supplied properties in key-value form" and `SerDeInfo$Parameters` — which are
-/// reported through [`to_definition_parameters`].
+/// instead of having to handle an absent member. The two key-value PROPERTY maps of a
+/// stored descriptor — `StorageDescriptor$Parameters` "the user-supplied properties in
+/// key-value form" and `SerDeInfo$Parameters` — are USER-SUPPLIED, so they are reported
+/// only where the definition supplies them ([`stored_definition_parameters`]).
 ///
 /// A SerDe is projected only when the descriptor stores one: the catalog determines the
 /// properties OF a SerDe it holds, not whether the descriptor has one. Every other member
@@ -1715,36 +1907,48 @@ pub fn to_storage_descriptor(stored: &StorageDescriptor) -> StorageDescriptor {
     StorageDescriptor {
         columns: Some(stored.columns.clone().unwrap_or_default()),
         sort_columns: Some(stored.sort_columns.clone().unwrap_or_default()),
-        parameters: to_definition_parameters(stored.parameters.as_ref()),
+        parameters: stored_definition_parameters(stored.parameters.as_ref()),
         serde_info: stored.serde_info.as_ref().map(to_serde_info),
         ..stored.clone()
     }
 }
 
 /// Project a stored `SerDeInfo` the way the Data Catalog reports one: its
-/// serialization/deserialization properties are part of the definition the catalog holds,
-/// so they are reported as a map ([`to_definition_parameters`]) and its name and
-/// serialization library exactly as they were stored.
+/// serialization/deserialization properties are those the definition supplied
+/// ([`stored_definition_parameters`]) and its name and serialization library exactly as
+/// they were stored.
 pub fn to_serde_info(stored: &SerDeInfo) -> SerDeInfo {
     SerDeInfo {
-        parameters: to_definition_parameters(stored.parameters.as_ref()),
+        parameters: stored_definition_parameters(stored.parameters.as_ref()),
         ..stored.clone()
     }
 }
 
 /// The `Parameters` map of a stored definition, as the Data Catalog reports it: the
-/// properties that were stored, and an EMPTY map for a definition that carries none.
+/// properties the definition was WRITTEN with, and nothing at all for a definition that
+/// supplied none.
 ///
-/// The key-value properties of a table, of a partition and of the storage a definition
-/// describes are part of the definition the catalog holds — "these key-value pairs define
+/// Every one of these maps is the client's to supply — "these key-value pairs define
 /// properties associated with the table" (`Table$Parameters`), the partition parameters
 /// (`Partition$Parameters`), "the user-supplied properties in key-value form"
-/// (`StorageDescriptor$Parameters`) — so a definition that declares no property has an
-/// empty set of them rather than an unknown one, exactly as a descriptor that lists no
-/// column has an empty column list. Reporting `{}` lets a client read or merge the map
-/// without telling "no properties" apart from "member not returned".
-pub fn to_definition_parameters(
+/// (`StorageDescriptor$Parameters`), `SerDeInfo$Parameters` — and none of them carries a
+/// modelled `@default`, so the catalog neither invents one nor drops one: a map the write
+/// supplied is reported as supplied, an explicitly empty map included, and a map no write
+/// ever supplied stays ABSENT. A client that diffs a read of a definition against the input
+/// it submitted then sees no property it never set.
+///
+/// A registration that is defined by a WHOLE table object rather than by the members a
+/// client sent — a Hive metastore client's, which is how an Athena `CREATE EXTERNAL TABLE`
+/// reaches this catalog — materialises these maps when it STORES the definition
+/// ([`super::hive_registration`]), so such a table is read back with them present without
+/// this projection inventing them for every other table.
+///
+/// It is therefore a plain clone of what is stored. The projection stays NAMED, and every
+/// reader of one of the four maps goes through it, so there is one place the rule above is
+/// stated and one place a reading that departed from it would have to be written.
+#[inline]
+pub fn stored_definition_parameters(
     stored: Option<&HashMap<String, String>>,
 ) -> Option<HashMap<String, String>> {
-    Some(stored.cloned().unwrap_or_default())
+    stored.cloned()
 }

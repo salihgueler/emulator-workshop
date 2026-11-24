@@ -623,6 +623,39 @@ pub fn invalid_snapshot_id_not_found<E>(snapshot_id: &str) -> crate::scaffolded:
     )
 }
 
+/// EC2's OTHER sentence for a value it cannot read as a snapshot id: `The snapshot ID '<id>' is
+/// malformed` — the one that names the RESOURCE the id was given for rather than the parameter
+/// that carried it.
+///
+/// It is what AWS answered the recorded `ResetSnapshotAttribute` call behind
+/// `issues/.../20261105T021000Z-ec2-modifysnapshotattribute-stub.md`, and the same sentence a
+/// Recycle Bin restore answers for every id it cannot resolve in the bin
+/// ([`snapshot_id_not_in_recycle_bin`], where that evidence is cited) — so it is built in ONE
+/// place and those two cannot word it differently. Which of the crate's sentences an operation
+/// answers is a fact of that operation, recorded by its caller: a fast snapshot restore answers
+/// [`snapshot_id_malformed_message`] and the attribute READ its own parameter layer's
+/// ([`snapshot_id_is_not_an_issued_id`]).
+///
+/// The one variable part is the value the request sent, held to the crate's one bound on an
+/// echoed caller value ([`echoed_resource_id`]).
+pub fn snapshot_id_malformed_resource_message(snapshot_id: &str) -> String {
+    format!(
+        "The snapshot ID '{}' is malformed",
+        echoed_resource_id(snapshot_id)
+    )
+}
+
+/// Refuse a value that is no snapshot id in the words that name the RESOURCE it was given for:
+/// HTTP 400 [`INVALID_SNAPSHOT_ID_MALFORMED`], the sentence
+/// [`snapshot_id_malformed_resource_message`] builds.
+pub fn invalid_snapshot_id_malformed<E>(snapshot_id: &str) -> crate::scaffolded::Scaffolded<E> {
+    crate::scaffolded::Scaffolded::service_error(
+        INVALID_SNAPSHOT_ID_MALFORMED,
+        400,
+        snapshot_id_malformed_resource_message(snapshot_id),
+    )
+}
+
 /// Whether `id` is a well-formed EBS snapshot id — one EC2 could have ISSUED.
 ///
 /// A snapshot id is `snap-` followed by 8 or 17 lowercase hexadecimal digits — the short
@@ -1804,10 +1837,21 @@ pub struct VerifiedAccessEndpointRecord {
     pub pending: Option<ClockTransition<&'static str>>,
     /// "The Verified Access policy document"
     /// (`CreateVerifiedAccessEndpointRequest$PolicyDocument`), which the modelled endpoint
-    /// shape carries no member for: `GetVerifiedAccessEndpointPolicy` is what reports it
-    /// (still a scaffold stub with its own open issue). Kept here so the document the create
-    /// accepted is the one that reader will answer with, rather than dropped on the floor.
+    /// shape carries no member for: `GetVerifiedAccessEndpointPolicy` is what reports it, and
+    /// `ModifyVerifiedAccessEndpointPolicy` the one call that replaces it. Kept here so the
+    /// document the create accepted is the one that reader will answer with, rather than
+    /// dropped on the floor. Whether that document is in force is the STATUS beside it
+    /// ([`Self::policy_enabled`]), because `ModifyVerifiedAccessEndpointPolicy` takes
+    /// `PolicyEnabled` as its own member and can turn it off while the document stays.
     pub policy_document: Option<String>,
+    /// "The status of the Verified Access policy"
+    /// (`GetVerifiedAccessEndpointPolicyResult$PolicyEnabled`), the second fact the endpoint
+    /// shape carries no member for: whether the document above is in force. A create takes no
+    /// member for it, so an endpoint the create was given a document for has its policy in
+    /// force and one created without a document has none;
+    /// `ModifyVerifiedAccessEndpointPolicy` is the one call that turns it on or off
+    /// ([`VerifiedAccessEndpointPolicyModification`]).
+    pub policy_enabled: bool,
 }
 
 /// One stored Verified Access group: the modelled shape every operation that reports one
@@ -1819,9 +1863,16 @@ pub struct VerifiedAccessGroupRecord {
     pub view: crate::ops::types::VerifiedAccessGroup,
     /// "The Verified Access policy document"
     /// (`CreateVerifiedAccessGroupRequest$PolicyDocument`), which the modelled group shape
-    /// carries no member for: `GetVerifiedAccessGroupPolicy` is what reports it (still a
-    /// scaffold stub with its own open issue). Kept here so the document the create accepted
-    /// is the one that reader will answer with, rather than dropped on the floor.
+    /// carries no member for: `GetVerifiedAccessGroupPolicy` is what reports it. Kept here so
+    /// the document the create accepted is the one that reader answers with, rather than
+    /// dropped on the floor.
+    ///
+    /// The STATUS that reader answers beside it is read off this document, because a create
+    /// takes no status of its own: a group holds a policy exactly when it holds a document for
+    /// one. `ModifyVerifiedAccessGroupPolicy` takes `PolicyEnabled` and `PolicyDocument` as
+    /// SEPARATE members, so the writer that implements that operation has to keep the status
+    /// beside this document rather than let it stay derived, or a group whose policy was
+    /// disabled without its document being cleared would report the wrong status.
     pub policy_document: Option<String>,
 }
 

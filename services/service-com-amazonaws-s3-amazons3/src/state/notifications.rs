@@ -53,11 +53,34 @@
 //! ([`super::destination_encryption`]). It is asked BEFORE the test notification is published,
 //! so a destination this refuses is sent nothing at all.
 //!
+//! The grant that install-time question reads is asked AGAIN of every publication
+//! ([`delivery_admitted`]), because the two happen at different times: a publication is a
+//! call Amazon S3 makes on the destination (`sqs:SendMessage`, `sns:Publish`,
+//! `lambda:InvokeFunction`) as its own service principal acting for the publishing bucket,
+//! so it happens only while the destination's own policy allows that call for that bucket. A
+//! statement withdrawn, pointed at another action, or narrowed to another bucket after the
+//! configuration was recorded therefore stops the deliveries from then on, while leaving the
+//! recorded configuration exactly as `GetBucketNotificationConfiguration` reports it —
+//! which is what lets a client tell a destination that is not permitted apart from a chain
+//! that delivers nothing at all.
+//!
 //! Delivery is BEST EFFORT and never changes what the operation answers: S3 publishes a
 //! notification asynchronously, after the write that produced it was accepted, so a write
 //! into a bucket whose destination service is not mounted on this engine still succeeds.
 //! A delivery that could not be made is logged, because a deployment where a configured
-//! destination cannot be reached is worth seeing.
+//! destination cannot be reached is worth seeing — and a destination whose owning service
+//! could not be ASKED about the grant at all is published to, since nothing judged it.
+//!
+//! Best effort is AT LEAST ONCE, not AT MOST ONCE: an object event notification is designed to
+//! be delivered at least once, so a destination that could not take the publication YET — one
+//! that is throttling the call, one whose own provisioning has not finished, one that faulted
+//! serving it — does not consume the event. Such a delivery is attempted AGAIN until the
+//! destination takes it or the publication's own re-attempt budget is spent
+//! ([`attempt_again`]), so a
+//! client that configures a destination and writes an object in the same breath still has its
+//! event delivered. A refusal that is the destination's FINAL answer — it does not exist, or its
+//! policies withhold the publication — is not re-attempted, because nothing about it would
+//! change.
 //!
 //! Nothing here opens a socket or leaves the host: every destination is reached through
 //! the in-process callback ([`smithy_server_runtime::OperationContext::callback`]), the
@@ -97,41 +120,31 @@ const EVENT_DETAIL_SEPARATOR: char = ':';
 /// The `s3:<Type>:*` suffix that stands for every event of one type.
 const EVENT_WILDCARD_SUFFIX: &str = ":*";
 
-/// The header a proxy in front of this emulator states the address it forwarded a request
-/// for in, whose FIRST entry is the client's own — the same reading every other service in
-/// this tree takes of a request's source address.
-const FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
-
-/// The address a request carries when nothing forwarded it: this emulator serves its API
-/// over the loopback interface, so a connection that reached it came from the local host.
-const LOOPBACK_SOURCE_ADDRESS: &str = "127.0.0.1";
+/// The header a request states the address it was made from in, whose FIRST entry is the
+/// client's own — the one spelling this service reads it under
+/// ([`super::FORWARDED_FOR_HEADER`]).
+const FORWARDED_FOR_HEADER: &str = super::FORWARDED_FOR_HEADER;
 
 /// The address the request `parts` was made from, as a published event states it.
 ///
-/// Read from the CONNECTION rather than from anything the request body says: the first
-/// entry of [`FORWARDED_FOR_HEADER`] when a proxy stated the client it forwarded for, and
-/// otherwise [`LOOPBACK_SOURCE_ADDRESS`], the host every connection to this emulator is
-/// made from — the same reading this tree's other services take of a request's source
-/// address.
+/// Read from the CONNECTION rather than from anything the request body says, through the one
+/// reading this service takes of that question ([`super::stated_source_address`]): the first
+/// entry of [`FORWARDED_FOR_HEADER`] when a request stated the client it was forwarded for,
+/// and otherwise the loopback host every connection to this emulator is made from — the same
+/// address a policy decision about the request's network is taken against
+/// ([`super::source_address`]), so an event's `sourceIPAddress` and an `aws:SourceIp` clause
+/// cannot name two different addresses for one request.
 ///
 /// The member this fills is an ADDRESS ("`sourceIPAddress`: IP address where request came
-/// from"), so the forwarded entry is published only when it IS one: a header carrying
-/// anything else names no address this event could report and is answered with the
-/// loopback host, which also bounds the value a record carries to one parsed address
-/// however long a header the transport accepted.
+/// from"), so the stated entry is published only when it IS one.
 #[must_use]
 pub fn request_source_address(parts: &::http::request::Parts) -> String {
-    parts
-        .headers
-        .get(FORWARDED_FOR_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .and_then(|address| address.parse::<::std::net::IpAddr>().ok())
-        .map_or_else(
-            || LOOPBACK_SOURCE_ADDRESS.to_string(),
-            |address| address.to_string(),
-        )
+    super::stated_source_address(
+        parts
+            .headers
+            .get(FORWARDED_FOR_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    )
 }
 
 /// Which object change happened, which is what decides the `Event` value a configuration
@@ -390,6 +403,29 @@ pub fn event_matches(configured: &str, actual: &str) -> bool {
         .is_some_and(|detail| detail.starts_with(EVENT_DETAIL_SEPARATOR))
 }
 
+/// The value one key-name filter rule MATCHES object keys by: what the rule carries
+/// ([`super::NotificationFilterRule::filtered_value`]), URL-DECODED.
+///
+/// A rule's value is recorded and reported back exactly as the request spelled it — that is
+/// what [`super::NotificationFilterRule::value`] holds — and the text it is COMPARED with a
+/// key by is that value with its percent escapes resolved, so a filter authored through an
+/// SDK or a console that percent-encodes the characters of a key (`=`, a space, anything
+/// non-ASCII) restricts to the keys the author meant rather than to keys whose own text
+/// carries `%xx`. Object keys themselves are held decoded, which is the form this is compared
+/// against.
+///
+/// Only the escapes are resolved: a `+` is a `+` in a key, so a rule value carrying one
+/// filters for that character rather than for a space.
+///
+/// Lossy for a value whose escapes do not spell UTF-8 — a key name is "a sequence of Unicode
+/// characters whose UTF-8 encoding is at most 1,024 bytes long" (Amazon S3 User Guide,
+/// *Object key naming guidelines*), so no key can carry what such a value would decode to and
+/// the replacement character cannot match one by accident.
+#[must_use]
+pub fn matched_filter_value(rule: &super::NotificationFilterRule) -> ::std::borrow::Cow<'_, str> {
+    ::percent_encoding::percent_decode_str(rule.filtered_value()).decode_utf8_lossy()
+}
+
 /// Whether `key` passes the key-name filter rules of one configuration.
 ///
 /// "The Amazon S3 API supports filtering based on the prefix and suffix of the object
@@ -400,14 +436,15 @@ pub fn event_matches(configured: &str, actual: &str) -> bool {
 ///
 /// A rule is read by its KIND ([`super::NotificationFilterRule::kind`]), not by the text
 /// of its `Name`: the store holds a rule under the canonical capitalised spelling and the
-/// request vocabulary spells it in lower case, and both name the same rule.
+/// request vocabulary spells it in lower case, and both name the same rule. Its VALUE is
+/// read url-decoded ([`matched_filter_value`]).
 #[must_use]
 pub fn key_matches(filter_rules: Option<&Vec<super::NotificationFilterRule>>, key: &str) -> bool {
     filter_rules.into_iter().flatten().all(|rule| {
-        let value = rule.filtered_value();
+        let value = matched_filter_value(rule);
         match rule.kind() {
-            Some(FILTER_RULE_PREFIX) => key.starts_with(value),
-            Some(FILTER_RULE_SUFFIX) => key.ends_with(value),
+            Some(FILTER_RULE_PREFIX) => key.starts_with(value.as_ref()),
+            Some(FILTER_RULE_SUFFIX) => key.ends_with(value.as_ref()),
             // The store holds no other rule name: a put naming one is refused
             // (`super::validate_notification_configuration`), so a rule that is neither
             // filters on nothing this emitter can read and is not treated as a match.
@@ -441,6 +478,10 @@ enum Delivery {
     Queue {
         region: String,
         url: String,
+        /// The ARN the configuration named the queue by, which is the resource its own
+        /// access policy's statements name — so the grant that decides this delivery is
+        /// judged against it when Amazon SQS reports no ARN of its own.
+        arn: String,
         body: String,
     },
     /// A `Publish` to the topic the configuration named.
@@ -463,20 +504,79 @@ enum Delivery {
 /// Empty — and so free — for a bucket with no event notifications configured, which is
 /// the state every bucket is created in.
 #[derive(Debug, Clone, Default)]
-pub struct Pending(Vec<Delivery>);
+pub struct Pending {
+    /// The bucket whose configuration owes these deliveries. It travels with them because
+    /// it is the PUBLISHING resource each destination's own grant is decided for
+    /// ([`destination_granted`]), which is asked again when the delivery is made.
+    bucket: String,
+    /// What to deliver, in the order the events and the configuration produced them.
+    deliveries: Vec<Delivery>,
+    /// The TRACING header of the call these events came of, where it carried one — the
+    /// chain a delivery that is itself a call belongs to ([`Pending::on_the_chain_of`]).
+    chain: Option<String>,
+}
 
 impl Pending {
     /// Whether there is nothing to deliver.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.deliveries.is_empty()
     }
 
     /// How many deliveries are owed.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.deliveries.len()
     }
+
+    /// Name the request CHAIN these deliveries belong to: the one the call that produced the
+    /// events belongs to, read off that request's own tracing header
+    /// ([`request_chain_header`]).
+    ///
+    /// A delivery Amazon S3 makes is a call Amazon S3 makes, so it is one hop further along
+    /// the chain of the call that produced the event rather than the start of a chain of its
+    /// own: "for X-Ray traces, all Amazon Web Services services use the X-Amzn-Trace-Id
+    /// header from the HTTP request", and that header is what every service of this emulator
+    /// reads the chain a request belongs to off. It is what lets the destination tell a
+    /// delivery that came round from one of its own calls apart from a new one — which is how
+    /// AWS Lambda's recursive-loop guardrail detects a function being invoked by an event its
+    /// own write produced and stops the loop.
+    #[must_use]
+    fn on_the_chain_of(mut self, parts: &::http::request::Parts) -> Self {
+        self.chain = request_chain_header(parts);
+        self
+    }
+}
+
+/// The header a request's X-Ray tracing context travels on, as X-Ray spells it: "for X-Ray
+/// traces, all Amazon Web Services services use the X-Amzn-Trace-Id header from the HTTP
+/// request" (`StartExecution$traceHeader`, the one place an AWS model states where that
+/// context is read from).
+const TRACE_HEADER: &str = "x-amzn-trace-id";
+
+/// The most characters of a tracing header a delivery carries on: X-Ray's own `TraceHeader`
+/// is modelled as 0..256 ASCII characters, so a longer value is not a tracing header any
+/// service of this emulator would report, and none is copied onto the deliveries of one
+/// request. It bounds what a caller's own header can make this process carry.
+const MAX_TRACE_HEADER_CHARS: usize = 256;
+
+/// The TRACING header the request `parts` carries, or `None` where it carries none — the
+/// chain the deliveries of that request's events belong to ([`Pending::on_the_chain_of`]).
+///
+/// Carried on only when the value IS a tracing header naming a chain, read through the one
+/// reading of that form this tree shares (`service_common::xray_trace`), and only inside the
+/// width that form is modelled at ([`MAX_TRACE_HEADER_CHARS`]): text that names no chain
+/// places this request on none, so the delivery carries no context rather than relaying
+/// whatever a header happened to hold.
+#[must_use]
+pub fn request_chain_header(parts: &::http::request::Parts) -> Option<String> {
+    parts
+        .headers
+        .get(TRACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.chars().count() <= MAX_TRACE_HEADER_CHARS)
+        .filter(|value| ::service_common::xray_trace::trace_root(value).is_some())
+        .map(str::to_string)
 }
 
 /// The most deliveries one request's object events may owe.
@@ -561,6 +661,7 @@ pub fn pending(
                     Some(url) => Delivery::Queue {
                         region: region.to_string(),
                         url,
+                        arn: target.arn.clone(),
                         body,
                     },
                     None => continue,
@@ -586,7 +687,13 @@ pub fn pending(
              delivers; the rest are dropped"
         );
     }
-    Pending(deliveries)
+    Pending {
+        bucket: bucket.to_string(),
+        deliveries,
+        // Named by the request these events came of once the store is released
+        // ([`Pending::on_the_chain_of`]), which is where the request itself is reached.
+        chain: None,
+    }
 }
 
 /// The Region a destination ARN names, or `None` when the value is not an ARN with one.
@@ -722,21 +829,35 @@ fn event_bridge_detail(
     detail
 }
 
-/// `at` as an event states a time: the RFC 3339 instant the modelled timestamp format
-/// renders, which is what a consumer parses `eventTime` as.
+/// `at` as an event states a time: an ISO-8601 UTC instant with exactly three
+/// fractional-second digits, which is what a consumer parses `eventTime` and the test
+/// notification's `Time` as.
 ///
-/// The fallback is for an instant that form cannot state (a year outside the four-digit
-/// range), which this process's own clock does not produce; it is logged rather than
-/// silently published, because a member with an empty value would be indistinguishable
-/// from one a record does not carry.
+/// S3 publishes the instant to the MILLISECOND — the *Event message structure*'s own records
+/// state `eventTime` as `1970-01-01T00:00:00.000Z` — so the fraction is a fixed three digits
+/// whatever resolution this process's clock has: a consumer that parses the envelope with a
+/// strict millisecond format (the Java and Go SDK event models, a log pipeline) reads every
+/// event this emulator publishes, and one that compares two timestamps as text orders them.
+///
+/// The fallback is for an instant no calendar date can state (a year outside the four-digit
+/// range), which this process's own clock does not produce; it is logged rather than silently
+/// published, because a member with an empty value would be indistinguishable from one a
+/// record does not carry.
 fn event_instant(at: SystemTime) -> String {
-    ::aws_smithy_types::DateTime::from(at)
-        .fmt(::aws_smithy_types::date_time::Format::DateTime)
-        .unwrap_or_else(|_| {
-            ::tracing::warn!("an object event instant could not be stated as RFC 3339");
+    let stamp = ::aws_smithy_types::DateTime::from(at);
+    match ::chrono::DateTime::from_timestamp(stamp.secs(), stamp.subsec_nanos()) {
+        Some(instant) => instant.format(EVENT_TIME_FORMAT).to_string(),
+        None => {
+            ::tracing::warn!("an object event instant could not be stated as ISO-8601");
             String::new()
-        })
+        }
+    }
 }
+
+/// The format [`event_instant`] renders an event's time in: the ISO-8601 UTC instant S3's own
+/// event records carry, whose fraction is exactly three digits (`%.3f` writes the millisecond
+/// part, truncated rather than rounded) and whose zone is the `Z` of UTC.
+const EVENT_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 
 /// How many delivery tasks this process may have in flight at once.
 ///
@@ -752,11 +873,34 @@ pub const MAX_IN_FLIGHT_DELIVERY_TASKS: usize = 32;
 /// How long one request's whole fan-out may take before it is abandoned.
 ///
 /// An EMULATOR ceiling as well: the transport is in-process, so a delivery waits only on
-/// another handler of this same emulator, and the clients below disable retries and the
-/// SDK's own timeouts (there is nothing to retry or to watch for a stalled stream behind
-/// an in-process transport). This is what keeps a task that is waiting on a slow handler
-/// from holding its permit for the life of the process.
+/// another handler of this same emulator, and the clients below disable the SDK's own retries
+/// and timeouts (there is no call the transport could fail to carry behind an in-process
+/// callback, and no stalled stream to watch; what IS repeated is a call a destination
+/// ANSWERED — [`DELIVERY_ATTEMPT_WINDOW`]). This is what keeps a task that is waiting on a
+/// slow handler from holding its permit for the life of the process.
 pub const DELIVERY_DEADLINE: ::std::time::Duration = ::std::time::Duration::from_secs(30);
+
+/// How long the re-attempts of ONE FAN-OUT may take together while its destinations answer that
+/// they cannot take the publication yet, and how long this waits between two attempts.
+///
+/// An object event notification is designed to be delivered AT LEAST ONCE, so a destination that
+/// is momentarily unable to take a publication must not consume the event ([`attempt_again`] is
+/// which refusals those are). Both spans are EMULATOR-CHOSEN, like [`DELIVERY_DEADLINE`] beside
+/// them: the window is well past the span a destination service of this emulator reports a
+/// resource as still coming up for, and the interval is short enough that a destination which
+/// becomes ready takes the event straight away. The window is the WHOLE fan-out's and is well
+/// under [`DELIVERY_DEADLINE`], so no destination's waiting can cost the deliveries behind it
+/// theirs, and the deadline goes on bounding the fan-out whatever it is waiting for.
+///
+/// This is not the SDK retry the clients below disable: that one would repeat a call the
+/// transport could not carry, of which there are none behind an in-process callback. This one
+/// repeats a call the destination's own service ANSWERED, with a refusal saying the publication
+/// can be taken later.
+pub const DELIVERY_ATTEMPT_WINDOW: ::std::time::Duration = ::std::time::Duration::from_secs(10);
+
+/// See [`DELIVERY_ATTEMPT_WINDOW`].
+pub const DELIVERY_ATTEMPT_INTERVAL: ::std::time::Duration =
+    ::std::time::Duration::from_millis(100);
 
 /// How many delivery tasks are in flight right now; see [`MAX_IN_FLIGHT_DELIVERY_TASKS`].
 static IN_FLIGHT_DELIVERY_TASKS: ::std::sync::atomic::AtomicUsize =
@@ -804,8 +948,11 @@ impl Drop for DeliveryPermit {
 /// depends on it.
 ///
 /// What bounds the task: it carries at most [`MAX_DELIVERIES_PER_REQUEST`] deliveries,
-/// at most [`MAX_IN_FLIGHT_DELIVERY_TASKS`] of them run at once, each delivery is one
-/// await with no retry loop behind it, and the whole fan-out is abandoned after
+/// at most [`MAX_IN_FLIGHT_DELIVERY_TASKS`] of them run at once, the re-attempts a
+/// destination that cannot take its publication yet earns are bounded by the ONE budget the
+/// whole fan-out shares ([`DELIVERY_ATTEMPT_WINDOW`]) — the grant is asked of each DISTINCT
+/// destination once ([`delivery_admitted`]), so the reads are bounded by the destination
+/// count and not by the event count — and the whole fan-out is abandoned after
 /// [`DELIVERY_DEADLINE`] — so one request's deliveries cannot outlive that deadline, hold
 /// their permit past it, or keep the runtime from shutting down.
 pub fn publish(ctx: &smithy_server_runtime::OperationContext<'_>, pending: Pending) {
@@ -832,6 +979,10 @@ pub fn publish(ctx: &smithy_server_runtime::OperationContext<'_>, pending: Pendi
     // deliveries outlives the request that produced them.
     let callback = ctx.callback().clone();
     let deliveries = pending.len();
+    // The CHAIN these deliveries belong to, read off the request that produced the events
+    // while it is still here to be read: a delivery is a call Amazon S3 makes, and it is one
+    // hop of the chain the producing call belongs to ([`Pending::on_the_chain_of`]).
+    let pending = pending.on_the_chain_of(ctx.parts());
     runtime.spawn(async move {
         // Moved into the task, so the permit is held for exactly as long as the task
         // runs and is released however it ends.
@@ -850,17 +1001,115 @@ pub fn publish(ctx: &smithy_server_runtime::OperationContext<'_>, pending: Pendi
     });
 }
 
+/// The statuses that say a destination could not take the publication YET, rather than that it
+/// will not take it at all: it is throttling the publication, it reports a conflict with the
+/// state the destination is in right now — which is what a service answers for a resource whose
+/// own provisioning has not finished — or it faulted serving the call.
+///
+/// The fault class is NAMED rather than taken as every status at or above 500, because one of
+/// those is not a fault at all: `501` is what this emulator answers for an operation a
+/// destination's service does not implement, which is as final an answer as a refusal can be.
+/// Every status outside this set is the destination's final answer about this publication.
+const RETRYABLE_STATUSES: &[u16] = &[
+    // 429 Too Many Requests — the destination is throttling the publication.
+    429,
+    // 409 Conflict — the destination cannot take it in the state it is in right now.
+    409,
+    // The faults a server reports for a call it could not carry out: Internal Server Error, Bad
+    // Gateway, Service Unavailable, Gateway Timeout.
+    500, 502, 503, 504,
+];
+
+/// Whether the delivery `error` refused is one to attempt AGAIN.
+///
+/// It is, when the service that OWNS the destination answered ([`refused_by_its_service`] — a
+/// call nothing judged is not the destination declining anything) and what it answered says the
+/// publication can be taken later rather than not at all ([`RETRYABLE_STATUSES`]). An event
+/// notification is designed to be delivered at least once, so those are the refusals a
+/// publication outlives; every other one ends it.
+fn attempt_again<E>(
+    error: &::aws_smithy_runtime_api::client::result::SdkError<
+        E,
+        ::aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+    >,
+) -> bool
+where
+    E: ::aws_smithy_types::error::metadata::ProvideErrorMetadata,
+{
+    if !refused_by_its_service(error) {
+        return false;
+    }
+    error
+        .raw_response()
+        .is_some_and(|answered| RETRYABLE_STATUSES.contains(&answered.status().as_u16()))
+}
+
+/// Make one delivery, and keep making it while its destination answers that it cannot take the
+/// publication yet ([`attempt_again`]) and the fan-out's own re-attempt budget
+/// (`attempts_until`, [`DELIVERY_ATTEMPT_WINDOW`] from the start of the fan-out) is not spent.
+///
+/// The budget is the WHOLE fan-out's rather than each delivery's, so one unready destination
+/// cannot spend the time the deliveries behind it need: a publication to several of them owes
+/// [`DELIVERY_ATTEMPT_WINDOW`] of waiting between them all, well inside the
+/// [`DELIVERY_DEADLINE`] the fan-out is abandoned at.
+///
+/// `$call` is the whole SDK call and is EVALUATED PER ATTEMPT, so each attempt is a fresh
+/// request to the destination — which is what lets a destination that has become ready in the
+/// meantime take the event — rather than a replay of one answer.
+macro_rules! attempted {
+    ($attempts_until:expr, $call:expr) => {{
+        loop {
+            match $call {
+                Ok(answered) => break Ok(answered),
+                Err(error) => {
+                    if !attempt_again(&error) || ::std::time::Instant::now() >= $attempts_until {
+                        break Err(error);
+                    }
+                    ::tokio::time::sleep(DELIVERY_ATTEMPT_INTERVAL).await;
+                }
+            }
+        }
+    }};
+}
+
 /// Make the deliveries `pending` owes.
 ///
-/// Every one is BEST EFFORT: a failure is logged and nothing is retried, because the
-/// operation that produced the event has already been accepted and S3 answers it whether
-/// or not a consumer is reachable.
+/// Every one is BEST EFFORT: the operation that produced the event has already been accepted
+/// and S3 answers it whether or not a consumer is reachable. Best effort is AT LEAST ONCE
+/// though, so a delivery a destination could not take YET is attempted again ([`attempted`]),
+/// and only a failure the destination will not take at all is logged and let go.
+///
+/// And every one is AUTHORIZED FIRST, against the destination's OWN resource policy: the
+/// publication is a call Amazon S3 makes as its own service principal acting for the
+/// publishing bucket, so a destination whose policy no longer grants that call is published
+/// nothing — the same question [`unvalidated_destinations`] asks when the configuration is
+/// installed, asked again here because a grant can be withdrawn after it was recorded (the
+/// recorded configuration is untouched by that, and so is what a read of the bucket
+/// reports). A destination whose owning service could not be ASKED at all is published to:
+/// nothing judged the grant, which is the same best-effort outcome as a destination that
+/// cannot be reached.
 pub async fn deliver(callback: &::smithy_server_runtime::EmbeddedEmulator, pending: Pending) {
     if pending.is_empty() {
         return;
     }
     let mut clients = Clients::default();
-    for delivery in pending.0 {
+    // The re-attempt budget this whole fan-out shares ([`attempted`]): one destination that
+    // cannot take its publication yet never spends the time the deliveries behind it need.
+    let attempts_until = ::std::time::Instant::now() + DELIVERY_ATTEMPT_WINDOW;
+    // What each DESTINATION answered about the grant, so a fan-out carrying many events to
+    // one destination asks its service once: the deliveries of one request are made at one
+    // instant, so the answer cannot differ between them, and this bounds the reads by the
+    // number of distinct destinations rather than by the number of events.
+    let mut admitted: Vec<(&'static str, String, bool)> = Vec::new();
+    // The chain these deliveries are a hop of, which a delivery that is itself a call carries
+    // ([`Pending::on_the_chain_of`]).
+    let chain = pending.chain.clone();
+    for delivery in pending.deliveries {
+        if !delivery_admitted(&mut clients, callback, &pending.bucket, &delivery, &mut admitted)
+            .await
+        {
+            continue;
+        }
         match delivery {
             Delivery::EventBridge {
                 region,
@@ -875,14 +1124,17 @@ pub async fn deliver(callback: &::smithy_server_runtime::EmbeddedEmulator, pendi
                     .detail(detail)
                     .resources(resource)
                     .build();
-                let answer = clients
-                    .event_bridge(callback, &region)
-                    .put_events()
-                    .entries(entry)
-                    .send()
-                    .await;
+                let bus = clients.event_bridge(callback, &region).clone();
+                let answer = attempted!(
+                    attempts_until,
+                    bus.put_events().entries(entry.clone()).send().await
+                );
                 match answer {
                     Ok(output) if output.failed_entry_count() == 0 => {}
+                    // The bus TOOK the publication and judged this entry: a failed entry is
+                    // EventBridge's verdict on what the entry says, which is its final answer
+                    // about this event rather than a condition that passes, so it is reported
+                    // and not attempted again.
                     Ok(output) => ::tracing::warn!(
                         detail_type,
                         failed_entry_count = output.failed_entry_count(),
@@ -893,28 +1145,39 @@ pub async fn deliver(callback: &::smithy_server_runtime::EmbeddedEmulator, pendi
                     }
                 }
             }
-            Delivery::Queue { region, url, body } => {
-                let answer = clients
-                    .sqs(callback, &region)
-                    .send_message()
-                    .queue_url(&url)
-                    .message_body(body)
-                    .send()
-                    .await;
+            Delivery::Queue {
+                region,
+                url,
+                arn: _,
+                body,
+            } => {
+                let queue = clients.sqs(callback, &region).clone();
+                let answer = attempted!(
+                    attempts_until,
+                    queue
+                        .send_message()
+                        .queue_url(&url)
+                        .message_body(body.as_str())
+                        .send()
+                        .await
+                );
                 if let Err(error) = answer {
-                    report(DELIVERY_NOT_MADE, "an Amazon SQS queue", &url, &error);
+                    report(DELIVERY_NOT_MADE, QUEUE_DESTINATION, &url, &error);
                 }
             }
             Delivery::Topic { region, arn, body } => {
-                let answer = clients
-                    .sns(callback, &region)
-                    .publish()
-                    .topic_arn(&arn)
-                    .message(body)
-                    .send()
-                    .await;
+                let topic = clients.sns(callback, &region).clone();
+                let answer = attempted!(
+                    attempts_until,
+                    topic
+                        .publish()
+                        .topic_arn(&arn)
+                        .message(body.as_str())
+                        .send()
+                        .await
+                );
                 if let Err(error) = answer {
-                    report(DELIVERY_NOT_MADE, "an Amazon SNS topic", &arn, &error);
+                    report(DELIVERY_NOT_MADE, TOPIC_DESTINATION, &arn, &error);
                 }
             }
             Delivery::Function {
@@ -925,22 +1188,194 @@ pub async fn deliver(callback: &::smithy_server_runtime::EmbeddedEmulator, pendi
                 // S3 invokes a function destination ASYNCHRONOUSLY: the write does not
                 // wait for the handler's answer, and "a success response (202 Accepted)
                 // indicates that the request is queued for invocation"
-                // (`Invoke$InvocationType`'s `Event` value).
-                let answer = clients
-                    .lambda(callback, &region)
-                    .invoke()
-                    .function_name(&arn)
-                    .invocation_type(::aws_sdk_lambda::types::InvocationType::Event)
-                    .payload(::aws_sdk_lambda::primitives::Blob::new(payload.into_bytes()))
-                    .send()
-                    .await;
+                // (`Invoke$InvocationType`'s `Event` value). A function that is throttled, or
+                // that Lambda is still provisioning — "during this time, you can't invoke or
+                // modify the function" (`CreateFunction`) — cannot take the invocation yet, so
+                // that answer is one this delivery outlives rather than loses the event to.
+                //
+                // The invocation is one HOP of the chain the call that produced the event
+                // belongs to, so it carries that call's own tracing header
+                // ([`Pending::on_the_chain_of`]): the chain is what lets Lambda recognise a
+                // function being invoked by an event one of its own calls produced, which is
+                // what its recursive-loop guardrail counts — "Lambda can detect certain types
+                // of recursive loops shortly after they occur … it stops your function being
+                // invoked" (`PutFunctionRecursionConfig$RecursiveLoop`). A delivery that
+                // carried no chain would make every hop of such a loop look like the first.
+                let function = clients.lambda(callback, &region).clone();
+                let answer = attempted!(
+                    attempts_until,
+                    function
+                        .invoke()
+                        .function_name(&arn)
+                        .invocation_type(::aws_sdk_lambda::types::InvocationType::Event)
+                        .payload(::aws_sdk_lambda::primitives::Blob::new(
+                            payload.clone().into_bytes()
+                        ))
+                        .customize()
+                        .mutate_request({
+                            let chain = chain.clone();
+                            move |request| {
+                                if let Some(chain) = chain.clone() {
+                                    // `try_insert` rather than the panicking `insert`: the
+                                    // value is the producing request's own header text, so a
+                                    // byte the wire cannot carry in a header value costs this
+                                    // delivery its chain rather than the event.
+                                    if let Err(refused) =
+                                        request.headers_mut().try_insert(TRACE_HEADER, chain)
+                                    {
+                                        ::tracing::warn!(
+                                            error = %refused,
+                                            "the chain this object event came of cannot travel \
+                                             on the wire, so its delivery carries none"
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .send()
+                        .await
+                );
                 if let Err(error) = answer {
-                    report(DELIVERY_NOT_MADE, "a Lambda function", &arn, &error);
+                    report(DELIVERY_NOT_MADE, FUNCTION_DESTINATION, &arn, &error);
                 }
             }
         }
     }
 }
+
+/// Whether the destination `delivery` is addressed to still admits a notification of
+/// `bucket` — asked of the service that OWNS that destination, and remembered in `admitted`
+/// so one fan-out asks each destination once.
+///
+/// The publication is a call: Amazon S3 performs `sqs:SendMessage`, `sns:Publish` or
+/// `lambda:InvokeFunction` as its own service principal, acting for the publishing bucket,
+/// and every one of those is decided by the destination's own resource policy
+/// ([`destination_granted`]) — the identical question [`unvalidated_destinations`] asks
+/// before the configuration is recorded. It is asked AGAIN here because the two happen at
+/// different times: a policy statement withdrawn (or narrowed to another bucket) after the
+/// configuration was accepted takes the grant away without touching the configuration, and
+/// from then on the destination receives nothing while a read of the bucket still reports
+/// the configuration exactly as it was recorded.
+///
+/// `true` wherever nothing JUDGED the grant — the owning service was not reached at all
+/// ([`refused_by_its_service`]) — because the delivery is best effort and an emulator that
+/// does not mount the destination's service cannot answer for its policy. `false` where
+/// that service answered: either the grant is absent from the document, or the destination
+/// itself is no longer there to publish to.
+///
+/// An EventBridge delivery is admitted: an event bus takes the events of the Amazon Web
+/// Services services themselves without a resource policy naming them, so there is no
+/// destination document to ask.
+async fn delivery_admitted(
+    clients: &mut Clients,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    bucket: &str,
+    delivery: &Delivery,
+    admitted: &mut Vec<(&'static str, String, bool)>,
+) -> bool {
+    // WHAT this delivery is addressed to: the pair the verdict is remembered under, and the
+    // one a withheld publication is logged by.
+    let (kind, named) = match delivery {
+        // An event bus takes the events of the Amazon Web Services services themselves with
+        // no resource policy naming them, so there is no destination document to ask.
+        Delivery::EventBridge { .. } => return true,
+        Delivery::Queue { url, .. } => (QUEUE_DESTINATION, url.as_str()),
+        Delivery::Topic { arn, .. } => (TOPIC_DESTINATION, arn.as_str()),
+        Delivery::Function { arn, .. } => (FUNCTION_DESTINATION, arn.as_str()),
+    };
+    // Searched rather than hashed: one fan-out addresses at most
+    // [`super::MAX_NOTIFICATION_CONFIGURATIONS_PER_BUCKET`] destinations, so the walk is
+    // shorter than a key would be to build, and the address is copied only when a verdict
+    // is first recorded.
+    if let Some((.., remembered)) = admitted
+        .iter()
+        .find(|(held, address, _)| *held == kind && address == named)
+    {
+        return *remembered;
+    }
+    let answer = destination_admits(clients, callback, bucket, delivery).await;
+    if !answer {
+        ::tracing::warn!(
+            destination = kind,
+            named,
+            "{DELIVERY_NOT_ADMITTED}"
+        );
+    }
+    admitted.push((kind, named.to_string(), answer));
+    answer
+}
+
+/// How each destination kind is named in a log line and in [`delivery_admitted`]'s memo.
+///
+/// ONE spelling each, shared by every sentence this module logs about a destination, so the
+/// install, the publication and a failed delivery name the same thing identically.
+const QUEUE_DESTINATION: &str = "an Amazon SQS queue";
+/// See [`QUEUE_DESTINATION`].
+const TOPIC_DESTINATION: &str = "an Amazon SNS topic";
+/// See [`QUEUE_DESTINATION`].
+const FUNCTION_DESTINATION: &str = "a Lambda function";
+
+/// Ask the service that OWNS this delivery's destination whether its resource policy admits
+/// the publication — the one question, per destination kind, that [`delivery_admitted`]
+/// remembers the answer to.
+///
+/// Each arm is BOXED for the reason the install-time resolution gives: the question is
+/// another service's whole handler, reached through the in-process callback, and this runs on
+/// the delivery task of a request that may itself be several handlers down.
+async fn destination_admits(
+    clients: &mut Clients,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    bucket: &str,
+    delivery: &Delivery,
+) -> bool {
+    match delivery {
+        // Admitted by [`delivery_admitted`] before this is reached, for the reason stated
+        // there; answered the same way here so the two cannot disagree.
+        Delivery::EventBridge { .. } => true,
+        Delivery::Queue {
+            region, url, arn, ..
+        } => match Box::pin(asked_queue_attributes(clients, callback, region, url)).await {
+            Asked::Answered(QueueAttributes {
+                document,
+                queue_arn,
+                ..
+            }) => {
+                // The grant is judged against the ARN Amazon SQS itself resolved the queue
+                // to, falling back to the one the configuration named.
+                let resource = if queue_arn.is_empty() { arn } else { &queue_arn };
+                destination_granted(&document, SEND_MESSAGE_ACTION, resource, bucket)
+            }
+            Asked::Refused(_) => false,
+            Asked::Unjudged => true,
+        },
+        Delivery::Topic { region, arn, .. } => {
+            match Box::pin(asked_topic_attributes(clients, callback, region, arn)).await {
+                Asked::Answered(TopicAttributes { document, .. }) => {
+                    destination_granted(&document, PUBLISH_ACTION, arn, bucket)
+                }
+                Asked::Refused(_) => false,
+                Asked::Unjudged => true,
+            }
+        }
+        Delivery::Function { region, arn, .. } => {
+            match Box::pin(asked_function_policy(clients, callback, region, arn)).await {
+                Asked::Answered(FunctionPolicy {
+                    document,
+                    function_arn,
+                }) => destination_granted(&document, INVOKE_FUNCTION_ACTION, &function_arn, bucket),
+                Asked::Refused(_) => false,
+                Asked::Unjudged => true,
+            }
+        }
+    }
+}
+
+/// The sentence logged for a notification the destination's own resource policy does not
+/// admit: the publication is the call that policy decides, so it is not made at all — and
+/// the configuration naming the destination is left exactly as it was recorded.
+const DELIVERY_NOT_ADMITTED: &str = "this notification destination's own resource policy does \
+                                     not let Amazon S3 publish this bucket's notifications to \
+                                     it, so no object event is published to it";
 
 /// The sentence [`report`] logs for a notification that did not reach its destination:
 /// delivery is best effort, so the operation that produced the event was already answered.
@@ -1144,6 +1579,181 @@ const SEND_MESSAGE_ACTION: &str = "sqs:SendMessage";
 /// See [`SEND_MESSAGE_ACTION`].
 const PUBLISH_ACTION: &str = "sns:Publish";
 
+/// What the service that OWNS a destination answered when it was asked for the document
+/// that decides whether Amazon S3 may publish this bucket's notifications to it.
+///
+/// The one reading shared by the two times that question is asked — before the
+/// configuration is recorded ([`unvalidated_destinations`]) and again when a delivery is
+/// made ([`delivery_admitted`]) — so the install and the publication cannot read one
+/// destination's own service differently.
+enum Asked<T> {
+    /// The document, with whatever else the same read reports about the destination.
+    Answered(T),
+    /// The destination's own service REFUSED the read, which is the rejection that answer
+    /// amounts to: there is no such destination to publish to, or it holds no policy at all.
+    Refused(DestinationRejection),
+    /// Nothing judged it: this emulator could not reach the owning service at all
+    /// ([`refused_by_its_service`]), which is logged and treated as no verdict.
+    Unjudged,
+}
+
+/// What `GetQueueAttributes` reports about a QUEUE destination.
+struct QueueAttributes {
+    /// Its access policy: "the queue's policy. A valid Amazon Web Services policy"
+    /// (`GetQueueAttributes`), the document the grant lives in.
+    document: String,
+    /// `QueueArn`, the ARN that policy's statements name — so the grant is judged against
+    /// the ARN Amazon SQS itself resolved the queue to. Empty when it reports none.
+    queue_arn: String,
+    /// `KmsMasterKeyId` — "the ID of an Amazon Web Services managed customer master key
+    /// (CMK) for Amazon SQS or a custom CMK" (same operation): the key every message
+    /// written to the queue is encrypted under, which is the second authority over the
+    /// publication.
+    master_key_id: String,
+}
+
+/// Ask Amazon SQS what it holds about the queue `url` addresses.
+async fn asked_queue_attributes(
+    clients: &mut Clients,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    url: &str,
+) -> Asked<QueueAttributes> {
+    let answer = clients
+        .sqs(callback, region)
+        .get_queue_attributes()
+        .queue_url(url)
+        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::Policy)
+        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::QueueArn)
+        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::KmsMasterKeyId)
+        .send()
+        .await;
+    let attributes = match answer {
+        Ok(answered) => answered,
+        Err(error) => {
+            if refused_by_its_service(&error) {
+                return Asked::Refused(DestinationRejection::Absent);
+            }
+            unverifiable(QUEUE_DESTINATION, url, &error);
+            return Asked::Unjudged;
+        }
+    };
+    let attribute = |name: &::aws_sdk_sqs::types::QueueAttributeName| {
+        attributes
+            .attributes()
+            .and_then(|held| held.get(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+    Asked::Answered(QueueAttributes {
+        document: attribute(&::aws_sdk_sqs::types::QueueAttributeName::Policy),
+        queue_arn: attribute(&::aws_sdk_sqs::types::QueueAttributeName::QueueArn),
+        master_key_id: attribute(&::aws_sdk_sqs::types::QueueAttributeName::KmsMasterKeyId),
+    })
+}
+
+/// What `GetTopicAttributes` reports about a TOPIC destination.
+struct TopicAttributes {
+    /// Its access policy: "the JSON serialization of the topic's access control policy"
+    /// (`GetTopicAttributes`), the document the grant lives in.
+    document: String,
+    /// The customer master key its messages are encrypted under, the sibling of a queue's
+    /// own ([`QueueAttributes::master_key_id`]).
+    master_key_id: String,
+}
+
+/// Ask Amazon SNS what it holds about the topic `arn` names.
+async fn asked_topic_attributes(
+    clients: &mut Clients,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    arn: &str,
+) -> Asked<TopicAttributes> {
+    let answer = clients
+        .sns(callback, region)
+        .get_topic_attributes()
+        .topic_arn(arn)
+        .send()
+        .await;
+    let attributes = match answer {
+        Ok(answered) => answered.attributes().cloned().unwrap_or_default(),
+        Err(error) => {
+            if refused_by_its_service(&error) {
+                return Asked::Refused(DestinationRejection::Absent);
+            }
+            unverifiable(TOPIC_DESTINATION, arn, &error);
+            return Asked::Unjudged;
+        }
+    };
+    Asked::Answered(TopicAttributes {
+        document: attributes
+            .get(TOPIC_POLICY_ATTRIBUTE)
+            .cloned()
+            .unwrap_or_default(),
+        master_key_id: attributes
+            .get(TOPIC_MASTER_KEY_ATTRIBUTE)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+/// What Lambda reports about a FUNCTION destination's own resource-based policy.
+struct FunctionPolicy {
+    /// The policy document, which is where the invoke grant lives.
+    document: String,
+    /// The ARN LAMBDA resolved the destination to, so a destination written in any of the
+    /// forms `FunctionName` admits is judged against the ARN its statements name.
+    function_arn: String,
+}
+
+/// Ask Lambda for the resource-based policy of the function `arn` names.
+///
+/// A function carrying no policy at all answers `GetPolicy` with its own refusal, which
+/// grants nothing — so that answer IS the unpermitted verdict rather than an absent
+/// destination.
+async fn asked_function_policy(
+    clients: &mut Clients,
+    callback: &::smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    arn: &str,
+) -> Asked<FunctionPolicy> {
+    let answer = clients
+        .lambda(callback, region)
+        .get_function_configuration()
+        .function_name(arn)
+        .send()
+        .await;
+    let function_arn = match answer {
+        Ok(configuration) => configuration.function_arn.unwrap_or_else(|| arn.to_string()),
+        Err(error) => {
+            if refused_by_its_service(&error) {
+                return Asked::Refused(DestinationRejection::Absent);
+            }
+            unverifiable(FUNCTION_DESTINATION, arn, &error);
+            return Asked::Unjudged;
+        }
+    };
+    let answer = clients
+        .lambda(callback, region)
+        .get_policy()
+        .function_name(&function_arn)
+        .send()
+        .await;
+    match answer {
+        Ok(policy) => Asked::Answered(FunctionPolicy {
+            document: policy.policy.unwrap_or_default(),
+            function_arn,
+        }),
+        Err(error) => {
+            if refused_by_its_service(&error) {
+                return Asked::Refused(DestinationRejection::Unpermitted);
+            }
+            unverifiable(FUNCTION_DESTINATION, arn, &error);
+            Asked::Unjudged
+        }
+    }
+}
+
 /// Why the queue `arn` names is not a destination this configuration may be recorded with,
 /// or `None` when it is one.
 ///
@@ -1167,41 +1777,15 @@ async fn queue_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
     let Some(url) = queue_url(arn) else {
         return Some(DestinationRejection::Absent);
     };
-    // The queue's `Policy` attribute is "the queue's policy. A valid Amazon Web Services
-    // policy" (`GetQueueAttributes`), and `QueueArn` is the ARN that policy's statements
-    // name — so the grant is judged against the ARN SQS itself resolved the queue to.
-    // `KmsMasterKeyId` is "the ID of an Amazon Web Services managed customer master key (CMK)
-    // for Amazon SQS or a custom CMK" (same operation): the key every message written to the
-    // queue is encrypted under, which is the second authority over the publication.
-    let answer = clients
-        .sqs(callback, region)
-        .get_queue_attributes()
-        .queue_url(&url)
-        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::Policy)
-        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::QueueArn)
-        .attribute_names(::aws_sdk_sqs::types::QueueAttributeName::KmsMasterKeyId)
-        .send()
-        .await;
-    let attributes = match answer {
-        Ok(answered) => answered,
-        Err(error) => {
-            if refused_by_its_service(&error) {
-                return Some(DestinationRejection::Absent);
-            }
-            unverifiable("an Amazon SQS queue", &url, &error);
-            return None;
-        }
+    let QueueAttributes {
+        document,
+        queue_arn: resolved,
+        master_key_id,
+    } = match asked_queue_attributes(clients, callback, region, &url).await {
+        Asked::Answered(attributes) => attributes,
+        Asked::Refused(rejection) => return Some(rejection),
+        Asked::Unjudged => return None,
     };
-    let attribute = |name: &::aws_sdk_sqs::types::QueueAttributeName| {
-        attributes
-            .attributes()
-            .and_then(|held| held.get(name))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let resolved = attribute(&::aws_sdk_sqs::types::QueueAttributeName::QueueArn);
-    let document = attribute(&::aws_sdk_sqs::types::QueueAttributeName::Policy);
-    let master_key_id = attribute(&::aws_sdk_sqs::types::QueueAttributeName::KmsMasterKeyId);
     let queue_arn = if resolved.is_empty() { arn } else { &resolved };
     if !destination_granted(&document, SEND_MESSAGE_ACTION, queue_arn, bucket) {
         return Some(DestinationRejection::Unpermitted);
@@ -1213,7 +1797,7 @@ async fn queue_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
         super::NotificationDestination::Queue,
         bucket,
     ) {
-        withheld("an Amazon SQS queue", queue_arn, &reason);
+        withheld(QUEUE_DESTINATION, queue_arn, &reason);
         return Some(DestinationRejection::Unencryptable);
     }
     let answer = clients
@@ -1229,7 +1813,7 @@ async fn queue_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
             if refused_by_its_service(&error) {
                 return Some(DestinationRejection::Absent);
             }
-            unverifiable("an Amazon SQS queue", &url, &error);
+            unverifiable(QUEUE_DESTINATION, &url, &error);
             None
         }
     }
@@ -1253,33 +1837,17 @@ async fn topic_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
     bucket: &str,
     notification: &str,
 ) -> Option<DestinationRejection> {
-    let answer = clients
-        .sns(callback, region)
-        .get_topic_attributes()
-        .topic_arn(arn)
-        .send()
-        .await;
-    let attributes = match answer {
-        Ok(answered) => answered.attributes().cloned().unwrap_or_default(),
-        Err(error) => {
-            if refused_by_its_service(&error) {
-                return Some(DestinationRejection::Absent);
-            }
-            unverifiable("an Amazon SNS topic", arn, &error);
-            return None;
-        }
+    let TopicAttributes {
+        document,
+        master_key_id,
+    } = match asked_topic_attributes(clients, callback, region, arn).await {
+        Asked::Answered(attributes) => attributes,
+        Asked::Refused(rejection) => return Some(rejection),
+        Asked::Unjudged => return None,
     };
-    let document = attributes
-        .get(TOPIC_POLICY_ATTRIBUTE)
-        .cloned()
-        .unwrap_or_default();
     if !destination_granted(&document, PUBLISH_ACTION, arn, bucket) {
         return Some(DestinationRejection::Unpermitted);
     }
-    let master_key_id = attributes
-        .get(TOPIC_MASTER_KEY_ATTRIBUTE)
-        .cloned()
-        .unwrap_or_default();
     if let Some(reason) = unsealable(
         engine,
         region,
@@ -1287,7 +1855,7 @@ async fn topic_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
         super::NotificationDestination::Topic,
         bucket,
     ) {
-        withheld("an Amazon SNS topic", arn, &reason);
+        withheld(TOPIC_DESTINATION, arn, &reason);
         return Some(DestinationRejection::Unencryptable);
     }
     let answer = clients
@@ -1303,7 +1871,7 @@ async fn topic_rejection<Eng: ::std::marker::Send + ::std::marker::Sync + 'stati
             if refused_by_its_service(&error) {
                 return Some(DestinationRejection::Absent);
             }
-            unverifiable("an Amazon SNS topic", arn, &error);
+            unverifiable(TOPIC_DESTINATION, arn, &error);
             None
         }
     }
@@ -1341,46 +1909,15 @@ async fn function_rejection(
     arn: &str,
     bucket: &str,
 ) -> Option<DestinationRejection> {
-    let answer = clients
-        .lambda(callback, region)
-        .get_function_configuration()
-        .function_name(arn)
-        .send()
-        .await;
-    // The ARN the grant is evaluated on is the one LAMBDA resolved the destination to, so a
-    // destination written in any of the forms `FunctionName` admits is judged against the
-    // ARN its statements name.
-    let resolved = match answer {
-        Ok(configuration) => configuration
-            .function_arn
-            .unwrap_or_else(|| arn.to_string()),
-        Err(error) => {
-            if refused_by_its_service(&error) {
-                return Some(DestinationRejection::Absent);
-            }
-            unverifiable("a Lambda function", arn, &error);
-            return None;
-        }
+    let FunctionPolicy {
+        document,
+        function_arn,
+    } = match asked_function_policy(clients, callback, region, arn).await {
+        Asked::Answered(policy) => policy,
+        Asked::Refused(rejection) => return Some(rejection),
+        Asked::Unjudged => return None,
     };
-    let answer = clients
-        .lambda(callback, region)
-        .get_policy()
-        .function_name(&resolved)
-        .send()
-        .await;
-    let document = match answer {
-        Ok(policy) => policy.policy.unwrap_or_default(),
-        Err(error) => {
-            if refused_by_its_service(&error) {
-                // A function with no resource-based policy is reported as having none, which
-                // grants nothing.
-                return Some(DestinationRejection::Unpermitted);
-            }
-            unverifiable("a Lambda function", arn, &error);
-            return None;
-        }
-    };
-    if destination_granted(&document, INVOKE_FUNCTION_ACTION, &resolved, bucket) {
+    if destination_granted(&document, INVOKE_FUNCTION_ACTION, &function_arn, bucket) {
         return None;
     }
     Some(DestinationRejection::Unpermitted)
@@ -1401,6 +1938,44 @@ const SOURCE_ARN_KEY: &str = "aws:SourceArn";
 /// it by.
 const SOURCE_ACCOUNT_KEY: &str = "aws:SourceAccount";
 
+/// The condition keys the publication ANSWERS FOR, and so the keys this decision declares as
+/// ones it models: the bucket the notification is published for, the account that owns that
+/// bucket, and the transport the publication is made over.
+///
+/// One list beside the one context that fills it ([`publication_context`]), so a key the
+/// publication supplies a value for is a key a clause over it can be decided by.
+const PUBLICATION_CONDITION_KEYS: &[&str] = &[
+    SOURCE_ARN_KEY,
+    SOURCE_ACCOUNT_KEY,
+    super::refusals::SECURE_TRANSPORT_KEY,
+];
+
+/// The condition context the publication carries: a value for each of
+/// [`PUBLICATION_CONDITION_KEYS`].
+///
+/// `aws:SourceAccount` is the account that OWNS the publishing bucket, which here is the one
+/// account this emulator serves ([`::engine::emulator_account_id`]) — the same account every
+/// bucket's owner is reported as. A deployment where bucket ownership varies reads the owner
+/// off the bucket's own record instead, and this is the seam that changes.
+///
+/// `aws:SecureTransport` is "whether the request was sent using SSL" (AWS General Reference,
+/// *Global condition context keys*), which this publication knows about itself: it is made
+/// over the same encrypted transport every endpoint of this emulator serves, exactly as the
+/// gate over a request S3 SERVES answers that key ([`super::refusals::SECURE_TRANSPORT_KEY`]).
+fn publication_context(bucket: &str) -> Vec<(String, String)> {
+    vec![
+        (SOURCE_ARN_KEY.to_string(), bucket_arn(bucket)),
+        (
+            SOURCE_ACCOUNT_KEY.to_string(),
+            ::engine::emulator_account_id().to_string(),
+        ),
+        (
+            super::refusals::SECURE_TRANSPORT_KEY.to_string(),
+            super::refusals::SECURE_TRANSPORT_VALUE.to_string(),
+        ),
+    ]
+}
+
 /// Whether `document`, the resource policy of one destination, allows the Amazon S3 service
 /// principal to perform `action` on `resource` for a notification published by `bucket`.
 ///
@@ -1409,27 +1984,25 @@ const SOURCE_ACCOUNT_KEY: &str = "aws:SourceAccount";
 /// it? — and only the action and the resource differ ([`SEND_MESSAGE_ACTION`],
 /// [`PUBLISH_ACTION`], [`INVOKE_FUNCTION_ACTION`]). The decision is
 /// [`::service_common::iam_authorization`]'s, so a document this reads and the same document
-/// read by the service that owns it cannot disagree; the two condition keys such a grant is
-/// narrowed by travel as the request's context, and are declared as keys this request MODELS
-/// because it carries a value for each.
+/// read by the service that owns it cannot disagree.
 ///
-/// `aws:SourceAccount` is the account that OWNS the publishing bucket, which here is the one
-/// account this emulator serves ([`::engine::emulator_account_id`]) — the same account
-/// every bucket's owner is reported as. A deployment where bucket ownership varies reads
-/// the owner off the bucket's own record instead, and this is the seam that changes.
+/// It is the decision about the request THE PUBLICATION ITSELF MAKES, so it carries a value
+/// for every condition key that request answers for and declares each of them as a key it
+/// models ([`PUBLICATION_CONDITION_KEYS`], filled by [`publication_context`]). That is what
+/// makes a statement conditioned on one of those keys DECIDED rather than undecided — and an
+/// undecided statement grants nothing while an undecided `Deny` still refuses (the shared
+/// evaluator's fail-closed reading). The guardrail AWS publishes for a resource that requires
+/// encrypted transport — a `Deny` of every principal whose request did not arrive over SSL —
+/// is such a statement, and it is about no publication this emulator makes, so a destination
+/// carrying it beside the grant is published to rather than refused. A clause over a key the
+/// publication answers nothing for keeps the fail-closed reading.
 fn destination_granted(document: &str, action: &str, resource: &str, bucket: &str) -> bool {
     let principals = [S3_SERVICE_PRINCIPAL.to_string()];
-    let context = [
-        (SOURCE_ARN_KEY.to_string(), bucket_arn(bucket)),
-        (
-            SOURCE_ACCOUNT_KEY.to_string(),
-            ::engine::emulator_account_id().to_string(),
-        ),
-    ];
+    let context = publication_context(bucket);
     let request =
         ::service_common::iam_authorization::Request::new(action, resource, &principals)
             .with_context(&context)
-            .with_published_keys(&[SOURCE_ARN_KEY, SOURCE_ACCOUNT_KEY]);
+            .with_published_keys(PUBLICATION_CONDITION_KEYS);
     ::service_common::iam_authorization::resource_decision(document, &request)
         == ::service_common::iam_authorization::Decision::Allowed
 }
@@ -1538,8 +2111,10 @@ struct Clients {
 ///
 /// The transport is in-process, so each client disables what a network client needs and
 /// this one cannot have: retries, timeouts, stalled-stream protection and identity
-/// caching each need a sleep implementation the callback transport is not given, and
-/// there is nothing to retry behind it anyway.
+/// caching each need a sleep implementation the callback transport is not given, and no
+/// call behind it can fail to be carried. A call the destination's own service ANSWERED
+/// with a refusal the publication outlives is repeated by the emitter instead, where the
+/// bound on the repeating is the fan-out's own ([`attempt_again`]).
 macro_rules! callback_client {
     ($field:ident, $sdk:ident, $endpoint:literal) => {
         fn $field(
@@ -1583,6 +2158,84 @@ impl Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which tracing header a request places its events' deliveries on — one row per form the
+    /// value can take: each field of a chain X-Ray reads, a request that names none, text that
+    /// names no chain, and a value wider than the form is modelled at.
+    #[test]
+    fn a_requests_deliveries_are_placed_on_the_chain_its_header_names() {
+        let root = "1-5759e988-bd862e3fe1be46a994272793";
+        let sampled = format!("Root={root};Parent=53995c3f42cd8ad8;Sampled=1");
+        let undecided = format!("Root={root}");
+        let oversized = format!("Root={root};Note={}", "n".repeat(MAX_TRACE_HEADER_CHARS));
+        // (case, the header the request carried, the chain the deliveries carry)
+        let rows: &[(&str, Option<&str>, Option<&str>)] = &[
+            (
+                "a chain with a parent and a decision",
+                Some(sampled.as_str()),
+                Some(sampled.as_str()),
+            ),
+            (
+                "a chain with no decision",
+                Some(undecided.as_str()),
+                Some(undecided.as_str()),
+            ),
+            ("no header at all", None, None),
+            ("a root that is no trace id", Some("Root=not-a-trace-id"), None),
+            ("a field with no name", Some("=1"), None),
+            ("text naming no chain", Some("hello"), None),
+            ("the empty header", Some(""), None),
+            (
+                "a chain wider than the form is modelled at",
+                Some(oversized.as_str()),
+                None,
+            ),
+        ];
+        for (case, sent, expected) in rows {
+            let mut request = ::http::Request::builder().uri("https://s3.amazonaws.com/b/k");
+            if let Some(sent) = sent {
+                request = request.header(TRACE_HEADER, *sent);
+            }
+            let (parts, ()) = request.body(()).expect("a well-formed request").into_parts();
+            let answered = request_chain_header(&parts);
+            assert_eq!(
+                answered.as_deref(),
+                *expected,
+                "case {case:?}: expected the deliveries on {expected:?}, got {answered:?}"
+            );
+        }
+    }
+
+    /// Which refusals a publication OUTLIVES, by the status the destination's own service
+    /// answered with: one row per status the rule names as "not yet", one per neighbouring
+    /// status that is a final answer — among them the `501` an emulated service answers for an
+    /// operation it does not implement, which is why the fault class is named rather than taken
+    /// as every status at or above 500.
+    #[test]
+    fn a_publication_outlives_only_the_refusals_that_can_pass() {
+        let rows: &[(u16, bool)] = &[
+            (409, true),
+            (429, true),
+            (500, true),
+            (502, true),
+            (503, true),
+            (504, true),
+            (400, false),
+            (403, false),
+            (404, false),
+            (501, false),
+            (505, false),
+            (200, false),
+        ];
+        for (status, outlived) in rows {
+            assert_eq!(
+                RETRYABLE_STATUSES.contains(status),
+                *outlived,
+                "case {status}: expected a publication to {} this answer",
+                if *outlived { "outlive" } else { "end on" }
+            );
+        }
+    }
 
     /// Every event value this emitter publishes is one of the model's own `Event`
     /// values, so a configuration can actually name it.

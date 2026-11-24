@@ -68,7 +68,7 @@ const CONTENT_TYPE: &str = "content-type";
 /// the tree's one statement of it. Every media type of the versioned `awsJson` family begins
 /// `application/x-amz-json-`, and this endpoint serves exactly ONE version of it: a request
 /// announcing another version announces a protocol this endpoint does not speak.
-const PROTOCOL_MEDIA_TYPE: &str = ::service_common::response_media_type::AWS_JSON_1_0;
+pub(super) const PROTOCOL_MEDIA_TYPE: &str = ::service_common::response_media_type::AWS_JSON_1_0;
 
 /// The other: the plain JSON media type, under which the same endpoint serves the same
 /// protocol.
@@ -208,8 +208,8 @@ pub fn announced(req: &RtRequest, mut resp: RtResponse) -> RtResponse {
 /// other question (a URL a caller must be able to reach back) and so prefers the host the
 /// request arrived at, which would make this report name the loopback address a client
 /// reaches this emulator at rather than the endpoint it addressed. `DescribeEndpoints`
-/// answers the other question and so publishes the other value: an address a client DIALS,
-/// which is the endpoint this emulator is served at.
+/// answers the other question and so publishes the other value: the `host[:port]` this
+/// emulator is served at, which is the address a client DIALS.
 fn health_response(parts: &::http::request::Parts) -> RtResponse {
     let endpoint = addressed_endpoint(parts);
     let mut resp = RtResponse::new(

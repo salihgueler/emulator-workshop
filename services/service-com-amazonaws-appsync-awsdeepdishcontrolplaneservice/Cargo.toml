@@ -1,0 +1,190 @@
+[package]
+name = "service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+# The tree's shared service helpers: the ONE reading of how a client ADDRESSES a data
+# plane (`data_plane_addressing`), which is what an Event API's `dns` records publish.
+service-common = { path = "../common" }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+bytes = { workspace = true }
+http = { workspace = true }
+# Writes the type JSON document a type read answers with: the members a `Type$definition`
+# in `JSON` format carries, in the order the document writes them and with the ones a type
+# has no value for left out (`src/state/type_json.rs`).
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Parses the OIDC `issuer`, which AppSync requires to be a valid URL.
+url = "2"
+# The RFC 6455 WebSocket protocol, server side: an Event API's real-time endpoint completes
+# the opening handshake and frames every message with this maintained implementation over
+# the core-owned socket (`src/service/event_api/realtime.rs`) rather than with anything
+# hand-written. `handshake` only — this crate serves the SERVER half and opens no connection
+# of its own, and the core owns TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The `Stream`/`Sink` halves of that socket, so a frame arriving and an event delivered to
+# the connection are awaited together.
+futures-util = { version = "0.3", default-features = false }
+# HTTP/1.1 on the core-owned socket the Event API's HTTP endpoint is served on: the publish
+# route (`POST /event`) is read and answered by this maintained server implementation
+# (`src/service/event_api/publish.rs`), never by a hand-written parser.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+# Decodes the base64url authorization object a real-time client carries in its subprotocol
+# token, which is the only place a WebSocket client can put a request's own fields.
+base64 = "0.22"
+# `rquickjs` is the QuickJS JavaScript engine, embedded in this process, which is what RUNS
+# the two kinds of APPSYNC_JS code this service is handed: a channel namespace's
+# `codeHandlers` — "the event handler functions that run custom business logic to process
+# published events and subscribe requests" (`src/service/event_api/handlers.rs`) — and the
+# `code` an `EvaluateCode` call asks to be evaluated
+# (`src/ops/evaluate_code/appsync_js.rs`) — and which also COMPILES the `code` a resolver
+# or a function is DEFINED by, as the call that would store one is served, so a definition
+# the engine cannot read is refused rather than stored
+# (`src/state/code_definition.rs`). It is an EXECUTION SUBSTRATE: caller-supplied
+# code runs in it, so every run is bounded in host code the code cannot reach (wall clock,
+# engine steps, memory, stack, answer size, and — for the evaluation sandbox — how many log
+# lines and appended errors one run may produce), with the breach LATCHED in host state so
+# code that catches what the engine raises cannot report a result.
+#
+# `loader` is on so an `import` is resolved through this crate's own resolver, which answers
+# with ONE module of this emulator's own and with nothing else; `dyn-load` is NOT enabled,
+# so no host shared object can be loaded, and no other feature that reaches the host is on.
+# Plain QuickJS registers no filesystem, process, environment, network or thread API, and
+# this crate installs only the host functions one run writes its own log, appended errors
+# and minted ids through. Each run gets a FRESH engine, so nothing of one call is reachable
+# from the next.
+#
+# It is also a NATIVE component: `rquickjs-sys` compiles the QuickJS C sources with `cc`
+# at build time, and the binding code is `unsafe` by nature; that is accepted because it is
+# the engine's own interpreter loop, the same one the tree's other embedded-JavaScript
+# services use, and no advisory is recorded against the locked version.
+rquickjs = { version = "0.14", features = ["loader"] }
+# The ECMAScript front end the APPSYNC_JS `code` a resolver or a function is DEFINED by is
+# READ with, as the call that would store one is served: a maintained parser produces the
+# compiler diagnostics a definition that does not compile is refused with, and the syntax
+# tree the APPSYNC_JS rule set is checked over
+# (`src/state/code_diagnostics.rs`). Nothing of the code is evaluated here — this front end
+# only reads it, which is why the write path can report WHERE in the code each fault sits
+# and how long it is.
+#
+# `default-features = false` drops the TypeScript front end this crate never parses, and
+# `stacker` is kept on, which is the front end's own handling of a deeply nested input. What
+# makes the read finite is the model: `Code`'s `@length` bounds how deeply a definition can
+# nest at all, and the read runs on a thread of the sandbox's own sized for that worst case,
+# under the same slot and caller-wait bounds the engine's runs are held to.
+swc_ecma_parser = { version = "47", default-features = false, features = ["stacker"] }
+# The syntax tree that parser produces, and the visitor the rule set walks it with.
+swc_ecma_ast = "30"
+swc_ecma_visit = "30"
+# The source map that resolves a node's byte span to the line, the column and the length a
+# diagnostic reports.
+swc_common = "27"
+# Takes the next level of the walk over a definition's syntax tree onto the HEAP when the
+# thread's own stack runs low. The walk goes as deep as the submitted code nests, so without
+# this its depth would be a demand on the host's stack; with it, the deepest definition the
+# modelled maximum length of `code` can describe is walked to the end
+# (`src/state/code_diagnostics/appsync_js_rules.rs`). It is the same mechanism the parser
+# above uses for its own recursion.
+stacker = "0.1"
+# The CloudWatch store the `AWS/AppSync` series an Event API's data plane publishes go
+# into: a service's own metric never travels over `PutMetricData` (that API refuses the
+# reserved `AWS/` namespaces), so it is appended to the very store `ListMetrics` and
+# `GetMetricStatistics` read.
+service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# Parses a caller-supplied GraphQL type definition (SDL), which `CreateType` and
+# `UpdateType` carry.
+apollo-parser = "0.8"
+# Parses an `associationId` to decide whether it has the UUID form the AppSync service
+# issues its source-API association references in, and mints the random UUID a mapping
+# template's `$util.autoId()` answers with (`v4`).
+uuid = { version = "1", features = ["v4"] }
+# Evaluates the modelled `@pattern`s this crate checks outside the request boundary —
+# `ApiName`'s expression, which `CreateApi` and `UpdateApi` check in their handlers
+# (`src/state/api_name.rs`), and `ResourceName`'s, which the function operations check in
+# theirs (`src/state/resource_name.rs`) — through the same linear-time engine the
+# boundary's own constraint walk uses, rather than a hand-coded character test, and under
+# one reading of that evaluation (`src/state/declared_pattern.rs`). Both expressions are
+# constants of the model, compiled once. The one expression this crate compiles from
+# caller text is a mapping template's `$util.matches` pattern, which is built under an
+# explicit program budget for that reason
+# (`src/service/graphql_api/mapping_template/utilities.rs`).
+regex = "1.13"
+# The two services this one's authorization gate reads the caller and its permissions
+# through: STS resolves the access key id a request presents to the principal it speaks for
+# (`src/service/authorization.rs`), and IAM holds the identity-based policy documents and
+# the permissions boundary in force on that principal. Read through those services' own
+# accessors, so a document their operations wrote takes effect on the next request.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
+# The RDS Data API is how an Aurora cluster's schema is read for a data source
+# introspection (`src/state/data_source_introspection.rs`): the cluster, its databases and
+# the login the secret carries all belong to that service, so the schema is ASKED of it —
+# the AWS SDK driven over the emulator's own in-process transport, through the operation
+# callback — rather than reconstructed here, and an emulator assembled without the Data API
+# is told apart from a cluster that holds no table.
+aws-sdk-rdsdata = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The Amazon RDS control plane, which OWNS the cluster an introspection's
+# `rdsDataApiConfig` names: whether there is such a cluster at all is its fact, so the
+# introspection resolves the cluster with `DescribeDBClusters` before it reads any schema
+# (`src/state/introspected_cluster.rs`), over the same in-process transport.
+aws-sdk-rds = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# Reads the column list of an index out of the `CREATE INDEX` statement the introspected
+# database's schema holds, with the same maintained SQL parser (and PostgreSQL dialect) the
+# Data API itself parses statements with, rather than by scanning the text here.
+sqlparser = { version = "0.59", default-features = false, features = ["std"] }
+# The WAFv2 service, for the web ACL in front of a GraphQL API: `AssociateWebACL` binds one
+# to "an AppSync GraphQL API" by the API's own ARN, so the API's `GRAPHQL` endpoint asks THAT
+# service what its web ACL decides about each request it is handed
+# (`src/service/graphql_api/query.rs`), rather than holding a second reading of a rule tree.
+service-com-amazonaws-wafv2-awswaf-20190729 = { workspace = true }
+# Amazon EventBridge, which OWNS the bus an `AMAZON_EVENTBRIDGE` data source publishes onto:
+# a resolver step resolving against one calls `PutEvents` on that bus over the emulator's own
+# in-process transport (`src/service/graphql_api/event_bridge.rs`), so the bus's own rules
+# decide which targets each event reaches and the event ids a field reports are that service's.
+aws-sdk-eventbridge = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# The service that OWNS the function a resolver's `AWS_LAMBDA` data source and an API's
+# `AWS_LAMBDA` authorizer name: a field bound to such a data source is resolved by INVOKING
+# that function, and an API in that authorization mode is decided by invoking its authorizer
+# (`src/service/graphql_api/lambda.rs`). The invocation is the AWS SDK driven over the
+# emulator's own in-process transport, so what a field resolves to is what the function
+# itself returned.
+aws-sdk-lambda = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+# Digests the authorization token a Lambda authorizer's decision is held under, so two
+# requests presenting one token share one cache entry without that store retaining the
+# material a caller presented (`src/state/lambda_authorizer_cache.rs`).
+sha2 = { workspace = true }
+# Writes that digest out as the key an entry is held under, through the tree's one hex encoder.
+hex = { workspace = true }
+# The service that OWNS the user pool a GraphQL API's `AMAZON_COGNITO_USER_POOLS`
+# authorization mode names: a call on such an API is decided by verifying the token it
+# presents against the key set that pool publishes
+# (`src/service/graphql_api/user_pool.rs`), read through that service's own accessors, so a
+# pool its operations created is one this mode accepts tokens of.
+service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { workspace = true }
+# The service that holds the certificate a custom domain is served with: which names one
+# certificate covers is ITS fact, so `CreateDomainName` asks that store whether the
+# certificate it was handed can serve the requested domain name
+# (`src/state/domain_certificate.rs`).
+service-com-amazonaws-acm-certificatemanager = { workspace = true }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

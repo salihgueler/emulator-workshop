@@ -174,6 +174,10 @@ pub mod filter_pattern;
 /// Metric extraction from an ingested Embedded Metric Format log event.
 pub mod emf;
 
+/// The usage telemetry this service publishes about its OWN API: the call and error counts of
+/// each operation it serves.
+pub mod api_usage;
+
 /// Metric extraction from an ingested log event through a log group's metric filters.
 pub mod metric_filters;
 
@@ -246,6 +250,13 @@ pub mod log_transformer;
 /// The transformation a log group's transformer applies to an ingested log event.
 pub mod transformer;
 
+/// WHICH transformer is in force for a log group — the one created on the group itself, or the
+/// account-level transformer policy that selects it.
+pub mod active_transformer;
+
+/// Reading and writing a datetime under the patterns a `dateTimeConverter` processor states.
+pub mod date_time_patterns;
+
 /// The scheduled query CloudWatch manages on a log alarm's behalf.
 pub mod log_alarm_queries;
 
@@ -259,9 +270,18 @@ pub use scheduled_query_rules::*;
 pub mod scheduled_query_executions;
 pub use scheduled_query_executions::*;
 
+/// Whether the role a scheduled query's destination names may make the write its delivery
+/// performs.
+pub mod scheduled_query_delivery_authorization;
+
 /// The log anomaly detectors this account holds, as they are stored.
 mod anomaly_detectors;
 pub use anomaly_detectors::*;
+
+/// The BATCHES of an import task — the subsets of its events, grouped by event time — as they
+/// are stored, advanced by the clock and reported.
+mod import_batches;
+pub use import_batches::*;
 
 /// The OpenSearch Service integrations, their S3-table sources and the scheduled queries
 /// this account holds, as they are stored.
@@ -318,9 +338,15 @@ pub mod parameter_pairs;
 /// model declares `AccessDeniedException` asks to perform.
 pub mod identity_authorization;
 
-/// Serving another service's LOG DRIVER the log stream it delivers a workload's output to,
-/// on the role that driver acts as.
+/// Serving another service's LOG DRIVER the log stream it delivers a workload's output to —
+/// and the log group it creates that stream in when it was configured to create one — on the
+/// role that driver acts as.
 pub mod log_stream_creation;
+
+/// The HTTP INGESTION endpoints: what a client addresses them at, what a request's body
+/// carries, and what one answers. The seam that serves them is
+/// `crate::service::http_ingestion`.
+pub mod http_ingestion;
 
 /// Per-service state for com-amazonaws-cloudwatchlogs-logs-20140328. A handler reaches it through [`service_state`].
 #[derive(Debug, Default)]
@@ -923,6 +949,15 @@ impl ComAmazonawsCloudwatchlogsLogs20140328State {
         }
     }
 
+    /// Materialise every log-group metering pass the clock has ALREADY made due, as of
+    /// `now_ms` ([`LogGroupRecord::materialize_due_metering`]). Called by a reporting
+    /// operation before it reads a group's stored volume.
+    pub fn materialize_due_log_group_metering(&mut self, now_ms: i64) {
+        for group in self.log_groups.values_mut() {
+            group.materialize_due_metering(now_ms);
+        }
+    }
+
     /// How many queries of this account are still in flight, which is what
     /// [`MAX_CONCURRENT_QUERIES`] bounds.
     ///
@@ -1042,7 +1077,7 @@ impl ComAmazonawsCloudwatchlogsLogs20140328State {
     /// Materialise every anomaly-detector status change the clock has ALREADY made due, as
     /// of `now_ms`.
     ///
-    /// A detector initializes and trains on its own, so the status it is in is owed by the
+    /// A detector trains on its own, so the status it is in is owed by the
     /// clock rather than by a call ([`AnomalyDetectorRecord::status_due_ms`]). A reporting
     /// operation calls this before it reads, so what it reports is what the clock already
     /// decided — never a status moved on because something was polled.
@@ -1208,6 +1243,12 @@ pub struct ImportTaskRecord {
     /// `Import$errorMessage` — "Error message related to any failed imports". Only a
     /// FAILED task carries one.
     pub error_message: Option<String>,
+    /// The batches this import groups its events into — "the individual batches within an
+    /// import task", which `DescribeImportTaskBatches` reports — in the event-time order the
+    /// import walks them in. Derived from the task's own event-time window when it is created
+    /// ([`import_batch_records`]), because a batch is a part of the import rather than a
+    /// resource any request creates.
+    pub batches: Vec<ImportBatchRecord>,
 }
 
 impl ImportTaskRecord {
@@ -1235,6 +1276,12 @@ impl ImportTaskRecord {
             last_updated_time_ms: creation_time_ms,
             completion_due_ms: Some(creation_time_ms.saturating_add(IMPORT_COMPLETION_DELAY_MS)),
             error_message: None,
+            batches: import_batch_records(
+                import_id,
+                import_filter.and_then(|filter| filter.start_event_time),
+                import_filter.and_then(|filter| filter.end_event_time),
+                creation_time_ms,
+            ),
         }
     }
 
@@ -1266,21 +1313,21 @@ impl ImportTaskRecord {
         }
     }
 
-    /// Materialise the status change the clock owes this task: a running import whose
+    /// Materialise the status changes the clock owes this task: a running import whose
     /// completion instant has passed is `COMPLETED`, updated AT that instant and not at
-    /// the time something happened to look.
+    /// the time something happened to look — and the batches it is grouped into move with it
+    /// ([`Self::materialize_due_batch_transitions`]).
     pub fn materialize_due_transitions(&mut self, now_ms: i64) {
-        if self.is_terminal() {
-            return;
+        if !self.is_terminal() {
+            if let Some(due) = self.completion_due_ms {
+                if due <= now_ms {
+                    self.import_status = IMPORT_STATUS_COMPLETED.to_string();
+                    self.last_updated_time_ms = due;
+                    self.completion_due_ms = None;
+                }
+            }
         }
-        let Some(due) = self.completion_due_ms else {
-            return;
-        };
-        if due <= now_ms {
-            self.import_status = IMPORT_STATUS_COMPLETED.to_string();
-            self.last_updated_time_ms = due;
-            self.completion_due_ms = None;
-        }
+        self.materialize_due_batch_transitions(now_ms);
     }
 }
 
@@ -1295,8 +1342,15 @@ pub struct QueryRecord {
     /// `QueryInfo$queryLanguage` — "The query language used for this query",
     /// [`DEFAULT_QUERY_LANGUAGE`] when the start named none.
     pub query_language: String,
-    /// `QueryInfo$queryString` — "The query string used in this query."
+    /// The query string the start SUBMITTED, which is the text this service COMPILES and
+    /// RUNS ([`insights::prepare`]).
     pub query_string: String,
+    /// `QueryInfo$queryString` — "The query string used in this query": the EFFECTIVE query,
+    /// which is what this service reports and what [`Self::set_effective_query_string`]
+    /// derives from the submitted text and the members the start named the log groups, the
+    /// time range and the row limit in. Equal to [`Self::query_string`] for a query that
+    /// named all three inside the query string itself.
+    pub effective_query_string: String,
     /// `QueryInfo$logGroupName` — "The name of the log group scanned by this query", for a
     /// query that named exactly one. A query over several log groups, or one whose `SOURCE`
     /// command selects them, carries the whole list in [`Self::log_group_names`] and reports
@@ -1320,6 +1374,15 @@ pub struct QueryRecord {
     /// `QueryInfo$createTime` — "The date and time that this query was created", in epoch
     /// milliseconds.
     pub create_time_ms: i64,
+    /// The instant this query reached a TERMINAL status, in epoch milliseconds, which is what
+    /// `QueryInfo$queryDuration` is measured to. `None` for a query that is still scheduled or
+    /// running: nothing has executed to the end, so there is no span yet.
+    pub ended_time_ms: Option<i64>,
+    /// `QueryInfo$userIdentity` — "The ARN of the user who ran the query": the principal the
+    /// call that started it spoke for, or — for an automated run of a scheduled query — the
+    /// role that query executes under. Set by the caller that mints the record, which is the
+    /// one place that knows the identity.
+    pub user_identity: Option<String>,
     /// The instant this query is due to start running, stored rather than waited for: a
     /// reporting operation materialises the transition once the clock is past it
     /// ([`materialize_due_query_transitions`]). `None` once it has left `Scheduled`.
@@ -1359,6 +1422,10 @@ impl QueryRecord {
             query_id: query_id.to_string(),
             query_language: query_language.to_string(),
             query_string: query_string.to_string(),
+            // Until the caller that knows how the start named the log groups records the
+            // effective query ([`Self::set_effective_query_string`]), the submitted text is
+            // the whole of it.
+            effective_query_string: query_string.to_string(),
             // "The name of the log group scanned by this query" is one name, so it is
             // reported only for a query that reads exactly one log group.
             log_group_name: match log_group_names.as_slice() {
@@ -1371,6 +1438,10 @@ impl QueryRecord {
             limit: None,
             status: QUERY_STATUS_SCHEDULED.to_string(),
             create_time_ms,
+            // A query that has not run has not finished either, and the identity is recorded by
+            // the caller that knows it.
+            ended_time_ms: None,
+            user_identity: None,
             running_due_ms: Some(running_due_ms),
             complete_due_ms: Some(running_due_ms.saturating_add(QUERY_COMPLETION_DELAY_MS)),
             // A query that has not run has produced no results to report.
@@ -1399,10 +1470,53 @@ impl QueryRecord {
     /// transition, so the completion it was armed for is DISCARDED rather than materialised
     /// later over the cancellation. Only a query that [`Self::is_active`] has an execution
     /// left to stop.
-    pub fn cancel(&mut self) {
+    ///
+    /// `now_ms` is the instant it stopped, which is where its execution ENDED: a cancelled
+    /// query ran from the instant it was created to this one and no further.
+    pub fn cancel(&mut self, now_ms: i64) {
         self.status = QUERY_STATUS_CANCELLED.to_string();
         self.running_due_ms = None;
         self.complete_due_ms = None;
+        self.ended_time_ms = Some(now_ms);
+    }
+
+    /// Record the EFFECTIVE query string this query reports
+    /// ([`Self::effective_query_string`]).
+    ///
+    /// CloudWatch Logs Insights names the log groups to read, the time range and the row limit
+    /// INSIDE a Logs Insights QL query, so a start that names them as parameters instead is
+    /// stored as the query those parameters stand for: the `SOURCE` command that selects those
+    /// log groups over that range, then the submitted pipeline, then the `limit` command the
+    /// `limit` parameter stands for. `selects_own_sources` says whether the submitted text
+    /// already names its own log groups, in which case nothing is prepended — there is no
+    /// parameter standing in for a command the query already carries.
+    ///
+    /// The OpenSearch languages have source and limit syntax of their own, so a query written
+    /// in one of them reports the text that was submitted.
+    pub fn set_effective_query_string(&mut self, selects_own_sources: bool) {
+        if self.query_language != DEFAULT_QUERY_LANGUAGE {
+            self.effective_query_string = self.query_string.clone();
+            return;
+        }
+        let mut effective = String::new();
+        if !selects_own_sources && !self.log_group_names.is_empty() {
+            let sources: Vec<String> = self
+                .log_group_names
+                .iter()
+                .map(|name| format!("{QUOTED_SOURCE_NAME}{name}{QUOTED_SOURCE_NAME}"))
+                .collect();
+            effective.push_str(&format!(
+                "{EFFECTIVE_SOURCE_COMMAND} {} {EFFECTIVE_SOURCE_START}{} {EFFECTIVE_SOURCE_END}{} {STAGE_SEPARATOR} ",
+                sources.join(", "),
+                self.start_time_secs,
+                self.end_time_secs,
+            ));
+        }
+        effective.push_str(&self.query_string);
+        if let Some(limit) = self.limit {
+            effective.push_str(&format!(" {STAGE_SEPARATOR} {LIMIT_COMMAND} {limit}"));
+        }
+        self.effective_query_string = effective;
     }
 
     /// Materialise the status changes the clock owes this query: a scheduled query whose
@@ -1423,8 +1537,21 @@ impl QueryRecord {
             if due <= now_ms {
                 self.status = QUERY_STATUS_COMPLETE.to_string();
                 self.complete_due_ms = None;
+                // The execution ended AT the instant it was due to, so the duration it reports
+                // is the span the clock owed and not the span until something looked.
+                self.ended_time_ms = Some(due);
             }
         }
+    }
+
+    /// `QueryInfo$queryDuration` — "The duration in milliseconds that the query took to
+    /// execute": the span from the instant this query was created to the instant its execution
+    /// ENDED ([`Self::ended_time_ms`]), and zero while it is still scheduled or running, which
+    /// is a query whose execution has taken no span yet rather than one with no duration.
+    pub fn query_duration_ms(&self) -> i64 {
+        self.ended_time_ms
+            .map(|ended| ended.saturating_sub(self.create_time_ms).max(0))
+            .unwrap_or_default()
     }
 
     /// This query as the model's `QueryInfo` structure, which is what `DescribeQueries`
@@ -1433,21 +1560,59 @@ impl QueryRecord {
         crate::ops::types::QueryInfo {
             query_language: Some(self.query_language.clone()),
             query_id: Some(self.query_id.clone()),
-            query_string: Some(self.query_string.clone()),
+            query_string: Some(self.effective_query_string.clone()),
             status: Some(self.status.clone()),
             create_time: Some(self.create_time_ms),
             log_group_name: self.log_group_name.clone(),
-            // "The duration in milliseconds that the query took to execute", "The total
-            // number of bytes scanned by the query" and "The ARN of the user who ran the
-            // query" are facts about an EXECUTION and an identity this emulator does not
-            // hold: nothing it stores can report any of them, so none is reported rather
-            // than filled with a number nothing measured.
-            query_duration: None,
-            bytes_scanned: None,
-            user_identity: None,
+            // "The duration in milliseconds that the query took to execute"
+            // ([`Self::query_duration_ms`]).
+            query_duration: Some(self.query_duration_ms()),
+            // "The total number of bytes scanned by the query": what its RUN read, which is
+            // the same figure `GetQueryResults` reports in the statistics of this query
+            // ([`insights::Execution::bytes_scanned`]) — and zero for a query whose run has
+            // scanned nothing yet.
+            bytes_scanned: Some(
+                self.snapshot
+                    .as_ref()
+                    .map(|execution| execution.bytes_scanned)
+                    .unwrap_or_default(),
+            ),
+            // "The ARN of the user who ran the query" ([`Self::user_identity`]).
+            user_identity: self.user_identity.clone(),
         }
     }
 }
+
+/// The command a Logs Insights QL query selects the log groups it reads with, as the
+/// EFFECTIVE query string spells it: "the queryString must include a SOURCE command to select
+/// log groups for the query" (`StartQuery`), written in the upper case that sentence names it
+/// by. The compiler itself matches the command without regard to case
+/// ([`query_compile::SOURCE`]), so the spelling is a property of how the stored query is
+/// WRITTEN and not of what it selects.
+const EFFECTIVE_SOURCE_COMMAND: &str = "SOURCE";
+
+/// How the `SOURCE` command of an effective query string quotes one log group name, which is
+/// how the pipelined languages write an identifier that may carry anything
+/// ([`insights::read_group_selectors`] takes the quoting off wherever it stands).
+const QUOTED_SOURCE_NAME: &str = "\"";
+
+/// The `SOURCE` argument stating the beginning of the range the query reads, followed by the
+/// instant itself: the `startTime` the start named, as it named it.
+const EFFECTIVE_SOURCE_START: &str = "START=";
+
+/// The `SOURCE` argument stating the end of that range. See [`EFFECTIVE_SOURCE_START`].
+const EFFECTIVE_SOURCE_END: &str = "END=";
+
+/// What separates two commands of a Logs Insights QL query: "The processors work one after
+/// another, in the order that you list them, like a pipeline" — the pipe every stage of a
+/// query string is split on ([`query_compile`]).
+const STAGE_SEPARATOR: &str = "|";
+
+/// The Logs Insights QL command that bounds how many rows a query returns, which is the
+/// command `StartQuery$limit` ("The maximum number of log events to return from the query")
+/// stands for in the effective query string. One of the commands the compiler itself names
+/// ([`query_compile::COMMANDS`]).
+const LIMIT_COMMAND: &str = "limit";
 
 /// A query that has been accepted but has not started running, from the model's
 /// `QueryStatus` enum (`Scheduled` | `Running` | `Complete` | `Failed` | `Cancelled` |
@@ -1749,6 +1914,7 @@ pub use vended_log_templates::{
     configuration_template_key, configuration_template_output_formats, configuration_templates,
     ConfigurationTemplateSource, CONFIGURATION_TEMPLATE_DEFAULT_FIELD_DELIMITER,
     CONFIGURATION_TEMPLATE_DEFAULT_HIVE_COMPATIBLE_PATH, CONFIGURATION_TEMPLATE_SOURCES,
+    VENDED_LOG_ENVELOPE_FIELDS,
 };
 
 /// The log types a delivery source over `resource_arn` may send, or `None` when this service
@@ -2003,7 +2169,18 @@ pub struct LogGroupRecord {
     /// authentication is allowed on operations until it is explicitly disabled.").
     /// `PutBearerTokenAuthentication` is what moves it; a new group is not enabled.
     pub bearer_token_authentication_enabled: bool,
-    pub stored_bytes: i64,
+    /// The volume the service's metering last MEASURED for this group, which is the figure
+    /// `LogGroup$storedBytes` reports.
+    ///
+    /// NOT the volume the group holds right now ([`LogGroupRecord::held_bytes`]): the two
+    /// differ for every event ingested since the last pass, and the measurement catches up
+    /// only when the next pass falls due ([`LOG_GROUP_METERING_INTERVAL_MS`]). Zero for a
+    /// group no pass has measured yet, whatever has been written into it.
+    pub metered_bytes: i64,
+    /// The instant up to which this group's stored volume has been metered: the next pass
+    /// falls due [`LOG_GROUP_METERING_INTERVAL_MS`] after it. Starts at the group's creation
+    /// instant, so a group's first pass is due one cycle after it was created.
+    pub metered_through_ms: i64,
     pub tags: BTreeMap<String, String>,
     /// The group's log streams, keyed by `logStreamName`.
     pub streams: BTreeMap<String, LogStreamRecord>,
@@ -2057,7 +2234,8 @@ pub struct LogGroupRecord {
 }
 
 impl LogGroupRecord {
-    /// A brand-new log group: the class default, no retention, no stored bytes.
+    /// A brand-new log group: the class default, no retention, nothing metered yet (its
+    /// first metering pass falls due one cycle after it was created).
     pub fn new(region: &str, name: &str, creation_time_ms: i64) -> Self {
         Self {
             name: name.to_string(),
@@ -2069,7 +2247,8 @@ impl LogGroupRecord {
             log_group_class: DEFAULT_LOG_GROUP_CLASS.to_string(),
             deletion_protection_enabled: false,
             bearer_token_authentication_enabled: false,
-            stored_bytes: 0,
+            metered_bytes: 0,
+            metered_through_ms: creation_time_ms,
             tags: BTreeMap::new(),
             streams: BTreeMap::new(),
             subscription_filters: BTreeMap::new(),
@@ -2091,6 +2270,46 @@ impl LogGroupRecord {
     /// move the two apart.
     pub fn metric_filter_count(&self) -> i32 {
         i32::try_from(self.metric_filters.len()).unwrap_or(i32::MAX)
+    }
+
+    /// The volume this log group HOLDS: the bytes of the events its streams hold, counted the
+    /// way CloudWatch Logs counts one stored event ([`StoredEvent::stored_bytes`]).
+    ///
+    /// DERIVED from the streams rather than kept beside them — as
+    /// [`LogGroupRecord::metric_filter_count`] is — so no ingest or removal path can move the
+    /// figure and the events apart: a stream that goes takes its bytes with it, and what the
+    /// per-stream storage ceiling discards stops counting the moment it is discarded.
+    ///
+    /// This is NOT what `LogGroup$storedBytes` reports. That member reports what the service's
+    /// metering last measured ([`LogGroupRecord::metered_bytes`]), and this is what the next
+    /// pass will measure.
+    pub fn held_bytes(&self) -> i64 {
+        self.streams
+            .values()
+            .map(LogStreamRecord::stored_bytes)
+            .fold(0i64, i64::saturating_add)
+    }
+
+    /// Materialise the metering the clock has ALREADY made due for this group, as of `now_ms`.
+    ///
+    /// The volume a log group stores is measured on a cycle
+    /// ([`LOG_GROUP_METERING_INTERVAL_MS`]) rather than counted off each write, so the figure
+    /// `storedBytes` reports is owed by the clock and not by a call: the pass was due at the
+    /// same instant whether or not anybody read the group. A reporting operation calls this
+    /// before it reads, so what it reports is the measurement the clock already owed — never a
+    /// figure that moved because something was read.
+    pub fn materialize_due_metering(&mut self, now_ms: i64) {
+        let elapsed = now_ms.saturating_sub(self.metered_through_ms);
+        let passes = elapsed / LOG_GROUP_METERING_INTERVAL_MS.max(1);
+        if passes < 1 {
+            return;
+        }
+        // Up to the LAST pass the cycle owed, so the next one falls due a whole cycle after
+        // it rather than a cycle after this read.
+        self.metered_through_ms = self
+            .metered_through_ms
+            .saturating_add(passes.saturating_mul(LOG_GROUP_METERING_INTERVAL_MS));
+        self.metered_bytes = self.held_bytes();
     }
 
     /// The regular expression patterns this group's metric filters carry between them,
@@ -2623,8 +2842,9 @@ impl LogStreamRecord {
         self.last_event_timestamp = self.events.last().map(|e| e.timestamp);
     }
 
-    /// The bytes the stream's events occupy, counted the way a log group's
-    /// `storedBytes` counts them.
+    /// The bytes the stream's events occupy, counted the way CloudWatch Logs counts one
+    /// stored event ([`StoredEvent::stored_bytes`]). What the owning log group HOLDS is the
+    /// sum of these ([`LogGroupRecord::held_bytes`]).
     pub fn stored_bytes(&self) -> i64 {
         self.events
             .iter()
@@ -2633,13 +2853,14 @@ impl LogStreamRecord {
     }
 
     /// Hold the stream inside the emulator's storage ceiling ([`MAX_STREAM_EVENTS`] /
-    /// [`MAX_STREAM_BYTES`]) by discarding the oldest events, and answer how many bytes
-    /// went, so the owning log group's `storedBytes` can be reduced by the same amount.
+    /// [`MAX_STREAM_BYTES`]) by discarding the oldest events.
     ///
     /// Events are stored oldest-first, so the discarded run is a prefix. A single event
     /// can never exceed the byte ceiling (a log event is capped at 1 MB on the way in),
-    /// so the newest event always survives.
-    pub fn enforce_storage_ceiling(&mut self) -> i64 {
+    /// so the newest event always survives. What is left is what the owning log group
+    /// HOLDS ([`LogGroupRecord::held_bytes`]), which is derived from the streams, so a
+    /// caller has nothing to subtract from anywhere.
+    pub fn enforce_storage_ceiling(&mut self) {
         let mut kept_bytes = self.stored_bytes();
         let mut discard = 0usize;
         while discard < self.events.len()
@@ -2648,12 +2869,7 @@ impl LogStreamRecord {
             kept_bytes = kept_bytes.saturating_sub(self.events[discard].stored_bytes());
             discard += 1;
         }
-        let discarded_bytes = self.events[..discard]
-            .iter()
-            .map(StoredEvent::stored_bytes)
-            .fold(0i64, i64::saturating_add);
         self.events.drain(..discard);
-        discarded_bytes
     }
 }
 
@@ -2681,6 +2897,16 @@ pub struct StoredEvent {
     /// stored — "it does not affect any of the data that was already encrypted" — so a group
     /// that has been associated with one key and then another holds events bound to each.
     pub ingest_kms_key_id: Option<String>,
+    /// The TRANSFORMED version of this event: what the transformer in force for its log group
+    /// when it ARRIVED produced from its message ([`active_transformer`],
+    /// [`transformer::Pipeline::transform`]), since "CloudWatch Logs performs the
+    /// transformations at the time of log ingestion". `None` for an event ingested while no
+    /// transformer was in force for the group, and for one whose pipeline structured nothing —
+    /// and then the ingested message is the only version there is.
+    ///
+    /// Per EVENT, like the key it was ingested under: a transformer put, reconfigured or
+    /// deleted changes what LATER events are stored as and rewrites nothing already stored.
+    pub transformed_message: Option<String>,
 }
 
 impl StoredEvent {
@@ -2704,7 +2930,19 @@ impl StoredEvent {
         }
     }
 
-    /// What this event adds to its log group's `storedBytes`: the UTF-8 message plus
+    /// The version of this event a QUERY reads: the transformed one where the event has one,
+    /// and the ingested message otherwise.
+    ///
+    /// `GetLogEvents` and `FilterLogEvents` "return only the original versions of log events,
+    /// before they were transformed. To view the transformed versions, you must use a
+    /// CloudWatch Logs query" — so this is the version the query-side reads structure an event
+    /// from (its fields), while the event READ operations report
+    /// [`Self::message_as_read`].
+    pub fn queried_message(&self) -> &str {
+        self.transformed_message.as_deref().unwrap_or(&self.message)
+    }
+
+    /// What this event adds to the volume its log group HOLDS: the UTF-8 message plus
     /// the documented 26-byte per-event overhead.
     pub fn stored_bytes(&self) -> i64 {
         i64::try_from(self.message.len()).unwrap_or(i64::MAX) + EVENT_OVERHEAD_BYTES
@@ -3309,15 +3547,16 @@ pub const RESOURCE_IDENTIFIER_EXCLUSIVE_MESSAGE: &str =
     "resourceIdentifier should not be specified with any other log group attributes";
 
 /// The refusal a `DescribeLogGroups` request that names the log groups to report BESIDE another
-/// filter of the same listing is answered with: the rule IN THE MODEL'S OWN WORDS — "use this
-/// array to filter the list of log groups returned. If you specify this parameter, the only
-/// other filter that you can choose to specify is includeLinkedAccounts"
-/// (`smithy_query(query="doc",shape="DescribeLogGroupsRequest",member="logGroupIdentifiers")`),
-/// stated as the refusal of the request it is. Fixed text for the class: it names the member
-/// the rule is about and the one member it admits beside it, and carries nothing of the request.
+/// filter of the same listing is answered with. The rule the refusal enforces is the one the
+/// model documents for the member — "use this array to filter the list of log groups returned.
+/// If you specify this parameter, the only other filter that you can choose to specify is
+/// includeLinkedAccounts"
+/// (`smithy_query(query="doc",shape="DescribeLogGroupsRequest",member="logGroupIdentifiers")`) —
+/// but the SENTENCE is the service's own refusal wording for the class, not that prose: fixed
+/// text that names the member in the spelling the sentence carries it in and interpolates
+/// nothing of the request.
 pub const LOG_GROUP_IDENTIFIERS_EXCLUDE_FILTERS_MESSAGE: &str =
-    "If you specify logGroupIdentifiers, the only other filter that you can choose to specify \
-     is includeLinkedAccounts";
+    "No other input filter parameter can be provided with LogGroupIdentifiers";
 
 /// The refusal an `AssociateKmsKey` / `DisassociateKmsKey` request whose two target members
 /// cannot hold together is refused with, or `None` when exactly one of them names a target.
@@ -3452,6 +3691,31 @@ pub const INVALID_NEXT_TOKEN_MESSAGE: &str = "The specified nextToken is invalid
 pub const EXPORT_DESTINATION_BUCKET_MISSING_MESSAGE: &str =
     "The given bucket does not exist. Please make sure the bucket is valid.";
 
+/// The refusal `CreateExportTask` answers when the destination bucket's own policy does not
+/// let this service read that bucket: the export checks its destination by reading the
+/// bucket's ACL as the CloudWatch Logs service principal before it writes anything, and a
+/// bucket whose policy withholds that read mints no task. Its sentence is fixed for the class:
+/// it names the call that was refused and the permission a client has to grant, and carries
+/// nothing of the request.
+///
+/// The CODE it travels under is the PERMISSION one — recorded CloudWatch Logs answers a
+/// destination whose policy withholds one of the export's own calls with
+/// `AccessDeniedException` ("you don't have sufficient permissions to perform this action"),
+/// not with the incorrectly-stated-parameter code the absent-bucket refusal above carries: the
+/// bucket is named correctly and what is missing is a grant. Both sentences below travel that
+/// way ([`crate::ops::create_export_task`]).
+pub const EXPORT_DESTINATION_ACL_READ_WITHHELD_MESSAGE: &str =
+    "GetBucketAcl call on the given bucket failed. Please check if CloudWatch Logs has been \
+     granted permission to perform this operation.";
+
+/// The refusal `CreateExportTask` answers when the destination bucket's own policy admits the
+/// ACL read but not the export's own write under the destination prefix: the sibling sentence
+/// of [`EXPORT_DESTINATION_ACL_READ_WITHHELD_MESSAGE`], naming the other call the export makes
+/// on the destination, and fixed for the class in the same way.
+pub const EXPORT_DESTINATION_OBJECT_WRITE_WITHHELD_MESSAGE: &str =
+    "PutObject call on the given bucket failed. Please check if CloudWatch Logs has been \
+     granted permission to perform this operation.";
+
 /// The sentence CloudWatch Logs answers when the time range a query is asked over runs
 /// backwards — its end before its start — which includes no instant at all. Fixed text for
 /// the condition: it names the two ends of the range and interpolates neither of their
@@ -3568,7 +3832,7 @@ pub fn resource_not_found_message(resource_kind: &str) -> String {
 /// named by `queryId`: the service states the id it was handed rather than the resource kind,
 /// and calls it INVALID rather than absent — a caller holding several ids learns which one was
 /// rejected, and keeps the distinction the service draws between an id it cannot place and a
-/// query that is simply no longer running ([`query_not_running_message`]).
+/// query that is simply no longer running ([`query_already_ended_refusal`]).
 ///
 /// The only variable part is the `queryId` the request carried, taken from it verbatim.
 ///

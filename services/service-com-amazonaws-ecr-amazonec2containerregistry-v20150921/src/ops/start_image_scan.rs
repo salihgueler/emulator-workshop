@@ -216,6 +216,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // `registryId` names the registry this call addresses, and a registry belongs to
+        // ONE account: naming another account's is an authorization question about that
+        // account's resources, decided ahead of this account's own documents
+        // (`crate::state::authorization`).
+        crate::state::authorization::authorize_registry(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            input.registry_id.as_ref(),
+            Some(input.repository_name.as_str()),
+        )?;
+
         // A private registry's images are private: whether any policy in force lets this
         // caller reach this repository is decided before anything is read or written
         // (`crate::state::authorization`).
@@ -227,8 +239,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         ) {
             return Err(denied);
         }
-
-        crate::state::check_registry(input.registry_id.as_ref()).map_err(fault_error)?;
 
         // The Region this scan's completion is published to EventBridge in: the one the
         // request was signed for, read before the store is locked.
@@ -279,16 +289,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // A basic scan reads the operating system packages in an image's filesystem, so
-        // a manifest that declares no layer is of a type that cannot be scanned.
+        // a manifest that declares no layer is of a type that cannot be scanned. The
+        // sentence ECR words that refusal with ends there: it names the identifier the
+        // request sent, the repository it named and the registry that holds it, and states
+        // nothing about WHY the image is of such a type.
         if !crate::state::is_scannable_image_manifest(&image.manifest) {
             return Err(StartImageScanErrorModeled::UnsupportedImageTypeException(
                 UnsupportedImageTypeException {
                     message: Some(format!(
                         "The image with '{}' in the repository with name \
                          '{repository_name}' in the registry with id '{registry_id}' is \
-                         of a type that cannot be scanned: a basic scan examines the \
-                         operating system packages in an image's filesystem layers, and \
-                         its manifest declares none",
+                         of a type that cannot be scanned",
                         crate::state::identifier_description(&input.image_id)
                     )),
                 },

@@ -50,8 +50,8 @@ const MAX_FILTER_DEPTH: usize = 32;
 ///
 /// Source: `GetPartitionsRequest$Expression`, "Supported Partition Key Types": `string`,
 /// `date`, `timestamp`, `int`, `bigint`, `long`, `tinyint`, `smallint`, `decimal`. A
-/// declared type outside this list is one the filter cannot compare, which is what
-/// [`PartitionFilterRefusal::KeyTypeNotSupported`] reports.
+/// declared type outside this list is one the filter cannot compare, so an expression
+/// filtering such a key is one the service cannot evaluate ([`PartitionFilterRefusal`]).
 pub const FILTERABLE_PARTITION_KEY_TYPES: &[&str] = &[
     "string",
     "date",
@@ -64,41 +64,43 @@ pub const FILTERABLE_PARTITION_KEY_TYPES: &[&str] = &[
     "decimal",
 ];
 
-/// Why an `Expression` is no filter on the addressed table's partitions.
+/// An `Expression` that is no filter the service can evaluate over the addressed table's
+/// partitions.
 ///
 /// Every one of these is a fault of the REQUEST — a filter the service cannot run against
 /// this table — so each is answered with the listing's own `InvalidInputException`, and
 /// none of them depends on which partitions the table holds.
+///
+/// HOW an expression fails to be a filter over the keys the table does declare is a
+/// classification the service discloses none of: text that is no `WHERE`-clause expression,
+/// one naming a column the table does not partition by and one filtering a key whose declared
+/// type is outside [`FILTERABLE_PARTITION_KEY_TYPES`] are ONE refusal with ONE wording. What
+/// is reported apart is the table that declares no partition keys at all and the comparison
+/// against a literal that is no value of the addressed key's own type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionFilterRefusal {
-    /// The value is not a `WHERE`-clause expression over the documented operators at all:
-    /// it does not parse as one, it carries text beyond the expression, it nests deeper
-    /// than [`MAX_FILTER_DEPTH`], it uses an operator the member does not document, or it
-    /// compares something other than a partition key against a literal.
+    /// The value is no filter over the keys the addressed table declares: it does not parse
+    /// as a `WHERE`-clause expression, it carries text beyond the expression, it nests
+    /// deeper than [`MAX_FILTER_DEPTH`], it uses an operator the member does not document,
+    /// it compares something other than a partition key against a literal, it names a column
+    /// that is no partition key of the table, or it filters a key of a type a filter cannot
+    /// compare ("if a type is encountered that is not valid, an exception is thrown").
     NotAFilter,
-    /// The expression names a column that is no partition key of the addressed table. A
-    /// filter selects partitions, so the only columns it can read are the ones a partition
-    /// is addressed by.
-    UnknownPartitionKey {
-        /// The column name the expression named, as it named it.
-        key: String,
-    },
-    /// The expression filters a partition key whose declared type is outside
-    /// [`FILTERABLE_PARTITION_KEY_TYPES`] — "if a type is encountered that is not valid,
-    /// an exception is thrown".
-    KeyTypeNotSupported {
-        /// The partition key the expression filters.
-        key: String,
-        /// The type that key is declared with.
-        declared: String,
-    },
+    /// The addressed table declares NO partition keys, so a filter over them has no key
+    /// list to be read against at all — a different fault from an expression that names a
+    /// column a partitioned table does not partition by.
+    TableNotPartitioned,
     /// The expression compares a partition key against a literal that is no value of the
     /// key's own type: a word against a numeric key, a value that is no instant against a
     /// `date` or `timestamp` key, `NULL` or a boolean against any of them.
+    ///
+    /// This refusal is about the VALUE, so it names the literal and the type it could not be
+    /// read as — not the key, and not the expression it was written in.
     ValueNotOfKeyType {
-        /// The partition key the comparison addresses.
-        key: String,
-        /// The type that key is declared with, which the literal has to be a value of.
+        /// The offending literal, as the expression spells it.
+        literal: String,
+        /// The type the addressed key is declared with, which the literal has to be a value
+        /// of.
         declared: String,
     },
 }
@@ -106,17 +108,22 @@ pub enum PartitionFilterRefusal {
 impl PartitionFilterRefusal {
     /// This refusal's wording, the one a listing answers `InvalidInputException` with.
     ///
-    /// `expression` is the filter as the request sent it, carried only by the refusal that
-    /// is about the expression as a whole.
-    pub fn message(&self, expression: &str) -> String {
+    /// Three classes, and nothing of the request in any of them but the offending literal
+    /// and the type it was compared in: a table that declares no partition keys fails on the
+    /// absent key list ([`messages::PARTITION_FILTER_ON_UNPARTITIONED_TABLE`]), an
+    /// expression that is no filter over the keys a partitioned table does declare — however
+    /// it fails to be one — is the one fixed sentence
+    /// ([`messages::INVALID_PARTITION_EXPRESSION`]), and a comparison against a literal that
+    /// is no value of the key's declared type is reported as the server-side exception class
+    /// for that condition.
+    pub fn message(&self) -> String {
         match self {
-            Self::NotAFilter => messages::expression_is_not_a_partition_filter(expression),
-            Self::UnknownPartitionKey { key } => messages::expression_names_no_partition_key(key),
-            Self::KeyTypeNotSupported { key, declared } => {
-                messages::partition_key_type_not_filterable(key, declared)
+            Self::TableNotPartitioned => {
+                messages::PARTITION_FILTER_ON_UNPARTITIONED_TABLE.to_string()
             }
-            Self::ValueNotOfKeyType { key, declared } => {
-                messages::expression_value_not_of_partition_key_type(key, declared)
+            Self::NotAFilter => messages::INVALID_PARTITION_EXPRESSION.to_string(),
+            Self::ValueNotOfKeyType { literal, declared } => {
+                messages::partition_value_not_of_key_type(literal, declared)
             }
         }
     }
@@ -158,15 +165,20 @@ impl ParsedPartitionFilter {
     /// Bind this expression to `partition_keys`, the addressed table's own key list in its
     /// own order, or say why it is no filter over them.
     ///
-    /// A column that is no key of THAT table, a key whose declared type a filter cannot
-    /// compare, and a literal that is no value of the key's type are refused here and not
-    /// when a partition is examined — so the filter is read ONCE however many partitions
-    /// the table holds, over a tree whose size the member's own 2048-character ceiling and
-    /// [`MAX_FILTER_DEPTH`] bound.
+    /// A table that declares no partition keys at all, a column that is no key of THAT
+    /// table, a key whose declared type a filter cannot compare, and a literal that is no
+    /// value of the key's type are refused here and not when a partition is examined — so
+    /// the filter is read ONCE however many partitions the table holds, over a tree whose
+    /// size the member's own 2048-character ceiling and [`MAX_FILTER_DEPTH`] bound.
     pub fn bind(
         &self,
         partition_keys: &[Column],
     ) -> Result<PartitionFilter, PartitionFilterRefusal> {
+        // A filter selects among the keys a partition is addressed by, so a table that
+        // declares none offers no key list to read one against at all.
+        if partition_keys.is_empty() {
+            return Err(PartitionFilterRefusal::TableNotPartitioned);
+        }
         Ok(PartitionFilter {
             condition: read_condition(&self.expression, partition_keys, 0)?,
         })
@@ -724,16 +736,9 @@ fn resolve_key(
         .iter()
         .enumerate()
         .find(|(_, column)| column.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| PartitionFilterRefusal::UnknownPartitionKey {
-            key: name.to_string(),
-        })?;
+        .ok_or(PartitionFilterRefusal::NotAFilter)?;
     let declared = column.r#type.clone().unwrap_or_default();
-    let kind = KeyKind::of(&declared).ok_or_else(|| {
-        PartitionFilterRefusal::KeyTypeNotSupported {
-            key: column.name.clone(),
-            declared: declared.clone(),
-        }
-    })?;
+    let kind = KeyKind::of(&declared).ok_or(PartitionFilterRefusal::NotAFilter)?;
     Ok((KeyRef { index, kind }, column.clone()))
 }
 
@@ -767,13 +772,15 @@ fn read_scalar(
     column: &Column,
     kind: KeyKind,
 ) -> Result<Scalar, PartitionFilterRefusal> {
-    let not_of_key_type = || PartitionFilterRefusal::ValueNotOfKeyType {
-        key: column.name.clone(),
+    // The refusal is about the literal the comparison addresses, so it carries that literal
+    // as the expression spells it and the type the key is declared with.
+    let not_of_key_type = |literal: &str| PartitionFilterRefusal::ValueNotOfKeyType {
+        literal: literal.to_string(),
         declared: column.r#type.clone().unwrap_or_default(),
     };
     match literal_of(expression) {
-        Some(Literal::Value(text)) => kind.read(&text).ok_or_else(not_of_key_type),
-        Some(Literal::OutsideKeyTypes) => Err(not_of_key_type()),
+        Some(Literal::Value(text)) => kind.read(&text).ok_or_else(|| not_of_key_type(&text)),
+        Some(Literal::OutsideKeyTypes(spelled)) => Err(not_of_key_type(&spelled)),
         None => Err(PartitionFilterRefusal::NotAFilter),
     }
 }
@@ -785,8 +792,8 @@ enum Literal {
     Value(String),
     /// A literal that is no value of any partition key type a filter compares: `NULL`,
     /// which no stored partition value is, and a boolean, which no filtered partition key
-    /// is declared as.
-    OutsideKeyTypes,
+    /// is declared as. Carries how the expression spells it, which the refusal names.
+    OutsideKeyTypes(String),
 }
 
 /// The literal `expression` is, if it is one. A sign ahead of a number belongs to the
@@ -828,7 +835,8 @@ fn value_literal(value: &ValueWithSpan) -> Literal {
         | SqlValue::DoubleQuotedString(text)
         | SqlValue::EscapedStringLiteral(text)
         | SqlValue::UnicodeStringLiteral(text) => Literal::Value(text.clone()),
-        // `NULL` and a boolean are values of no partition key type a filter compares.
-        _ => Literal::OutsideKeyTypes,
+        // `NULL` and a boolean are values of no partition key type a filter compares; the
+        // refusal still names such a literal as the expression spelled it.
+        other => Literal::OutsideKeyTypes(other.to_string()),
     }
 }

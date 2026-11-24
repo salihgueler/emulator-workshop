@@ -156,19 +156,37 @@ impl GlueArn {
     }
 }
 
+/// `value`'s six ARN fields when it is spelled as an ARN of ANY service at all:
+/// `arn:<partition>:<service>:<region>:<account>:<resource>`, with the resource portion kept
+/// whole so it keeps any colon and any `/` of its own.
+///
+/// The ONE split this crate does of the ARN form, so no two operations can disagree about
+/// what an ARN is. Which SERVICE the ARN names is the caller's question —
+/// [`parse_glue_arn`] reads Glue's own, while a reading that only has to tell an ARN from a
+/// value that is no ARN at all stops here.
+pub fn arn_fields(value: &str) -> Option<[&str; 6]> {
+    let fields: [&str; 6] = value
+        .splitn(6, ':')
+        .collect::<Vec<&str>>()
+        .try_into()
+        .ok()?;
+    (fields[0] == "arn").then_some(fields)
+}
+
 /// `arn`'s identity fields and resource portion when it is a well-formed Glue resource
 /// ARN, or `None` when it is not one — a value in another service's namespace, or an ARN
 /// missing a field.
 ///
-/// The ONE split this crate does of a Glue ARN, so no two operations can disagree about
-/// what one is. Only the fields are read here; which resource TYPE the ARN names
+/// The ONE reading of a Glue ARN, over the one split of the ARN form
+/// ([`arn_fields`]), so no two operations can disagree about what one is. Only the fields
+/// are read here; which resource TYPE the ARN names
 /// ([`GlueArn::resource_of_type`]), whether it names this endpoint's estate
 /// ([`GlueArn::is_local`]) and whether this store holds the resource are separate answers.
 pub fn parse_glue_arn(arn: &str) -> Option<GlueArn> {
     // `arn:<partition>:glue:<region>:<account>:<resource>`. The resource is the LAST
     // field, so it keeps any colon and any `/` of its own.
-    let fields: Vec<&str> = arn.splitn(6, ':').collect();
-    if fields.len() != 6 || fields[0] != "arn" || fields[2] != ARN_NAMESPACE {
+    let fields = arn_fields(arn)?;
+    if fields[2] != ARN_NAMESPACE {
         return None;
     }
     Some(GlueArn {
@@ -383,6 +401,23 @@ pub fn schema_reference(
     }
 }
 
+/// The refusal a version read earns where the `SchemaId` resolved a schema set this endpoint
+/// holds but the `SchemaVersionNumber` names no version of it: the recorded sentence plus the
+/// ADDRESS the request asked for ([`messages::schema_version_not_found`]).
+///
+/// The ONE rendering of that address, so two operations addressing a version the same way
+/// cannot disagree about how the miss reads. Every part is read off the request, which is
+/// what makes the sentence reproducible.
+pub fn schema_version_miss(schema_id: &SchemaId, version: &SchemaVersionNumber) -> String {
+    messages::schema_version_not_found(
+        non_empty(schema_id.registry_name.as_deref()),
+        non_empty(schema_id.schema_name.as_deref()),
+        non_empty(schema_id.schema_arn.as_deref()),
+        version.version_number,
+        version.latest_version,
+    )
+}
+
 /// `value` when it carries a non-empty string. An absent member and one sent as `""` say
 /// the same thing about which member a wrapper carried, and `""` satisfies no name's
 /// modelled pattern.
@@ -522,17 +557,6 @@ impl SchemaEntry {
             .find(|version| version.version_number == version_number)
     }
 
-    /// The version whose stored `SchemaDefinition` is exactly `definition`, or `None` when
-    /// this schema set holds no version of it.
-    ///
-    /// Compared byte for byte, as stored: a definition is the artefact a registration
-    /// submitted, and the registry documents no normalisation of it.
-    pub fn version_with_definition(&self, definition: &str) -> Option<&SchemaVersionEntry> {
-        self.versions
-            .iter()
-            .find(|version| version.definition == definition)
-    }
-
     /// Whether this schema set's recorded `Compatibility` admits a FURTHER version:
     /// [`COMPATIBILITY_DISABLED`] "restricts any additional schema versions from being
     /// added after the first schema version", so a set already holding one admits none —
@@ -648,12 +672,11 @@ impl SchemaVersionEntry {
 /// A fresh `SchemaVersionId`: a version-4 UUID, the shape the modelled
 /// `SchemaVersionIdString` pins.
 ///
-/// The randomness is the `uuid` crate's, reached through `emulator_telemetry`'s
-/// uuid-backed id newtype (`BatchId::random()` is `uuid::Uuid::new_v4()` rendered
-/// canonically), which this crate already depends on: nothing here is a hand-rolled
-/// generator. This names a RESOURCE, not a credential.
+/// One minting for every generated identifier of this service
+/// ([`super::new_generated_identifier`]), so the id a version carries reads exactly as the
+/// other ids the service assigns. This names a RESOURCE, not a credential.
 pub fn new_schema_version_id() -> String {
-    ::emulator_telemetry::BatchId::random().as_str().to_string()
+    super::new_generated_identifier()
 }
 
 /// A wall-clock instant as the schema registry reports it.

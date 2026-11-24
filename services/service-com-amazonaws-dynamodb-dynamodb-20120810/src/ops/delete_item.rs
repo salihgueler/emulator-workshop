@@ -292,7 +292,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table this write addresses, resolved in the Region the request reached. A
+        // DATA-plane operation states a refusal about a FIELD of the ARN as the
+        // table-name member's own constraint, the ARN echoed over the `tableName` path
+        // ([`crate::state::resolve_table_name_in_clause`] holds both forms).
+        let name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         if input.return_values_on_condition_check_failure.is_some()
             && !matches!(
@@ -372,6 +377,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.expected.as_ref(),
             input.conditional_operator.as_deref(),
             substitutions,
+            // This request carries only the key its condition guards, so a refusal about
+            // an `Expected` entry's shape is stated on its own
+            // ([`crate::state::ExpectedShapeRefusals`]).
+            crate::state::ExpectedShapeRefusals::Bare,
         )
         .map_err(lift)?;
 
@@ -399,6 +408,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // KMS fault is reported and NOTHING is removed
             // ([`crate::state::check_table_key_accessible`]).
             crate::state::check_table_key_accessible(&*self.engine, table).map_err(lift)?;
+            // The one fact of this delete's CONDITION that the table settles: a key
+            // attribute is declared as a scalar, so a path reaching inside one addresses no
+            // location this table can hold
+            // ([`crate::state::check_scalar_condition_key_paths`]). Every rule about the
+            // condition's own text was settled before the lookup.
+            crate::state::check_scalar_condition_key_paths(
+                input.condition_expression.as_deref(),
+                substitutions,
+                table,
+            )
+            .map_err(lift)?;
             table.key_of_key_map(&input.key).map_err(lift)?
         };
         // The condition is read against the item this delete would remove, which is
@@ -416,6 +436,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.conditional_operator.as_deref(),
             substitutions,
             stored.as_ref(),
+            crate::state::ExpectedShapeRefusals::Bare,
         )
         .map_err(lift)?;
         if !satisfied {
@@ -497,6 +518,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &name,
                 &capacity,
                 crate::state::CapacityKind::Write,
+                crate::state::KindReport::Itemised,
             ),
             item_collection_metrics: item_collection_metrics.flatten(),
         })

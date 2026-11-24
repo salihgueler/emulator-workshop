@@ -41,13 +41,26 @@ pub const SPOT_FLEET_STATE_CANCELLED_TERMINATING: &str = "cancelled_terminating"
 pub const SPOT_FLEET_STATE_CANCELLED: &str = "cancelled";
 
 /// The `BatchState` members a Spot Fleet request can be CANCELLED from: one that is holding
-/// capacity, one that has just been accepted and one whose capacity is being changed. Every
-/// other member is a fleet whose cancellation has already been asked for or that failed, so
-/// there is nothing left to cancel.
+/// capacity, one that has just been accepted, one whose capacity is being changed — and one
+/// whose cancellation LEFT ITS INSTANCES RUNNING.
+///
+/// A cancellation is admissible exactly while something is left to cancel. The first three
+/// states are a fleet that is still placing or holding capacity. The fourth is the second step
+/// of the cancellation AWS documents: "otherwise, the Spot Fleet request enters the
+/// `cancelled_running` state and the instances continue to run until they are interrupted or
+/// you terminate them manually" (`CancelSpotFleetRequests`) — the instances are still there, so
+/// a further cancel with `TerminateInstances` set is what takes them down and moves the fleet
+/// on, and refusing it would leave that documented two-step cancel unusable.
+///
+/// Every other member is a fleet whose cancellation has been carried out
+/// ([`SPOT_FLEET_STATE_CANCELLED_TERMINATING`], [`SPOT_FLEET_STATE_CANCELLED`]) or that failed,
+/// so there is nothing left to ask for and
+/// [`CANCEL_BATCH_FLEET_REQUEST_NOT_IN_CANCELLABLE_STATE`] is reserved for those.
 pub const SPOT_FLEET_CANCELLABLE_STATES: &[&str] = &[
     SPOT_FLEET_STATE_SUBMITTED,
     SPOT_FLEET_STATE_ACTIVE,
     SPOT_FLEET_STATE_MODIFYING,
+    SPOT_FLEET_STATE_CANCELLED_RUNNING,
 ];
 
 /// The most Spot Fleet requests ONE `CancelSpotFleetRequests` call may name: "you can delete
@@ -171,15 +184,15 @@ pub fn spot_fleet_request_id_malformed_message(request_id: &str) -> String {
     invalid_id_message(request_id)
 }
 
-/// The message the per-fleet [`CANCEL_BATCH_FLEET_REQUEST_ID_DOES_NOT_EXIST`] carries: one
-/// fleet of a batch answer, named on its own.
+/// The message the per-fleet [`CANCEL_BATCH_FLEET_REQUEST_ID_DOES_NOT_EXIST`] carries: AWS's
+/// own sentence for a cancellation that could not find the fleet it was asked to cancel.
 ///
-/// A REQUEST-level refusal words the same fact differently, because it names every id the
-/// request could not resolve at once — see
-/// [`spot_fleet_request_ids_not_found_message`].
-pub fn spot_fleet_request_not_found_message(request_id: &str) -> String {
-    format!("The spot fleet request ID '{request_id}' does not exist")
-}
+/// FIXED text, with no variable part: which fleet the entry is about is carried by the entry's
+/// own `SpotFleetRequestId` member, so the sentence does not name it. A REQUEST-level refusal
+/// words the same fact differently, because it names every id the request could not resolve at
+/// once — see [`spot_fleet_request_ids_not_found_message`].
+pub const SPOT_FLEET_REQUEST_CANCELLATION_NOT_FOUND_MESSAGE: &str =
+    "Spot Fleet Request cancellation failed. Spot Fleet Request not found.";
 
 /// The message EC2 refuses a REQUEST that named Spot Fleet request ids this account holds no
 /// fleet for with: one sentence naming every unresolved id, in the order the request gave
@@ -300,8 +313,33 @@ pub struct SpotFleetRequestRecord {
     pub view: SpotFleetRequestConfig,
     /// The move the clock owes this fleet, while one is owed.
     pub pending: Option<SpotFleetRequestTransition>,
+    /// The `EventSubType` the move the clock owes RECORDS, when the state word it enters is
+    /// not the sub type AWS publishes for the change — a modification completing is
+    /// `modify_succeeded` while the state it leaves the fleet in is `active`
+    /// ([`EVENT_SUB_TYPE_MODIFY_SUCCEEDED`]). `None` for every move whose sub type IS the
+    /// state word, which is what the `fleetRequestChange` list of
+    /// `EventInformation$EventSubType` names for them.
+    pub pending_event_sub_type: Option<&'static str>,
     /// The Spot Instance requests this fleet placed, in placement order.
     pub placements: Vec<SpotFleetPlacement>,
+    /// The Spot pools this fleet places its Spot capacity in, as the write that stored the
+    /// fleet resolved them from its launch specifications or its launch template
+    /// configurations — with no count of their own, which is a fact of one placement round
+    /// rather than of the pool.
+    ///
+    /// Kept because a fleet whose target capacity is INCREASED places the additional capacity
+    /// in the same pools ("the Spot Fleet launches the additional Spot Instances according to
+    /// the allocation strategy for the Spot Fleet request", `ModifySpotFleetRequest`), so the
+    /// launch a later placement makes is the one the fleet was described with rather than one
+    /// resolved a second way.
+    pub pools: Vec<SpotFleetPoolPlacement>,
+    /// The `SpotInstanceType` every Spot Instance request of this fleet is placed as, out of
+    /// [`SPOT_INSTANCE_TYPES`] — a fact of the fleet's own `Type`, kept so a later placement
+    /// places the same kind of request as the first.
+    pub spot_request_type: &'static str,
+    /// The interruption behaviour every Spot Instance request of this fleet carries, out of
+    /// [`crate::ops::types::INSTANCE_INTERRUPTION_BEHAVIOR_VALUES`], kept for the same reason.
+    pub interruption_behavior: &'static str,
     /// The events this fleet has been through, in the order they were recorded — what
     /// `DescribeSpotFleetRequestHistory` reports. Each event ([`SpotFleetHistoryEvent`]) is
     /// recorded at the instant it happened, by the writer that made it happen, so a report of
@@ -362,9 +400,15 @@ impl SpotFleetRequestRecord {
             self.pending = None;
             // "A change in the status or configuration of the Spot Fleet request" is an event
             // of the fleet's history, recorded at the instant the change FELL DUE rather than
-            // the instant somebody read it — the state changed when the move fell due.
+            // the instant somebody read it — the state changed when the move fell due. The sub
+            // type is the state word for every move that publishes one, and the word carried
+            // beside the move for the one that does not ([`Self::pending_event_sub_type`]).
+            let event_sub_type = self.pending_event_sub_type.take().unwrap_or(to);
             self.history
-                .push(SpotFleetHistoryEvent::fleet_request_change(to, at));
+                .push(SpotFleetHistoryEvent::fleet_request_change(
+                    event_sub_type,
+                    at,
+                ));
         }
         let target = self.target_capacity();
         let on_demand = self
@@ -395,23 +439,32 @@ impl SpotFleetRequestRecord {
 }
 
 /// The capacity one Spot Fleet's `placements` have FULFILLED: the weighted capacity of every
-/// placement whose Spot Instance request has launched its instance.
+/// placement whose Spot Instance request launched an instance the account still RUNS.
 ///
 /// The ONE definition of "`FulfilledCapacity`": "The number of units fulfilled by this
 /// request compared to the set target capacity. You cannot set this value"
 /// (`SpotFleetRequestConfigData$FulfilledCapacity`) — so it is derived from the instances the
 /// fleet's requests actually launched, never taken from a request and never counted for a
 /// request that has launched nothing.
+///
+/// Those instances are exactly the ones the fleet REPORTS ([`spot_fleet_active_instances`]):
+/// an instance that has reached `terminated`, and one the store no longer holds at all,
+/// belongs to no fleet, so it fulfils no capacity either — which is what makes a fleet whose
+/// capacity was terminated report the capacity it is left with rather than the one it once
+/// had.
 pub fn spot_fleet_fulfilled_capacity(
     placements: &[SpotFleetPlacement],
     requests: &BTreeMap<String, SpotInstanceRequestRecord>,
+    instances: &HashMap<String, InstanceRecord>,
 ) -> f64 {
     placements
         .iter()
         .filter(|placement| {
             requests
                 .get(&placement.spot_instance_request_id)
-                .is_some_and(|record| record.view.instance_id.is_some())
+                .and_then(|record| record.view.instance_id.as_deref())
+                .and_then(|instance_id| instances.get(instance_id))
+                .is_some_and(|instance| instance.state != InstanceStateName::Terminated)
         })
         .map(|placement| placement.weighted_capacity)
         // Folded from a POSITIVE zero rather than summed: `Sum` for `f64` folds from a
@@ -748,7 +801,20 @@ impl ComAmazonawsEc2Amazonec2State {
                 pending: Some(SpotFleetRequestTransition::starting_now(
                     SPOT_FLEET_STATE_ACTIVE,
                 )),
+                // `active` IS the `fleetRequestChange` sub type AWS publishes for that move,
+                // so the move carries no sub type of its own.
+                pending_event_sub_type: None,
                 placements,
+                // The pools with no count of their own: how many each placed is a fact of this
+                // placement round, while the pools themselves are where the fleet places
+                // capacity for as long as it holds.
+                pools: spec
+                    .pools
+                    .iter()
+                    .map(|pool| SpotFleetPoolPlacement { count: 0, ..pool.clone() })
+                    .collect(),
+                spot_request_type: spec.spot_request_type,
+                interruption_behavior: spec.interruption_behavior,
                 // The first event of every fleet's history: "`submitted` - the EC2 Fleet or
                 // Spot Fleet request is being evaluated and Amazon EC2 is preparing to launch
                 // the target number of instances" (`EventInformation$EventSubType`), which is
@@ -872,7 +938,15 @@ impl ComAmazonawsEc2Amazonec2State {
     ///   the state the fleet enters and whether the instances it launched are terminated;
     /// * a cancelled fleet reaches `cancelled` once it has no running Spot Instance left,
     ///   which is owed to the clock and to those instances
-    ///   ([`SpotFleetRequestRecord::apply_due_move`]).
+    ///   ([`SpotFleetRequestRecord::apply_due_move`]);
+    /// * a cancellation that asks for nothing the fleet has not already done CHANGES NOTHING,
+    ///   and so records nothing: a fleet already in `cancelled_running` has already stopped
+    ///   placing capacity and already left its instances running, so there is no "change in the
+    ///   status or configuration of the Spot Fleet request" to make an event of
+    ///   ([`crate::state::EVENT_TYPE_FLEET_REQUEST_CHANGE`]). The call is still accepted — it
+    ///   asked for a state the fleet is in — and it reports that state as both the previous and
+    ///   the current one. That is what keeps one fleet's history bounded by the states it
+    ///   ENTERS however often a caller repeats the call.
     pub fn cancel_spot_fleet_request(
         &mut self,
         fleet_id: &str,
@@ -882,6 +956,12 @@ impl ComAmazonawsEc2Amazonec2State {
         let previous_state = record.state().to_string();
         if !spot_fleet_request_state_is_cancellable(&previous_state) {
             return None;
+        }
+        // The repeat that moves nothing: the fleet is in the very state this call would put it
+        // in, so nothing is written — no event, no move the clock owes, and no second
+        // cancellation of the Spot Instance requests it placed.
+        if previous_state == SPOT_FLEET_STATE_CANCELLED_RUNNING && !terminate_instances {
+            return Some((previous_state.clone(), previous_state));
         }
         let placements = record.placements.clone();
 
@@ -925,6 +1005,9 @@ impl ComAmazonawsEc2Amazonec2State {
         record.pending = Some(SpotFleetRequestTransition::starting_now(
             SPOT_FLEET_STATE_CANCELLED,
         ));
+        // `cancelled` IS the sub type that move records, so a modification's
+        // `modify_succeeded` is not left owed on a fleet that is now being cancelled.
+        record.pending_event_sub_type = None;
         // Read the activity status back through the one derivation of it, so the cancellation
         // reports what a describe in the same instant reports.
         self.materialize_due_spot_fleet_requests(Instant::now());
@@ -954,7 +1037,11 @@ impl ComAmazonawsEc2Amazonec2State {
             .map(|(fleet_id, record)| {
                 (
                     fleet_id.clone(),
-                    spot_fleet_fulfilled_capacity(&record.placements, &self.spot_instance_requests),
+                    spot_fleet_fulfilled_capacity(
+                        &record.placements,
+                        &self.spot_instance_requests,
+                        &self.instances,
+                    ),
                     spot_fleet_has_running_instances(
                         &record.placements,
                         &self.spot_instance_requests,

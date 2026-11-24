@@ -215,20 +215,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // "If you include a value, it must be between 1 and 100, inclusive"
-        // (`smithy_query(query="doc",shape="ListGrantsRequest",member="Limit")`).
-        // `LimitType`'s modelled range is 1..1000 — it is shared with the other
-        // listings — so the boundary validator passes a value this operation's own
-        // documented bound refuses; the refusal names the member and the constraint.
-        if let Some(limit) = input.limit {
-            if limit > MAX_LIMIT {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
-                     have value less than or equal to {MAX_LIMIT}"
-                )));
-            }
-        }
-
         // "You can specify either GranteePrincipal or GranteeServicePrincipal, but not
         // both"
         // (`smithy_query(query="doc",shape="ListGrantsRequest",member="GranteePrincipal")`).
@@ -261,11 +247,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "Returns only grants for the specified KMS key. This parameter is required.
         // Specify the key ID or key ARN of the KMS key"
-        // (`smithy_query(query="doc",shape="ListGrantsRequest",member="KeyId")`). The
-        // listing is of the key the identifier RESOLVES to, so a key id, a key ARN and
-        // an alias of that key all report the same grants. Every key state can be
-        // listed: a grant outlives the key being disabled, and a reader must still be
-        // able to see it.
+        // (`smithy_query(query="doc",shape="ListGrantsRequest",member="KeyId")`): those
+        // two forms are the ones this member accepts, so an identifier that names an
+        // alias is refused for its KIND before anything is resolved
+        // (`crate::state::aliases_not_supported`). Every key state can be listed: a
+        // grant outlives the key being disabled, and a reader must still be able to see
+        // it.
+        if crate::state::names_an_alias(&input.key_id) {
+            return Err(ListGrantsErrorModeled::InvalidArnException(
+                crate::state::aliases_not_supported(),
+            )
+            .into());
+        }
+
         let key_id = match state.resolve(&region, &input.key_id) {
             crate::state::KeyRef::Found(key) => key.key_id.clone(),
             crate::state::KeyRef::UnauthorizedAccount => {
@@ -287,7 +281,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "You can filter the grant list by grant ID, grantee principal, or grantee
         // service principal" (`smithy_query(query="doc",shape="ListGrants")`); a filter
-        // the request omits narrows nothing.
+        // the request omits narrows nothing. The grantee a grant is filtered by is the
+        // grantee it is REPORTED with (`crate::state::Grant::grantee_identity`), so a
+        // client that filters by the grantee principal it just read is answered that grant,
+        // including a grant whose grantee is a service.
         let listed: Vec<&crate::state::Grant> = state
             .grants_for_key(&region, &key_id)
             .into_iter()
@@ -299,9 +296,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     && input
                         .grantee_principal
                         .as_deref()
-                        .is_none_or(|principal| {
-                            grant.grantee_principal.as_deref() == Some(principal)
-                        })
+                        .is_none_or(|principal| grant.grantee_identity() == Some(principal))
                     && input
                         .grantee_service_principal
                         .as_deref()
@@ -336,11 +331,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // "If you do not include a value, it defaults to 50." A `Limit` that reached
-        // here is already within 1..=MAX_LIMIT — the modelled `LimitType` range floors
-        // it at 1 and the check above refuses anything larger — so the clamp only
-        // carries that bound into the `usize` the page size needs.
-        let limit =
-            usize::try_from(input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)).unwrap_or(1);
+        // here is already within the modelled `LimitType` range — the boundary validator
+        // floors it at 1 and refuses anything past
+        // [`crate::state::MAX_PAGE_LIMIT`] — so the clamp only carries that bound into
+        // the `usize` the page size needs.
+        let limit = usize::try_from(
+            input
+                .limit
+                .unwrap_or(DEFAULT_LIMIT)
+                .clamp(1, crate::state::MAX_PAGE_LIMIT),
+        )
+        .unwrap_or(1);
         let page: Vec<GrantListEntry> = listed
             .iter()
             .skip(start)
@@ -377,7 +378,3 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// include a value, it defaults to 50."
 /// (`smithy_query(query="doc",shape="ListGrantsRequest",member="Limit")`).
 const DEFAULT_LIMIT: i32 = 50;
-
-/// The largest page this operation accepts: "If you include a value, it must be
-/// between 1 and 100, inclusive." (same member's documentation).
-const MAX_LIMIT: i32 = 100;

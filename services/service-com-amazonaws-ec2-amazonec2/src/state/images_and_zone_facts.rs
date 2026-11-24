@@ -394,10 +394,10 @@ impl ComAmazonawsEc2Amazonec2State {
         // A report of the STORED group reports the record, in which "A description for the
         // Amazon Web Services Verified Access group" (`VerifiedAccessGroup$Description`) a
         // caller never set is empty text rather than an absent member — the create is what
-        // echoes the request it was given, and this is a report of what was held.
-        if record.view.description.is_none() {
-            record.view.description = Some(String::new());
-        }
+        // echoes the request it was given, and this is a report of what was held. Read through
+        // the ONE reading of a stored group, so the delete and the modify cannot report one
+        // record two ways.
+        record.view = verified_access_group_reported(&record.view);
         if let Some(token) = client_token {
             // One token names ONE delete, so a token used again replaces what it named
             // rather than leaving the history two entries to answer with.
@@ -1073,6 +1073,17 @@ pub const INVALID_AMI_ID_NOT_FOUND: &str = "InvalidAMIID.NotFound";
 /// The code EC2 answers for something that is not an AMI id at all.
 pub const INVALID_AMI_ID_MALFORMED: &str = "InvalidAMIID.Malformed";
 
+/// The code EC2 answers for an `ImageId` that names a Systems Manager parameter the account
+/// resolves no AMI for — a refusal about the ALIAS rather than about an AMI id, which is why
+/// it carries neither of the two codes above (recorded behaviour; the model declares no error
+/// shapes at all for this service).
+pub const SSM_INVALID_PARAMETER: &str = "SsmInvalidParameter";
+
+/// The FIXED text EC2 states for that condition, which the aliases it could not resolve
+/// follow — each by the PARAMETER it names, the value after
+/// [`SSM_IMAGE_ALIAS_PREFIX`], and not the whole `resolve:ssm:` value the request carried.
+pub const INVALID_SSM_ALIASES_PREFIX: &str = "The following aliases are invalid: ";
+
 /// The code EC2 answers for an owner or executable-by term that is neither an account id
 /// nor one of the aliases — "you must specify a valid value for the owner or executableBy
 /// parameters, such as an Amazon Web Services account ID" (EC2 error codes,
@@ -1205,6 +1216,22 @@ pub fn invalid_ami_id_not_found<E>(image_id: &str) -> Scaffolded<E> {
             "The image id '[{}]' does not exist",
             echoed_resource_id(image_id)
         ),
+    )
+}
+
+/// Refuse a request whose `ImageId` names Systems Manager parameters this account resolves no
+/// AMI for, the way EC2 does: HTTP 400 [`SSM_INVALID_PARAMETER`], with
+/// [`INVALID_SSM_ALIASES_PREFIX`] and then the parameters that resolved to nothing, by name,
+/// comma-separated — each cut to the same bound every echoed value of this crate is
+/// ([`echoed_resource_id`]), a parameter name carrying no modelled length of its own.
+pub fn invalid_ssm_image_aliases<'a, E>(
+    parameters: impl IntoIterator<Item = &'a str>,
+) -> Scaffolded<E> {
+    let named: Vec<String> = parameters.into_iter().map(echoed_resource_id).collect();
+    Scaffolded::service_error(
+        SSM_INVALID_PARAMETER,
+        400,
+        format!("{INVALID_SSM_ALIASES_PREFIX}{}", named.join(", ")),
     )
 }
 
@@ -1986,6 +2013,33 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         resolved
     }
+
+    /// The refusal an `ImageId` a launch template version would store earns when it names a
+    /// Systems Manager parameter this account resolves NO AMI for, or `None` when the value
+    /// names an AMI directly or names a parameter the catalog resolves.
+    ///
+    /// EC2 resolves such a value when the version is WRITTEN as well as when an instance is
+    /// launched from it, so a template cannot be stored naming a parameter that resolves to
+    /// nothing: the refusal is the one EC2 states about an ALIAS it could not resolve
+    /// ([`invalid_ssm_image_aliases`]), made against the same catalog
+    /// ([`Self::public_ssm_parameter_image_ids`]) the launch resolves the stored value against,
+    /// so the write and the launch cannot disagree about which values name an image — the write
+    /// refuses exactly the values a launch from it would find nothing behind.
+    pub fn rejected_ssm_image_alias<E>(
+        &self,
+        account: &str,
+        image_id: Option<&str>,
+    ) -> Option<Scaffolded<E>> {
+        let image_id = image_id?;
+        let parameter = ssm_image_alias_parameter(image_id)?;
+        if self
+            .public_ssm_parameter_image_ids(account)
+            .contains_key(parameter)
+        {
+            return None;
+        }
+        Some(invalid_ssm_image_aliases([parameter]))
+    }
 }
 
 /// The prefix an `ImageId` carries when it names a Systems Manager parameter instead of an
@@ -2015,62 +2069,6 @@ pub fn ssm_image_alias_parameter(image_id: &str) -> Option<&str> {
     image_id
         .strip_prefix(SSM_IMAGE_ALIAS_PREFIX)
         .filter(|parameter| !parameter.is_empty())
-}
-
-/// The code EC2 answers a request whose `ImageId` names Systems Manager parameters that
-/// resolve to no AMI (EC2 error codes, `SsmInvalidParameter`).
-pub const SSM_INVALID_PARAMETER: &str = "SsmInvalidParameter";
-
-/// Refuse a launch template whose `ImageId` alias resolves to no AMI: HTTP 400
-/// [`SSM_INVALID_PARAMETER`].
-///
-/// "The Systems Manager parameter will resolve to an AMI ID on launch"
-/// (`RequestLaunchTemplateData$ImageId`), and EC2 resolves it when the template VERSION is
-/// created, not only when an instance is launched: a template whose alias names no parameter
-/// is refused there and then, so the client learns of it where it can still fix the value.
-///
-/// The sentence is EC2's: the fixed text `The following aliases are invalid: ` followed by
-/// the parameter names it could not resolve, which are the request's own values with the
-/// `resolve:ssm:` prefix stripped — the names the alias NAMES, not the aliases as written.
-/// The plural is EC2's too: the service reports the set it could not resolve, which for a
-/// launch template's one `ImageId` is one name. Each is bounded the way every echoed id of
-/// this crate is ([`echoed_resource_id`]), the member carrying no modelled length of its own.
-pub fn ssm_aliases_are_invalid<E>(parameters: &[&str]) -> Scaffolded<E> {
-    let named = parameters
-        .iter()
-        .map(|parameter| echoed_resource_id(parameter))
-        .collect::<Vec<String>>()
-        .join(", ");
-    Scaffolded::service_error(
-        SSM_INVALID_PARAMETER,
-        400,
-        format!("The following aliases are invalid: {named}"),
-    )
-}
-
-impl ComAmazonawsEc2Amazonec2State {
-    /// Refuse a launch template `ImageId` whose `resolve:ssm:` alias this account resolves to
-    /// no AMI, leaving every other value — a literal `ami-` id, or no `ImageId` at all — to
-    /// the launch that will read it.
-    ///
-    /// The ONE reading both template writers share, so `CreateLaunchTemplate` and
-    /// `CreateLaunchTemplateVersion` cannot disagree about which alias a stored version may
-    /// carry. The parameter is resolved against the image catalogue
-    /// ([`Self::public_ssm_parameter_image_ids`]), the one place this emulator records which
-    /// AMI a parameter names, so a template is refused exactly when a launch from it could
-    /// not have resolved its AMI.
-    pub fn require_resolvable_image_alias<E>(&self, image_id: Option<&str>) -> Result<(), Scaffolded<E>> {
-        let Some(parameter) = image_id.and_then(ssm_image_alias_parameter) else {
-            return Ok(());
-        };
-        if self
-            .public_ssm_parameter_image_ids(::engine::emulator_account_id())
-            .contains_key(parameter)
-        {
-            return Ok(());
-        }
-        Err(ssm_aliases_are_invalid(&[parameter]))
-    }
 }
 
 /// A public AMI Amazon publishes: owned by Amazon's publishing account
@@ -2212,6 +2210,11 @@ pub(super) fn deprecated_amazon_linux_2_image(days_ago: u64) -> ImageSpec {
 /// `DeprecationTime` their end of standard support fell on, so a deprecated image is part of
 /// the catalog rather than only of a test.
 ///
+/// The third-party enterprise Linux distributions AWS publishes under the same owner alias
+/// ([`super::published_distribution_specs`]) follow, so a client that pins a
+/// non-Amazon-Linux operating system resolves an image of its own family by owner and name
+/// pattern.
+///
 /// The AWS PCS sample AMIs ([`pcs_sample_image_specs`]) close the catalog: they are
 /// published the same way and under the Parameter Store names AWS publishes their ids
 /// under.
@@ -2277,6 +2280,9 @@ pub fn published_image_specs() -> Vec<ImageSpec> {
             )
         },
     ]);
+    // The distributions AWS publishes beside its own, discovered by owner and name pattern
+    // rather than through an alias hierarchy.
+    specs.extend(super::published_distribution_specs());
     specs.extend(pcs_sample_image_specs());
     // The images a service publishes a METADATA hierarchy about rather than a bare alias.
     specs.extend(super::published_image_metadata_specs());

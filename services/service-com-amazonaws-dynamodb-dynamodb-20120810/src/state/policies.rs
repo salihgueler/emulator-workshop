@@ -23,7 +23,13 @@ pub enum PolicyFault {
     Invalid(String),
 }
 
-/// The clause every refusal of a policy DOCUMENT is stated behind: AWS words a document
+/// The clause a refusal of one MEMBER's value is stated behind, whichever member and
+/// whatever is wrong with it ("One or more parameter values were invalid: Maximum policy
+/// size of 20480 bytes exceeded").
+pub(super) const INVALID_PARAMETER_VALUES_CLAUSE: &str =
+    "One or more parameter values were invalid";
+
+/// The clause most refusals of a policy DOCUMENT are stated behind: AWS words such a
 /// defect as an invalid parameter value naming the document, and then says what is wrong
 /// with it ("One or more parameter values were invalid: Invalid policy document: This
 /// policy contains invalid Json" for a document that is not JSON at all).
@@ -46,13 +52,45 @@ pub(super) fn invalid_policy_document(detail: &str) -> PolicyFault {
 }
 
 /// How a document naming a principal that is no identity of this account is refused: the
-/// document clause above, over the sentence the policy language's own validation words that
-/// defect in — the offending value, under the principal type it was named with, is the only
-/// thing substituted.
-pub(super) fn invalid_principal_in_policy(named: &str) -> PolicyFault {
-    invalid_policy_document(&format!(
-        "Invalid principal in policy: \"{IDENTITY_PRINCIPAL_TYPE}\":\"{named}\""
+/// parameter-value clause over AWS's own sentence for that defect, which is FIXED in its
+/// entirety — it states that a principal of the document could not be resolved and names
+/// none of the document's values, so WHICH principal failed is not part of the message.
+pub(super) fn invalid_principal_in_policy() -> PolicyFault {
+    PolicyFault::Invalid(format!(
+        "{INVALID_PARAMETER_VALUES_CLAUSE}: Invalid principal in policy document."
     ))
+}
+
+/// How a document naming an action of ANOTHER service's vendor is refused: AWS's FIXED
+/// sentence for that defect, under the document clause. It reports the vendor disagreement
+/// itself and interpolates no action: which value disagrees is a fact of the document the
+/// caller sent.
+pub(super) fn inconsistent_action_vendor() -> PolicyFault {
+    invalid_policy_document(
+        "Action field includes AWS services that are inconsistent with specified vendor",
+    )
+}
+
+/// How a document naming an action its vendor has but the resource does not is refused:
+/// AWS's sentence for an action NAME that is not one of the resource's, over the names from
+/// the request that are not, each quoted, in the order the document lists them.
+pub(super) fn invalid_action_names(named: &[String]) -> PolicyFault {
+    let listed: Vec<String> = named.iter().map(|value| format!("\"{value}\"")).collect();
+    invalid_policy_document(&format!(
+        "The following action names are invalid: {}",
+        listed.join(", ")
+    ))
+}
+
+/// How a document that would grant the resource to everyone is refused: AWS's FIXED
+/// sentence for unbounded access, which is a class of its own and is NOT stated behind the
+/// parameter-value clause the document defects above are.
+pub(super) fn unbounded_access() -> PolicyFault {
+    PolicyFault::Invalid(
+        "Resource-based policy grants unbounded access in one or more elements. Please revise \
+         the policy to ensure least-privilege form of access"
+            .to_string(),
+    )
 }
 
 /// The service every action of a DynamoDB resource-based policy belongs to: a policy
@@ -164,8 +202,8 @@ impl AttachedPolicy {
         // identity of this account that the account does not hold names nobody and the
         // document is refused rather than stored as a grant to no one
         // ([`unresolvable_principal`]).
-        if let Some(unresolvable) = unresolvable_principal(&document, identities) {
-            return Err(invalid_principal_in_policy(&unresolvable));
+        if unresolvable_principal(&document, identities).is_some() {
+            return Err(invalid_principal_in_policy());
         }
         // WHAT this policy holds each identity principal by: "AWS transforms the ARN to the
         // underlying unique principal ID when you save the policy", so the resolution
@@ -409,15 +447,87 @@ pub struct PolicyResource {
     pub target: PolicyTarget,
 }
 
-/// How an ARN that is not one this surface addresses at all is refused: AWS's sentence
-/// for a resource-policy `ResourceArn` naming something other than a table or a stream —
-/// an index, a backup, another service's resource — echoing the value the request sent.
+impl PolicyResource {
+    /// The stream LABEL this ARN carries, for a resource that addresses a stream: the part
+    /// after `/stream/`, which is what names one stream of a table among the stream records
+    /// that table has published ("the `latestStreamLabel`" a table reports). `None` for a
+    /// resource that addresses the table itself.
+    pub fn stream_label(&self) -> Option<&str> {
+        match self.target {
+            PolicyTarget::Table => None,
+            PolicyTarget::Stream => self.arn.split_once("/stream/").map(|(_, label)| label),
+        }
+    }
+
+    /// How this surface refuses the resource this ARN addresses when the endpoint holds
+    /// none of it.
+    ///
+    /// The refusal names the resource the REQUEST addressed, which for a stream ARN is the
+    /// stream: a policy read or write of a stream reports that stream as missing — by the
+    /// label the ARN carries, and the table it would belong to — rather than reporting the
+    /// table, whose own absence the caller did not ask about
+    /// ([`stream_not_found_message`]). A table ARN reports the table, as every name-addressed
+    /// control-plane refusal of this service does.
+    pub fn not_found(&self) -> RequestError {
+        match self.stream_label() {
+            Some(label) => {
+                RequestError::NotFound(stream_not_found_message(label, &self.table))
+            }
+            None => not_found(&self.table),
+        }
+    }
+}
+
+/// How a resource-policy call refuses a STREAM the endpoint holds none of: the
+/// `ResourceNotFoundException` sentence AWS words it with, naming the stream by the label
+/// the ARN carries and the table that stream would belong to.
+///
+/// Fixed text `Requested resource not found: Stream: ` and ` not found for Table: `; the
+/// two variable parts are read off the `ResourceArn` the request sent.
+pub fn stream_not_found_message(label: &str, table: &str) -> String {
+    format!("Requested resource not found: Stream: {label} not found for Table: {table}")
+}
+
+/// How an ARN this surface cannot read a DynamoDB resource out of AT ALL is refused:
+/// AWS's sentence for a `ResourceArn` that is no DynamoDB resource ARN — another service's
+/// resource, or a resource field spelled in a form this service mints none of — echoing
+/// the value the request sent, exactly as it was sent.
+///
+/// The whole sentence up to the ARN is fixed text: it states that the value is not a
+/// DynamoDB resource ARN and names no resource type at all, which is the one thing that
+/// can be said about a value no resource could be read from. An ARN that DOES name a
+/// DynamoDB resource and names the wrong ONE is a different refusal
+/// ([`only_table_or_stream_message`]).
+pub fn not_a_dynamodb_resource_arn_message(resource_arn: &str) -> String {
+    format!(
+        "One or more parameter values were invalid: Provided Arn is not a DynamoDB resource \
+         arn: {resource_arn}"
+    )
+}
+
+/// How an ARN naming a DynamoDB resource a policy does not attach to — an index, a backup,
+/// an import or an export of a table — is refused: AWS's sentence for that resource type,
+/// which names the two resources this surface does address and echoes the value sent.
 pub fn only_table_or_stream_message(resource_arn: &str) -> String {
     format!(
         "One or more parameter values were invalid: Invalid resource arn provided, only table \
          or stream is accepted. Provided resource arn: {resource_arn}"
     )
 }
+
+/// The sub-resources of a table this service mints ARNs for, each as the segment that
+/// names it in the resource field — `…:table/<name>/<segment>/<id>`.
+///
+/// An ARN whose sub-resource segment is one of these DOES name a DynamoDB resource, so a
+/// resource-policy request carrying one is refused for the resource it names
+/// ([`only_table_or_stream_message`]); a resource field in any other form names no
+/// DynamoDB resource at all ([`not_a_dynamodb_resource_arn_message`]). `stream` is the one
+/// of them a policy attaches to ("the resource, which can be a table or stream" — the
+/// `PutResourcePolicy` doc); the others are this service's own resources, each addressed
+/// by an ARN its own operations mint (`DescribeBackup$BackupArn`,
+/// `DescribeImport$ImportArn`, `DescribeExport$ExportArn`, and an index's ARN, which
+/// `DescribeContributorInsights` reports).
+const TABLE_SUB_RESOURCES: [&str; 5] = ["stream", "index", "backup", "import", "export"];
 
 /// How an ARN of the right SHAPE that does not address a resource of this endpoint —
 /// another region, account or partition — is refused: AWS's sentence for an ARN that is
@@ -429,14 +539,18 @@ pub fn invalid_policy_resource_arn_message(resource_arn: &str) -> String {
 /// Resolve a `*ResourcePolicy` call's `ResourceArn` to the resource it names, in the
 /// scope the request itself is made in.
 ///
-/// The one place an ARN is classified for the resource-policy surface, in the same two
-/// parts the tagging surface is classified in ([`resolve_resource_arn`]) and with this
-/// surface's own two sentences:
+/// The one place an ARN is classified for the resource-policy surface, in the same parts
+/// the tagging surface is classified in ([`resolve_resource_arn`]) and with this
+/// surface's own sentences:
 ///
-/// * SHAPE — the value must be an ARN of this service naming a TABLE
-///   (`…:table/<name>`) or that table's STREAM (`…:table/<name>/stream/<label>`), which
-///   are the two resources a policy attaches to; anything else, an index ARN included,
-///   is [`only_table_or_stream_message`];
+/// * SHAPE — the value must be an ARN of this service from which a DynamoDB resource can be
+///   read at all: `…:table/<name>`, optionally followed by one of the sub-resource segments
+///   this service mints ([`TABLE_SUB_RESOURCES`]). A value no resource could be read from
+///   is [`not_a_dynamodb_resource_arn_message`];
+/// * RESOURCE — of the resources that CAN be read, a policy attaches to a TABLE
+///   (`…:table/<name>`) or that table's STREAM (`…:table/<name>/stream/<label>`); any other
+///   one of them — an index, a backup, an import, an export — is
+///   [`only_table_or_stream_message`];
 /// * SCOPE — the ARN must address a resource of the endpoint the request reached: the
 ///   same partition, account and REGION this request is signed for. Anything else is
 ///   [`invalid_policy_resource_arn_message`] — an out-of-scope ARN is not "absent here",
@@ -450,6 +564,8 @@ pub fn resolve_policy_resource_arn(
 ) -> Result<PolicyResource, RequestError> {
     let out_of_scope =
         || RequestError::Validation(invalid_policy_resource_arn_message(resource_arn));
+    let unreadable =
+        || RequestError::Validation(not_a_dynamodb_resource_arn_message(resource_arn));
     let unsupported = || RequestError::Validation(only_table_or_stream_message(resource_arn));
     // A value that is not an ARN at all is refused by THAT rule, whichever ARN-addressed
     // surface it was sent to ([`invalid_resource_arn`]): a caller that sent a bare
@@ -470,19 +586,29 @@ pub fn resolve_policy_resource_arn(
         return Err(out_of_scope());
     }
     if service != "dynamodb" {
-        return Err(unsupported());
+        return Err(unreadable());
     }
-    let path = resource.strip_prefix("table/").ok_or_else(unsupported)?;
+    let path = resource.strip_prefix("table/").ok_or_else(unreadable)?;
     let (name, target) = match path.split_once('/') {
         None => (path, PolicyTarget::Table),
         Some((name, sub)) => match sub.strip_prefix("stream/") {
             // A stream label is minted by this service, so what it has to be is
             // non-empty; which stream it names is the lookup's question, not the shape's.
             Some(label) if !label.is_empty() => (name, PolicyTarget::Stream),
-            _ => return Err(unsupported()),
+            // Any other sub-resource of a table: one this service mints ARNs for names a
+            // DynamoDB resource a policy does not attach to, and anything else names no
+            // DynamoDB resource at all ([`TABLE_SUB_RESOURCES`]).
+            _ => {
+                let segment = sub.split('/').next().unwrap_or_default();
+                return Err(if TABLE_SUB_RESOURCES.contains(&segment) {
+                    unsupported()
+                } else {
+                    unreadable()
+                });
+            }
         },
     };
-    let table = resolve_table_name(name).map_err(|_| unsupported())?;
+    let table = resolve_table_name(name).map_err(|_| unreadable())?;
     // The scope half of the rule, decided over the TABLE ARN this endpoint would mint:
     // the stream suffix is this service's own and is already read above.
     let scoped = match target {
@@ -516,11 +642,13 @@ const STREAM_POLICY_ACTIONS: [&str; 4] = [
 /// Hold every action of a STREAM's policy to the actions a stream has.
 ///
 /// A policy attached to a stream decides requests to that stream, so a TABLE action in
-/// it names a permission the stream could never grant or refuse — the same rule that
-/// refuses another service's action in either policy ([`foreign_service_action`]), one
-/// resource further in. A wildcard (`*`, `dynamodb:Get*`) is left alone: it selects
-/// whatever actions the resource has.
+/// it names no action of the resource the document is attached to — an invalid action
+/// NAME, which is a different defect from an action of another vendor
+/// ([`inconsistent_action_vendor`]) and is refused in its own words, over every name the
+/// document lists that the resource does not have ([`invalid_action_names`]). A wildcard
+/// (`*`, `dynamodb:Get*`) is left alone: it selects whatever actions the resource has.
 pub fn check_stream_policy_actions(policy: &AttachedPolicy) -> Result<(), PolicyFault> {
+    let mut invalid: Vec<String> = Vec::new();
     for statement in &policy.statements {
         for value in &statement.action.values {
             let named = value
@@ -530,14 +658,15 @@ pub fn check_stream_policy_actions(policy: &AttachedPolicy) -> Result<(), Policy
             if named.contains('*') {
                 continue;
             }
-            if !STREAM_POLICY_ACTIONS.contains(&named.as_str()) {
-                return Err(invalid_policy_document(&format!(
-                    "Policy has an action that is not supported for the resource: {value}"
-                )));
+            if !STREAM_POLICY_ACTIONS.contains(&named.as_str()) && !invalid.contains(value) {
+                invalid.push(value.clone());
             }
         }
     }
-    Ok(())
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    Err(invalid_action_names(&invalid))
 }
 
 /// The fixed opening of every `PolicyNotFoundException` message, whichever
@@ -585,7 +714,7 @@ pub fn policy_revision_mismatch_message(
 /// nothing of the document or the resource it was offered for.
 pub fn policy_too_large_message() -> String {
     format!(
-        "One or more parameter values were invalid: Maximum policy size of \
+        "{INVALID_PARAMETER_VALUES_CLAUSE}: Maximum policy size of \
          {MAX_RESOURCE_POLICY_BYTES} bytes exceeded"
     )
 }
@@ -749,23 +878,21 @@ impl PolicyStatement {
         )?;
         // A policy attached to a DynamoDB resource decides DynamoDB requests, so an
         // action of another service could never be decided by it: the document names a
-        // permission this resource cannot grant or refuse, and is refused rather than
-        // stored and never honoured.
+        // vendor other than the one the resource belongs to, which is what AWS's own
+        // sentence for the defect states ([`inconsistent_action_vendor`]).
         for value in &action.values {
-            if let Some(foreign) = foreign_service_action(value) {
-                return Err(invalid_policy_document(&format!(
-                    "Policy has an action that is not supported for the resource: {foreign}"
-                )));
+            if foreign_service_action(value).is_some() {
+                return Err(inconsistent_action_vendor());
             }
         }
         // "Resource-based policies ... require a Principal", and a PUBLIC one — `*`,
-        // which names every identity there is — would grant the resource to anyone, so
-        // an Allow may not carry it. A DENY of everyone takes nothing away from anyone
-        // in particular and stands.
-        if !deny && principal.is_public() {
-            return Err(invalid_policy_document(
-                "Policy statement must not grant access to a public principal",
-            ));
+        // which names every identity there is — grants the resource to everyone, so an
+        // Allow carrying it with no `Condition` to bound it grants unbounded access and
+        // is refused ([`unbounded_access`]). A statement whose grant is gated on a
+        // condition is bounded by it, and a DENY of everyone takes nothing away from
+        // anyone in particular, so both stand.
+        if !deny && principal.is_public() && !conditioned {
+            return Err(unbounded_access());
         }
         // A resource-based policy is attached to ONE resource, so a statement that
         // names no Resource applies to the resource it is attached to.

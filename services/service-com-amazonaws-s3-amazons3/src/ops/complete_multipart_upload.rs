@@ -5,7 +5,9 @@
 //! IMPLEMENTED: this is the close of the multipart upload loop — it assembles the parts
 //! the request names, in ascending part-number order, into the object at the upload's key
 //! ([`crate::state::ComAmazonawsS3Amazons3State::complete_multipart_upload`]), answers that
-//! object's multipart entity tag ([`crate::state::multipart_object_etag`]), and leaves the
+//! object's multipart entity tag — the addressed bucket's own
+//! ([`crate::state::multipart_object_etag`] for a general purpose bucket,
+//! [`crate::state::directory_multipart_object_etag`] for a directory bucket) — and leaves the
 //! upload id naming nothing. `GetObject` and `HeadObject` read the assembled object back,
 //! and `ListParts` reports the upload is gone.
 //!
@@ -513,6 +515,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
         // form every document that carries the tag as a value rather than as the `ETag`
         // header carries it in), so what the envelope reports does not depend on whether the
         // client wrapped the tag it sent in HTTP's quoted-string syntax.
+        //
+        // The `ChecksumAlgorithm` every part of this list has to carry its own checksum
+        // under, if any: the algorithm the INITIATION settled, for an upload whose checksum
+        // is composed of its parts' checksums
+        // ([`crate::state::CHECKSUM_TYPE_COMPOSITE`]). The object-level checksum of such an
+        // upload is a composition over the parts' digests — the type "determines how
+        // part-level checksums are combined to create an object-level checksum for multipart
+        // objects" (`CompleteMultipartUploadRequest$ChecksumType`) — so the completion that
+        // composes it requires the caller to state each part's digest. An upload whose
+        // checksum is over the whole object, and one initiated under no algorithm at all,
+        // compose nothing from the parts and so require nothing of this list.
+        let required_part_checksum = upload
+            .checksum_algorithm
+            .as_deref()
+            .filter(|_| {
+                upload.checksum_type.as_deref() == Some(crate::state::CHECKSUM_TYPE_COMPOSITE)
+            })
+            .map(str::to_string);
+
         let mut assembled: Vec<&[u8]> = Vec::with_capacity(named_parts.len());
         for (position, named) in named_parts.iter().enumerate() {
             let number = named.part_number.unwrap_or_default();
@@ -530,6 +551,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
             };
             if named_etag != crate::state::etag_value(&held.etag) {
                 return Err(invalid_part());
+            }
+            // Each named part carries its OWN checksum when the upload's checksum is
+            // composed of them: the value has to be IN the request, because the composition
+            // the completion answers is over the parts' digests. A part whose member for
+            // that algorithm is absent leaves the composition unstated for that part, which
+            // S3 refuses `InvalidRequest` (400) with the sentence below
+            // ([`missing_part_checksum_message`]) — before anything is assembled, so the
+            // upload and every part it holds are still there for the caller to re-send the
+            // completion with the checksums it left out.
+            if let Some(algorithm) = required_part_checksum.as_deref() {
+                if part_checksums(named).for_algorithm(algorithm).is_none() {
+                    return Err(crate::scaffolded::Scaffolded::unmodeled(
+                        crate::state::INVALID_REQUEST_CODE,
+                        crate::state::INVALID_REQUEST_STATUS,
+                        missing_part_checksum_message(algorithm, number),
+                    ));
+                }
             }
             // "Part size: 5 MiB to 5 GiB. There is no minimum size limit on the last part of
             // your multipart upload" (Amazon S3 User Guide, Amazon S3 multipart upload
@@ -561,13 +599,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
         // "Upon receiving this request, Amazon S3 concatenates all the parts in ascending
         // order by part number to create a new object": the object's bytes are the parts'
         // bytes, in the order the list named them, and its entity tag is the multipart tag
-        // over those same parts ([`crate::state::multipart_object_etag`]) rather than the
-        // digest of the assembled bytes — sealed, where the encryption the upload was
-        // initiated under seals the body, into a tag that is not that digest either
-        // ([`crate::state::stored_object_etag`]), with the `-<parts>` suffix a multipart tag
-        // carries kept.
+        // over those same parts rather than the digest of the assembled bytes — sealed,
+        // where the encryption the upload was initiated under seals the body, into a tag that
+        // is not that digest either ([`crate::state::stored_object_etag`]), with the
+        // `-<parts>` suffix a multipart tag carries kept.
+        //
+        // WHICH multipart tag is the addressed bucket's: a general purpose bucket's is the
+        // MD5 composite ([`crate::state::multipart_object_etag`]) and a DIRECTORY bucket's is
+        // the opaque tag that is no MD5 digest of the object data
+        // ([`crate::state::directory_multipart_object_etag`] holds that rule and its source).
         let etag = crate::state::stored_object_etag(
-            &crate::state::multipart_object_etag(&assembled),
+            &match bucket_record.is_directory() {
+                true => crate::state::directory_multipart_object_etag(&assembled),
+                false => crate::state::multipart_object_etag(&assembled),
+            },
             &upload.encryption,
         );
         // The checksum the completed object carries: "when you perform a
@@ -918,6 +963,44 @@ fn declared_checksums(input: &CompleteMultipartUploadInput) -> crate::state::Dec
     }
 }
 
+/// The `Checksum*` members ONE `CompletedPart` of this request's list carries, read through
+/// the same member-to-`ChecksumAlgorithm` mapping as every other set of those members
+/// ([`crate::state::DeclaredChecksums`]) — `CompletedPart` declares the same ten members as
+/// the request itself (`smithy_query(query="shape",shape="CompletedPart")`), each carrying
+/// "the Base64 encoded … checksum of the part".
+fn part_checksums(part: &CompletedPart) -> crate::state::DeclaredChecksums<'_> {
+    crate::state::DeclaredChecksums {
+        crc32: part.checksum_crc32.as_deref(),
+        crc32c: part.checksum_crc32_c.as_deref(),
+        crc64nvme: part.checksum_crc64_nvme.as_deref(),
+        sha1: part.checksum_sha1.as_deref(),
+        sha256: part.checksum_sha256.as_deref(),
+        sha512: part.checksum_sha512.as_deref(),
+        md5: part.checksum_md5.as_deref(),
+        xxhash64: part.checksum_xxhash64.as_deref(),
+        xxhash3: part.checksum_xxhash3.as_deref(),
+        xxhash128: part.checksum_xxhash128.as_deref(),
+    }
+}
+
+/// The `<Message>` S3 refuses a completion of a checksum-composed upload that left one
+/// part's checksum out with.
+///
+/// The fixed text is "The upload was created using a ", " checksum. The complete request
+/// must include the checksum for each part. It was missing for part " and " in the
+/// request."; the two variable parts are the upload's own `ChecksumAlgorithm` — rendered
+/// LOWER case, the spelling the `x-amz-checksum-*` member names carry it in, as
+/// [`crate::state::incompatible_checksum_pair_message`] renders the same value — and the
+/// number of the part whose checksum the request did not state, so the sentence says which
+/// member of which part to add.
+fn missing_part_checksum_message(algorithm: &str, part_number: i32) -> String {
+    format!(
+        "The upload was created using a {} checksum. The complete request must include the \
+         checksum for each part. It was missing for part {part_number} in the request.",
+        algorithm.to_ascii_lowercase()
+    )
+}
+
 /// The refusal a completion whose object write the store refused answers with, named the
 /// way `PutObject` names the same refusals of the same write.
 fn refused_write(
@@ -941,11 +1024,9 @@ fn refused_write(
         // service words it ([`crate::service::object_write`]); user-defined metadata past the
         // published 2 KB is answered with the code S3 publishes for that condition, naming
         // the total and the ceiling ([`crate::scaffolded::Scaffolded::metadata_too_large`]).
-        crate::state::ObjectWrite::KeyTooLong { .. } => crate::scaffolded::Scaffolded::unmodeled(
-            crate::service::object_write::KEY_TOO_LONG_CODE,
-            crate::service::object_write::KEY_REFUSAL_STATUS,
-            crate::service::object_write::KEY_TOO_LONG_MESSAGE,
-        ),
+        crate::state::ObjectWrite::KeyTooLong { bytes } => {
+            crate::service::object_write::KeyRefusal::TooLong { bytes }.scaffolded()
+        }
         crate::state::ObjectWrite::MetadataTooLarge { bytes } => {
             crate::scaffolded::Scaffolded::metadata_too_large(bytes)
         }

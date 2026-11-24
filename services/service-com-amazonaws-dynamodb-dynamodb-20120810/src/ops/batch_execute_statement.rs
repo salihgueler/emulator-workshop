@@ -23,23 +23,30 @@
 //! * "Each read statement in a BatchExecuteStatement must specify an equality
 //!   condition on all key attributes. This enforces that each SELECT statement in a
 //!   batch returns at most a single item" — so a batch `SELECT` addresses ONE item of
-//!   the table by its whole primary key. One that pins less than that, or that reads a
+//!   the table by its whole primary key. One that pins less than that, one whose clause
+//!   states a term that is no equality condition at all (a boolean function, a comparison
+//!   that is not `=`, a range, a branch of an `OR`), or that reads a
 //!   secondary index (which is not keyed by the table's primary key), reports
 //!   `ValidationError` in its own slot.
 //! * "The entire batch must consist of either read statements or write statements, you
 //!   cannot mix both in one batch": a batch that mixes them is refused as a whole, with
-//!   a 400 `ValidationException`, because the refusal is of the REQUEST rather than of
-//!   any one statement in it.
+//!   a 400 `ValidationException` ([`MIXED_BATCH_MESSAGE`]), because the refusal is of the
+//!   REQUEST rather than of any one statement in it.
 //! * A write batch applies at most one write per item, like every other multi-item
 //!   write path here ([`crate::state::DUPLICATE_BATCH_KEYS_MESSAGE`]): two statements
 //!   addressing one item would leave a result that depends on which ran first, so the
 //!   request is refused rather than half-applied.
 //! * Each statement reports what it did in its own slot: a read reports the item it
 //!   found (none at all when the key holds none), a write reports what its `RETURNING`
-//!   clause asked for, every slot that resolved a table echoes that table under
-//!   `TableName` — so a batch spread over several tables can be attributed slot by slot
-//!   — and `ConsumedCapacity` carries one entry per statement that consumed capacity,
-//!   "ordered according to the ordering of the statements".
+//!   clause asked for, every slot that REACHED its table echoes that table under
+//!   `TableName` — so a batch spread over several tables can be attributed slot by slot,
+//!   while a statement refused for its own FORM, before it read or wrote anything, carries
+//!   the error alone. A statement the STORED item refused — an operand of the wrong type
+//!   for the value an attribute holds, an item the change would leave too large — reached
+//!   its table as surely as one that ran, so its slot names that table too
+//!   ([`at_table`]) — while `ConsumedCapacity` is reported per TABLE rather than per
+//!   statement: `ConsumedCapacityMultiple` carries one entry per table the batch reached,
+//!   whose figure is the SUM over the statements that reached it ([`Totals`]).
 //! * A statement's write is admitted from the capacity its table is provisioned for
 //!   ([`crate::state::Table::admit_write`]): one past that budget is throttled in its
 //!   own slot, with the `ProvisionedThroughputExceeded` code, rather than applied.
@@ -231,7 +238,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The entire batch must consist of either read statements or write statements,
         // you cannot mix both in one batch" — a rule about the request, so a mixed
-        // batch is refused whole and nothing of it is applied.
+        // batch is refused whole and nothing of it is applied
+        // ([`MIXED_BATCH_MESSAGE`] is the sentence it is refused with).
         let reads = parsed
             .iter()
             .flatten()
@@ -253,7 +261,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // slot. A write lands before the next statement runs, so a later `SELECT` in
         // another batch — or a classic read — sees it.
         let mut responses: Vec<BatchStatementResponse> = Vec::with_capacity(parsed.len());
-        let mut consumed: Vec<ConsumedCapacity> = Vec::new();
+        let mut totals = Totals::default();
         for (request, statement) in input.statements.iter().zip(parsed) {
             let served = statement.map_err(SlotFailure::from).and_then(|statement| {
                 run_slot(
@@ -264,13 +272,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     now,
                     request,
                     statement,
-                    requested_capacity,
                 )
             });
             match served {
                 Ok((response, capacity)) => {
                     responses.push(response);
-                    consumed.extend(capacity);
+                    totals.record(&capacity);
                 }
                 Err(failure) => responses.push(failure.into_response()),
             }
@@ -281,11 +288,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         Ok(BatchExecuteStatementOutput {
             responses: Some(responses),
-            // "The capacity units consumed by the entire operation. The values of the
-            // list are ordered according to the ordering of the statements": one entry
-            // per statement that consumed capacity, in statement order, and no member
-            // at all when the request asked for no capacity detail.
-            consumed_capacity: (!consumed.is_empty()).then_some(consumed),
+            // "The capacity units consumed by the entire operation": one entry per TABLE
+            // the batch reached, whose figure is the sum over the statements that reached
+            // it, and no member at all when the request asked for no capacity detail
+            // ([`Totals`]).
+            consumed_capacity: totals.consumed_capacity(requested_capacity),
         })
     }
 }
@@ -293,10 +300,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// This service's store, as the slot paths below take it.
 type Store = crate::state::ComAmazonawsDynamodbDynamodb20120810State;
 
-/// How a batch that mixes reads and writes is refused: the rule the operation's own
-/// doc states.
-const MIXED_BATCH_MESSAGE: &str = "The entire batch must consist of either read statements or \
-                                   write statements, you cannot mix both in one batch";
+/// How a batch that mixes reads and writes is refused: the fixed sentence DynamoDB
+/// states that rule with, which is NOT the prose the operation's doc explains it in.
+///
+/// The doc says what the rule IS ("The entire batch must consist of either read statements
+/// or write statements, you cannot mix both in one batch"); the refusal is one sentence
+/// about the request, with no variable part — the trailing period included, because the
+/// sentence is what a client matches.
+const MIXED_BATCH_MESSAGE: &str = "Read and write requests together in the same batch is not \
+                                   supported.";
 
 /// How a read statement that does not address ONE item of the table by its primary key
 /// is refused, in the fixed sentence DynamoDB states that rule with.
@@ -311,8 +323,10 @@ const KEY_EQUALITY_MESSAGE: &str = "Select statements within BatchExecuteStateme
                                     the primary key in the where clause.";
 
 /// How an `INSERT` whose primary key is already stored is reported, the way the
-/// single-statement path reports the same collision.
-const DUPLICATE_ITEM_MESSAGE: &str = "Duplicate primary key exists in table";
+/// single-statement path reports the same collision
+/// ([`crate::state::DUPLICATE_ITEM_MESSAGE`] is the sentence, shared with the
+/// transactional PartiQL surface).
+const DUPLICATE_ITEM_MESSAGE: &str = crate::state::DUPLICATE_ITEM_MESSAGE;
 
 // The `BatchStatementError$Code` values this operation reports, each one of
 // `BatchStatementErrorCodeEnum` (`super::types::BATCH_STATEMENT_ERROR_CODE_ENUM_VALUES`).
@@ -327,8 +341,10 @@ const RESOURCE_NOT_FOUND_CODE: &str = "ResourceNotFound";
 /// The code for a statement the table's resource-based policy denies the caller.
 const ACCESS_DENIED_CODE: &str = "AccessDenied";
 
-/// The code for an `INSERT` whose primary key is already stored.
-const DUPLICATE_ITEM_CODE: &str = "DuplicateItem";
+/// The code for an `INSERT` whose primary key is already stored
+/// ([`crate::state::DUPLICATE_ITEM_CODE`], shared with the transactional PartiQL
+/// surface).
+const DUPLICATE_ITEM_CODE: &str = crate::state::DUPLICATE_ITEM_CODE;
 
 /// The code for a write whose `WHERE` clause the stored item does not satisfy.
 const CONDITIONAL_CHECK_FAILED_CODE: &str = "ConditionalCheckFailed";
@@ -352,9 +368,12 @@ struct SlotFailure {
     /// The `BatchStatementErrorCodeEnum` value for what was wrong.
     code: &'static str,
     message: String,
-    /// The table the statement addressed, once it resolved one: "The table name
-    /// associated with a failed PartiQL batch statement"
-    /// (`BatchStatementResponse$TableName`).
+    /// The table the statement REACHED: "The table name associated with a failed PartiQL
+    /// batch statement" (`BatchStatementResponse$TableName`) — the table a statement that
+    /// ran against its items failed on, whether it failed its condition, was refused by
+    /// what the STORED item holds ([`at_table`]) or was throttled, and `None` for a
+    /// statement refused for its own form before it read or wrote anything, which reached
+    /// no table.
     table: Option<String>,
     /// "The item which caused the condition check to fail. This will be set if
     /// ReturnValuesOnConditionCheckFailure is specified as ALL_OLD"
@@ -378,7 +397,7 @@ impl SlotFailure {
         Self::new(VALIDATION_ERROR_CODE, message)
     }
 
-    /// The same failure, reported against the table the statement addressed.
+    /// The same failure, reported against the table the statement reached.
     fn at(mut self, table: &str) -> Self {
         self.table = Some(table.to_string());
         self
@@ -416,9 +435,93 @@ impl From<crate::state::RequestError> for SlotFailure {
     }
 }
 
-/// What one slot answers: its response, and the capacity that statement consumed when
-/// the request asked for capacity detail.
-type SlotOutcome = (BatchStatementResponse, Option<ConsumedCapacity>);
+/// A store refusal a statement earned once it was APPLIED to the item its table holds, or
+/// once that table was resolved and inspected, as the slot that earned it reports it:
+/// against the table the statement RAN against, which a name this endpoint resolved to no
+/// table of its own is as well.
+///
+/// Such a refusal is one only the stored data can produce — what a clause does to the value
+/// an attribute already holds, and what the item the statement leaves behind costs — so the
+/// statement did reach its table, exactly as one that ran to completion and one whose
+/// condition a stored item did not satisfy did. Only a statement refused for its own FORM,
+/// before any item was read, reached no table and carries the error alone.
+fn at_table(name: &str) -> impl Fn(crate::state::RequestError) -> SlotFailure + '_ {
+    move |error| SlotFailure::from(error).at(name)
+}
+
+/// What one slot answers: its response, and what that statement consumed on the table it
+/// ran against.
+type SlotOutcome = (BatchStatementResponse, SlotCapacity);
+
+/// What ONE statement of the batch consumed, and where.
+///
+/// A slot reports the figure it consumed rather than the `ConsumedCapacity` entry for it:
+/// "The capacity units consumed by the entire operation" is reported per TABLE
+/// (`ConsumedCapacityMultiple`), so what each statement spent is totalled into its
+/// table's entry ([`Totals`]) and the response is projected once, from the totals.
+struct SlotCapacity {
+    /// The table the statement ran against, which the figure is totalled under.
+    table: String,
+    consumed: SlotConsumption,
+}
+
+/// The figure a slot consumed, in the kind of capacity its statement spends: a `SELECT`
+/// reads and every other statement writes.
+enum SlotConsumption {
+    /// The read units a `SELECT` consumed.
+    Read(f64),
+    /// What a write consumed, broken down the way a write's `ConsumedCapacity` is.
+    Write(crate::state::WriteCapacity),
+}
+
+/// What the whole batch consumed, totalled per table: one `ConsumedCapacity` entry per
+/// table the batch reached, whose figure is the sum over the statements that reached it.
+///
+/// A batch is either all reads or all writes — a mixed one is refused
+/// ([`MIXED_BATCH_MESSAGE`]) — so in practice one of these ledgers is filled; each is the
+/// one the classic multi-item surfaces total the same answer with
+/// ([`crate::state::ReadLedger`], [`crate::state::WriteLedger`]), and both are reported,
+/// so nothing a batch consumed is left out whatever it consumed it on.
+#[derive(Debug, Default)]
+struct Totals {
+    reads: crate::state::ReadLedger,
+    writes: crate::state::WriteLedger,
+}
+
+impl Totals {
+    /// Add what one slot consumed to its table's running total.
+    fn record(&mut self, slot: &SlotCapacity) {
+        match &slot.consumed {
+            SlotConsumption::Read(units) => self.reads.record(&slot.table, *units),
+            SlotConsumption::Write(capacity) => self.writes.record(&slot.table, capacity),
+        }
+    }
+
+    /// The `ConsumedCapacity` list the operation reports, or `None` when the request asked
+    /// for no capacity detail — or when no statement of the batch reached a table at all.
+    ///
+    /// Both ledgers are reported, so a batch that somehow consumed capacity of both kinds
+    /// would under-report nothing: a read's figures and a write's are entries of the same
+    /// list, each naming the table it was spent on.
+    fn consumed_capacity(&self, requested: Option<&str>) -> Option<Vec<ConsumedCapacity>> {
+        let reads = self
+            .reads
+            .consumed_capacity(requested, crate::state::KindReport::Itemised);
+        let writes = self.writes.consumed_capacity(
+            requested,
+            crate::state::CapacityKind::Write,
+            crate::state::KindReport::Itemised,
+        );
+        match (reads, writes) {
+            (None, None) => None,
+            (Some(entries), None) | (None, Some(entries)) => Some(entries),
+            (Some(mut reads), Some(writes)) => {
+                reads.extend(writes);
+                Some(reads)
+            }
+        }
+    }
+}
 
 /// Serve one statement of the batch.
 // One parameter per piece of request context this slot is served against, as
@@ -433,7 +536,6 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     now: ::std::time::SystemTime,
     request: &BatchStatementRequest,
     statement: crate::state::PartiqlStatement,
-    requested_capacity: Option<&str>,
 ) -> Result<SlotOutcome, SlotFailure> {
     let name = crate::state::resolve_table_name_in(statement.table(), region)?;
     {
@@ -442,13 +544,18 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // statement reads or writes anything.
         let table = store
             .active_table(region, &name, now)
-            .map_err(|error| SlotFailure::from(error).at(&name))?;
-        if let Some(denial) = crate::state::authorization::denial_addressing(
+            .map_err(at_table(&name))?;
+        // A statement of a batch performs its own PartiQL action INSIDE this operation,
+        // which is what a statement admitting that action only as part of a given operation
+        // tests ([`crate::state::authorization::EnclosingOperation`]).
+        if let Some(denial) = crate::state::authorization::denial_indexed(
             caller,
             table,
+            statement.index(),
             statement.action(),
             now,
-            &crate::state::authorization::AddressedKeys::of_statement(table, &statement),
+            &crate::state::authorization::RequestKeys::of_statement(table, &statement)
+                .within(crate::state::authorization::EnclosingOperation::BatchExecuteStatement),
         ) {
             return Err(SlotFailure::new(ACCESS_DENIED_CODE, denial).at(&name));
         }
@@ -456,8 +563,12 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // not use leaves nothing this statement could read or encrypt: this slot reports
         // the KMS fault and writes NOTHING
         // ([`crate::state::check_table_key_accessible`]).
-        crate::state::check_table_key_accessible(engine, table)
-            .map_err(|error| SlotFailure::from(error).at(&name))?;
+        crate::state::check_table_key_accessible(engine, table).map_err(at_table(&name))?;
+        // A source keyed by several `HASH` or several `RANGE` attributes is addressed by
+        // no equality a statement's `WHERE` clause can pin, so this slot reports that
+        // before the clause it states is judged at all
+        // ([`crate::state::MULTI_ATTRIBUTE_KEY_MESSAGE`]).
+        crate::state::check_single_attribute_source_key(table, statement.index())?;
     }
     let return_old_on_failure =
         request.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD");
@@ -469,10 +580,9 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             now,
             &select,
             request.consistent_read.unwrap_or(false),
-            requested_capacity,
         ),
         crate::state::PartiqlStatement::Insert(insert) => {
-            insert_item(store, region, &name, now, &insert, requested_capacity)
+            insert_item(store, region, &name, now, &insert)
         }
         crate::state::PartiqlStatement::Update(update) => update_item(
             store,
@@ -480,7 +590,6 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             &name,
             now,
             &update,
-            requested_capacity,
             return_old_on_failure,
         ),
         crate::state::PartiqlStatement::Delete(delete) => delete_item(
@@ -489,13 +598,22 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             &name,
             now,
             &delete,
-            requested_capacity,
             return_old_on_failure,
         ),
+        // A check guards a write it is applied WITH, and a batch applies each statement
+        // on its own, so this slot has nothing for one to guard
+        // ([`crate::state::EXISTS_ONLY_IN_TRANSACTION_MESSAGE`]).
+        crate::state::PartiqlStatement::Exists(_) => Err(SlotFailure::validation(
+            crate::state::EXISTS_ONLY_IN_TRANSACTION_MESSAGE,
+        )),
     }
-    // Every slot is reported against the table its statement addressed — the one it
-    // failed on, and the one it ran against — so a caller that batched statements over
-    // several tables can attribute each slot's result to its table.
+    // A slot reports the table its statement RAN against: "The table name associated
+    // with a failed PartiQL batch statement" (`BatchStatementResponse$TableName`) is what
+    // a slot that reached the table answers, so a caller that batched statements over
+    // several tables can attribute each slot's result to its table — and a statement
+    // refused on its own merits before it read or wrote anything reached no table, so its
+    // slot carries the error alone (the paths below name the table on the failures that
+    // DID reach it).
     .map(|(response, capacity)| {
         (
             BatchStatementResponse {
@@ -505,7 +623,6 @@ fn run_slot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             capacity,
         )
     })
-    .map_err(|failure| failure.at(&name))
 }
 
 /// Refuse a WRITE batch that addresses one item twice.
@@ -532,8 +649,10 @@ fn check_distinct_write_targets(
         };
         let key = match statement {
             // A read addresses an item without changing it, so two reads of one item
-            // are two reads of one item.
-            crate::state::PartiqlStatement::Select(_) => continue,
+            // are two reads of one item — and a check this surface does not serve at
+            // all writes nothing either.
+            crate::state::PartiqlStatement::Select(_)
+            | crate::state::PartiqlStatement::Exists(_) => continue,
             crate::state::PartiqlStatement::Insert(insert) => table.key_of_item(&insert.item),
             crate::state::PartiqlStatement::Update(update) => {
                 crate::state::singleton_key(table, &update.filter)
@@ -563,12 +682,31 @@ fn read_item(
     now: ::std::time::SystemTime,
     select: &crate::state::SelectStatement,
     consistent_read: bool,
-    requested_capacity: Option<&str>,
 ) -> Result<SlotOutcome, SlotFailure> {
     // An index is not keyed by the table's primary key, so no `WHERE` clause over it
     // addresses one item of the table — which is what a batch read must do.
+    let source = store.active_table(region, name, now)?;
+    // A clause whose `OR` branches each ask for their own range of the source's keys asks
+    // for ranges that overlap, which no one range read answers: that is a defect of the
+    // CLAUSE, reported ahead of the rule about the key it pins
+    // ([`crate::state::overlapping_range_key_conditions`]).
+    if let (Some(filter), Some(sort_key)) = (
+        select.filter.as_ref(),
+        crate::state::source_sort_key_name(source, select.index.as_deref()),
+    ) {
+        if crate::state::overlapping_range_key_conditions(filter, &sort_key) {
+            return Err(SlotFailure::validation(
+                crate::state::OVERLAPPING_RANGE_KEY_MESSAGE,
+            ));
+        }
+    }
     if select.index.is_some() {
         return Err(SlotFailure::validation(KEY_EQUALITY_MESSAGE));
+    }
+    // A projection item that is no document path is refused once the source it reads has
+    // been resolved ([`crate::state::projection_defect`]).
+    if let Some(defect) = crate::state::projection_defect(select.projection.as_ref()) {
+        return Err(SlotFailure::from(defect));
     }
     // `ORDER BY` orders a result set; a batch read reports at most one item, so a
     // statement that asks for an order asks for something no batch read can serve.
@@ -581,6 +719,19 @@ fn read_item(
     let Some(filter) = select.filter.as_ref() else {
         return Err(SlotFailure::validation(KEY_EQUALITY_MESSAGE));
     };
+    // "Each read statement in a BatchExecuteStatement must specify an equality condition
+    // on all key attributes. This enforces that each SELECT statement in a batch returns
+    // at most a single item" (the operation's doc): the clause states equality conditions,
+    // so a term that is no equality — a boolean function, a comparison that is not `=`, a
+    // membership test, a range, a branch of an `OR` — is no equality condition on a key
+    // attribute and the statement asks for a read no single-item plan serves. It is
+    // reported in this slot, with the sentence the rule is stated in
+    // ([`crate::state::states_equalities_only`]), rather than applied as a filter over the
+    // item the equalities beside it address: a statement this batch cannot serve must not
+    // read as one that matched nothing.
+    if !crate::state::states_equalities_only(filter) {
+        return Err(SlotFailure::validation(KEY_EQUALITY_MESSAGE));
+    }
     let condition = crate::state::parsed_condition(filter)?;
     let table = store.active_table(region, name, now)?;
     let key = addressed_key(table, filter)?;
@@ -588,11 +739,13 @@ fn read_item(
     // any further predicate the stored item does not satisfy reports no item, exactly
     // as the single-statement path reports none.
     let found = match table.items.get(&key) {
-        Some(item) if condition.evaluate(Some(item))? => Some(item.clone()),
+        Some(item) if condition.evaluate(Some(item)).map_err(at_table(name))? => Some(item.clone()),
         _ => None,
     };
     let units = crate::state::read_capacity_units(
-        found.as_ref().map_or(0, crate::state::item_size),
+        found
+            .as_ref()
+            .map_or(0, |item| table.metered_item_size(item)),
         consistent_read,
     );
     // The read is ADMITTED against the read capacity the table is provisioned for, the
@@ -608,7 +761,10 @@ fn read_item(
             item: found.map(|item| crate::state::project_item(&item, select.projection.as_ref())),
             ..BatchStatementResponse::default()
         },
-        crate::state::consumed_capacity(requested_capacity, name, units),
+        SlotCapacity {
+            table: name.to_string(),
+            consumed: SlotConsumption::Read(units),
+        },
     ))
 }
 
@@ -639,7 +795,6 @@ fn insert_item(
     name: &str,
     now: ::std::time::SystemTime,
     insert: &crate::state::InsertStatement,
-    requested_capacity: Option<&str>,
 ) -> Result<SlotOutcome, SlotFailure> {
     let mut item = insert.item.clone();
     for (attribute, value) in &item {
@@ -653,30 +808,37 @@ fn insert_item(
     }
     let key = {
         let table = store.active_table(region, name, now)?;
+        // The half of the item-size quota that needs the table: the entry a local
+        // secondary index of it would hold for this item is charged beside the item
+        // ([`crate::state::Table::item_size_exceeded`]).
+        if table.item_size_exceeded(&item) {
+            return Err(SlotFailure::validation(
+                crate::state::ITEM_SIZE_EXCEEDED_MESSAGE,
+            ));
+        }
         table.check_index_keys(&item)?;
         table.key_of_item(&item)?
     };
     if store.active_table(region, name, now)?.items.contains_key(&key) {
-        return Err(SlotFailure::new(
-            DUPLICATE_ITEM_CODE,
-            DUPLICATE_ITEM_MESSAGE,
-        ));
+        return Err(
+            SlotFailure::new(DUPLICATE_ITEM_CODE, DUPLICATE_ITEM_MESSAGE).at(name),
+        );
     }
     let capacity = store
         .active_table(region, name, now)?
         .write_capacity(None, Some(&item));
     admit_write(store, region, name, now, &key, &capacity)?;
-    store.put_item(region, name, now, key, item.clone())?;
+    store
+        .put_item(region, name, now, key, item.clone())
+        .map_err(at_table(name))?;
     Ok((
         // An `INSERT` states no `RETURNING` clause, so its slot reports the write and
         // no item.
         BatchStatementResponse::default(),
-        crate::state::consumed_write_capacity(
-            requested_capacity,
-            name,
-            &capacity,
-            crate::state::CapacityKind::Write,
-        ),
+        SlotCapacity {
+            table: name.to_string(),
+            consumed: SlotConsumption::Write(capacity),
+        },
     ))
 }
 
@@ -687,7 +849,6 @@ fn update_item(
     name: &str,
     now: ::std::time::SystemTime,
     update: &crate::state::UpdateStatement,
-    requested_capacity: Option<&str>,
     return_old_on_failure: bool,
 ) -> Result<SlotOutcome, SlotFailure> {
     let condition = crate::state::parsed_condition(&update.filter)?;
@@ -711,7 +872,8 @@ fn update_item(
     let satisfied = before
         .as_ref()
         .map(|item| condition.evaluate(Some(item)))
-        .transpose()?
+        .transpose()
+        .map_err(at_table(name))?
         .unwrap_or(false);
     if !satisfied {
         // The statement is refused and nothing is written, but its slot is METERED like the
@@ -726,15 +888,17 @@ fn update_item(
             before.as_ref(),
             now,
         );
-        return Err(condition_failed(if return_old_on_failure {
-            before
-        } else {
-            None
-        }));
+        return Err(condition_failed(
+            if return_old_on_failure { before } else { None },
+        )
+        .at(name));
     }
 
     let mut item = before.clone().unwrap_or_default();
-    let touched = clauses.apply(&mut item)?;
+    // What a clause DOES is decided against the value the stored item already holds — an
+    // operand of the wrong type for it is the stored data's answer to the statement — so
+    // from here every refusal is one the statement earned at its table ([`at_table`]).
+    let touched = clauses.apply(&mut item).map_err(at_table(name))?;
     for attribute in touched.attributes() {
         if attribute.as_str() == partition_key.as_str()
             || Some(attribute.as_str()) == sort_key.as_deref()
@@ -742,7 +906,8 @@ fn update_item(
             return Err(SlotFailure::validation(format!(
                 "One or more parameter values were invalid: Cannot update attribute \
                  {attribute}. This attribute is part of the key"
-            )));
+            ))
+            .at(name));
         }
     }
     // The item the statement leaves is held to exactly what a `PutItem` of it would be,
@@ -750,22 +915,32 @@ fn update_item(
     // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]).
     for (attribute, value) in &item {
         crate::state::check_attribute_value(attribute, value)
-            .map_err(crate::state::stated_for_an_update)?;
+            .map_err(crate::state::stated_for_an_update)
+            .map_err(at_table(name))?;
     }
-    crate::state::canonicalize_item(&mut item)?;
-    if crate::state::item_size(&item) > crate::state::MAX_ITEM_SIZE_BYTES {
-        return Err(SlotFailure::validation(
-            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
-        ));
+    crate::state::canonicalize_item(&mut item).map_err(at_table(name))?;
+    // A statement states its change without an expression, so nothing is charged on top of
+    // the item it leaves ([`crate::state::update_size_exceeded`]) beyond what its key portion
+    // is charged.
+    {
+        let table = store.active_table(region, name, now)?;
+        if crate::state::update_size_exceeded(table, &item, 0) {
+            return Err(SlotFailure::validation(
+                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
+            )
+            .at(name));
+        }
+        table
+            .check_index_keys_of_update(&item)
+            .map_err(at_table(name))?;
     }
-    store
-        .active_table(region, name, now)?
-        .check_index_keys(&item)?;
     let capacity = store
         .active_table(region, name, now)?
         .write_capacity(before.as_ref(), Some(&item));
     admit_write(store, region, name, now, &key, &capacity)?;
-    store.put_item(region, name, now, key, item.clone())?;
+    store
+        .put_item(region, name, now, key, item.clone())
+        .map_err(at_table(name))?;
 
     let reported = crate::state::projected_return_values(
         update
@@ -780,12 +955,10 @@ fn update_item(
             item: reported,
             ..BatchStatementResponse::default()
         },
-        crate::state::consumed_write_capacity(
-            requested_capacity,
-            name,
-            &capacity,
-            crate::state::CapacityKind::Write,
-        ),
+        SlotCapacity {
+            table: name.to_string(),
+            consumed: SlotConsumption::Write(capacity),
+        },
     ))
 }
 
@@ -796,14 +969,13 @@ fn delete_item(
     name: &str,
     now: ::std::time::SystemTime,
     delete: &crate::state::DeleteStatement,
-    requested_capacity: Option<&str>,
     return_old_on_failure: bool,
 ) -> Result<SlotOutcome, SlotFailure> {
     let (key, condition) = {
         let table = store.active_table(region, name, now)?;
         (
             crate::state::singleton_key(table, &delete.filter)?,
-            crate::state::parsed_delete_condition(table, &delete.filter)?,
+            crate::state::parsed_condition_beside_the_key(table, &delete.filter)?,
         )
     };
     let before = store
@@ -814,8 +986,8 @@ fn delete_item(
     // See [`crate::ops::execute_statement`]: the key the clause pins ADDRESSES the item,
     // so only what the clause states besides it is the condition this delete is held to —
     // held to the addressed item, and a key that holds none is nothing to remove.
-    let satisfied =
-        crate::state::delete_condition_satisfied(condition.as_ref(), before.as_ref())?;
+    let satisfied = crate::state::delete_condition_satisfied(condition.as_ref(), before.as_ref())
+        .map_err(at_table(name))?;
     if !satisfied {
         // See [`update_item`]: the refused slot writes nothing and is metered all the same
         // ([`crate::state::charge_refused_conditional_write`]).
@@ -827,17 +999,18 @@ fn delete_item(
             before.as_ref(),
             now,
         );
-        return Err(condition_failed(if return_old_on_failure {
-            before
-        } else {
-            None
-        }));
+        return Err(condition_failed(
+            if return_old_on_failure { before } else { None },
+        )
+        .at(name));
     }
     let capacity = store
         .active_table(region, name, now)?
         .write_capacity(before.as_ref(), None);
     admit_write(store, region, name, now, &key, &capacity)?;
-    let removed = store.delete_item(region, name, now, &key)?;
+    let removed = store
+        .delete_item(region, name, now, &key)
+        .map_err(at_table(name))?;
 
     // A delete removes every attribute of the item, so both OLD forms of a `RETURNING`
     // clause report the item as it stood.
@@ -850,12 +1023,10 @@ fn delete_item(
             item: reported,
             ..BatchStatementResponse::default()
         },
-        crate::state::consumed_write_capacity(
-            requested_capacity,
-            name,
-            &capacity,
-            crate::state::CapacityKind::Write,
-        ),
+        SlotCapacity {
+            table: name.to_string(),
+            consumed: SlotConsumption::Write(capacity),
+        },
     ))
 }
 
@@ -877,7 +1048,7 @@ fn admit_write(
     store
         .active_table_mut(region, name, now)?
         .admit_item_write(&key.partition, capacity, now)
-        .map_err(|throttle| SlotFailure::new(throttle.code(), throttle.message()))
+        .map_err(|throttle| SlotFailure::new(throttle.code(), throttle.message()).at(name))
 }
 
 /// The slot failure a write whose `WHERE` clause the stored item does not satisfy

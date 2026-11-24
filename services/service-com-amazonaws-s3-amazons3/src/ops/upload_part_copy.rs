@@ -461,7 +461,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if let Some(message) = crate::service::request_authorization::denial(
             &caller,
             source_bucket.policy.as_deref(),
-            &crate::service::request_authorization::AddressedBucketTags::of(source_bucket),
+            // The stored version this part copy READS, whose own tag set answers the
+            // existing-object-tag family for this decision — the same reading `CopyObject`
+            // takes for the same reference ([`crate::state::Bucket::addressed_object`]).
+            &crate::service::request_authorization::AddressedTags::of(source_bucket).with_object(
+                source_bucket.addressed_object(&source.key, source.version_id.as_deref()),
+            ),
             crate::service::request_authorization::get_object_action(source.version_id.as_deref()),
             &crate::state::object_arn(&source.bucket, &source.key),
             &crate::service::authorization::read_conditions(),
@@ -565,10 +570,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the source object was created"
         // (`UploadPartCopyRequest$CopySourceSSECustomerKey`). The decision is the digest the
         // source object recorded against the digest of the key this request carried — the one
-        // comparison every read of such an object is decided by
-        // ([`crate::state::sse_customer::read_refusal`]), so a copy and a `GetObject` of the
-        // same version are refused alike.
-        if let Some(refusal) = crate::state::sse_customer::read_refusal(
+        // comparison every read of such an object is decided by, and the one rule a COPY's
+        // source key is judged by ([`crate::state::sse_customer::copy_source_refusal`]), so a
+        // part copy and a `CopyObject` of the same version are refused alike.
+        if let Some(refusal) = crate::state::sse_customer::copy_source_refusal(
             &source_object.encryption,
             source_key.as_ref(),
         ) {
@@ -629,10 +634,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             None => source_object.body.clone(),
             Some(range) => {
                 // "You can copy a range only if the source object is greater than 5 MB"
-                // (same member) — a smaller source is what this operation's own special
+                // (same member) — the published 5 MiB a part of a multipart upload has to
+                // carry ([`crate::state::MIN_MULTIPART_PART_BYTES`]), so a source that
+                // cannot supply one whole part is the source this operation's own special
                 // errors publish `InvalidRequest` for: "the specified copy source is not
-                // supported as a byte-range copy source" (HTTP 400).
-                if source_object.body.len() <= crate::state::MIN_MULTIPART_PART_BYTES {
+                // supported as a byte-range copy source" (HTTP 400). A source holding
+                // exactly that many bytes CAN supply one, so it is a byte-range copy source
+                // like any larger one, and only a SMALLER source is refused.
+                if source_object.body.len() < crate::state::MIN_MULTIPART_PART_BYTES {
                     return Err(crate::scaffolded::Scaffolded::unmodeled(
                         crate::state::INVALID_REQUEST_CODE,
                         crate::state::INVALID_REQUEST_STATUS,
@@ -780,9 +789,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 }
 
 /// The `<Message>` this operation's own special errors publish beside
-/// [`crate::state::INVALID_REQUEST_CODE`] for a ranged copy whose source is too small to copy
-/// a range of: "the specified copy source is not supported as a byte-range copy source",
-/// HTTP 400.
+/// [`crate::state::INVALID_REQUEST_CODE`] for a ranged copy whose source holds fewer bytes
+/// than one whole part: "the specified copy source is not supported as a byte-range copy
+/// source", HTTP 400.
 const UNSUPPORTED_BYTE_RANGE_SOURCE_MESSAGE: &str =
     "The specified copy source is not supported as a byte-range copy source.";
 

@@ -219,6 +219,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::state as sqs;
 
+        // The members this call REQUIRES, in the order the model declares them
+        // (`ChangeMessageVisibilityRequest`): a request carrying no value for one of them
+        // named no queue, or no message, to act on, so it is refused as the absent
+        // parameter it is — before the handle is looked up, which is what tells a
+        // programming error apart from a handle that is present and unusable.
+        if let Some(absent) = sqs::absent_required_parameter(&[
+            ("QueueUrl", &input.queue_url),
+            ("ReceiptHandle", &input.receipt_handle),
+        ]) {
+            return Err(crate::scaffolded::Scaffolded::missing_parameter(absent));
+        }
+
         // "Values range: 0 to 43200" (`ChangeMessageVisibilityRequest$VisibilityTimeout`),
         // which is the range the queue's own attribute takes — the one place those bounds
         // are written.
@@ -242,10 +254,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // borrowed for writing: it is a property of the OTHER queues of this store.
         let origin = state.receipt_handle_origin(&region, &input.queue_url, &input.receipt_handle);
         let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-            return Err(ChangeMessageVisibilityErrorModeled::QueueDoesNotExist(
-                sqs::queue_does_not_exist(),
-            )
-            .into());
+            return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                .into_error(
+                    ChangeMessageVisibilityErrorModeled::InvalidAddress,
+                    ChangeMessageVisibilityErrorModeled::QueueDoesNotExist,
+                )
+                .into());
         };
         // Retention lapses and visibility timeouts are owed by the clock, not by this call:
         // a message whose retention period has run out is gone, and one whose timeout has
@@ -290,7 +304,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
                 sqs::ReceiptHandleOrigin::PreviousIncarnation => {
                     Err(ChangeMessageVisibilityErrorModeled::QueueDoesNotExist(
-                        sqs::queue_does_not_exist(),
+                        sqs::queue_does_not_exist(ctx.parts()),
                     )
                     .into())
                 }

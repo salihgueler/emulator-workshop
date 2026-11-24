@@ -59,6 +59,28 @@ pub fn user_name(user_arn: &str) -> Option<&str> {
     entity_name(user_arn, "user")
 }
 
+/// The PATH an IAM role ARN of THIS account names: the segments between the entity type
+/// and the role name, with the leading and trailing `/` IAM writes a path with — `/` for a
+/// role at the account root, `/service-role/` for `:role/service-role/<name>`.
+///
+/// This is the other half of what an IAM entity ARN carries beside [`role_name`]: IAM holds
+/// an entity under a name AND a path, and reports both, so a service that resolves a
+/// caller-supplied ARN can tell an ARN that names the entity IAM holds from one that names
+/// the same name under a path IAM holds nothing under.
+///
+/// `None` for the same reasons [`role_name`] answers it.
+#[must_use]
+pub fn role_path(role_arn: &str) -> Option<&str> {
+    entity_path_and_name(role_arn, "role").map(|(path, _name)| path)
+}
+
+/// The PATH an IAM user ARN of THIS account names, read exactly as [`role_path`] reads a
+/// role's.
+#[must_use]
+pub fn user_path(user_arn: &str) -> Option<&str> {
+    entity_path_and_name(user_arn, "user").map(|(path, _name)| path)
+}
+
 /// The instance profile name an IAM ARN carries, when the ARN names an EC2 instance
 /// profile of THIS account (`arn:<partition>:iam::<account>:instance-profile<path><name>`).
 ///
@@ -127,6 +149,52 @@ fn assumed_role_session(session_arn: &str) -> Option<(&str, &str)> {
     (!role.is_empty() && !session.is_empty()).then_some((role, session))
 }
 
+/// The ARN of the SESSION a service acts as while it performs a call under the role
+/// `role_arn`, opened under the session name `session_name`:
+/// `arn:<partition>:sts::<account>:assumed-role/<role name>/<session name>`.
+///
+/// This is the WRITING counterpart of the two readings above, and the identity an
+/// authorization refusal of such a call is about: a role is never acted as directly — a
+/// service that assumes one makes its calls as a session of it, and the permissions in force
+/// on that session are the role's. So a service stating why a call it made under a
+/// caller-supplied role was refused names the session here rather than spelling the role's own
+/// ARN into the sentence
+/// ([`crate::iam_authorization::not_authorized_by_identity_policy`]).
+///
+/// The partition and the account are the ROLE's own, read off its ARN through the crate's one
+/// ARN parse, so a role of another partition or account is named as that role's session rather
+/// than as this emulator's. The role name is the last segment of the ARN's resource, so a role
+/// held under a path (`role/service-role/<name>`) is named the way IAM holds it; a value that
+/// names no role at all is carried into the session ARN as it stands, because a sentence about
+/// it still has to say what the action asked to act as.
+///
+/// `session_name` is the caller's: the name of the session the acting service opens, which
+/// each such service states once for itself. Two private copies of this shaping predate this
+/// function — `assumed_role_principal` in the AppSync crate's
+/// `service::graphql_api::data_source_role` and `session_principal` in its
+/// `service::graphql_api::lambda` — and both are to be MIGRATED onto it in the change that owns
+/// that service.
+#[must_use]
+pub fn assumed_role_session_arn(role_arn: &str, session_name: &str) -> String {
+    let parsed = crate::arn::parse(role_arn);
+    let partition = parsed.map_or(DEFAULT_PARTITION, |arn| arn.partition);
+    let account = parsed.map_or("", |arn| arn.account);
+    let role = parsed
+        .map(|arn| arn.resource)
+        .and_then(|resource| resource.strip_prefix(ROLE_RESOURCE_PREFIX))
+        .and_then(|name| name.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(role_arn);
+    format!("arn:{partition}:sts::{account}:assumed-role/{role}/{session_name}")
+}
+
+/// The resource type an IAM role ARN carries, which the role's path and name follow.
+const ROLE_RESOURCE_PREFIX: &str = "role/";
+
+/// The partition a value this emulator cannot read an ARN out of is named under, which is the
+/// one this emulator serves.
+const DEFAULT_PARTITION: &str = "aws";
+
 /// The group name an IAM ARN carries, when the ARN names an IAM group of THIS account
 /// (`arn:<partition>:iam::<account>:group<path><name>`).
 ///
@@ -148,6 +216,15 @@ pub fn group_name(group_arn: &str) -> Option<&str> {
 /// entity of that type of THIS account: everything after the last `/`, so an entity under
 /// a path resolves to the name IAM holds it under.
 fn entity_name<'a>(value: &'a str, entity_type: &str) -> Option<&'a str> {
+    entity_path_and_name(value, entity_type).map(|(_path, name)| name)
+}
+
+/// The PATH and the NAME an IAM ARN of the entity type `entity_type` carries, when the ARN
+/// names an entity of that type of THIS account — the two halves IAM holds an entity under.
+///
+/// The name is everything after the last `/` and the path is everything before it, kept with
+/// the leading and trailing `/` IAM reports a path with (`/` at the account root).
+fn entity_path_and_name<'a>(value: &'a str, entity_type: &str) -> Option<(&'a str, &'a str)> {
     // The six fields come from the crate's ONE ARN parse (`crate::arn`), which also
     // settles that the value is an ARN of the `iam` vendor at all.
     let arn = crate::arn::parse_of(value, "iam")?;
@@ -159,13 +236,12 @@ fn entity_name<'a>(value: &'a str, entity_type: &str) -> Option<&'a str> {
     if !arn.account.is_empty() && arn.account != ::emulator_server::emulator_account_id() {
         return None;
     }
-    let name = arn
-        .resource
-        .strip_prefix(entity_type)?
-        .strip_prefix('/')?
-        .rsplit('/')
-        .next()?;
-    (!name.is_empty()).then_some(name)
+    // What follows the entity type is the path and the name together, opening with the `/`
+    // every IAM path opens with; the name is the last segment.
+    let path_and_name = arn.resource.strip_prefix(entity_type)?;
+    let last_separator = path_and_name.rfind('/')?;
+    let (path, name) = path_and_name.split_at(last_separator + 1);
+    (path.starts_with('/') && !name.is_empty()).then_some((path, name))
 }
 
 /// Whether IAM ANSWERED that `role_arn` is a role `service_principal` cannot assume: it
@@ -303,13 +379,31 @@ pub async fn held_role_is_unassumable_by_every(
     role_arn: &str,
     service_principals: &[&str],
 ) -> bool {
+    held_role_is_unassumable_by_every_through(ctx.callback(), region, role_arn, service_principals)
+        .await
+}
+
+/// [`held_role_is_unassumable_by_every`] asked through the emulator callback rather than
+/// through a request's own context, for a service that takes the role on for a task of its
+/// own — work the clock made due rather than work a request asked for.
+///
+/// The question, the grounds and the non-answers are
+/// [`held_role_is_unassumable_by_every`]'s; only who is asking differs
+/// ([`crate::iam_client::iam_client_through`]), exactly as for
+/// [`role_is_unassumable_through`].
+pub async fn held_role_is_unassumable_by_every_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role_arn: &str,
+    service_principals: &[&str],
+) -> bool {
     if service_principals.is_empty() {
         return false;
     }
     let Some(role_name) = role_name(role_arn) else {
         return false;
     };
-    match role_answer(ctx.callback(), region, role_name).await {
+    match role_answer(callback, region, role_name).await {
         RoleAnswer::Held(document) => service_principals
             .iter()
             .all(|principal| trust_withholds(document.as_deref(), principal)),
@@ -519,18 +613,66 @@ pub async fn role_withholds_action_through(
     action: &str,
     resource: &str,
 ) -> bool {
-    if role_name(role_arn).is_none() {
-        return false;
-    }
+    role_action_decision_through(callback, region, role_arn, action, resource, &[])
+        .await
+        .is_some_and(|decision| decision != crate::iam_authorization::Decision::Allowed)
+}
+
+/// What IAM ANSWERS the permissions in force on the role `role_arn` names say about `action`
+/// on `resource`, in the condition context `context` states — `None` when nothing was
+/// learned.
+///
+/// The three-valued form of [`role_withholds_action_through`], which both of the readings
+/// around it are this answer narrowed to the decision they act on: a caller that has to tell
+/// an `Allow` and an explicit `Deny` apart from a policy set that says NOTHING about the
+/// request asks here. That is what a service combining a role's permissions with the
+/// permissions a RESOURCE's own policy states needs, since within one account an allow from
+/// either side grants and a deny from either refuses
+/// ([`crate::iam_authorization::is_allowed`]).
+///
+/// It is also the only form that carries the request's own CONDITION CONTEXT: an identity
+/// statement that grants the action only `when` a key holds a value — the canned ACL an
+/// object is written with, the account a service acts for — is decided against the values the
+/// call would really carry, so such a grant is read as the grant it is rather than as a
+/// clause nothing satisfies.
+///
+/// `None` — nothing learned — for a value that names no role of this account, an answer this
+/// emulator could not read, and any failure of the hop at all, including an emulator with no
+/// IAM mounted, exactly as [`role_withholds_action`] reads those. The hop is the SAME one:
+/// the simulation of a principal's policies over the in-process callback
+/// ([`crate::iam_client`]), so there is still one route to what IAM answers about a role's
+/// permissions.
+pub async fn role_action_decision_through(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    region: &str,
+    role_arn: &str,
+    action: &str,
+    resource: &str,
+    context: &[(String, String)],
+) -> Option<crate::iam_authorization::Decision> {
+    role_name(role_arn)?;
+    // "A list of context keys and corresponding values for the simulation to use": one entry
+    // per key the request carries a value for, which is how the simulated call's condition
+    // context is stated.
+    let entries: Vec<::aws_sdk_iam::types::ContextEntry> = context
+        .iter()
+        .map(|(key, value)| {
+            ::aws_sdk_iam::types::ContextEntry::builder()
+                .context_key_name(key)
+                .context_key_values(value)
+                .build()
+        })
+        .collect();
     let answer = crate::iam_client::iam_client_through(callback, region)
         .simulate_principal_policy()
         .policy_source_arn(role_arn)
         .action_names(action)
         .resource_arns(resource)
+        .set_context_entries((!entries.is_empty()).then_some(entries))
         .send()
         .await;
     let Ok(answer) = answer else {
-        return false;
+        return None;
     };
     // One result per action asked about, each carrying the decision over the resources asked
     // about; the pair here is one action and one resource, so the FIRST result is the answer,
@@ -539,11 +681,16 @@ pub async fn role_withholds_action_through(
         .evaluation_results()
         .first()
         .map(::aws_sdk_iam::types::EvaluationResult::eval_decision)
-        .is_some_and(|decision| {
-            !matches!(
-                decision,
-                ::aws_sdk_iam::types::PolicyEvaluationDecisionType::Allowed
-            )
+        .map(|decision| match decision {
+            ::aws_sdk_iam::types::PolicyEvaluationDecisionType::Allowed => {
+                crate::iam_authorization::Decision::Allowed
+            }
+            ::aws_sdk_iam::types::PolicyEvaluationDecisionType::ExplicitDeny => {
+                crate::iam_authorization::Decision::Denied
+            }
+            // The implicit deny, and any decision this emulator does not know, are a policy
+            // set that states nothing about the request.
+            _ => crate::iam_authorization::Decision::NotStated,
         })
 }
 
@@ -590,32 +737,8 @@ pub async fn role_denies_action_through(
     action: &str,
     resource: &str,
 ) -> bool {
-    if role_name(role_arn).is_none() {
-        return false;
-    }
-    let answer = crate::iam_client::iam_client_through(callback, region)
-        .simulate_principal_policy()
-        .policy_source_arn(role_arn)
-        .action_names(action)
-        .resource_arns(resource)
-        .send()
-        .await;
-    let Ok(answer) = answer else {
-        return false;
-    };
-    // One result per action asked about, each carrying the decision over the resources asked
-    // about; the pair here is one action and one resource, so the FIRST result is the answer,
-    // and an answer that reports no result at all is one nothing can be read from.
-    answer
-        .evaluation_results()
-        .first()
-        .map(::aws_sdk_iam::types::EvaluationResult::eval_decision)
-        .is_some_and(|decision| {
-            matches!(
-                decision,
-                ::aws_sdk_iam::types::PolicyEvaluationDecisionType::ExplicitDeny
-            )
-        })
+    role_action_decision_through(callback, region, role_arn, action, resource, &[]).await
+        == Some(crate::iam_authorization::Decision::Denied)
 }
 
 /// Whether IAM ANSWERED that the role `role_arn` names carries identity-based policies AT ALL
@@ -723,9 +846,134 @@ async fn role_answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        assumed_role_session_name, assumed_role_session_role_name, instance_profile_name,
-        role_name, user_name,
+        assumed_role_session_arn, assumed_role_session_name, assumed_role_session_role_name,
+        instance_profile_name, role_name, role_path, user_name, user_path,
     };
+
+    /// The PATH half of an IAM entity ARN of this account: the segments before the name,
+    /// with the leading and trailing `/` IAM reports a path with, and `/` for an entity at
+    /// the account root. The rows differ along how many segments the path has, which entity
+    /// type the ARN names, and the forms that name no entity of this account at all.
+    #[test]
+    fn an_entity_arn_names_the_path_iam_holds_the_entity_under() {
+        let account = ::emulator_server::emulator_account_id();
+        // (case, value, the path a role ARN names, the path a user ARN names)
+        let rows: Vec<(&str, String, Option<&str>, Option<&str>)> = vec![
+            (
+                "a role at the account root",
+                format!("arn:aws:iam::{account}:role/delivery"),
+                Some("/"),
+                None,
+            ),
+            (
+                "a role under a path",
+                format!("arn:aws:iam::{account}:role/service-role/delivery"),
+                Some("/service-role/"),
+                None,
+            ),
+            (
+                "a role under a nested path",
+                format!("arn:aws:iam::{account}:role/a/b/c/delivery"),
+                Some("/a/b/c/"),
+                None,
+            ),
+            (
+                "a user at the account root",
+                format!("arn:aws:iam::{account}:user/builder"),
+                None,
+                Some("/"),
+            ),
+            (
+                "a user under a path",
+                format!("arn:aws:iam::{account}:user/team/builder"),
+                None,
+                Some("/team/"),
+            ),
+            (
+                "an ARN with no name after its path",
+                format!("arn:aws:iam::{account}:role/team/"),
+                None,
+                None,
+            ),
+            (
+                "another account's role",
+                "arn:aws:iam::210987654321:role/delivery".to_string(),
+                None,
+                None,
+            ),
+            (
+                "a bare role name",
+                "delivery".to_string(),
+                None,
+                None,
+            ),
+        ];
+
+        for (case, value, expected_role, expected_user) in &rows {
+            let read_role = role_path(value);
+            assert_eq!(
+                read_role, *expected_role,
+                "case {case:?}: expected the role path {expected_role:?}, got {read_role:?}"
+            );
+            let read_user = user_path(value);
+            assert_eq!(
+                read_user, *expected_user,
+                "case {case:?}: expected the user path {expected_user:?}, got {read_user:?}"
+            );
+        }
+    }
+
+    /// RULE: the session a service acts as while performing a call under a role is named
+    /// `arn:<partition>:sts::<account>:assumed-role/<role name>/<session name>`, with the
+    /// partition, the account and the role name read off the ROLE's own ARN.
+    ///
+    /// The rows differ along how the role is held — directly, under a path, in another
+    /// partition, in another account, with no account at all — and along what the value is
+    /// when it names no role of the IAM form at all.
+    #[test]
+    fn a_session_arn_is_shaped_from_the_role_it_is_a_session_of() {
+        let session = "ACTING_SERVICE";
+        for (case, role_arn, expected) in [
+            (
+                "a role of this account",
+                "arn:aws:iam::000000000000:role/rule-action",
+                "arn:aws:sts::000000000000:assumed-role/rule-action/ACTING_SERVICE",
+            ),
+            (
+                "a role held under a path, which IAM names by its last segment",
+                "arn:aws:iam::000000000000:role/service-role/rule-action",
+                "arn:aws:sts::000000000000:assumed-role/rule-action/ACTING_SERVICE",
+            ),
+            (
+                "a role of another partition",
+                "arn:aws-us-gov:iam::210987654321:role/published",
+                "arn:aws-us-gov:sts::210987654321:assumed-role/published/ACTING_SERVICE",
+            ),
+            (
+                "a role of another account",
+                "arn:aws:iam::123456789012:role/crossed",
+                "arn:aws:sts::123456789012:assumed-role/crossed/ACTING_SERVICE",
+            ),
+            (
+                "a role ARN carrying no account",
+                "arn:aws:iam:::role/accountless",
+                "arn:aws:sts:::assumed-role/accountless/ACTING_SERVICE",
+            ),
+            (
+                // Everything that is not a role ARN is carried into the sentence as it
+                // stands: what the action asked to act as is still what is named.
+                "a value that names no role at all",
+                "not-an-arn",
+                "arn:aws:sts:::assumed-role/not-an-arn/ACTING_SERVICE",
+            ),
+        ] {
+            let named = assumed_role_session_arn(role_arn, session);
+            assert_eq!(
+                named, expected,
+                "case {case:?}: expected {expected:?}, got {named:?}"
+            );
+        }
+    }
 
     /// The role an STS assumed-role SESSION ARN names: the first segment after
     /// `assumed-role/`, whatever the session name after it, and nothing from any other

@@ -8,7 +8,19 @@
 //!
 //! The id, the create time, the creating principal and the default and latest version
 //! numbers are derived by the store, never taken from the request; the first version keeps
-//! the request's `LaunchTemplateData` verbatim, so nothing a caller set is dropped.
+//! the request's `LaunchTemplateData` verbatim, so nothing a caller set is dropped — an
+//! `ImageId` naming a Systems Manager parameter included, which is stored UNRESOLVED and
+//! resolved again by each launch. Such a value is resolved here too, against the one catalog
+//! the launch reads: a parameter this account resolves no AMI for is refused as the invalid
+//! ALIAS it is (`SsmInvalidParameter`), so no template can be stored naming an image no launch
+//! from it could ever find
+//! ([`crate::state::ComAmazonawsEc2Amazonec2State::rejected_ssm_image_alias`]).
+//!
+//! An `InstanceType` the published catalog does not hold is kept as given as well, and
+//! REPORTED: a template is a set of launch parameters rather than a launch, so such a type is
+//! one of the findings the response's `Warning` carries
+//! ([`crate::state::launch_template_warning`]) and the launch that tries to use it is what
+//! refuses it.
 //!
 //! A name is refused unless the modelled `LaunchTemplateName` can carry it, and a name the
 //! account already holds a template under is refused with
@@ -279,6 +291,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 hidden_by_default: None,
             });
 
+        // The findings this template's parameters earn, read through the ONE reading of them
+        // ([`crate::state::launch_template_warning`]) BEFORE the store is touched: one of
+        // them asks the component that OWNS instance profiles whether the account has the one
+        // the template names, which is a read of ANOTHER service's state and so is made
+        // outside this service's own lock — the same ordering `RunInstances` keeps for the
+        // same reference.
+        let warning = crate::state::launch_template_warning(
+            &*self.engine,
+            &input.launch_template_data,
+        );
+
         let spec = LaunchTemplateSpec {
             name: input.launch_template_name.clone(),
             // "The principal that created the launch template" (`LaunchTemplate$CreatedBy`):
@@ -310,13 +333,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Every remaining check is READ-ONLY, and a replay clears them all by storing
         // nothing.
         if replayed.is_none() {
-            // "The Systems Manager parameter will resolve to an AMI ID on launch"
-            // (`RequestLaunchTemplateData$ImageId`) — and EC2 resolves it HERE, when the
-            // version is created, so a template that could never launch is refused where the
-            // caller can still correct the value. The one reader both template writers share.
-            store.require_resolvable_image_alias(
-                input.launch_template_data.image_id.as_deref(),
-            )?;
+            // An `ImageId` naming a Systems Manager parameter is stored AS GIVEN — "the
+            // Systems Manager parameter will resolve to an AMI ID on launch"
+            // (`RequestLaunchTemplateData$ImageId`), so a later launch resolves it again —
+            // but it is RESOLVED here, against the catalog that launch reads: a value naming
+            // a parameter this account resolves no AMI for is refused now rather than stored
+            // for a launch that could never find an image behind it.
+            if let Some(refusal) = store.rejected_ssm_image_alias(
+                ::engine::emulator_account_id(),
+                spec.data.image_id.as_deref(),
+            ) {
+                return Err(refusal);
+            }
             if store.launch_template_id_for_name(&spec.name).is_some() {
                 return Err(launch_template_name_already_exists());
             }
@@ -383,10 +411,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             launch_template: Some(launch_template),
             // "If the launch template contains parameters or parameter combinations that
             // are not valid, an error code and an error message are returned for each
-            // issue that's found" (`CreateLaunchTemplateResult$Warning`). Every parameter
-            // this handler checks is refused outright rather than warned about, so a
-            // stored template has no findings to report.
-            warning: None,
+            // issue that's found" (`CreateLaunchTemplateResult$Warning`). A template is a
+            // set of launch PARAMETERS rather than a launch, so a parameter or a combination
+            // no launch could use is stored and reported as a finding — read above through
+            // the one reading of those findings, which `CreateLaunchTemplateVersion` answers
+            // from as well.
+            warning,
         })
     }
 }

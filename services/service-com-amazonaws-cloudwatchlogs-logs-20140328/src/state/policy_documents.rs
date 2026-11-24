@@ -200,6 +200,52 @@ pub(super) fn check_subscription_filter_policy_document(
     Ok(())
 }
 
+/// What a `SUBSCRIPTION_FILTER_POLICY` document CONFIGURES, read from an accepted document:
+/// the parts the fan-out of an ingested batch acts on ([`super::subscription_delivery`]).
+///
+/// The members are the attributes `PutAccountPolicy$policyDocument` lists for such a policy,
+/// each standing for the `PutSubscriptionFilter` member of the same name
+/// ([`check_subscription_filter_policy_document`]), so one document configures account-wide
+/// exactly what one put configures for one log group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionFilterPolicy {
+    /// "DestinationArn The ARN of the destination to deliver log events to".
+    pub destination_arn: String,
+    /// "RoleArn The ARN of an IAM role that grants CloudWatch Logs permissions to deliver
+    /// ingested log events to the destination stream"; `None` for a document naming none,
+    /// which is the Lambda destination that needs no role.
+    pub role_arn: Option<String>,
+    /// "FilterPattern A filter pattern for subscribing to a filtered stream of log events".
+    /// A document naming none subscribes to the whole stream, which is what the empty
+    /// pattern selects.
+    pub filter_pattern: String,
+    /// "Distribution The method used to distribute log data to the destination", with the
+    /// documented default of a put that names none ([`super::DEFAULT_DISTRIBUTION`]).
+    pub distribution: String,
+}
+
+/// What `document` configures, or `None` when it is no subscription filter policy document at
+/// all — one that names no destination configures no delivery.
+///
+/// A stored document went through [`check_subscription_filter_policy_document`] when it was
+/// put, so this reads the accepted document rather than judging it again.
+pub fn subscription_filter_policy(document: &str) -> Option<SubscriptionFilterPolicy> {
+    let members = policy_object(document).ok()?;
+    let string = |name: &str| {
+        members
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    Some(SubscriptionFilterPolicy {
+        destination_arn: string("DestinationArn")?,
+        role_arn: string("RoleArn"),
+        filter_pattern: string("FilterPattern").unwrap_or_default(),
+        distribution: string("Distribution")
+            .unwrap_or_else(|| super::DEFAULT_DISTRIBUTION.to_string()),
+    })
+}
+
 /// One field index a field index policy document names: the field whose log event values
 /// are indexed, and the type the document gives it.
 ///
@@ -327,26 +373,39 @@ pub fn check_index_policy_quotas(fields: &[IndexedField]) -> Result<(), IndexPol
     Ok(())
 }
 
+/// The PROCESSOR BLOCKS a `TRANSFORMER_POLICY` document carries: "a transformer policy must
+/// include one JSON block with the array of processors and their configurations", written either
+/// as that array itself or as an object holding it. `None` for a document that is not JSON, or
+/// that carries no such array at all.
+///
+/// ONE reading of that shape, shared by the check below — which judges the blocks it answers —
+/// and by the ingest path that RUNS them
+/// ([`super::active_transformer`]), so the two cannot drift apart.
+pub(super) fn transformer_policy_processor_blocks(
+    document: &str,
+) -> Option<Vec<serde_json::Value>> {
+    match serde_json::from_str::<serde_json::Value>(document).ok()? {
+        serde_json::Value::Array(processors) => Some(processors),
+        serde_json::Value::Object(members) => members
+            .values()
+            .find_map(|value| value.as_array().cloned()),
+        _ => None,
+    }
+}
+
 /// Judge a `TRANSFORMER_POLICY` document: "A transformer policy must include one JSON
 /// block with the array of processors and their configurations." Which processors exist,
 /// and how each is configured, is the catalogue `PutTransformer` owns, so what is judged
-/// here is that the document carries a non-empty array of processor blocks — written
-/// either as that array itself or as an object holding it — whose FIRST block names a
+/// here is that the document carries a non-empty array of processor blocks
+/// ([`transformer_policy_processor_blocks`]) whose FIRST block names a
 /// parse-type processor, and in which a parser for an AWS-vended log format appears nowhere
 /// but first: the two rules a transformer's pipeline has to satisfy wherever it is configured
 /// ([`PARSE_TYPE_PROCESSORS`], [`LEADING_ONLY_PROCESSORS`]).
 pub(super) fn check_transformer_policy_document(document: &str) -> Result<(), String> {
     let expected =
         "policyDocument for a transformer policy must include an array of processors".to_string();
-    let parsed = serde_json::from_str::<serde_json::Value>(document).map_err(|_| expected.clone())?;
-    let processors = match &parsed {
-        serde_json::Value::Array(processors) => processors.clone(),
-        serde_json::Value::Object(members) => members
-            .values()
-            .find_map(|value| value.as_array().cloned())
-            .ok_or_else(|| expected.clone())?,
-        _ => return Err(expected),
-    };
+    let processors =
+        transformer_policy_processor_blocks(document).ok_or_else(|| expected.clone())?;
     if processors.is_empty() || !processors.iter().all(serde_json::Value::is_object) {
         return Err(expected);
     }

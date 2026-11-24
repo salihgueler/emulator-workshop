@@ -18,7 +18,15 @@
 //! Streams creates this table in the specified table bucket"
 //! (`S3TablesConfiguration$TableName`), so the create provisions each configured table in S3
 //! Tables — marked as managed by this service — as it stores the channel
-//! ([`crate::state::provision_streaming_tables`]).
+//! ([`crate::state::provision_streaming_tables`]). That table is created partitioned the way
+//! its configuration asks for ("Specifies how the destination table is partitioned",
+//! `PartitionSpec`), so a streaming table configuration naming no partitioning specification
+//! describes no table this service can create and is refused with the modelled
+//! `ValidationException` ([`crate::state::PARTITION_SPEC_REQUIRED_MESSAGE`]), before any
+//! channel is stored and any table provisioned. Such a destination also delivers on a
+//! data-freshness window the service documents a range for, so a window outside it is refused
+//! the same way, with the sentence naming that range's bounds
+//! ([`crate::state::streaming_table_freshness_refusal`]).
 //!
 //! The `ServiceExecutionRoleARN` is resolved against this account's IAM records
 //! SYNCHRONOUSLY, before any channel state is written and before anything the request says
@@ -365,11 +373,36 @@ fn destination(input: &CreateChannelInput) -> Result<Destination, CreateChannelE
                 s3_tables: None,
             })
         }
-        (None, Some(tables)) => Ok(Destination {
-            kind: crate::state::CHANNEL_DESTINATION_S3_TABLES,
-            s3: None,
-            s3_tables: Some(s3_tables_description(tables)),
-        }),
+        (None, Some(tables)) => {
+            // A streaming table destination delivers on the data-freshness window the service
+            // documents for it, so a window outside that one is refused here — before any
+            // channel is stored and before any table is provisioned — with the sentence that
+            // names the window's own bounds
+            // ([`crate::state::streaming_table_freshness_message`]). A create naming no window
+            // takes the documented default, which is inside it.
+            if let Some(refusal) = tables
+                .data_freshness_in_seconds
+                .and_then(crate::state::streaming_table_freshness_refusal)
+            {
+                return Err(validation(refusal));
+            }
+            // A streaming table destination is a table this service CREATES, partitioned the
+            // way the configuration asks for ("Specifies how the destination table is
+            // partitioned", `PartitionSpec`), so a configuration naming no partitioning
+            // specification is refused here — before any channel is stored and before any
+            // table is provisioned — with the sentence the service states for it
+            // ([`crate::state::PARTITION_SPEC_REQUIRED_MESSAGE`]).
+            if crate::state::partition_spec_missing(&tables.s3_tables_configuration_list) {
+                return Err(validation(
+                    crate::state::PARTITION_SPEC_REQUIRED_MESSAGE.to_string(),
+                ));
+            }
+            Ok(Destination {
+                kind: crate::state::CHANNEL_DESTINATION_S3_TABLES,
+                s3: None,
+                s3_tables: Some(s3_tables_description(tables)),
+            })
+        }
         _ => Err(validation(
             crate::state::CHANNEL_DESTINATION_REQUIRED_MESSAGE.to_string(),
         )),
@@ -524,6 +557,17 @@ fn create_channel<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     // store's, which keeps a refusal the same whatever the store happens to hold. AWS
     // documents no precedence between them.
     let destination = destination(input)?;
+    // A key in the namespace AWS keeps for itself is no caller's to write
+    // ([`crate::state::reserved_tag_keys`]), so a create carrying one stores no channel.
+    if input
+        .tags
+        .as_ref()
+        .is_some_and(|tags| crate::state::names_reserved_tag_key(tags.keys().map(String::as_str)))
+    {
+        return Err(invalid_argument(
+            crate::state::RESERVED_TAG_KEYS_MESSAGE.to_string(),
+        ));
+    }
     if let Some(refusal) = input
         .encryption_configuration
         .as_ref()

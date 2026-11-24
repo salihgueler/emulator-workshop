@@ -345,10 +345,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         state.materialise_due(now);
         let store_bytes = state.retained_message_bytes();
         let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-            return Err(SendMessageBatchErrorModeled::QueueDoesNotExist(
-                sqs::queue_does_not_exist(),
-            )
-            .into());
+            return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                .into_error(
+                    SendMessageBatchErrorModeled::InvalidAddress,
+                    SendMessageBatchErrorModeled::QueueDoesNotExist,
+                )
+                .into());
         };
         let fifo = queue.is_fifo();
 
@@ -592,6 +594,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             });
         }
 
+        // A consumer waiting for this store's next message is told there is one, once for
+        // the batch: it reads the queue itself, so one wake-up covers every entry this
+        // request enqueued ([`sqs::message_arrivals`]).
+        if !successful.is_empty() {
+            state.note_message_arrival();
+        }
+
         Ok(SendMessageBatchOutput { successful, failed })
     }
 }
@@ -724,7 +733,7 @@ fn prepare(
 ) -> Result<Prepared, EntryRefusal> {
     let MeasuredEntry {
         mut attributes,
-        system_attributes,
+        mut system_attributes,
         bytes,
         retained,
     } = sized;
@@ -847,13 +856,17 @@ fn prepare(
         return Err(refused(entry, INVALID_PARAMETER_VALUE, reason));
     }
     // "Currently, the only supported message system attribute is AWSTraceHeader", judged
-    // by the same rule `SendMessage` applies to the member.
+    // by the same rule `SendMessage` applies to the member: a name this API does not
+    // publish fails the entry, and a value the service cannot read as that attribute's
+    // content is accepted and dropped from the entry.
     if let Some(reason) = system_attributes
         .iter()
         .find_map(|(name, value)| sqs::message_system_attribute_refusal(name, value))
     {
         return Err(refused(entry, INVALID_PARAMETER_VALUE, reason));
     }
+    system_attributes
+        .retain(|name, value| sqs::propagates_message_system_attribute(name, value));
     // `MD5OfMessageAttributes` is the digest a sender compares against its OWN digest of
     // the attributes it sent, so it covers what this ENTRY carried — taken before the
     // queue puts any value of it into the form it keeps, exactly as `SendMessage` takes it.

@@ -158,6 +158,48 @@ impl UserPoolDomain {
     }
 }
 
+/// The words an Amazon Cognito prefix domain may not contain
+/// ([`domain_prefix_is_reserved`]).
+///
+/// A prefix domain is a label in a namespace Amazon Web Services owns — "a prefix
+/// value of `myprefix` for a user pool in the `us-east-1` Region results in a
+/// domain of `myprefix.auth.us-east-1.amazoncognito.com`"
+/// (`CreateUserPoolDomain.Domain` in this service's model) — so the names of the
+/// cloud, the company and the service itself are reserved there: a host under
+/// them would speak for Amazon Web Services to every browser that reached it.
+pub const RESERVED_DOMAIN_PREFIX_WORDS: [&str; 3] = ["aws", "amazon", "cognito"];
+
+/// The message `CreateUserPoolDomain` carries when the prefix the request asks
+/// for contains one of [`RESERVED_DOMAIN_PREFIX_WORDS`]
+/// ([`reserved_domain_prefix_message`]).
+///
+/// The reserved WORD the prefix contains is the one value the refusal reports —
+/// it is what the caller has to take out — and the rest is fixed text; the prefix
+/// itself is not quoted back.
+#[must_use]
+pub fn reserved_domain_prefix_message(reserved: &str) -> String {
+    format!("Domain cannot contain reserved word: {reserved}")
+}
+
+/// The reserved word `domain` contains, when it is an Amazon Cognito prefix a user
+/// pool cannot be granted, and `None` for a prefix that contains none
+/// ([`RESERVED_DOMAIN_PREFIX_WORDS`]).
+///
+/// The question is asked of the prefix as a whole rather than of its hyphenated
+/// parts: the word is unavailable wherever it appears in the label, so a prefix
+/// that merely embeds one is refused too, and the word reported is the first of
+/// the reserved ones the prefix carries. The prefix's own spelling is already
+/// lowercase — `DomainType`'s pattern admits lowercase letters, digits and hyphens
+/// alone — and the comparison is made without case regardless, so nothing turns on
+/// how the request spelled it.
+#[must_use]
+pub fn reserved_domain_prefix_word(domain: &str) -> Option<&'static str> {
+    let domain = domain.to_ascii_lowercase();
+    RESERVED_DOMAIN_PREFIX_WORDS
+        .into_iter()
+        .find(|reserved| domain.contains(reserved))
+}
+
 /// The bucket the static files of the hosted UI of a domain in `region` are
 /// served from: `DomainDescriptionType.S3Bucket`, "The Amazon S3 bucket where
 /// the static files for this domain are stored".
@@ -467,10 +509,23 @@ pub fn app_client_not_found_in_pool_message(client_id: &str, user_pool_id: &str)
     format!("User pool client {client_id} does not exist in user pool {user_pool_id}.")
 }
 
+/// The `ClientType` an app client minted through `CreateUserPoolClient` carries: an
+/// ordinary app client of a user pool, the kind an API create produces, as against the
+/// other client kinds a caller may have to tell apart.
+///
+/// Recorded behavior: this copy of the model declares no `ClientType` member at all,
+/// while the service reports one on every app client it answers with, and the value it
+/// reports for an app client created through this API is a fixed token.
+pub const REGULAR_CLIENT_TYPE: &str = "REGULAR";
+
 /// One stored app client of a user pool.
 #[derive(Debug, Clone)]
 pub struct UserPoolClient {
     pub client_id: String,
+    /// What kind of app client this is, stamped when the client was minted
+    /// ([`REGULAR_CLIENT_TYPE`]) and reported by every read path from HERE, so one
+    /// stored client answers one type however it is read.
+    pub client_type: String,
     /// This app client's active client secrets, oldest first. A confidential app
     /// client is created holding one, and `AddUserPoolClientSecret` "supports up
     /// to 2 active secrets per app client for zero-downtime credential rotation
@@ -500,6 +555,9 @@ pub struct UserPoolClient {
     pub logout_urls: Option<Vec<String>>,
     pub default_redirect_uri: Option<String>,
     pub allowed_oauth_flows: Option<Vec<String>>,
+    /// The OAuth 2.0 scopes this app client may authorize, in the order the pool
+    /// HOLDS that set — the scope text's own order
+    /// ([`crate::state::held_scopes`]) rather than the sequence a request wrote.
     pub allowed_oauth_scopes: Option<Vec<String>>,
     pub allowed_oauth_flows_user_pool_client: bool,
     pub analytics_configuration: Option<AnalyticsConfigurationType>,
@@ -707,7 +765,7 @@ impl UserPoolClient {
     /// refused a negative value before any handler reads one.
     pub fn refresh_token_rotation_grace(&self) -> Option<Duration> {
         let rotation = self.refresh_token_rotation.as_ref()?;
-        if rotation.feature != FEATURE_ENABLED {
+        if !rotation_is_enabled(Some(rotation)) {
             return None;
         }
         let seconds = rotation
@@ -829,15 +887,17 @@ impl UserPoolClient {
             access_token_validity: self.access_token_validity,
             id_token_validity: self.id_token_validity,
             token_validity_units: Some(self.token_validity_units.clone()),
-            read_attributes: self.read_attributes.clone(),
-            write_attributes: self.write_attributes.clone(),
-            explicit_auth_flows: Some(self.explicit_auth_flows.clone()),
-            supported_identity_providers: self.supported_identity_providers.clone(),
-            callback_ur_ls: self.callback_urls.clone(),
-            logout_ur_ls: self.logout_urls.clone(),
+            read_attributes: configured_list(self.read_attributes.as_deref()),
+            write_attributes: configured_list(self.write_attributes.as_deref()),
+            explicit_auth_flows: non_empty(&self.explicit_auth_flows),
+            supported_identity_providers: configured_list(
+                self.supported_identity_providers.as_deref(),
+            ),
+            callback_ur_ls: configured_list(self.callback_urls.as_deref()),
+            logout_ur_ls: configured_list(self.logout_urls.as_deref()),
             default_redirect_uri: self.default_redirect_uri.clone(),
-            allowed_o_auth_flows: self.allowed_oauth_flows.clone(),
-            allowed_o_auth_scopes: self.allowed_oauth_scopes.clone(),
+            allowed_o_auth_flows: configured_list(self.allowed_oauth_flows.as_deref()),
+            allowed_o_auth_scopes: configured_list(self.allowed_oauth_scopes.as_deref()),
             allowed_o_auth_flows_user_pool_client: Some(self.allowed_oauth_flows_user_pool_client),
             analytics_configuration: self.analytics_configuration.clone(),
             prevent_user_existence_errors: Some(self.prevent_user_existence_errors.clone()),
@@ -847,8 +907,23 @@ impl UserPoolClient {
             ),
             auth_session_validity: Some(self.auth_session_validity),
             refresh_token_rotation: self.refresh_token_rotation.clone(),
+            client_type: self.client_type.clone(),
         }
     }
+}
+
+/// The value a configuration list member of an app client is REPORTED as: the entries it
+/// holds, or nothing at all when it holds none.
+///
+/// Every list member of an app client's configuration is optional with no modelled
+/// default, and a list with no entries configures nothing: "Amazon Cognito only populates
+/// `ReadAttributes` in the API response if you have specified your own custom set of read
+/// attributes" (`UserPoolClientType.ReadAttributes` in this service's model, and
+/// `WriteAttributes` in the same words), so a member holding no entry is ABSENT from a
+/// read rather than reported as an empty collection — the projection [`non_empty`] gives
+/// every other collection this service reports.
+pub fn configured_list(held: Option<&[String]>) -> Option<Vec<String>> {
+    held.and_then(non_empty)
 }
 
 /// Whether the attribute `name` is among the ones `permitted` grants, where an

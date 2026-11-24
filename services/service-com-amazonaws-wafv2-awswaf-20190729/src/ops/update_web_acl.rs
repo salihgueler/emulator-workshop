@@ -374,6 +374,37 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // Every judgement one statement earns from its OWN settings: a statement kind
+        // written where that kind may not appear, an enumerated setting outside the
+        // values it accepts, and a setting applied to a request component it is not
+        // defined for. All of them are made before anything is written, so a refused
+        // update leaves the stored rules and the lock token exactly as they were.
+        if let Some(refusal) = crate::state::statement_settings_refusal(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            return Err(UpdateWebACLErrorModeled::WAFInvalidParameterException(refusal).into());
+        }
+
+        // Every precondition the monetization settings put on the document being
+        // written: the namespace the feature is available in, the rules that may take
+        // its action, and the configuration those payments settle against. The same
+        // judgements the create path makes, because a save is a save however the rules
+        // got there — and all of them are made before anything is written, so a
+        // refused update leaves the stored web ACL and its lock token as they were.
+        if let Some(refusal) = crate::state::monetization_save_refusal(
+            &input.scope,
+            input.rules.as_deref().unwrap_or_default(),
+            input.monetization_config.as_ref(),
+            crate::state::MONETIZED_RESOURCE_WEB_ACL,
+        ) {
+            return Err(refusal
+                .refuse(
+                    UpdateWebACLErrorModeled::WAFInvalidOperationException,
+                    UpdateWebACLErrorModeled::WAFInvalidParameterException,
+                )
+                .into());
+        }
+
         // A `ManagedRuleGroupStatement$Version` is resolved when the rule is saved,
         // so a new rule tree pinning a version the publishing vendor has retired is
         // refused with the modelled `WAFExpiredManagedRuleGroupVersionException`,
@@ -440,6 +471,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::optimistic_lock_exception(),
             )
             .into());
+        }
+
+        // A Marketplace seller's managed rule group is PUBLISHED but takes a
+        // subscription to use, and nothing in this API subscribes this account to a
+        // seller, so a rule that runs one is refused with the modelled
+        // `WAFSubscriptionNotFoundException` and the stored web ACL and its lock
+        // token are left untouched.
+        if let Some(unsubscribed) = crate::state::unsubscribed_managed_rule_group(
+            input.rules.as_deref().unwrap_or_default(),
+        ) {
+            crate::state::audit(
+                "UpdateWebACL",
+                &input.scope,
+                &input.name,
+                &input.id,
+                &format!(
+                    "WAFSubscriptionNotFoundException: {}",
+                    unsubscribed.message.clone().unwrap_or_default()
+                ),
+            );
+            return Err(
+                UpdateWebACLErrorModeled::WAFSubscriptionNotFoundException(unsubscribed).into(),
+            );
         }
 
         // Every reference the new rule tree carries must name an entity this service

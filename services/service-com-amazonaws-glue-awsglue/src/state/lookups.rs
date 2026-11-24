@@ -38,6 +38,27 @@ pub fn is_catalog_name(name: &str) -> bool {
     !name.contains(['.', '/', '\\']) && !name.starts_with(RESERVED_NAME_PREFIX)
 }
 
+/// The separator a `CatalogId` spells a NESTED catalog with: the Data Catalog publishes a
+/// catalog held inside another one under the holder's name and this separator
+/// (`s3tablescatalog/<bucket>`), which is why `CatalogIdString`'s pattern admits it while a
+/// catalog's own `Name` may carry none of the path separators ([`CATALOG_NAME_PATTERN`]).
+pub const CATALOG_PATH_SEPARATOR: char = '/';
+
+/// The first segment of the catalog path `name` that is no catalog NAME at all, or `None`
+/// when every segment is one.
+///
+/// A `CatalogId` addresses a catalog by the path of catalog NAMES leading to it, so the
+/// grammar a create's `Name` has to satisfy ([`CATALOG_NAME_PATTERN`]) is what each SEGMENT
+/// of that path has to satisfy too: the nesting separator is the only character of the id
+/// that is not part of a name. A segment outside it names no catalog that could ever have
+/// been created, so it is a malformed address rather than a miss
+/// ([`messages::catalog_name_outside_its_pattern`]), and the segment answered here is the
+/// one that failed — the value the refusal reports at the catalog's `name`.
+pub fn malformed_catalog_path_segment(name: &str) -> Option<&str> {
+    name.split(CATALOG_PATH_SEPARATOR)
+        .find(|segment| !is_catalog_name(segment))
+}
+
 /// Whether the connection `name` is one of the federation connections AWS's OWN managed
 /// integrations use, rather than one an account creates for itself.
 ///
@@ -83,37 +104,46 @@ pub fn is_registered_federation_source(federated: &FederatedCatalog) -> bool {
 /// pattern past it with its OWN modelled client error.
 pub const MAX_PATTERN_PROGRAM_BYTES: usize = 64 * 1024;
 
-/// The matcher a name pattern selects names with, or the reason the value is no pattern
-/// this catalog can match.
+/// A name pattern as the matcher READS it, beside where each of its characters came from in
+/// the pattern the caller sent.
 ///
-/// The pattern language is the one the Data Catalog's listings document: "A regular
-/// expression pattern. If present, only those tables whose names match the pattern are
-/// returned" (`GetTablesRequest$Expression`), in which `*` additionally stands for any run
-/// of characters (including none) — the Hive-metastore substitution that makes `events*`
-/// select `events` and `events_raw` while `ev_.*` selects `ev_one` and `ev_two`. The
-/// pattern is anchored at both ends, because a listing selects the names that match it as
-/// a WHOLE, and compared case-sensitively: a stored catalog name is folded to lowercase
-/// ([`fold_name`]), the pattern is not, and a pattern in another case selects nothing.
+/// The two travel together because a fault placed in the text the matcher reads has to be
+/// reported at a character of the text the CALLER wrote: the wildcard expansion makes the
+/// two texts different lengths, so an index into one points at the wrong character of the
+/// other.
+#[derive(Debug, Clone)]
+pub struct TranslatedNamePattern {
+    /// The expression the matcher is built from: the caller's pattern with every WILDCARD
+    /// `*` expanded to the regular expression that matches any run of characters.
+    pub translated: String,
+    /// For each CHARACTER of [`TranslatedNamePattern::translated`], in order, the index of
+    /// the character of the caller's own pattern it came from — the two characters a
+    /// wildcard expands to both coming from that `*`.
+    pub origin: Vec<usize>,
+}
+
+/// `pattern` as the matcher reads it ([`compile_name_pattern`]): every wildcard `*`
+/// expanded, every other character left exactly as written, and each character of the
+/// result traced back to the character of `pattern` it came from.
 ///
 /// A `*` that is ESCAPED (`\*`) or inside a character class (`[*]`) is the regular
 /// expression's own star rather than the wildcard, so it is left as written: substituting
 /// there would change `[*]` into a class of dot-or-star and `\*` into any run of dots,
 /// i.e. a different pattern from the one the caller sent.
-///
-/// It lives here rather than in one operation's file because every listing of these
-/// tables has to select them the same way — `GetTables`'s own `Expression`, and Athena's
-/// `ListTableMetadata` over this same catalog — so there is ONE pattern language and two
-/// listings of one set of tables can never disagree.
-pub fn compile_name_pattern(pattern: &str) -> Result<::regex::Regex, ::regex::Error> {
+pub fn translate_name_pattern(pattern: &str) -> TranslatedNamePattern {
     let mut translated = String::with_capacity(pattern.len() + 1);
+    let mut origin: Vec<usize> = Vec::with_capacity(pattern.len() + 1);
     let mut escaped = false;
     let mut in_class = false;
-    for character in pattern.chars() {
+    for (index, character) in pattern.chars().enumerate() {
         let wildcard = character == '*' && !escaped && !in_class;
         if wildcard {
             translated.push_str(".*");
+            origin.push(index);
+            origin.push(index);
         } else {
             translated.push(character);
+            origin.push(index);
         }
         // The state for the NEXT character: a backslash escapes exactly the one after it,
         // and a class runs from an unescaped `[` to the next unescaped `]`.
@@ -128,6 +158,32 @@ pub fn compile_name_pattern(pattern: &str) -> Result<::regex::Regex, ::regex::Er
             }
         }
     }
+    TranslatedNamePattern { translated, origin }
+}
+
+/// The matcher a name pattern selects names with, or the reason the value is no pattern
+/// this catalog can match.
+///
+/// The pattern language is the one the Data Catalog's listings document: "A regular
+/// expression pattern. If present, only those tables whose names match the pattern are
+/// returned" (`GetTablesRequest$Expression`), in which `*` additionally stands for any run
+/// of characters (including none) — the Hive-metastore substitution that makes `events*`
+/// select `events` and `events_raw` while `ev_.*` selects `ev_one` and `ev_two`. The
+/// pattern is anchored at both ends, because a listing selects the names that match it as
+/// a WHOLE, and compared case-sensitively: a stored catalog name is folded to lowercase
+/// ([`fold_name`]), the pattern is not, and a pattern in another case selects nothing.
+///
+/// The wildcard expansion is [`translate_name_pattern`], which also traces each character
+/// of the expanded text back to the caller's own — so a value that is no pattern at all is
+/// refused with the fault placed in the text the CALLER sent
+/// ([`messages::expression_syntax_fault`]).
+///
+/// It lives here rather than in one operation's file because every listing of these
+/// tables has to select them the same way — `GetTables`'s own `Expression`, and Athena's
+/// `ListTableMetadata` over this same catalog — so there is ONE pattern language and two
+/// listings of one set of tables can never disagree.
+pub fn compile_name_pattern(pattern: &str) -> Result<::regex::Regex, ::regex::Error> {
+    let translated = translate_name_pattern(pattern).translated;
     ::regex::RegexBuilder::new(&format!("^(?:{translated})$"))
         .size_limit(MAX_PATTERN_PROGRAM_BYTES)
         .build()
@@ -461,182 +517,21 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 /// (`^arn:aws(-(cn|us-gov|iso(-[bef])?))?:glue:`).
 pub const ARN_NAMESPACE: &str = "glue";
 
-/// One kind of Glue resource that carries its OWN tag set, and so can be named by a
-/// tagging call's `ResourceArn`.
+/// A wall-clock instant as the modelled timestamp type, at the resolution this API's wire
+/// form carries: WHOLE MILLISECONDS.
 ///
-/// The kinds are the ones whose create carries a `Tags` map and whose record in this
-/// store therefore holds a tag set: a Data Catalog database (`CreateDatabase$Tags`), a
-/// connection (`CreateConnection$Tags`), a crawler (`CreateCrawler$Tags`) and a job
-/// definition (`CreateJob$Tags`). A table is NOT one of them — `CreateTable` models no
-/// `Tags` member — and a Glue resource this emulator does not store yet has no tag set
-/// to name either.
+/// Every `Timestamp` of this service is serialised in the `epoch-seconds` form its
+/// `awsJson1_1` protocol defines — a JSON number of seconds since the epoch whose
+/// fractional part is the sub-second remainder — and the finest sub-second remainder the
+/// API states an instant to is a millisecond, so an instant is reduced to whole
+/// milliseconds here, before it ever reaches a response. The host clock reads nanoseconds;
+/// handing those straight to the serializer would render a fractional part of up to nine
+/// digits, a number of a form this API does not emit.
 ///
-/// A schema-registry record holds a tag set too ([`SchemaEntry::tags`]), but is not a kind
-/// here: its ARN's resource portion carries two path segments
-/// (`schema/<registry>/<schema>`), which this one-segment table does not spell, so
-/// resolving one through the tagging operations belongs to those operations' own issues.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaggedResourceKind {
-    /// `connection/<name>`.
-    Connection,
-    /// `crawler/<name>`.
-    Crawler,
-    /// `database/<name>`.
-    Database,
-    /// `job/<name>`.
-    Job,
-}
-
-/// The ARN resource-type segment each taggable kind carries: the catalog
-/// [`parse_tagged_resource`] resolves an ARN against and [`TaggedResourceKind::arn`]
-/// mints one from.
-///
-/// Source: the resource portion of each resource's documented Glue ARN
-/// (`database/<name>`, `connection/<name>`, `crawler/<name>`, `job/<name>`). The model
-/// states only the prefix every Glue ARN shares (`GlueResourceArn`'s pattern, see
-/// [`ARN_NAMESPACE`]), so the segments are listed here once and every mint and every
-/// lookup goes through this one table.
-pub const TAGGED_RESOURCE_TYPES: [(&str, TaggedResourceKind); 4] = [
-    ("connection", TaggedResourceKind::Connection),
-    ("crawler", TaggedResourceKind::Crawler),
-    ("database", TaggedResourceKind::Database),
-    ("job", TaggedResourceKind::Job),
-];
-
-/// How many tags one resource's tag set may hold at once.
-///
-/// Source: the modelled `TagsMap` bound (len 0..50), which is the shape BOTH a tag
-/// write's `TagsToAdd` and `GetTags`'s `Tags` target — so a tag set past this many
-/// entries could not be reported by the read that serves it. A write that would carry a
-/// resource past it is refused instead of stored.
-pub const MAX_TAGS_PER_RESOURCE: usize = 50;
-
-impl TaggedResourceKind {
-    /// This kind's ARN resource-type segment, from [`TAGGED_RESOURCE_TYPES`].
-    pub fn arn_segment(self) -> &'static str {
-        TAGGED_RESOURCE_TYPES
-            .iter()
-            .find(|(_, kind)| *kind == self)
-            .map(|(segment, _)| *segment)
-            // Every variant has a row above, so this is unreachable; answering the
-            // service namespace rather than panicking keeps a request path alive.
-            .unwrap_or(ARN_NAMESPACE)
-    }
-
-    /// The ARN of the resource `name` of this kind, as served in `region`.
-    ///
-    /// The account segment is this emulator's own ([`::engine::emulator_arn`]), which is
-    /// also the only `CatalogId` a catalog resource can live under here (see
-    /// [`is_known_catalog`]), so a minted ARN and a stored record always agree on whose
-    /// resource it is.
-    pub fn arn(self, region: &str, name: &str) -> String {
-        ::engine::emulator_arn(
-            ARN_NAMESPACE,
-            region,
-            &format!("{}/{name}", self.arn_segment()),
-        )
-    }
-}
-
-/// A Glue resource a tagging call named by ARN.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaggedResource {
-    /// Which kind of resource the ARN's resource-type segment names.
-    pub kind: TaggedResourceKind,
-    /// Field 4 of the ARN: the Region whose estate the resource belongs to.
-    pub region: String,
-    /// Field 5 of the ARN: the account that owns the resource, which for a Data Catalog
-    /// resource is also the `CatalogId` it lives under ("If none is provided, the Amazon
-    /// Web Services account ID is used by default").
-    pub account_id: String,
-    /// The resource's name, folded exactly as the store keys it: lowercased for a
-    /// database ([`fold_name`]), as written for the kinds the model documents no fold
-    /// for.
-    pub name: String,
-}
-
-/// The Glue resource `resource_arn` names, or `None` when it is not the ARN of a taggable
-/// Glue resource at all — a value in another service's namespace, a malformed ARN, or a
-/// Glue resource kind this store holds no tag set for.
-///
-/// Only the KIND and the identity fields are read here; whether this store holds the
-/// resource is [`ComAmazonawsGlueAwsglueState::resource_tags`]'s answer, so an ARN of a
-/// known kind that names nothing earns that kind's not-found refusal rather than being
-/// called malformed.
-pub fn parse_tagged_resource(resource_arn: &str) -> Option<TaggedResource> {
-    let parsed = parse_glue_arn(resource_arn)?;
-    let (segment, name) = parsed.resource.split_once('/')?;
-    if name.is_empty() {
-        return None;
-    }
-    let (_, kind) = TAGGED_RESOURCE_TYPES
-        .iter()
-        .find(|(candidate, _)| *candidate == segment)?;
-    Some(TaggedResource {
-        kind: *kind,
-        region: parsed.region.clone(),
-        account_id: parsed.account_id.clone(),
-        name: match kind {
-            // The two Hive-compatible catalog resources are the ones the catalog folds;
-            // a crawler, job or connection name is keyed as written.
-            TaggedResourceKind::Database => fold_name(name),
-            TaggedResourceKind::Connection
-            | TaggedResourceKind::Crawler
-            | TaggedResourceKind::Job => name.to_string(),
-        },
-    })
-}
-
-/// The message a refusal carries for a `ResourceArn` of a known kind that names no
-/// resource this store holds.
-///
-/// Each sentence is the one this crate already answers wherever that kind fails to
-/// resolve ([`messages`]), so "this ARN names no database" reads the same from a tagging
-/// operation as from `GetDatabase`. The two kinds whose refusal wording no recording or
-/// doc states take a sentence DERIVED from the request instead: it names the ARN that
-/// resolved to nothing, and what is pinned is the behaviour — 400 with
-/// `EntityNotFoundException`.
-pub fn tagged_resource_not_found_message(resource: &TaggedResource, resource_arn: &str) -> String {
-    match resource.kind {
-        TaggedResourceKind::Database => messages::database_not_found(&resource.name),
-        TaggedResourceKind::Crawler => messages::crawler_not_found(&resource.name),
-        TaggedResourceKind::Connection | TaggedResourceKind::Job => {
-            format!("Entity not found for resource {resource_arn}")
-        }
-    }
-}
-
-/// Whether the refusal of a `ResourceArn` that is not the ARN of a taggable Glue resource
-/// ([`parse_tagged_resource`] answers `None`) states any prose at all: it does NOT.
-///
-/// RECORDED behaviour of the tagging surface: such a request is answered with the
-/// operation's modelled `InvalidInputException` carrying its CODE and no message member at
-/// all — the refusal says that the ARN is not one of this service's, and states neither the
-/// value it was handed nor the resource types the member admits. One copy, shared by the
-/// three tagging operations that resolve a `ResourceArn` through [`parse_tagged_resource`],
-/// so none of them invents prose for a refusal the service words silently.
-pub const INVALID_RESOURCE_ARN_MESSAGE: Option<String> = None;
-
-/// The message a refusal carries for a tag write that would leave the resource holding
-/// more tags than one tag set may have ([`MAX_TAGS_PER_RESOURCE`]).
-///
-/// Derived from the request, like this crate's other refusals whose wording no recording
-/// or doc states: it names how many tags the write would leave and the bound it passes.
-/// What is pinned is the behaviour — 400 with `InvalidInputException`, and nothing
-/// stored.
-pub fn tag_limit_exceeded_message(would_hold: usize) -> String {
-    format!(
-        "TagsToAdd would leave the resource holding {would_hold} tags, more than the \
-         {MAX_TAGS_PER_RESOURCE} allowed per resource"
-    )
-}
-
-/// A wall-clock instant as the modelled timestamp type.
+/// ONE copy, shared by every path of this crate that reports an instant, so no response
+/// member can carry a finer value than the wire form admits.
 pub fn to_date_time(at: SystemTime) -> ::aws_smithy_types::DateTime {
-    let since_epoch = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    ::aws_smithy_types::DateTime::from_secs_f64(since_epoch.as_secs_f64())
+    ::aws_smithy_types::DateTime::from_millis(to_unix_millis(at))
 }
 
 /// The same instant as the `LongValue` members that carry "the unix time and date"

@@ -251,11 +251,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let mut store = state.lock();
         let now_secs = crate::state::now_secs();
-        // The model an alarm's DUE evaluation needs: the alarm names the band as its threshold,
-        // so the evaluation the clock already made due owes a model for the metric that band is
-        // drawn from, whether or not anybody called. Materialising it here reports what the
-        // store already owed rather than changing what it holds.
-        store.restore_alarm_referenced_models(now_secs);
         // The training each stored model's write started: a transition the clock owed at this
         // instant whether or not anybody called, so materialising it here reports what the
         // store already owed rather than changing it.
@@ -298,7 +293,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             anomaly_detectors: Some(
                 page.iter()
                     .take(page_size)
-                    .map(|stored| stored.detector.clone())
+                    .map(|stored| stored.reported())
                     .collect(),
             ),
             next_token,
@@ -307,7 +302,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 }
 
 /// The identifier a stored model is ordered and paged by, which every model this store holds
-/// carries ([`crate::state::AnomalyDetectorForm::detector_id`]).
+/// carries ([`crate::state::minted_anomaly_detector_id`]).
 fn detector_id_of(stored: &crate::state::StoredAnomalyDetector) -> &str {
     stored
         .detector

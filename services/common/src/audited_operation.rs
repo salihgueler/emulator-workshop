@@ -16,7 +16,9 @@
 //! deserialized input before the handler runs and the handler's own `Result` after, which
 //! is what lets one rule hold for every operation —
 //!
-//! * `eventName` is the operation's modelled name ([`Operation::NAME`]);
+//! * `eventName` is the name the serving service publishes the operation's calls under
+//!   ([`AuditedService::event_name`]), which is the operation's modelled name
+//!   ([`Operation::NAME`]) unless that service spells it otherwise;
 //! * `requestParameters` / `responseElements` are the built input and output rendered
 //!   against their own schemas ([`crate::management_events::recorded_shape`]), so a
 //!   member whose value the serving API withholds is redacted or left out rather than
@@ -49,11 +51,12 @@
 //! A management event has two readers, so the wrapper has two sinks for one record: the
 //! log CloudTrail's `LookupEvents` reads, and — while a trail of the Region is logging
 //! calls of this kind — the account's default EventBridge bus, which CloudTrail publishes
-//! each logged call that CHANGED the account onto as `AWS API Call via CloudTrail`
+//! each logged call onto as `AWS API Call via CloudTrail`
 //! ([`crate::api_call_events`]). The record is written once and the event published from
 //! that same record, so a rule matching the fan-out sees exactly what a lookup reports.
-//! A call of [`CallKind::Reporting`] is recorded and logged and published nowhere, so the
-//! reads a client makes while watching a resource drive no rule.
+//! A call of [`CallKind::Reporting`] is published on that channel too, carrying `readOnly`
+//! true: which rules a read-only management event reaches is decided by each rule's state
+//! in EventBridge, not here.
 //!
 //! # The calls of a service's DATA plane
 //!
@@ -247,6 +250,19 @@ pub trait AuditedService: Send + Sync + 'static {
     /// CloudTrail's `<prefix>.amazonaws.com` form.
     fn event_source(&self) -> &'static str;
 
+    /// The `eventName` CloudTrail PUBLISHES the calls of `operation` under, which for
+    /// almost every service is the operation's own modelled name — the default.
+    ///
+    /// It is a seam because a few services publish a name of their own: a REST API whose
+    /// operations are versioned per URI reports the operation name with that version's
+    /// marker appended, so a client filtering a lookup by `EventName` has to be told the
+    /// name the service publishes rather than the shape name. Only the NAME changes; which
+    /// resources and which additional data a record carries are still asked for under the
+    /// modelled name, so a service states its own spelling once, here.
+    fn event_name(&self, operation: &'static str) -> String {
+        operation.to_string()
+    }
+
     /// The Region the call was served in, read off the request the way this service reads
     /// it everywhere else.
     fn region(&self, ctx: &OperationContext<'_>) -> String;
@@ -290,6 +306,28 @@ pub trait AuditedService: Send + Sync + 'static {
     /// no session context, exactly as it records nothing when the log is unreachable).
     fn recorded_session(&self, access_key_id: &str) -> Option<RecordedSession> {
         let _ = access_key_id;
+        None
+    }
+
+    /// What this service reports about the call BESIDE its parameters — the record's
+    /// `additionalEventData` — for the facts the REQUEST itself already determines.
+    ///
+    /// The default is none. A service whose records carry such a fact answers it here rather
+    /// than per handler, because nothing about it needs the handler to have run: the resource
+    /// an identifier addresses in its FULL form, say, which a record reports beside the
+    /// parameters because those carry the identifier the caller wrote. A fact only the HANDLER
+    /// knows is reported from inside the typed call instead
+    /// ([`report_additional_event_data`]), and what a handler reported wins — it saw the call.
+    ///
+    /// `operation` is the modelled name of the operation that served the call and `region` the
+    /// Region it was served in, for the same reason [`Self::resources`] takes them.
+    fn additional_event_data(
+        &self,
+        operation: &str,
+        request_parameters: &serde_json::Value,
+        region: &str,
+    ) -> Option<serde_json::Value> {
+        let _ = (operation, request_parameters, region);
         None
     }
 
@@ -507,6 +545,13 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
             return None;
         }
         let region = self.service.region(ctx);
+        // What the HANDLER reported stands; a service that reports the same field off the
+        // request itself answers it where nothing reported one
+        // ([`AuditedService::additional_event_data`]).
+        let additional_event_data = additional_event_data.or_else(|| {
+            self.service
+                .additional_event_data(O::NAME, request_parameters, &region)
+        });
         // "responseElements" is what the call ANSWERED with, which a reporting call has
         // nothing of: CloudTrail records a read with a null `responseElements`. Neither does
         // a DATA event carry one: what such a call answers IS the contents of the resource
@@ -535,7 +580,11 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
             .as_deref()
             .and_then(|access_key_id| self.service.recorded_session(access_key_id));
         Some(ServedApiCall {
-            event_name: O::NAME.to_string(),
+            // The name CloudTrail publishes this operation's calls under, which the serving
+            // service spells ([`AuditedService::event_name`]); every other lookup below
+            // stays on the MODELLED name, because that is what this service's own tables
+            // are keyed by.
+            event_name: self.service.event_name(O::NAME),
             event_source: self.service.event_source().to_string(),
             read_only: self.kind.read_only(),
             access_key_id: caller.access_key_id,
@@ -665,7 +714,7 @@ impl<W: ErasedOperation, S: AuditedService> ErasedOperation for RecordedCall<W, 
                 // made OUTSIDE the log's lock, after the response the caller gets has been
                 // rendered, so it changes nothing about what this call answers.
                 if let Some(delivered) = self.service.record(call, &answered_as) {
-                    delivered.deliver(ctx.callback()).await;
+                    delivered.deliver(ctx.parts(), ctx.callback()).await;
                 }
             }
             resp

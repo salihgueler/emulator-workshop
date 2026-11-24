@@ -18,10 +18,11 @@
 //!   The hold covers the whole span this poller holds the batch — the window it gathers it
 //!   over plus the attempt it hands it to, which is the queue's own `VisibilityTimeout` or
 //!   the function's `Timeout`, whichever is longer, since one attempt cannot outlast the
-//!   function's — and it is RENEWED when the attempt BEGINS and while it is still running
-//!   ([`renew_hold`]), because the hold the delivery took has already paid for the gathering
-//!   window by then, and because what an attempt costs this emulator is not bounded by those
-//!   spans alone: an invocation also waits for its share of the run capacity. So no message is
+//!   function's — and it is RENEWED while the mapping is still GATHERING the batch, when the
+//!   attempt BEGINS and while that attempt is still running ([`renew_hold`]), because the
+//!   mapping is the consumer holding those records for every one of those spans and what each
+//!   of them costs this emulator is not bounded by the configured spans alone: an invocation
+//!   also waits for its share of the run capacity. So no message is
 //!   handed to a second consumer while the first attempt at it may still be running (see
 //!   [`invisible_for_seconds`]). A mapping carrying a
 //!   `MaximumBatchingWindowInSeconds` — "the maximum amount of time, in seconds, that Lambda
@@ -39,6 +40,15 @@
 //!   ([`super::event_source_authorization`]): the messages stay where they are until the
 //!   grant is in place, which is the same question the call that WIRED the pair together was
 //!   refused for.
+//! * OPEN. A message of a queue encrypted with a CUSTOMER MANAGED KMS key is sealed under a
+//!   data key only KMS can open, and the pass is the consumer asking for it — as the
+//!   function's execution role — so a key that does not let that role perform the
+//!   `kms:Decrypt` a hand-over performs stops the hand-over of the batch it took
+//!   ([`undecryptable_queue`]): nothing is handed to the function and nothing is deleted, so
+//!   the messages are the queue's own, hidden for the hold their delivery took and handed
+//!   over again when it lapses — the delivery attempt counting against the queue's
+//!   `RedrivePolicy` like every other — until the decrypt is granted, which the pass after it
+//!   decides afresh.
 //! * FILTER. `FilterCriteria` is "an object that defines the filter criteria that determine
 //!   whether Lambda should process an event", so a polled message that matches none of the
 //!   mapping's patterns is not handed to the function. On a QUEUE source such a message is
@@ -47,12 +57,19 @@
 //! * INVOKE. The messages the filter admits are handed to the mapping's function as ONE
 //!   event, over the in-process callback into the `Invoke` surface of this same emulator
 //!   ([`smithy_server_runtime::EmbeddedEmulator`]), so nothing is delivered that this
-//!   emulator does not serve itself. A pass hands over as many batches AT ONCE as the
-//!   mapping may have invocations in flight ([`in_flight_batches`]) — "Limits the number of
-//!   concurrent instances that the Amazon SQS event source can invoke"
-//!   (`ScalingConfig$MaximumConcurrency`) — so a mapping draining a backlog really does run
-//!   batches concurrently up to what it configures, and the drain rate a client sized that
-//!   setting for is the one it gets.//! * DELETE. A message leaves the queue only once the invocation it was handed to has
+//!   emulator does not serve itself. A pass hands over AS MANY BATCHES AT ONCE as the
+//!   backlog holds, bounded by the most invocations the mapping may have in flight
+//!   ([`in_flight_batches`]) — "Limits the number of concurrent instances that the Amazon SQS
+//!   event source can invoke" (`ScalingConfig$MaximumConcurrency`) when the mapping configures
+//!   one, and otherwise the most concurrent instances a queue source can be asked to invoke at
+//!   all — so a mapping draining a backlog scales its batch consumers out with the depth of
+//!   that backlog instead of consuming it one batch at a time, and the drain rate a client
+//!   sized its concurrency for is the one it gets. Each mapping's batches also go over while
+//!   every OTHER mapping's do: "Lambda reads items from the event source and invokes the
+//!   function" for each mapping, so a mapping is a consumer of its own — one whose function is
+//!   slow, or whose invocations fail, delays no other mapping's records, however many of them
+//!   this store holds.
+//! * DELETE. A message leaves the queue only once the invocation it was handed to has
 //!   succeeded. A batch whose invocation did not succeed is left exactly where it was: its
 //!   messages come back when their visibility timeout lapses, which is precisely the case a
 //!   queue's `RedrivePolicy` exists for, and the mapping reports what the attempt came to as
@@ -79,18 +96,21 @@
 //!
 //! # How a poll is driven
 //!
-//! Nothing sleeps inside a request. The poll loop is a background task claimed once per
-//! store ([`drive_sqs_pollers`], armed by the calls that make or change a mapping) which
-//! polls, hands the runtime back for [`POLL_INTERVAL`] and polls again, and stands down as
-//! soon as the store holds no enabled queue mapping — so its lifetime is bounded by the
-//! resource it serves rather than by a timer that would leave a mapping reporting `Enabled`
-//! while nothing polls it. One wake-up's work is bounded too: at most one batch per mapping,
-//! and the store holds at most [`super::MAX_EVENT_SOURCE_MAPPINGS`] mappings. With no async
-//! runtime to spawn onto there is no task, and [`poll_due`] — which is the whole of one
-//! wake-up's work and takes the instant it is working at — can be awaited directly instead.
-//! A caller that wants the passes to be ITS OWN, made when it says so rather than on the
-//! loop's interval, takes the store's poll claim ([`claim_poll_passes`]) and then makes each
-//! pass with [`poll_passes_once`]: the same work, awaited rather than raced.
+//! Nothing sleeps inside a request. Each mapping is polled by a background task of ITS OWN,
+//! claimed once per mapping ([`drive_sqs_pollers`], armed by the calls that make or change a
+//! mapping), which polls, hands the runtime back for [`POLL_INTERVAL`] and polls again, and
+//! stands down as soon as its mapping stops wanting to be polled — so a poller's lifetime is
+//! bounded by the resource it serves rather than by a timer that would leave a mapping
+//! reporting `Enabled` while nothing polls it, and one mapping's cadence is no other
+//! mapping's business. One pass is bounded too: at most one batch per invocation the mapping
+//! may have in flight, and the store holds at most [`super::MAX_EVENT_SOURCE_MAPPINGS`]
+//! mappings, which bounds the tasks there can ever be. With no async runtime to spawn onto
+//! there is no task, and [`poll_due`] — which is one pass over every mapping of the store and
+//! takes the instant it is working at — can be awaited directly instead. A caller that wants
+//! the passes to be ITS OWN, made when it says so rather than on a poller's interval, takes
+//! the store's poll claim ([`claim_poll_passes`], which keeps those pollers from starting at
+//! all) and then makes each pass with [`poll_passes_once`]: the same work, awaited rather
+//! than raced.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -103,7 +123,7 @@ use super::batch_item_failures::{
     processed_records, read_batch_item_failures, reports_batch_item_failures, BatchReport,
 };
 use super::event_source_authorization::IamState;
-use super::event_source_poller::Clients;
+use super::event_source_poller::{Clients, PollerClaim};
 use super::metrics::{EventCounts, FunctionMetrics};
 use super::{
     service_state, ComAmazonawsLambdaAwsgirapiserviceState, EVENT_SOURCE_MAPPING_STATE_ENABLED,
@@ -135,7 +155,11 @@ const MIN_HOLD_RENEWAL: Duration = Duration::from_millis(250);
 /// the count a caller chose is clamped before anything is polled, exactly as the reader of a
 /// shard source clamps it. A mapping configured above it polls this many messages per batch
 /// instead, which is a smaller batch and never a message that is not polled.
-const MAX_MESSAGES_PER_BATCH: usize = 1_000;
+///
+/// `pub(crate)` because it is this emulator's bound on one batch of MESSAGES, whichever
+/// message source a mapping takes them from: the reader of a broker's queue
+/// ([`super::mq_poller`]) holds the count a caller chose to the same ceiling.
+pub(crate) const MAX_MESSAGES_PER_BATCH: usize = 1_000;
 
 /// The longest batching window a mapping gathers a batch over.
 ///
@@ -154,10 +178,10 @@ const MAX_SOURCE_CONCURRENCY: i32 = 1_000;
 /// The other end of that range; see [`MAX_SOURCE_CONCURRENCY`].
 const MIN_SOURCE_CONCURRENCY: i32 = 2;
 
-/// How many batches one pass of a mapping that configures NO concurrency hands over: the one
-/// this poller has always handed over per wake-up, which is its own cadence rather than
-/// anything AWS publishes.
-const ONE_BATCH_PER_PASS: usize = 1;
+/// The fewest batches a mapping may have in flight: one. A pass always hands over the one
+/// batch it found, whatever the bounds a mapping's concurrency is read inside
+/// ([`batches_in_flight`]) leave it.
+const MIN_BATCHES_IN_FLIGHT: usize = 1;
 
 /// The `eventSource` each record of the event a queue mapping hands its function carries.
 const SQS_EVENT_SOURCE: &str = "aws:sqs";
@@ -282,12 +306,26 @@ impl ::std::fmt::Debug for PollSession {
     }
 }
 
-/// Start the background poll loop for this engine's mappings, if one is not already running.
+/// Start the in-process poller of every queue mapping of this engine's store that wants one,
+/// for the mappings that have none running yet.
 ///
-/// Called by the operations that make or change a mapping. At most one loop runs per store
-/// (the store carries the claim), it polls for as long as the store holds a mapping that
-/// wants polling and stands down when it does not, and with no async runtime to spawn onto
-/// there is no loop — a caller can then drive the same work through [`poll_due`].
+/// Called by the operations that make or change a mapping. At most ONE poller runs per
+/// MAPPING (the store carries that claim,
+/// [`ComAmazonawsLambdaAwsgirapiserviceState::claim_event_source_poller`]), and each of them
+/// polls its own mapping alone: a mapping is a consumer of its own event source, so what one
+/// mapping's function takes to answer is no part of what another mapping's records wait for.
+/// A poller stands down as soon as its mapping stops wanting to be polled, so none of them
+/// outlives the mapping it polls, and the store holds at most
+/// [`super::MAX_EVENT_SOURCE_MAPPINGS`] mappings, so the tasks this can ever spawn are
+/// bounded by that count. Nothing keeps a task handle: a poller ends ITSELF at its next
+/// wake-up, in the same critical section that gives its claim back ([`PollerClaim`], the
+/// claim type the reader of the other kind of event source uses too), which is what bounds
+/// its life by the resource it serves rather than by a handle somebody has to remember to
+/// abort.
+///
+/// With no async runtime to spawn onto there is no poller — a caller can then drive the same
+/// work through [`poll_due`] — and while a caller holds the store's poll claim
+/// ([`claim_poll_passes`]) this starts nothing, because the passes are that caller's to make.
 pub fn drive_sqs_pollers<Eng: Send + Sync + 'static>(
     ctx: &smithy_server_runtime::OperationContext<'_>,
     engine: &Arc<Eng>,
@@ -298,50 +336,151 @@ pub fn drive_sqs_pollers<Eng: Send + Sync + 'static>(
     let Ok(runtime) = ::tokio::runtime::Handle::try_current() else {
         return;
     };
-    let Some(generation) = claim_poller(&mut state.lock()) else {
-        return;
+    // Which mappings want a poller this call has to start: the ones that want polling and
+    // whose claim is free, each claimed here so two tasks never poll one mapping.
+    let claimed: Vec<PollerClaim> = {
+        let mut store = state.lock();
+        // A caller that drives the passes itself holds the store's claim: nothing else polls
+        // that store while it does.
+        if store.sqs_poller_running {
+            return;
+        }
+        let wanted = wanted_queue_mappings(&store);
+        wanted
+            .into_iter()
+            .filter(|uuid| store.claim_event_source_poller(uuid))
+            .map(|uuid| PollerClaim {
+                state: ::engine::ServiceState::clone(&state),
+                uuid,
+                held: true,
+            })
+            .collect()
     };
     let callback = ctx.callback().clone();
-    // The CloudWatch store this loop's work is published to, resolved once because the
-    // handle does not change.
-    let metrics = FunctionMetrics::new(super::metrics::cloudwatch_state(&**engine));
-    let engine = Arc::clone(engine);
-    let claimed = ::engine::ServiceState::clone(&state);
-    let handle = runtime.spawn(async move {
-        let mut session = PollSession::default();
-        // The loop ends when nothing polls any more, which it observes — and releases its
-        // claim in — inside one critical section.
-        while polling_wanted_or_release(&mut state.lock(), generation) {
-            // Every wake-up waits, which is what hands the runtime back between polls. No
-            // lock is held across it.
-            ::tokio::time::sleep(POLL_INTERVAL).await;
-            poll_due(
-                &callback,
-                &mut session,
-                &*engine,
-                &metrics,
-                SystemTime::now(),
-            )
-            .await;
+    for claim in claimed {
+        let callback = callback.clone();
+        let engine = Arc::clone(engine);
+        // The CloudWatch store this poller's work is published to, resolved once per poller
+        // because the handle does not change.
+        let metrics = FunctionMetrics::new(super::metrics::cloudwatch_state(&*engine));
+        runtime.spawn(async move {
+            poll_one_mapping(&callback, claim, &metrics, &*engine).await;
+        });
+    }
+}
+
+/// The poll loop of ONE mapping: a pass of its own, [`POLL_INTERVAL`] later another, until it
+/// stops wanting to be polled.
+///
+/// Its bookkeeping ([`PollSession`]) is its own, carried from each of its passes to the next,
+/// and so is its cadence: a pass of this mapping waits for nothing another mapping is doing.
+async fn poll_one_mapping<Eng: Send + Sync + 'static>(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    mut claim: PollerClaim,
+    metrics: &FunctionMetrics,
+    engine: &Eng,
+) {
+    let mut session = PollSession::default();
+    // The store this poller's mapping lives in, held beside the claim so the claim itself can
+    // be released through a lock taken here.
+    let state = ::engine::ServiceState::clone(&claim.state);
+    // What the queues tell a waiting consumer: the signal every send to this engine's Amazon
+    // SQS store raises ([`sqs::state::message_arrivals`]), resolved once because the handle
+    // does not change. An engine holding no queue store has none, and this poller then keeps
+    // its own cadence alone.
+    let arrivals = sqs::state::message_arrivals(engine);
+    loop {
+        // Every wake-up waits, which is what hands the runtime back between passes. No lock
+        // is held across it.
+        wait_for_the_next_pass(arrivals.as_ref()).await;
+        // Whether this mapping still wants polling, and the claim's release, happen in ONE
+        // critical section, which is what makes the hand-over race-free: either this poller
+        // keeps the mapping, or the call that re-arms the pollers finds the claim free and
+        // starts one of its own.
+        {
+            let mut store = state.lock();
+            if !mapping_wants_polling(&store, &claim.uuid) {
+                claim.release(&mut store);
+                return;
+            }
         }
-    });
-    // The handle is kept so the loop it replaces is aborted rather than merely forgotten.
-    set_poller(&mut claimed.lock(), generation, handle);
+        poll_mapping_due(
+            callback,
+            &mut session,
+            engine,
+            metrics,
+            SystemTime::now(),
+            Some(&claim.uuid),
+        )
+        .await;
+    }
+}
+
+/// Wait for the next pass of this mapping's poller: until a message ARRIVES on one of this
+/// engine's queues, and at most [`POLL_INTERVAL`].
+///
+/// "Lambda reads items from the event source and invokes the function", and the read AWS makes
+/// is a LONG POLL — "if a message is available, the call returns sooner than
+/// `WaitTimeSeconds`" (`ReceiveMessageRequest$WaitTimeSeconds`) — so a message a client sends
+/// is handed to the mapping's function as soon as it is on the queue rather than whenever the
+/// consumer next happens to look. This poller's consumer reads the queue through the store
+/// instead of over the wire, so the store TELLS it ([`sqs::state::message_arrivals`]): a send
+/// wakes every poller waiting on that store, and the batch the pass that follows takes is the
+/// one that was just sent. A poller whose own queue got nothing finds nothing and waits again,
+/// and nothing is lost when a send lands mid-pass, because the signal keeps a permit for the
+/// one that waits next.
+///
+/// The interval is the CEILING on the wait and not the cadence of it, because a pass also
+/// does the work the CLOCK owes — a visibility timeout lapsing, a redrive becoming due, a
+/// batching window running out — which no send signals. An engine with no queue store to
+/// signal (nothing to poll either) keeps the interval alone.
+async fn wait_for_the_next_pass(arrivals: Option<&sqs::state::MessageArrivals>) -> NextPass {
+    match arrivals {
+        Some(arrivals) => {
+            // The wait is bounded whether or not anything arrives, so the clock-driven work
+            // of a pass is never held up by a quiet queue.
+            match ::tokio::time::timeout(POLL_INTERVAL, arrivals.notified()).await {
+                Ok(()) => NextPass::Arrival,
+                Err(_) => NextPass::Interval,
+            }
+        }
+        None => {
+            ::tokio::time::sleep(POLL_INTERVAL).await;
+            NextPass::Interval
+        }
+    }
+}
+
+/// What ended a wait for the next pass.
+#[derive(Debug, PartialEq, Eq)]
+enum NextPass {
+    /// A message arrived on one of this engine's queues, so the pass that follows takes it.
+    Arrival,
+    /// Nothing arrived inside [`POLL_INTERVAL`]: the pass that follows is the one the cadence
+    /// owes, which is what does the work the clock owes on a quiet queue.
+    Interval,
 }
 
 /// Take the one poll claim of `engine`'s store, so the passes of its queue mappings are the
-/// CALLER's to make: `true` when this call took it, `false` when a loop already holds it.
+/// CALLER's to make: `true` when this call took it, `false` when it is already held.
 ///
-/// [`drive_sqs_pollers`] starts a background loop only for a store whose claim is free, so
-/// while this claim is held nothing but the caller polls that store: each pass is one
+/// [`drive_sqs_pollers`] starts a poller only for a store whose claim is free, so while this
+/// claim is held nothing but the caller polls that store: each pass is one
 /// [`poll_passes_once`] call, made at the instant the caller chooses rather than on a wake-up
 /// interval. That is what lets a host advance a mapping's data plane IN STEP with the calls
 /// it makes — the same work, every rule this module states, awaited instead of raced — which
 /// is otherwise impossible to do, since nothing a caller can read says whether a pass has
 /// happened yet. The claim is kept for as long as the store lives: a caller that has taken
-/// over the passes keeps making them, and no loop takes over behind it.
+/// over the passes keeps making them, and no poller takes over behind it.
 pub fn claim_poll_passes<Eng: Send + Sync + 'static>(engine: &Arc<Eng>) -> bool {
-    service_state(&**engine).is_some_and(|state| claim_poller(&mut state.lock()).is_some())
+    service_state(&**engine).is_some_and(|state| {
+        let mut store = state.lock();
+        if store.sqs_poller_running {
+            return false;
+        }
+        store.sqs_poller_running = true;
+        true
+    })
 }
 
 /// ONE pass over every queue mapping of `engine`'s store, at `now`, for a caller that makes
@@ -367,12 +506,19 @@ pub async fn poll_passes_once<Eng: Send + Sync + 'static>(
 
 /// One wake-up's work: poll every enabled queue mapping this engine holds, at `now`.
 ///
-/// For each such mapping, in turn: whatever the clock already owed on the queues is applied,
-/// the queue's `RedrivePolicy` is applied to the messages that have had every delivery it
-/// allows, a batch of at most the mapping's `BatchSize` messages is handed over, the
-/// mapping's filter criteria decide which of them the function is invoked with, and what the
-/// pass did is metered. See this module's documentation for what each step is, and why a
-/// batch no invocation accepted is left on the queue.
+/// For each such mapping: whatever the clock already owed on the queues is applied, the
+/// queue's `RedrivePolicy` is applied to the messages that have had every delivery it allows,
+/// a batch of at most the mapping's `BatchSize` messages is handed over, the mapping's filter
+/// criteria decide which of them the function is invoked with, and what the pass did is
+/// metered. See this module's documentation for what each step is, and why a batch no
+/// invocation accepted is left on the queue.
+///
+/// The pass is in three parts, and that is what makes one mapping's deliveries independent of
+/// every other's: what each mapping has to hand over is taken out of its queue mapping by
+/// mapping (the locks and this session's bookkeeping, nothing awaited), every mapping's
+/// batches are then handed to their functions AT ONCE, and what each attempt came to is
+/// recorded mapping by mapping once they are all in. So a mapping whose function takes a long
+/// time, or whose invocations fail, holds up no other mapping of the store.
 ///
 /// The two stores are never locked at the same time, and no lock is held across an
 /// invocation: each step takes one lock, finishes with it and releases it before the next
@@ -383,6 +529,24 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
     engine: &Eng,
     metrics: &FunctionMetrics,
     now: SystemTime,
+) {
+    poll_mapping_due(callback, session, engine, metrics, now, None).await;
+}
+
+/// The whole of [`poll_due`], over ONE mapping when `only` names one and over every polling
+/// mapping of the store when it names none.
+///
+/// A mapping's own poller ([`poll_one_mapping`]) names its mapping, so its pass takes nothing
+/// out of another mapping's queue and hands nothing of another mapping over; a caller driving
+/// the passes of a whole store ([`poll_passes_once`]) names none, and gets one pass over all
+/// of them.
+async fn poll_mapping_due<Eng: Send + Sync + 'static>(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    session: &mut PollSession,
+    engine: &Eng,
+    metrics: &FunctionMetrics,
+    now: SystemTime,
+    only: Option<&str>,
 ) {
     let Some(mappings) = service_state(engine) else {
         return;
@@ -400,7 +564,9 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
     let targets = {
         let mut store = mappings.lock();
         store.materialize_all(now);
-        polling_targets(&store)
+        // A pass of ONE mapping's own poller is about that mapping alone, and costs nothing
+        // per mapping beside it.
+        polling_targets(&store, only)
     };
     let at_secs = epoch_secs(now);
     // A mapping that no longer polls — disabled, deleted, or its function no longer
@@ -409,6 +575,15 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
     let polling: ::std::collections::BTreeSet<String> =
         targets.iter().map(|target| target.uuid.clone()).collect();
     session.gathering.retain(|uuid, _| polling.contains(uuid));
+    // And it is bookkeeping of nobody's: a mapping this pass does not poll has no idle minute
+    // to claim and no run of failures to count, so what this session remembers about it is let
+    // go with it rather than kept for the life of the store.
+    session.idle_minute.retain(|uuid, _| polling.contains(uuid));
+    session.failures.retain(|uuid, _| polling.contains(uuid));
+    // What each mapping has to hand over, taken out of its queue here: this half of the pass
+    // takes the stores' locks and this session's bookkeeping, so it is done mapping by mapping
+    // and awaits nothing. The hand-over itself comes after, every mapping's at once.
+    let mut handovers: Vec<Handover> = Vec::new();
     for target in targets {
         // Lambda reads the queue ACTING AS the function's execution role, so the reads this
         // pass would make are subject to the policies in force on that role AT THIS INSTANT
@@ -434,8 +609,13 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
         let batches = match due_batches(&queues, session, &target, now, hold_seconds) {
             Due::Batches(batches) => batches,
             // Still gathering: the messages are held, so nothing is invoked, deleted or
-            // metered for them yet. The pass that hands them over reports all of it.
-            Due::Gathering => continue,
+            // metered for them yet. The pass that hands them over reports all of it. The
+            // mapping IS still holding them, though, so their reservation is renewed on this
+            // pass ([`renew_gathering_hold`]) rather than left to run out under the window.
+            Due::Gathering => {
+                renew_gathering_hold(&queues, session, &target, hold_seconds, now);
+                continue;
+            }
             Due::Nothing => {
                 // Nothing was waiting, so no processing attempt was made and there is no
                 // result of one to report. The poll itself is still a measurement: a mapping
@@ -447,15 +627,25 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
                 continue;
             }
         };
+        // The bodies of a batch out of a queue encrypted with a CUSTOMER MANAGED KMS key are
+        // sealed under a data key only KMS can open, and this pass is the consumer asking for
+        // it — as the function's execution role. So a key that does not let that role decrypt
+        // stops the hand-over HERE, with the batch already taken: nothing is handed to the
+        // function and nothing is deleted, and the messages the pass took are the queue's own,
+        // hidden for the hold their delivery took and handed over again when it lapses — until
+        // the decrypt is granted, which the pass after it decides afresh
+        // ([`undecryptable_queue`]).
+        if let Some(detail) = undecryptable_queue(engine, &target) {
+            note_undecryptable(session, &target, &detail);
+            // The batch this pass took is let go rather than kept for a later pass, for the
+            // reason a withheld read lets one go: its receipt handles lapse with the hold.
+            session.gathering.remove(&target.uuid);
+            continue;
+        }
         // What the filter admits of each batch, decided before any of them is handed over: a
         // message the filter rejected is removed from the queue, because nothing else would
         // and the mapping would otherwise be handed it again at every poll.
-        let mut counts = EventCounts {
-            polled: 0,
-            filtered_out: 0,
-            invoked: 0,
-            deleted: 0,
-        };
+        let mut counts = EventCounts::of_a_source_events_leave();
         let admitted: Vec<AdmittedBatch> = batches
             .into_iter()
             .map(|polled| {
@@ -465,30 +655,45 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
                 counts.filtered_out = counts
                     .filtered_out
                     .saturating_add(count_of(filtered_out.len()));
-                counts.deleted = counts.deleted.saturating_add(count_of(filtered_out.len()));
+                counts.add_deleted(count_of(filtered_out.len()));
                 AdmittedBatch {
                     payload: queue_event(&invoking, &polled),
+                    links: upstream_traces(&invoking, &polled),
                     polled,
                     invoking,
                 }
             })
             .collect();
-        // The client every attempt of this pass is made through, resolved ONCE: the
+        // The client every attempt of this mapping is made through, resolved ONCE: the
         // invocations below are in flight together, so none of them may hold the session the
         // client is built on.
         let client = session.clients.lambda(callback, &target.region).clone();
-        // CONCURRENTLY: each batch the mapping may have in flight is handed to the function
-        // while the others are, so a mapping configured for several concurrent instances
-        // really runs several at once (see this module's documentation).
-        let attempts = ::futures_util::future::join_all(
-            admitted
-                .iter()
-                .map(|batch| batch_attempt(&client, &target, batch, &queues, hold_seconds)),
-        )
-        .await;
-        // What each attempt came to, recorded one at a time: the queue writes and this
-        // session's own bookkeeping are the pass's, not an attempt's.
-        for (batch, attempt) in admitted.iter().zip(attempts) {
+        handovers.push(Handover {
+            target,
+            admitted,
+            counts,
+            client,
+            hold_seconds,
+        });
+    }
+
+    // CONCURRENTLY, across the mappings as well as within one: each mapping's batches are
+    // handed to its function while every other mapping's are, so one mapping's slow or
+    // failing function delays no other mapping's deliveries — a mapping is polled by its own
+    // poller, and what one function takes to answer is no part of what another mapping's
+    // records wait for.
+    let attempted = ::futures_util::future::join_all(
+        handovers
+            .iter()
+            .map(|handover| handover.hand_over(&queues)),
+    )
+    .await;
+
+    // What each attempt came to, recorded one at a time: the queue writes and this session's
+    // own bookkeeping are the pass's, not an attempt's.
+    for (handover, attempts) in handovers.iter_mut().zip(attempted) {
+        let (target, counts) = (&handover.target, &mut handover.counts);
+        for (batch, attempt) in handover.admitted.iter().zip(attempts) {
             match attempt {
                 Ok(processed) => {
                     // The messages the attempt PROCESSED leave the queue — that is what a
@@ -499,10 +704,10 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
                     counts.invoked = counts
                         .invoked
                         .saturating_add(count_of(batch.invoking.len()));
-                    delete_messages(&queues, &target, &processed);
-                    counts.deleted = counts.deleted.saturating_add(count_of(processed.len()));
+                    delete_messages(&queues, target, &processed);
+                    counts.add_deleted(count_of(processed.len()));
                     session.failures.remove(&target.uuid);
-                    record_attempt(&mappings, &target, LAST_PROCESSING_RESULT_OK);
+                    record_attempt(&mappings, target, LAST_PROCESSING_RESULT_OK);
                 }
                 Err(detail) => {
                     // Not processed: nothing is deleted, so every message comes back when
@@ -524,17 +729,58 @@ pub async fn poll_due<Eng: Send + Sync + 'static>(
                     }
                     record_attempt(
                         &mappings,
-                        &target,
+                        target,
                         LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
                     );
                 }
             }
         }
         if target.meters_event_counts {
-            metrics.publish_event_counts(&target.uuid, &counts, at_secs);
+            metrics.publish_event_counts(&target.uuid, counts, at_secs);
             // This pass polled, so the next idle minute is one to publish a zero for.
             session.idle_minute.remove(&target.uuid);
         }
+    }
+}
+
+/// What ONE mapping has to hand its function in this pass: the batches already taken out of
+/// its queue, what the pass has counted for them so far, and what the hand-over needs.
+///
+/// A pass builds one of these per mapping while it holds the stores' locks, and then hands
+/// every one of them over AT ONCE ([`poll_due`]).
+struct Handover {
+    /// The mapping this is the hand-over of.
+    target: PollTarget,
+    /// Its batches, with what each one's filter criteria admitted.
+    admitted: Vec<AdmittedBatch>,
+    /// What the pass has counted for this mapping so far: what it polled, and what the filter
+    /// rejected and the pass therefore deleted. The invoked and deleted counts of the attempts
+    /// are added once they are in.
+    counts: EventCounts,
+    /// The client each of its attempts is made through.
+    client: ::aws_sdk_lambda::Client,
+    /// How long the hold on each of its batches is renewed by while its attempt runs.
+    hold_seconds: i64,
+}
+
+impl Handover {
+    /// Hand every batch of this mapping to its function, each of them while the others are —
+    /// as many at once as the mapping may have invocations in flight ([`PollTarget`]'s
+    /// `in_flight_batches`) — and answer what each attempt came to, in the batches' own order.
+    async fn hand_over(
+        &self,
+        queues: &::engine::ServiceState<sqs::state::ComAmazonawsSqsAmazonsqsState>,
+    ) -> Vec<Result<Vec<String>, String>> {
+        ::futures_util::future::join_all(self.admitted.iter().map(|batch| {
+            batch_attempt(
+                &self.client,
+                &self.target,
+                batch,
+                queues,
+                self.hold_seconds,
+            )
+        }))
+        .await
     }
 }
 
@@ -549,6 +795,9 @@ struct AdmittedBatch {
     invoking: Vec<String>,
     /// The event the function is invoked with: the records of the admitted messages.
     payload: Value,
+    /// The chains the admitted messages belong to ([`upstream_traces`]), which the invocation
+    /// this batch is handed to links back to.
+    links: Vec<String>,
 }
 
 /// What a mapping has to hand its function at `now`.
@@ -630,6 +879,68 @@ fn withheld_queue_read(
     )
 }
 
+/// Why the batch this pass took out of `target`'s queue cannot be DECRYPTED for the function's
+/// execution role — the key the queue names is gone, unusable, or does not let that role
+/// perform the `kms:Decrypt` a hand-over of an encrypted message performs — or `None` when it
+/// can be, which includes a queue on the Amazon SQS owned key, a mapping whose function this
+/// store holds no execution role for, and every case that shows nothing about the key.
+///
+/// The decision is Amazon SQS's own
+/// ([`sqs::state::encryption::authorize_queue_key_as_role`]), the one this emulator makes for
+/// every consumer of an encrypted queue, so a pass may open a queue's messages exactly when a
+/// client's receive under the same role may: the key's state, the key's own policy, the
+/// documents in force on the role and the grants issued to it — and nothing of this service's
+/// own.
+///
+/// A READ: it decides, and takes nothing out of the queue and puts nothing back. The batch
+/// the pass already took stays where every undelivered batch stays — in the queue, hidden for
+/// the hold its delivery took — which is what a refused hand-over leaves behind.
+fn undecryptable_queue<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    target: &PollTarget,
+) -> Option<String> {
+    let role_arn = target.role_arn.as_deref()?;
+    let refusal = sqs::state::encryption::authorize_queue_key_as_role(
+        engine,
+        &target.region,
+        &target.queue_arn,
+        role_arn,
+        sqs::state::encryption::DECRYPT_ACTION,
+    )
+    .err()?;
+    Some(format!(
+        "the messages of {} are encrypted with the queue's KMS key, which cannot be used to \
+         decrypt them for {role_arn}: {}",
+        target.queue_arn,
+        refusal.message()
+    ))
+}
+
+/// Report that a mapping could not have the key of its queue opened for its function's
+/// execution role, at most once every [`FAILURE_LOG_INTERVAL`] passes so one such mapping
+/// cannot fill the log.
+///
+/// Nothing is recorded on the mapping: no batch reached the function, so there is no
+/// processing attempt whose result to report — exactly as for a pass whose reads are withheld
+/// ([`note_unpollable`]).
+fn note_undecryptable(session: &mut PollSession, target: &PollTarget, detail: &str) {
+    let passes = session
+        .failures
+        .entry(target.uuid.clone())
+        .and_modify(|passes| *passes = passes.saturating_add(1))
+        .or_insert(1);
+    if *passes == 1 || passes.is_multiple_of(FAILURE_LOG_INTERVAL) {
+        ::tracing::warn!(
+            mapping = %target.uuid,
+            attempt = *passes,
+            detail = %detail,
+            "an event source mapping could not have the key of its queue opened for its \
+             function's execution role; the batch it took is handed to nobody and deleted by \
+             nobody, and the queue hands it over again when the hold on it lapses"
+        );
+    }
+}
+
 /// Report that a mapping's execution role may not read its queue, at most once every
 /// [`FAILURE_LOG_INTERVAL`] passes so one such mapping cannot fill the log.
 ///
@@ -684,15 +995,23 @@ fn invisible_for_seconds(
         .clamp(floor, ceiling)
 }
 
-/// How many batches a mapping may have in flight at ONE instant, which is how many
-/// invocations of its function one pass hands over concurrently.
+/// The CEILING on how many batches a mapping may have in flight at ONE instant, which is how
+/// many invocations of its function one pass may hand over concurrently.
 ///
 /// "Limits the number of concurrent instances that the Amazon SQS event source can invoke"
 /// (`ScalingConfig$MaximumConcurrency`) is what a mapping configuring one scales to: that
 /// many batches are handed over together, read inside the range the member admits
 /// ([`MAX_SOURCE_CONCURRENCY`]) however the value got into the store. A mapping configuring
-/// none keeps this poller's own cadence of [`ONE_BATCH_PER_PASS`], which is what it has
-/// always handed over per wake-up.
+/// NONE is a mapping that has asked for no limit, not one that consumes a batch at a time: a
+/// queue source scales its batch consumers out with the backlog on its own, so what bounds it
+/// then is the most concurrent instances such a source can be asked to invoke at all, which is
+/// the top of that same range ([`MAX_SOURCE_CONCURRENCY`]).
+///
+/// This is a CEILING and not a count: how many batches a pass really hands over is how many
+/// the backlog holds, which is what [`due_batches`] polls for — one batch per consumer while
+/// the queue has messages to hand over, stopping as soon as it has none — so the consumers of
+/// a mapping grow with the depth of its queue and a mapping with nothing waiting still polls
+/// once.
 ///
 /// Two further bounds hold whatever a mapping configures, because neither is the mapping's to
 /// raise:
@@ -712,11 +1031,14 @@ pub fn in_flight_batches(
     maximum_concurrency: Option<i32>,
     reserved_concurrent_executions: Option<i32>,
 ) -> usize {
-    let Some(configured) = maximum_concurrency else {
-        return ONE_BATCH_PER_PASS;
-    };
     batches_in_flight(
-        configured.clamp(MIN_SOURCE_CONCURRENCY, MAX_SOURCE_CONCURRENCY),
+        // An absent `MaximumConcurrency` is a mapping that limited itself to nothing, so the
+        // ceiling is the top of the range that member admits rather than a value to read
+        // inside it.
+        maximum_concurrency
+            .map_or(MAX_SOURCE_CONCURRENCY, |configured| {
+                configured.clamp(MIN_SOURCE_CONCURRENCY, MAX_SOURCE_CONCURRENCY)
+            }),
         reserved_concurrent_executions,
     )
 }
@@ -737,8 +1059,8 @@ pub fn batches_in_flight(configured: i32, reserved_concurrent_executions: Option
     let reserved = reserved_concurrent_executions.unwrap_or(i32::MAX);
     let host = i32::try_from(super::execution::MAX_CONCURRENT_RUNS).unwrap_or(i32::MAX);
     usize::try_from(configured.min(reserved).min(host))
-        .unwrap_or(ONE_BATCH_PER_PASS)
-        .max(ONE_BATCH_PER_PASS)
+        .unwrap_or(MIN_BATCHES_IN_FLIGHT)
+        .max(MIN_BATCHES_IN_FLIGHT)
 }
 
 /// How many more messages `target` may take out of its queue on this pass: its `BatchSize`,
@@ -783,6 +1105,28 @@ pub fn batch_is_due(
     window: Duration,
 ) -> bool {
     gathered > 0 && (gathered >= batch_size || waited >= window)
+}
+
+/// The batching window a mapping gathers ONE batch over: "the maximum amount of time, in
+/// seconds, that Lambda spends gathering records before invoking the function"
+/// (`MaximumBatchingWindowInSeconds`).
+///
+/// Zero for a mapping that states none — "for Kinesis, DynamoDB, and Amazon SQS event
+/// sources, the default batching window is 0 seconds" — so such a mapping hands over what
+/// one read found. The value is read inside the member's own range
+/// ([`MAX_BATCHING_WINDOW_SECONDS`]) however it got into the store.
+///
+/// `pub` because the window is ONE rule whichever source a mapping polls, so the reader of a
+/// shard source gathers over it from here too ([`super::event_source_poller`]).
+#[must_use]
+pub fn batching_window(configured: Option<i32>) -> Duration {
+    Duration::from_secs(
+        configured
+            .unwrap_or(0)
+            .clamp(0, MAX_BATCHING_WINDOW_SECONDS)
+            .unsigned_abs()
+            .into(),
+    )
 }
 
 /// Fold what this pass polled into what `target` is gathering, and decide whether the batch
@@ -959,6 +1303,43 @@ fn renew_hold(target: &PollTarget, held: &HeldBatch<'_>, now: SystemTime) {
     }
 }
 
+/// Renew the hold on the messages `target` is still GATHERING into a batch, for one hold span
+/// counted from `now`.
+///
+/// A mapping that has taken records and not handed them over yet is a consumer still holding
+/// them: it holds them for the whole of "the maximum amount of time, in seconds, that Lambda
+/// spends gathering records before invoking the function"
+/// (`MaximumBatchingWindowInSeconds`), and a record that came back part way through that
+/// window would be handed to a second consumer while this mapping still had it — a delivery
+/// nothing asked for. So the reservation is renewed on every pass that finds the mapping still
+/// gathering, exactly as it is renewed while an attempt runs ([`renew_hold`]), rather than
+/// resting on the one span the delivery that took them hid them for.
+///
+/// Nothing to renew for a mapping that is gathering no messages.
+fn renew_gathering_hold(
+    queues: &::engine::ServiceState<sqs::state::ComAmazonawsSqsAmazonsqsState>,
+    session: &PollSession,
+    target: &PollTarget,
+    hold_seconds: i64,
+    now: SystemTime,
+) {
+    let Some(gathering) = session.gathering.get(&target.uuid) else {
+        return;
+    };
+    if gathering.messages.is_empty() {
+        return;
+    }
+    renew_hold(
+        target,
+        &HeldBatch {
+            queues,
+            messages: &gathering.messages,
+            hold_seconds,
+        },
+        now,
+    );
+}
+
 /// Split `polled` into the messages `target`'s filter criteria admit and the ones they
 /// reject, by message id.
 ///
@@ -1017,6 +1398,38 @@ fn queue_event(invoking: &[String], polled: &[PolledMessage]) -> Value {
     json!({ "Records": records })
 }
 
+/// The system attribute a message carries its own X-Ray tracing context in: "currently, the
+/// only supported message system attribute is AWSTraceHeader. Its type must be String and its
+/// value must be a correctly formatted X-Ray trace header string"
+/// (`SendMessageRequest$MessageSystemAttributes`), which the record reports under that name.
+const RECORD_TRACE_HEADER_ATTRIBUTE: &str = "AWSTraceHeader";
+
+/// The CHAINS the messages this batch is handing over belong to: the trace of each admitted
+/// message's own tracing context, each named once, in the order the queue handed them over.
+///
+/// The invocation a batch is handed to runs under a chain of its OWN — one batch may carry
+/// messages of many chains, so there is no one chain for it to continue — and REFERS back to
+/// each of these ([`crate::state::execution::trace_context`]). A message whose send carried no
+/// tracing context, or one naming nothing X-Ray reads as a chain, belongs to none and is
+/// referred to nowhere.
+fn upstream_traces(invoking: &[String], polled: &[PolledMessage]) -> Vec<String> {
+    let mut traces: Vec<String> = Vec::new();
+    for message in polled
+        .iter()
+        .filter(|message| invoking.contains(&message.message_id))
+    {
+        let named = message.record["attributes"][RECORD_TRACE_HEADER_ATTRIBUTE]
+            .as_str()
+            .and_then(::service_common::xray_trace::trace_root);
+        if let Some(trace) = named {
+            if !traces.iter().any(|held| held == trace) {
+                traces.push(trace.to_string());
+            }
+        }
+    }
+    traces
+}
+
 /// One stored message as the record of the event Lambda hands a function for a queue
 /// source: the message's own id, receipt handle, body and MD5 digests, the system attributes
 /// the queue records for it, its message attributes, and which source it came from.
@@ -1055,6 +1468,16 @@ fn queue_record(
     }
     if let Some(sequence_number) = &message.sequence_number {
         attributes.insert("SequenceNumber".to_string(), sequence_number.clone());
+    }
+    // What the SEND stored in `MessageSystemAttributes` — "currently, the only supported
+    // message system attribute is AWSTraceHeader" — reported under the name the queue holds it
+    // under, exactly as the queue's own `ReceiveMessage` reports it to any other consumer. It
+    // is the record's own copy of the chain the message belongs to, which is the chain the
+    // invocation this record is handed to links back to ([`upstream_traces`]).
+    for (name, attribute) in &message.message_system_attributes {
+        if let Some(string_value) = attribute.string_value.clone() {
+            attributes.insert(name.clone(), string_value);
+        }
     }
     let mut message_attributes: BTreeMap<String, Value> = BTreeMap::new();
     for (name, attribute) in &message.message_attributes {
@@ -1117,7 +1540,7 @@ async fn batch_attempt(
     // The report reading below answers a non-empty set for every report it could read, so the
     // guard on an empty one is belt and braces: it keeps this pass from recording a successful
     // attempt that consumed nothing, whatever a future reading answers.
-    attempt_batch(client, target, &batch.payload, &batch.invoking, &held)
+    attempt_batch(client, target, batch, &held)
         .await
         .and_then(|processed| {
             if processed.is_empty() {
@@ -1140,10 +1563,10 @@ async fn batch_attempt(
 async fn hand_over_batch(
     client: &::aws_sdk_lambda::Client,
     target: &PollTarget,
-    payload: &Value,
-    invoking: &[String],
+    batch: &AdmittedBatch,
 ) -> Result<Vec<String>, String> {
-    let answered = invoke_function(client, target, payload).await?;
+    let invoking = batch.invoking.as_slice();
+    let answered = invoke_function(client, target, batch).await?;
     if !target.reports_batch_item_failures {
         return Ok(invoking.to_vec());
     }
@@ -1174,12 +1597,11 @@ async fn hand_over_batch(
 async fn attempt_batch(
     client: &::aws_sdk_lambda::Client,
     target: &PollTarget,
-    payload: &Value,
-    invoking: &[String],
+    batch: &AdmittedBatch,
     held: &HeldBatch<'_>,
 ) -> Result<Vec<String>, String> {
     renew_hold(target, held, SystemTime::now());
-    let mut attempt = ::std::pin::pin!(hand_over_batch(client, target, payload, invoking));
+    let mut attempt = ::std::pin::pin!(hand_over_batch(client, target, batch));
     let renew_every = hold_renewal(held.hold_seconds);
     loop {
         // No store is locked across the attempt: the renewal takes the queue store, finishes
@@ -1193,17 +1615,30 @@ async fn attempt_batch(
 
 /// Hand one batch to the function, synchronously, as a queue event source's invocation is,
 /// and answer with the response document it returned.
+///
+/// The call carries the chains of the records it is handing over
+/// ([`crate::state::EventSourceTraceLinks`]): the invocation runs under a chain of its own and
+/// refers back to each of theirs, which is what links a producer's trace to the work its message
+/// was handed to. A batch whose messages belong to no chain carries none.
 async fn invoke_function(
     client: &::aws_sdk_lambda::Client,
     target: &PollTarget,
-    payload: &Value,
+    batch: &AdmittedBatch,
 ) -> Result<Option<Vec<u8>>, String> {
+    let links = crate::state::EventSourceTraceLinks(batch.links.clone());
     let answer = client
         .invoke()
         .function_name(&target.function_arn)
         .payload(::aws_sdk_lambda::primitives::Blob::new(
-            payload.to_string().into_bytes(),
+            batch.payload.to_string().into_bytes(),
         ))
+        .customize()
+        .mutate_request(move |request| {
+            if links.0.is_empty() {
+                return;
+            }
+            request.add_extension(links.clone());
+        })
         .send()
         .await
         .map_err(|error| {
@@ -1294,7 +1729,8 @@ fn count_of(messages: usize) -> u32 {
     u32::try_from(messages).unwrap_or(u32::MAX)
 }
 
-/// The queue of every mapping that is polling at this instant.
+/// The queue of every mapping that is polling at this instant, or of the ONE mapping `only`
+/// names when it names one.
 ///
 /// A mapping polls when it reports `Enabled` — "when true, the event source mapping is
 /// active. When false, Lambda pauses polling and invocation" — its event source is an Amazon
@@ -1302,13 +1738,21 @@ fn count_of(messages: usize) -> u32 {
 /// "Lambda reads items from the event source and invokes the function", so a mapping whose
 /// function cannot be invoked yet takes nothing out of the queue.
 ///
+/// `only` is what makes a pass of ONE mapping's own poller cost nothing per mapping beside
+/// it: that mapping is selected before any target is built, so the store's other mappings are
+/// never read, parsed or cloned.
+///
 /// Read it only after [`ComAmazonawsLambdaAwsgirapiserviceState::materialize_all`], so a
 /// mapping the clock has already moved into `Enabled` is polled and one it has removed is
 /// not.
-fn polling_targets(store: &ComAmazonawsLambdaAwsgirapiserviceState) -> Vec<PollTarget> {
+fn polling_targets(
+    store: &ComAmazonawsLambdaAwsgirapiserviceState,
+    only: Option<&str>,
+) -> Vec<PollTarget> {
     store
         .event_source_mappings
         .values()
+        .filter(|mapping| only.is_none_or(|uuid| mapping.uuid == uuid))
         .filter(|mapping| {
             mapping.state == EVENT_SOURCE_MAPPING_STATE_ENABLED
                 && !mapping.is_deleting()
@@ -1356,14 +1800,7 @@ fn polling_targets(store: &ComAmazonawsLambdaAwsgirapiserviceState) -> Vec<PollT
                 // "The maximum amount of time, in seconds, that Lambda spends gathering
                 // records before invoking the function": a mapping that states none gathers
                 // for no time at all, which is the default for a queue source.
-                batching_window: Duration::from_secs(
-                    mapping
-                        .maximum_batching_window_in_seconds
-                        .unwrap_or(0)
-                        .clamp(0, MAX_BATCHING_WINDOW_SECONDS)
-                        .unsigned_abs()
-                        .into(),
-                ),
+                batching_window: batching_window(mapping.maximum_batching_window_in_seconds),
                 filters: super::event_source_filter::patterns_of(
                     mapping.filter_criteria.as_ref(),
                 ),
@@ -1391,69 +1828,38 @@ fn queue_event_source(event_source_arn: Option<&str>) -> Option<&str> {
         .then_some(arn)
 }
 
-/// Claim the single poll loop for this store: the claim's GENERATION when the caller may
-/// start one, `None` when one already runs.
-fn claim_poller(store: &mut ComAmazonawsLambdaAwsgirapiserviceState) -> Option<u64> {
-    if store.sqs_poller_running {
-        return None;
-    }
-    store.sqs_poller_running = true;
-    store.sqs_poller_generation = store.sqs_poller_generation.wrapping_add(1);
-    Some(store.sqs_poller_generation)
+/// Whether the mapping `uuid` names wants a poller of its own at this instant: it is a
+/// mapping of this store, on an Amazon SQS queue, that is `Enabled` and not being deleted.
+///
+/// A mapping still SETTLING into `Enabled` counts: the state it settles into is its `Enabled`
+/// setting, and the clock owes that move, so its poller waits for it rather than standing
+/// down between the create and the move it already knows about. Whether the mapping's
+/// FUNCTION can be invoked yet is a question of each PASS ([`polling_targets`]) and not of
+/// the poller's life: a mapping whose function is not `Active` yet polls nothing and keeps
+/// its poller, which reads the queue as soon as the function is invocable.
+fn mapping_wants_polling(store: &ComAmazonawsLambdaAwsgirapiserviceState, uuid: &str) -> bool {
+    store
+        .event_source_mappings
+        .get(uuid)
+        .is_some_and(wants_polling)
 }
 
-/// Release the claim `generation` took — and ONLY that one, so a loop standing down cannot
-/// clear a claim a loop started since is holding.
-fn release_poller(store: &mut ComAmazonawsLambdaAwsgirapiserviceState, generation: u64) {
-    if store.sqs_poller_generation == generation {
-        store.sqs_poller_running = false;
-    }
+/// Every mapping of this store that wants a poller of its own ([`mapping_wants_polling`]).
+fn wanted_queue_mappings(store: &ComAmazonawsLambdaAwsgirapiserviceState) -> Vec<String> {
+    store
+        .event_source_mappings
+        .values()
+        .filter(|mapping| wants_polling(mapping))
+        .map(|mapping| mapping.uuid.clone())
+        .collect()
 }
 
-/// Keep the running loop's task handle, aborting the one it replaces.
-///
-/// Only when `generation` is still the CURRENT claim. A loop can end before its starter gets
-/// here (it releases its own claim as soon as no mapping polls), and a call that claimed the
-/// loop since then has stored a handle of its own: replacing that one would abort a live
-/// loop and leave its claim held for ever. So a stale starter installs nothing and aborts
-/// nothing — its own task has already released its claim, so it stands down on its own.
-fn set_poller(
-    store: &mut ComAmazonawsLambdaAwsgirapiserviceState,
-    generation: u64,
-    handle: ::tokio::task::JoinHandle<()>,
-) {
-    if store.sqs_poller_generation != generation {
-        return;
-    }
-    if let Some(previous) = store.sqs_poller.replace(handle) {
-        previous.abort();
-    }
-}
-
-/// Whether any mapping of this store still wants polling — and, when none does, RELEASE the
-/// claim `generation` holds.
-///
-/// Observing "nothing polls" and standing down happen in ONE critical section, which is what
-/// makes the hand-over race-free: a create holds this same lock to store its mapping BEFORE
-/// it tries to claim the loop, so either this call sees that mapping and the running loop
-/// keeps it, or the create's claim finds the flag cleared and starts a loop of its own.
-///
-/// A mapping still SETTLING into `Enabled` counts: the state it settles into is its
-/// `Enabled` setting, and the clock owes that move, so the loop waits for it rather than
-/// standing down between the create and the move it already knows about.
-fn polling_wanted_or_release(
-    store: &mut ComAmazonawsLambdaAwsgirapiserviceState,
-    generation: u64,
-) -> bool {
-    let wanted = store.event_source_mappings.values().any(|mapping| {
-        mapping.enabled
-            && !mapping.is_deleting()
-            && queue_event_source(mapping.event_source_arn.as_deref()).is_some()
-    });
-    if !wanted {
-        release_poller(store, generation);
-    }
-    wanted
+/// The ONE predicate behind both: the mapping polls an Amazon SQS queue, is `Enabled` and is
+/// not being deleted.
+fn wants_polling(mapping: &super::EventSourceMappingRecord) -> bool {
+    mapping.enabled
+        && !mapping.is_deleting()
+        && queue_event_source(mapping.event_source_arn.as_deref()).is_some()
 }
 
 #[cfg(test)]
@@ -1463,12 +1869,50 @@ mod tests {
 
     use ::serde_json::json;
     use ::service_com_amazonaws_sqs_amazonsqs as sqs;
-    use ::service_com_amazonaws_sqs_amazonsqs::ops::types::shared_types::MessageAttributeValue;
+    use ::service_com_amazonaws_sqs_amazonsqs::ops::types::shared_types::{
+        MessageAttributeValue, MessageSystemAttributeValue,
+    };
 
     use super::{
-        filter_event, invisible_for_seconds, minute_of, queue_event, queue_record, PolledMessage,
-        RECORD_MD5_OF_MESSAGE_ATTRIBUTES,
+        filter_event, invisible_for_seconds, minute_of, queue_event, queue_record,
+        upstream_traces, wait_for_the_next_pass, NextPass, PolledMessage,
+        RECORD_MD5_OF_MESSAGE_ATTRIBUTES, RECORD_TRACE_HEADER_ATTRIBUTE,
     };
+
+    /// RULE: the wait between two passes ends the instant a message ARRIVES on one of the
+    /// engine's queues, and otherwise when the loop's own interval is up — so a message a
+    /// client sends is taken by the pass that follows it rather than by whichever pass the
+    /// cadence happens to make next, while the work the clock owes on a quiet queue is still
+    /// done every interval.
+    ///
+    /// The cases differ along what the wait has to go on: an arrival already signalled (the
+    /// send that landed while the previous pass was running), a store with nothing signalled,
+    /// and an engine that holds no queue store to signal at all.
+    ///
+    /// The clock is PAUSED, so the two cases that run the wait out advance virtual time
+    /// instead of sleeping: what each assertion reads is why the wait ended, never how long it
+    /// took.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_arrival_ends_the_wait_before_the_interval_does() {
+        let arrivals: sqs::state::MessageArrivals =
+            ::std::sync::Arc::new(::tokio::sync::Notify::new());
+        arrivals.notify_one();
+        assert_eq!(
+            wait_for_the_next_pass(Some(&arrivals)).await,
+            NextPass::Arrival,
+            "case \"an arrival was signalled\": the wait must end on the arrival"
+        );
+        assert_eq!(
+            wait_for_the_next_pass(Some(&arrivals)).await,
+            NextPass::Interval,
+            "case \"nothing has arrived\": the wait must end on the loop's own interval"
+        );
+        assert_eq!(
+            wait_for_the_next_pass(None).await,
+            NextPass::Interval,
+            "case \"no queue store to signal\": the wait must end on the loop's own interval"
+        );
+    }
 
     /// The queue every envelope row below is built for, and the Region it lives in.
     const QUEUE_ARN: &str = "arn:aws:sqs:us-east-1:000000000000:orders";
@@ -1781,6 +2225,177 @@ mod tests {
             message_id: id.to_string(),
             receipt_handle: RECEIPT_HANDLE.to_string(),
             record: json!({ "messageId": id, "body": body }),
+        }
+    }
+
+    /// The `String` message SYSTEM attribute `name` carrying `string_value`, as a send stores
+    /// one.
+    fn system_attribute(string_value: &str) -> MessageSystemAttributeValue {
+        MessageSystemAttributeValue {
+            data_type: "String".to_string(),
+            string_value: Some(string_value.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// One polled message whose send carried `trace_header` as its tracing context, under the
+    /// id `id` — the record built by [`queue_record`] itself, so what this feeds the links is
+    /// the very record the function is handed.
+    fn polled_tracing(id: &str, trace_header: Option<&str>) -> PolledMessage {
+        let mut message = stored_message();
+        message.message_id = id.to_string();
+        if let Some(trace_header) = trace_header {
+            message.message_system_attributes.insert(
+                RECORD_TRACE_HEADER_ATTRIBUTE.to_string(),
+                system_attribute(trace_header),
+            );
+        }
+        PolledMessage {
+            message_id: id.to_string(),
+            receipt_handle: RECEIPT_HANDLE.to_string(),
+            record: queue_record(&message, RECEIPT_HANDLE, QUEUE_ARN, REGION),
+        }
+    }
+
+    /// RULE: a record reports the tracing context its send carried, as the queue holds it \u2014
+    /// "AWSTraceHeader \u2013 Returns the X-Ray trace header string" \u2014 and a message whose send
+    /// carried none reports none.
+    ///
+    /// The rows differ along what the send stored: a context naming a chain, one naming a chain
+    /// with no decision, one whose `Root` is not a chain X-Ray reads (reported as written: what
+    /// a tracer put there is the tracer's business), and no context at all.
+    #[test]
+    fn a_record_reports_the_tracing_context_its_send_carried() {
+        let root = "1-5759e988-bd862e3fe1be46a994272793";
+        let rows: Vec<(&str, Option<String>)> = vec![
+            (
+                "a sampled context",
+                Some(format!("Root={root};Parent=ae60e65a7062dd18;Sampled=1")),
+            ),
+            ("a context with no decision", Some(format!("Root={root}"))),
+            (
+                "a context naming no chain X-Ray reads",
+                Some("Root=not-a-trace-id;Sampled=1".to_string()),
+            ),
+            ("no context at all", None),
+        ];
+        for (case, stored) in rows {
+            let mut message = stored_message();
+            if let Some(stored) = stored.as_deref() {
+                message.message_system_attributes.insert(
+                    RECORD_TRACE_HEADER_ATTRIBUTE.to_string(),
+                    system_attribute(stored),
+                );
+            }
+            let record = queue_record(&message, RECEIPT_HANDLE, QUEUE_ARN, REGION);
+            let reported = record["attributes"][RECORD_TRACE_HEADER_ATTRIBUTE]
+                .as_str()
+                .map(str::to_string);
+            assert_eq!(
+                reported, stored,
+                "case {case:?}: expected the record to report {stored:?} under \
+                 {RECORD_TRACE_HEADER_ATTRIBUTE}, got {reported:?} in {record}"
+            );
+        }
+    }
+
+    /// RULE: the batch a pass hands over names the CHAIN of each admitted record once —
+    /// which is what the invocation that batch is handed to links back to.
+    ///
+    /// The rows differ along what the rule generalises over: how many records the batch holds,
+    /// how many distinct chains they belong to, whether two of them repeat one chain, whether a
+    /// record carries a tracing context at all, whether the one it carries names a chain X-Ray
+    /// reads, and whether the record the chain would come from was admitted by the filter.
+    #[test]
+    fn a_batch_names_the_chain_of_each_record_the_filter_admitted() {
+        let first = "1-5759e988-bd862e3fe1be46a994272793";
+        let second = "1-00000000-000000000000000000000000";
+        // (case, the records of the batch, the ids the filter admitted, the chains the batch
+        // names)
+        type Row = (
+            &'static str,
+            Vec<PolledMessage>,
+            Vec<String>,
+            Vec<&'static str>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "one record of a sampled chain",
+                vec![polled_tracing(
+                    "m-1",
+                    Some(&format!("Root={first};Parent=ae60e65a7062dd18;Sampled=1")),
+                )],
+                vec!["m-1".to_string()],
+                vec![first],
+            ),
+            (
+                "one record of an unsampled chain",
+                vec![polled_tracing("m-1", Some(&format!("Root={first};Sampled=0")))],
+                vec!["m-1".to_string()],
+                vec![first],
+            ),
+            (
+                "two records of two chains",
+                vec![
+                    polled_tracing("m-1", Some(&format!("Root={first};Sampled=1"))),
+                    polled_tracing("m-2", Some(&format!("Root={second};Sampled=1"))),
+                ],
+                vec!["m-1".to_string(), "m-2".to_string()],
+                vec![first, second],
+            ),
+            (
+                "two records of ONE chain",
+                vec![
+                    polled_tracing("m-1", Some(&format!("Root={first};Sampled=1"))),
+                    polled_tracing("m-2", Some(&format!("Root={first};Sampled=0"))),
+                ],
+                vec!["m-1".to_string(), "m-2".to_string()],
+                vec![first],
+            ),
+            (
+                "a record carrying no tracing context",
+                vec![polled_tracing("m-1", None)],
+                vec!["m-1".to_string()],
+                Vec::new(),
+            ),
+            (
+                "a context naming no chain X-Ray reads",
+                vec![polled_tracing("m-1", Some("Root=not-a-trace-id;Sampled=1"))],
+                vec!["m-1".to_string()],
+                Vec::new(),
+            ),
+            (
+                "a context that is not a tracing header at all",
+                vec![polled_tracing("m-1", Some("whatever"))],
+                vec!["m-1".to_string()],
+                Vec::new(),
+            ),
+            (
+                "the record of the second chain was not admitted",
+                vec![
+                    polled_tracing("m-1", Some(&format!("Root={first};Sampled=1"))),
+                    polled_tracing("m-2", Some(&format!("Root={second};Sampled=1"))),
+                ],
+                vec!["m-1".to_string()],
+                vec![first],
+            ),
+            (
+                "no record admitted at all",
+                vec![polled_tracing(
+                    "m-1",
+                    Some(&format!("Root={first};Sampled=1")),
+                )],
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+        for (case, polled_messages, invoking, expected) in rows {
+            let named = upstream_traces(&invoking, &polled_messages);
+            assert_eq!(
+                named, expected,
+                "case {case:?}: expected the batch to name the chains {expected:?}, got \
+                 {named:?}"
+            );
         }
     }
 

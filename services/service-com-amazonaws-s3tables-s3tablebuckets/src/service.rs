@@ -43,7 +43,7 @@
 //! shape="TableSummary,TableBucketSummary,NamespaceSummary,GetTableResponse")` reports it on
 //! each), so this service serves the model's `restJson1` codec with every timestamp in that
 //! form — `service_common::date_time_json`, which is where the whole workspace's rendering
-//! of such a member lives.
+//! of such a member lives — and with the one read [`record_expiration_retention`] replaces.
 //!
 //! The model-derived half of this service — its identity, wire protocol, routing
 //! table, and the default error renderers — lives in the generated `ServiceDefinition`
@@ -58,6 +58,10 @@ use smithy_server_runtime::{
 use std::sync::Arc;
 
 use crate::ops::types::{BadRequestException, SCHEMA_BAD_REQUEST_EXCEPTION};
+
+/// Whether the resource-based policy a table bucket carries refuses a request —
+/// the decision every operation this service serves is taken behind.
+mod authorization;
 
 /// How this service refuses a request body it cannot read into the operation's
 /// modelled input at all — a layer in FRONT of the generated walk, because the
@@ -86,6 +90,11 @@ mod name_lookups;
 /// and the one choice this service makes about how that validator's envelope is
 /// stated.
 mod parameter_validation;
+
+/// The one modelled bound this service refuses no request for: the retention a
+/// record-expiration configuration names, read capped at the model's own maximum
+/// so the operation — not a request-validation refusal — decides such a call.
+mod record_expiration_retention;
 
 /// The one client-input error this service models: `BadRequestException`,
 /// `errorKind` client, `httpError` 400, one `message` member
@@ -158,24 +167,30 @@ const NAMESPACE_PARTS_MAX: i64 = 1;
 /// carried it.
 const STATUS_VALUES: [&str; 2] = ["enabled", "disabled"];
 
-/// The members a configuration of this service COUNTS in: every member the
-/// model targets at `PositiveInteger` (`@range(1, 2147483647)`)
-/// (`smithy_query(query="shape", shape="IcebergSnapshotManagementSettings,
-/// IcebergUnreferencedFileRemovalSettings,TableRecordExpirationSettings")`
-/// reports the target on each), and so the members the positive-integer sentence
-/// is stated for.
+/// The members a MAINTENANCE configuration of this service COUNTS in: the
+/// members the model targets at `PositiveInteger` (`@range(1, 2147483647)`)
+/// inside a maintenance task's settings (`smithy_query(query="shape",
+/// shape="IcebergSnapshotManagementSettings,
+/// IcebergUnreferencedFileRemovalSettings")` reports the target on each), and so
+/// the members the positive-integer sentence is stated for.
 ///
-/// `targetFileSizeMB` is the one other member of that shape, and it is
+/// `targetFileSizeMB` is the one other member of those shapes, and it is
 /// deliberately absent: S3 Tables compacts towards a narrower window of its own,
 /// and the sentence for a size outside it states that window, so the clause
 /// above this list is what states it. A bounded member of any OTHER shape (a
 /// page size, which the model bounds at a thousand) is not one of these either.
-const POSITIVE_INTEGER_MEMBERS: [&str; 5] = [
+///
+/// The retention a RECORD EXPIRATION configuration names
+/// (`TableRecordExpirationSettings.days`, bounded at the same range) is absent
+/// too, and for a different reason: S3 Tables states no sentence of its own for
+/// it. A retention below the minimum is the parameter validator's refusal, in
+/// that validator's envelope ([`parameter_validation`]), and a retention above
+/// the maximum is no refusal at all ([`record_expiration_retention`]).
+const POSITIVE_INTEGER_MEMBERS: [&str; 4] = [
     "minSnapshotsToKeep",
     "maxSnapshotAgeHours",
     "unreferencedDays",
     "nonCurrentDays",
-    "days",
 ];
 
 /// The input member a violation path names: its FIRST segment, so a value
@@ -336,9 +351,12 @@ fn stated_sentence(violation: &Violation) -> Option<String> {
         ("targetFileSizeMB", ViolationKind::MinValue(_) | ViolationKind::MaxValue(_)) => {
             Some(crate::state::invalid_compaction_file_size_message())
         }
-        // Every other member a configuration counts in: the model bounds each at
-        // the positive-integer range, and this service states a value outside
-        // that range by naming the member it was carried in.
+        // Every other member a MAINTENANCE configuration counts in: the model
+        // bounds each at the positive-integer range, and this service states a
+        // value outside that range by naming the member it was carried in. The
+        // retention a record-expiration configuration names is not one of them
+        // (see [`POSITIVE_INTEGER_MEMBERS`]), so it falls through to the
+        // validator's envelope below.
         (member, ViolationKind::MinValue(_) | ViolationKind::MaxValue(_))
             if POSITIVE_INTEGER_MEMBERS.contains(&member) =>
         {
@@ -357,7 +375,8 @@ fn stated_sentence(violation: &Violation) -> Option<String> {
 /// * a class this service validates itself — the names a create gives a
 ///   resource, the ARNs an operation is addressed by, the encryption, format and
 ///   metadata members it will not act on, and the members of a configuration's
-///   value (its status, its compaction strategy, the numbers it counts in) — is
+///   value (its status, its compaction strategy, the numbers a maintenance task
+///   counts in) — is
 ///   the service's own refusal: its modelled `BadRequestException`, worded with
 ///   the one sentence it states that class with;
 /// * every other class is refused by the parameter validator in front of the
@@ -377,6 +396,25 @@ fn constraint_refusal(refusal: &Refusal, violations: &[Violation]) -> Option<Ref
     }
 }
 
+/// Wire one `crate::ops::<module>::<Operation>` per line into `$table`, each
+/// wrapped in [`authorization::Authorized`] (the resource-based policy on the
+/// table bucket the request addresses decides the call) and keyed by its
+/// operation shape name — the routing key `ServerHttpProtocol::routing_key`
+/// resolves and the generated table is keyed by.
+macro_rules! gate_operations {
+    ($table:expr, $engine:expr, $($module:ident :: $operation:ident),+ $(,)?) => {
+        $(
+            $table.add_operation(
+                stringify!($operation),
+                ::std::boxed::Box::new(authorization::Authorized::new(
+                    crate::ops::$module::$operation::new(::std::sync::Arc::clone(&$engine)),
+                    ::std::sync::Arc::clone(&$engine),
+                )) as ::std::boxed::Box<dyn ErasedOperation>,
+            );
+        )+
+    };
+}
+
 /// The `com-amazonaws-s3tables-s3tablebuckets` emulated service: the generated [`ServiceDefinition`] plus
 /// the behavioral seams this file owns.
 ///
@@ -384,9 +422,16 @@ fn constraint_refusal(refusal: &Refusal, violations: &[Violation]) -> Option<Ref
 /// router builds one shared engine and hands it to `new`.
 pub struct EmulatedService<Eng: Send + Sync + 'static> {
     entry: crate::ServiceDefinition<Eng>,
+    /// The same operations the generated table holds, each wrapped in
+    /// [`authorization::Authorized`] so the resource-based policy on the table
+    /// bucket a request addresses decides the call before the handler runs.
+    /// Keyed by the routing key the protocol resolves — the key the generated
+    /// table uses — and built from the SAME shared engine, so a wrapped
+    /// operation reads and writes the one store.
+    gated: smithy_server_runtime::OperationRoutingTable,
     /// This service's wire protocol, built ONCE here because
     /// [`Service::override_protocol`] hands back a borrow of it.
-    protocol: service_common::date_time_json::DateTimeRestJson,
+    protocol: record_expiration_retention::CappedRetentionRestJson,
     /// Answers a request whose body this service cannot read into the
     /// operation's modelled input (see [`request_layer`]). Held on the service
     /// because [`Service::override_operation`] hands back a borrow of one of its
@@ -411,9 +456,72 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// generated [`ServiceDefinition`], which constructs each operation from it; the
     /// operation's behaviour lives in that operation's own `impl Operation`.
     pub fn new(engine: Arc<Eng>) -> Self {
+        let mut gated = smithy_server_runtime::OperationRoutingTable::new();
+        // EVERY operation this crate serves (one per file in `src/ops/`), because
+        // the decision is the SERVICE's and not one operation's: a bucket policy
+        // governs every call that acts on that bucket or on anything inside it,
+        // and an operation whose input addresses no table bucket simply has no
+        // document to be decided against, which the gate reads off that
+        // operation's own input. An operation added later is added here as well,
+        // or it is served with its bucket's policy ignored; the test below fails
+        // when one is missing.
+        gate_operations!(
+            gated,
+            engine,
+            create_namespace::CreateNamespace,
+            create_table::CreateTable,
+            create_table_bucket::CreateTableBucket,
+            delete_namespace::DeleteNamespace,
+            delete_table::DeleteTable,
+            delete_table_bucket::DeleteTableBucket,
+            delete_table_bucket_encryption::DeleteTableBucketEncryption,
+            delete_table_bucket_metrics_configuration::DeleteTableBucketMetricsConfiguration,
+            delete_table_bucket_policy::DeleteTableBucketPolicy,
+            delete_table_bucket_replication::DeleteTableBucketReplication,
+            delete_table_policy::DeleteTablePolicy,
+            delete_table_replication::DeleteTableReplication,
+            get_namespace::GetNamespace,
+            get_table::GetTable,
+            get_table_bucket::GetTableBucket,
+            get_table_bucket_encryption::GetTableBucketEncryption,
+            get_table_bucket_maintenance_configuration::GetTableBucketMaintenanceConfiguration,
+            get_table_bucket_metrics_configuration::GetTableBucketMetricsConfiguration,
+            get_table_bucket_policy::GetTableBucketPolicy,
+            get_table_bucket_replication::GetTableBucketReplication,
+            get_table_bucket_storage_class::GetTableBucketStorageClass,
+            get_table_encryption::GetTableEncryption,
+            get_table_maintenance_configuration::GetTableMaintenanceConfiguration,
+            get_table_maintenance_job_status::GetTableMaintenanceJobStatus,
+            get_table_metadata_location::GetTableMetadataLocation,
+            get_table_policy::GetTablePolicy,
+            get_table_record_expiration_configuration::GetTableRecordExpirationConfiguration,
+            get_table_record_expiration_job_status::GetTableRecordExpirationJobStatus,
+            get_table_replication::GetTableReplication,
+            get_table_replication_status::GetTableReplicationStatus,
+            get_table_storage_class::GetTableStorageClass,
+            list_namespaces::ListNamespaces,
+            list_table_buckets::ListTableBuckets,
+            list_tables::ListTables,
+            list_tags_for_resource::ListTagsForResource,
+            put_table_bucket_encryption::PutTableBucketEncryption,
+            put_table_bucket_maintenance_configuration::PutTableBucketMaintenanceConfiguration,
+            put_table_bucket_metrics_configuration::PutTableBucketMetricsConfiguration,
+            put_table_bucket_policy::PutTableBucketPolicy,
+            put_table_bucket_replication::PutTableBucketReplication,
+            put_table_bucket_storage_class::PutTableBucketStorageClass,
+            put_table_maintenance_configuration::PutTableMaintenanceConfiguration,
+            put_table_policy::PutTablePolicy,
+            put_table_record_expiration_configuration::PutTableRecordExpirationConfiguration,
+            put_table_replication::PutTableReplication,
+            rename_table::RenameTable,
+            tag_resource::TagResource,
+            untag_resource::UntagResource,
+            update_table_metadata_location::UpdateTableMetadataLocation,
+        );
         Self {
             entry: crate::ServiceDefinition::new(Arc::clone(&engine)),
-            protocol: service_common::date_time_json::DateTimeRestJson::new(),
+            gated,
+            protocol: record_expiration_retention::CappedRetentionRestJson::new(),
             unreadable_body: request_layer::UnreadableBody::new(),
             iceberg_catalog: iceberg_rest::IcebergCatalog::new(Arc::clone(&engine)),
             name_lookups: name_lookups::NameLookups::new(engine),
@@ -498,6 +606,14 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             if name_lookups::resolves_names::<Eng>(key, codec, req) {
                 return Some(&self.name_lookups);
             }
+            // Everything the model names is served out of the gated table: the
+            // SAME operation the generated table holds, behind the
+            // resource-policy decision (see [`authorization`]). The key is the
+            // one that table's own protocol resolved, so this is no re-route —
+            // and a key no handler serves resolves to `None` here exactly as it
+            // does in the generated table, leaving the router's routing-error
+            // path unchanged.
+            return self.gated.get(key);
         }
         None
     }
@@ -555,8 +671,83 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // `createdAt`/`modifiedAt`, a namespace's `createdAt`, a maintenance or
         // expiration job's `lastRunTimestamp`, a replicated update's `timestamp` — so
         // every instant this service reports is an RFC 3339 string rather than the
-        // protocol's default epoch-seconds number. The codec that applies it is
-        // otherwise the model's own `restJson1`.
+        // protocol's default epoch-seconds number. The one other difference from
+        // the model's own `restJson1` is on the way IN: the retention a
+        // record-expiration configuration names is read capped at the model's
+        // maximum rather than refused above it (see
+        // [`record_expiration_retention`]).
         Some(&self.protocol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The one thing about the wiring above a wire test cannot see: that the
+    //! hand-maintained `gate_operations!` list is the WHOLE surface this crate
+    //! serves.
+
+    use super::*;
+
+    /// This service's Smithy model, as it ships beside this crate.
+    const MODEL_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/smithy-model/com-amazonaws-s3tables-s3tablebuckets.json"
+    );
+
+    /// Every operation name the MODEL declares, read from the model this crate
+    /// was generated from rather than from a hand-kept list — so a rule stated
+    /// over "every operation of this service" is checked over the surface the
+    /// model publishes.
+    fn modelled_operations() -> Vec<String> {
+        let model = std::fs::read_to_string(MODEL_PATH)
+            .expect("the model that generated this crate ships beside it");
+        let model: serde_json::Value =
+            serde_json::from_str(&model).expect("the model that generated this crate is JSON");
+        let operations: Vec<String> = model["shapes"]
+            .as_object()
+            .expect("a Smithy model declares shapes")
+            .iter()
+            .filter(|(_, shape)| shape["type"] == "operation")
+            .filter_map(|(id, _)| id.rsplit('#').next().map(str::to_string))
+            .collect();
+        assert!(
+            operations.len() >= 49,
+            "case \"the model's surface\": expected this service's operations, got {operations:?}"
+        );
+        operations
+    }
+
+    /// RULE applied to the whole surface: every operation the generated routing
+    /// table serves is also served behind the authorization gate, under the same
+    /// key that table is keyed by.
+    ///
+    /// The names come from the MODEL rather than from a second hand list, so an
+    /// operation that gains a handler and not an entry in `gate_operations!`
+    /// fails here instead of silently serving a call the addressed bucket's
+    /// policy denies — and a key spelled differently from the generated table's
+    /// fails here instead of silently never being reached by
+    /// `override_operation`.
+    #[test]
+    fn every_operation_this_crate_serves_is_served_behind_the_authorization_gate() {
+        let service = EmulatedService::new(Arc::new(engine::InMemoryEngine::new()));
+        let mut served = 0usize;
+        for operation in modelled_operations() {
+            let operation = operation.as_str();
+            if service.entry.routing_table().get(operation).is_none() {
+                continue;
+            }
+            served += 1;
+            assert!(
+                service.gated.get(operation).is_some(),
+                "case {operation:?}: every operation this crate serves is served behind the \
+                 authorization gate; this one is missing from gate_operations!, so a request it \
+                 serves ignores the policy on the table bucket it addresses"
+            );
+        }
+        assert_eq!(
+            served, 49,
+            "case \"the served surface\": expected the 49 operations this crate has a handler \
+             for, got {served}"
+        );
     }
 }

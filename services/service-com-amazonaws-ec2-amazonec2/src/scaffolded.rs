@@ -326,13 +326,38 @@ impl<E> Scaffolded<E> {
     /// `InvalidInstanceID.Malformed` (HTTP 400): the request named something that is
     /// not an instance id at all, so there is nothing to look up.
     ///
-    /// The message is [`crate::state::invalid_id_message`] — the one template this service
-    /// words an unreadable resource id with, whatever kind of id it is.
+    /// The message is [`crate::state::invalid_id_message`] — the template this service words
+    /// an unreadable resource id with at the REQUEST BOUNDARY, whatever kind of id it is.
+    /// This is the wording of the describes that DECODE a long-form instance id before they
+    /// look anything up ([`crate::state::require_decoded_instance_record`]) and of the
+    /// console reads' own first check, each on its recorded refusal; an operation that
+    /// RESOLVES the one instance it was given answers
+    /// [`Self::instance_id_is_malformed`] instead.
     pub fn invalid_instance_id_malformed(instance_id: &str) -> Self {
         Self::service_error(
             "InvalidInstanceID.Malformed",
             400,
             crate::state::invalid_id_message(instance_id),
+        )
+    }
+
+    /// `InvalidInstanceID.NotFound` (HTTP 400), in the wording that ENDS THE SENTENCE: "The
+    /// instance ID '<id>' does not exist."
+    ///
+    /// The same code as [`Self::invalid_instance_id_not_found`] in a different wording, and a
+    /// second named constructor rather than a literal at a call site so both wordings are
+    /// visible here. EC2's per-operation validators do not agree about the full stop, and
+    /// which one an operation answers is a fact of that operation, recorded by its caller:
+    /// `crate::ops::describe_instance_image_metadata` is recorded answering this sentence for
+    /// an instance id the account holds no instance under, while the describes and batches
+    /// that answer [`Self::invalid_instance_id_not_found`] are recorded without the stop. So
+    /// an operation words the refusal through the one it was recorded answering, and neither
+    /// wording is generalised to the other's operations.
+    pub fn instance_id_does_not_exist(instance_id: &str) -> Self {
+        Self::service_error(
+            "InvalidInstanceID.NotFound",
+            400,
+            format!("The instance ID '{instance_id}' does not exist."),
         )
     }
 
@@ -343,10 +368,17 @@ impl<E> Scaffolded<E> {
     /// a second named constructor rather than a literal at a call site so both wordings are
     /// visible here: EC2's per-operation validators do not agree about an unresolvable
     /// instance id, and the operations that answer this one say "The instance ID '<id>' is
-    /// malformed" where the syntax check above says [`crate::state::invalid_id_message`].
-    /// WHICH of the two
-    /// an operation answers is a fact of that operation, recorded by its caller:
+    /// malformed" where the boundary's id parser says [`crate::state::invalid_id_message`].
+    /// This sentence names the resource KIND and the id the request sent, the shape every
+    /// other id kind of this crate words an unreadable value with ("The volume ID '<id>' is
+    /// malformed", "The subnet ID '<id>' is malformed"), so it is the wording of the
+    /// operations that resolve the ONE instance they were given — which is what
+    /// [`crate::state::require_instance_record`] answers for the malformed half. WHICH of
+    /// the two an operation answers is a fact of that operation, recorded by its caller:
     ///
+    /// * `crate::ops::stop_instances` and `crate::ops::get_password_data` resolve a named
+    ///   instance through that helper and are recorded answering this sentence for an id
+    ///   outside the form EC2 issues;
     /// * `crate::ops::create_replace_root_volume_task` refuses EVERY id it cannot resolve
     ///   as malformed, so it never reaches the not-found half at all;
     /// * `crate::ops::report_instance_status` DOES tell a value outside the id form from a
@@ -358,14 +390,16 @@ impl<E> Scaffolded<E> {
     ///   and word the malformed half this way too, which is what their recorded refusals
     ///   carry — including under `DryRun`, which they answer AFTER this one.
     ///
-    /// So an operation that draws the distinction and has no recorded wording of its own
-    /// keeps using [`crate::state::require_known_instance`], which answers the constructor
-    /// above for the malformed half.
+    /// The describes that DECODE a long-form id first keep the boundary wording above, on
+    /// their own recorded refusals ([`crate::state::require_decoded_instance_record`]).
     pub fn instance_id_is_malformed(instance_id: &str) -> Self {
         Self::service_error(
             "InvalidInstanceID.Malformed",
             400,
-            format!("The instance ID '{instance_id}' is malformed"),
+            format!(
+                "The instance ID '{}' is malformed",
+                crate::state::echoed_resource_id(instance_id)
+            ),
         )
     }
 
@@ -409,6 +443,88 @@ impl<E> Scaffolded<E> {
         )
     }
 
+    /// The refusal of an operation that acts on an instance ONLY from one lifecycle state,
+    /// asked of an instance in another: "The instance '<id>' is not in the '<state>' state."
+    ///
+    /// EC2 words this class as one sentence naming the instance the REQUEST named and the
+    /// state the operation requires — not the state the instance is actually in, which a
+    /// caller reads back through a describe — and ends it in a full stop. It is a DIFFERENT
+    /// sentence from [`Self::incorrect_instance_state`], which names the ACTION a state does
+    /// not admit: that one is the wording of the lifecycle operations (start, stop, reboot,
+    /// monitor), while the operations that modify a setting an instance can only be
+    /// RECONFIGURED in one state answer this one, naming that state.
+    ///
+    /// Which CODE carries it is a fact of the operation, recorded by its caller, so the code
+    /// is the caller's to choose through the three named constructors below — the sentence
+    /// itself is built once here.
+    fn instance_is_not_in_state(code: &'static str, instance_id: &str, required: &str) -> Self {
+        Self::service_error(
+            code,
+            400,
+            format!(
+                "The instance '{}' is not in the '{required}' state.",
+                crate::state::echoed_resource_id(instance_id)
+            ),
+        )
+    }
+
+    /// `IncorrectInstanceState` (HTTP 400) in the "not in the '<state>' state" wording of
+    /// [`Self::instance_is_not_in_state`]: the code `ModifyInstanceAttribute` answers for an
+    /// attribute it can only write while the instance is in `required`.
+    pub fn incorrect_instance_state_requires(instance_id: &str, required: &str) -> Self {
+        Self::instance_is_not_in_state("IncorrectInstanceState", instance_id, required)
+    }
+
+    /// `InvalidInstanceState` (HTTP 400): the attribute `subject` names can only be changed
+    /// while the instance is in the `required` state, and it is in another.
+    ///
+    /// A THIRD sentence for the instance-state class, and a named constructor rather than a
+    /// literal at the call site for the same reason the others are: this one is about WHAT
+    /// cannot be changed rather than about the instance — it names the attribute and the
+    /// state that attribute can be changed from, and no instance id at all — which is the
+    /// sentence `ModifyInstancePlacement` is recorded answering for a placement it cannot
+    /// change from the state the instance is in.
+    pub fn attribute_requires_instance_state(subject: &str, required: &str) -> Self {
+        Self::service_error(
+            "InvalidInstanceState",
+            400,
+            format!(
+                "{subject} can only be changed for instances in the '{required}' state."
+            ),
+        )
+    }
+
+    /// `InvalidState` (HTTP 400): the operation acts on an instance only from the states
+    /// `allowed` lists, and the instance is in another.
+    ///
+    /// The fourth sentence of the instance-state class, naming the instance the REQUEST named
+    /// and the states the operation does admit, with no full stop — the sentence
+    /// `ModifyInstanceNetworkPerformanceOptions` is recorded answering. `allowed` is the
+    /// state, or the comma-separated states, the operation admits.
+    pub fn instance_state_not_allowed(instance_id: &str, allowed: &str) -> Self {
+        Self::service_error(
+            "InvalidState",
+            400,
+            format!(
+                "The instance '{}' is not in an allowed state: {allowed}",
+                crate::state::echoed_resource_id(instance_id)
+            ),
+        )
+    }
+
+    /// `InvalidState` (HTTP 400): the instance's lifecycle state is not one the operation
+    /// supports, worded as the fixed sentence "Instance is not in a supported state."
+    ///
+    /// The fifth sentence of the instance-state class, and the shortest: it interpolates
+    /// NOTHING — neither the instance the request named, nor the state it is in, nor the
+    /// states the operation supports — so the text an operation answers is the same whichever
+    /// instance of whichever unsupported state it refused. It is the refusal of the
+    /// detailed-monitoring pair, which is recorded answering it for an instance that is not
+    /// up, rather than the `IncorrectInstanceState` of the lifecycle operations beside them.
+    pub fn instance_state_not_supported() -> Self {
+        Self::service_error("InvalidState", 400, "Instance is not in a supported state.")
+    }
+
     /// `OperationNotPermitted` (HTTP 400): the request is well formed and the
     /// resource exists, but an attribute on it forbids the action.
     pub fn operation_not_permitted(message: impl Into<String>) -> Self {
@@ -425,6 +541,22 @@ impl<E> Scaffolded<E> {
     /// they cannot be given together.
     pub fn invalid_parameter_combination(message: impl Into<String>) -> Self {
         Self::service_error("InvalidParameterCombination", 400, message)
+    }
+
+    /// `InvalidParameterDependency` (HTTP 400): the request gave `dependent`, which only
+    /// has a meaning together with `required`, and did not set `required`.
+    ///
+    /// A DIFFERENT failure from [`Self::invalid_parameter_combination`], which is for two
+    /// parameters that each stand alone and cannot be given together: here one parameter
+    /// DEPENDS on the other, so what the request got wrong is the half it left out, and EC2
+    /// answers the dependency code for it. Both parameters are named with the member names
+    /// the model declares, so the sentence reads as the API documents the pair.
+    pub fn invalid_parameter_dependency(dependent: &str, required: &str) -> Self {
+        Self::service_error(
+            "InvalidParameterDependency",
+            400,
+            format!("The parameter {dependent} requires the parameter {required} to be set."),
+        )
     }
 
     /// `MissingParameter` (HTTP 400): a parameter the operation needs was not given.
@@ -446,15 +578,36 @@ impl<E> Scaffolded<E> {
         Self::service_error("InstanceLimitExceeded", 400, message)
     }
 
-    /// `InsufficientFreeAddressesInSubnet` (HTTP 400): no primary private address
-    /// is left to give the instance.
+    /// `InsufficientFreeAddressesInSubnet` (HTTP 400): the subnet the request named has no
+    /// free address left to give what the call would place in it.
+    ///
+    /// AWS's sentence for this class is fixed text end to end — it names neither the subnet
+    /// nor how many addresses were asked for — so every operation that runs a subnet out of
+    /// addresses answers exactly this one.
     pub fn insufficient_free_addresses() -> Self {
         Self::service_error(
             "InsufficientFreeAddressesInSubnet",
             400,
-            "The subnet does not have enough free private IPv4 addresses to \
-             satisfy the request",
+            "The specified subnet does not have enough free addresses to \
+             satisfy the request.",
         )
+    }
+
+    /// `InvalidParameterValue` (HTTP 400): a request member that has to name an AWS Region
+    /// carried a value that is no Region's name.
+    ///
+    /// AWS words this class with a sentence about the VALUE rather than about the member it
+    /// arrived in — `Region name '<value>' is invalid.`, the trailing period included — so a
+    /// caller reads the same sentence whichever member carried the Region, and the value is
+    /// the one the REQUEST sent. The ONE place that sentence lives, so every member of this
+    /// service that has to name a Region refuses one it cannot resolve identically. The value
+    /// is bounded by [`crate::state::echoed_resource_id`] the way every refusal of this crate
+    /// that echoes a caller-chosen value is.
+    pub fn invalid_region_name(region_name: &str) -> Self {
+        Self::invalid_parameter_value(format!(
+            "Region name '{}' is invalid.",
+            crate::state::echoed_resource_id(region_name)
+        ))
     }
 
     /// `InvalidIPAddress.InUse` (HTTP 400): the address the request asked for is already
@@ -534,6 +687,33 @@ impl<E> Scaffolded<E> {
             crate::state::DRY_RUN_OPERATION,
             crate::state::DRY_RUN_OPERATION_STATUS,
             crate::state::DRY_RUN_OPERATION_MESSAGE,
+        )
+    }
+
+    /// `UnknownResource` (HTTP 400): the request named a resource this account holds none
+    /// of, on an operation whose validator does NOT split an id it cannot read from one it
+    /// can read but resolves to nothing.
+    ///
+    /// The generic not-found class, beside the per-kind
+    /// [`Self::invalid_instance_id_not_found`] / [`Self::invalid_instance_id_malformed`]
+    /// pair: which of them an operation answers is a fact of that operation, recorded by
+    /// its caller, and `crate::ops::modify_private_dns_name_options` is recorded answering
+    /// this one for an `InstanceId` it cannot resolve, whatever form that value is in.
+    ///
+    /// The sentence names the CALLER's own account and the value the request sent, in the
+    /// template the recorded refusal carries — "User (<account>) does not own a resource
+    /// <id> ." — so neither the resource KIND nor any state of this service is part of it,
+    /// and the id is bounded by the one echo every refusal of this crate quotes a request
+    /// value through.
+    pub fn unknown_resource(resource_id: &str) -> Self {
+        Self::service_error(
+            "UnknownResource",
+            400,
+            format!(
+                "User ({}) does not own a resource {} .",
+                ::engine::emulator_account_id(),
+                crate::state::echoed_resource_id(resource_id)
+            ),
         )
     }
 

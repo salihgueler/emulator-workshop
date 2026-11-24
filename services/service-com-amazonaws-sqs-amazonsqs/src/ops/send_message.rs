@@ -331,10 +331,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         state.materialise_due(now);
         let store_bytes = state.retained_message_bytes();
         let Some(queue) = state.queue_by_url_mut(&region, &input.queue_url) else {
-            return Err(SendMessageErrorModeled::QueueDoesNotExist(
-                sqs::queue_does_not_exist(),
-            )
-            .into());
+            return Err(sqs::unresolved_queue_address(&input.queue_url, ctx.parts())
+                .into_error(
+                    SendMessageErrorModeled::InvalidAddress,
+                    SendMessageErrorModeled::QueueDoesNotExist,
+                )
+                .into());
         };
         let fifo = queue.is_fifo();
 
@@ -354,9 +356,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "The message system attribute to send ... Currently, the only supported message
         // system attribute is AWSTraceHeader": the one name the map's key shape publishes
-        // is taken and carried on the message, and any other name — or a value that is not
-        // a non-empty String — is refused before anything is stored.
-        let message_system_attributes: BTreeMap<String, MessageSystemAttributeValue> = input
+        // is taken and carried on the message, and any other name is refused before
+        // anything is stored. A value this service cannot read as that attribute's content
+        // is accepted and DROPPED rather than refused — the message is sent and merely
+        // untraced (`sqs::propagates_message_system_attribute`).
+        let mut message_system_attributes: BTreeMap<String, MessageSystemAttributeValue> = input
             .message_system_attributes
             .clone()
             .unwrap_or_default()
@@ -370,6 +374,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         {
             return Err(Scaffolded::invalid_parameter_value(reason));
         }
+        message_system_attributes
+            .retain(|name, value| sqs::propagates_message_system_attribute(name, value));
 
         // "In FIFO queues, MessageGroupId organizes messages into distinct groups ...
         // If you do not provide a MessageGroupId when sending a message to a FIFO
@@ -592,6 +598,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // One message was added to this queue, of the size Amazon SQS measures a message at:
         // what the `AWS/SQS` sent counters count (`sqs::QueueTraffic`).
         queue.count_sent(size, now);
+        // And a consumer waiting for this store's next message is told there is one, so it is
+        // handed the message as soon as it is enqueued rather than on the next tick of a
+        // cadence of its own ([`sqs::message_arrivals`]).
+        state.note_message_arrival();
 
         Ok(SendMessageOutput {
             md5_of_message_body: Some(md5_of_body),

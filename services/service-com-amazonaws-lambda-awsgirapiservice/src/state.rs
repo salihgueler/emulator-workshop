@@ -195,7 +195,8 @@ use crate::ops::types::{
     AccountLimit, AccountUsage, AliasRoutingConfiguration, AllowedPublishers, CapacityProvider,
     CapacityProviderConfig, CapacityProviderPermissionsConfig, CapacityProviderScalingConfig,
     CapacityProviderTelemetryConfig, CapacityProviderVpcConfig, CodeSigningConfig,
-    CodeSigningPolicies, Cors, CreateFunctionOutput, DeadLetterConfig, DurableConfig, Environment,
+    CodeSigningPolicies, ContextFailedDetails, ContextStartedDetails, ContextSucceededDetails,
+    Cors, CreateFunctionOutput, DeadLetterConfig, DurableConfig, Environment,
     EphemeralStorage, ErrorObject, Event, EventError, EventInput, EventResult,
     ExecutionFailedDetails, ExecutionStoppedDetails, ExecutionSucceededDetails,
     ExecutionTimedOutDetails, FileSystemConfig, FunctionScalingConfig,
@@ -203,7 +204,8 @@ use crate::ops::types::{
     ImageConfig, InstanceRequirements, LayerVersionContentOutput, LayerVersionsListItem,
     LoggingConfig, PropagateTags, ProvisionedConcurrencyConfigListItem, ResolvedS3Object,
     RetryDetails, SelfManagedEventSource, StepFailedDetails, StepStartedDetails,
-    StepSucceededDetails, TenancyConfig, VpcConfig,
+    StepSucceededDetails, TenancyConfig, VpcConfig, WaitCancelledDetails, WaitStartedDetails,
+    WaitSucceededDetails,
 };
 
 /// The ARN namespace this service stamps into every ARN it mints
@@ -237,14 +239,29 @@ pub use capacity_provider::{
 pub mod event_source_poller;
 pub mod metrics;
 pub use metrics::{
-    invoked_resource, publish_async_event_received, publish_invocation, publish_throttle,
-    InvocationMetrics,
+    invoked_resource, publish_async_event_received, publish_invocation,
+    publish_provisioned_concurrency, publish_throttle, InvocationMetrics, InvokedTarget,
 };
 pub mod sqs_poller;
 pub use sqs_poller::{
     batch_is_due, claim_poll_passes, drive_sqs_pollers, poll_due, poll_passes_once, PollSession,
     POLL_INTERVAL,
 };
+
+/// And [`mq_poller`] for a mapping on an Amazon MQ for RabbitMQ broker, whose queue hands the
+/// message at its head to ONE consumer and holds it out of the queue until that consumer
+/// acknowledges it — which is neither how a queue source's records are held nor how a shard's
+/// are positioned. It is re-exported here for the same reason as the two above.
+// WASM SPIKE: Amazon MQ is not in the browser build; see `mq_poller_wasm.rs`.
+#[cfg_attr(target_family = "wasm", path = "state/mq_poller_wasm.rs")]
+pub mod mq_poller;
+pub use mq_poller::drive_mq_pollers;
+
+/// The instants this crate publishes as CALENDAR TEXT rather than as an epoch count — a
+/// function URL's Common Log Format instant and an Amazon MQ record's `basicProperties`
+/// timestamp — live in [`calendar_fields`], each one `chrono` format of the instant, so
+/// neither caller reads an instant's fields out of a rendering of its own.
+pub mod calendar_fields;
 
 /// Which records of a source a mapping's `FilterCriteria` admit — the one decision BOTH
 /// pollers above take about each record they polled — lives in [`event_source_filter`],
@@ -277,6 +294,13 @@ pub use event_source_authorization::unreadable_event_source;
 /// [`event_source_resource_policy`], beside the decision above that it is half of.
 pub mod event_source_resource_policy;
 pub use event_source_resource_policy::SourcePolicies;
+
+/// WHEN a record a poller read was WRITTEN — the instant the age of a batch is measured from,
+/// which a source that publishes its records' creation stamps rounded down to the second does
+/// not report — lives in [`event_source_arrival`], beside the reading above that it is the
+/// counterpart of.
+pub mod event_source_arrival;
+pub use event_source_arrival::SourceArrivals;
 
 /// Whether a function's execution role may do what attaching it to a VPC takes lives in
 /// [`vpc_attachment_authorization`], beside the reading above, and is re-exported for the
@@ -331,7 +355,7 @@ pub(crate) mod role_actions;
 /// reads, and the store that holds it, stay in this module.
 pub mod invoke_authorization;
 pub use invoke_authorization::{
-    authorize_invocation, INVOKE_ASYNC_ACTION, INVOKE_FUNCTION_ACTION,
+    authorize_invocation, function_resource_policy, INVOKE_ASYNC_ACTION, INVOKE_FUNCTION_ACTION,
 };
 
 /// Whether IAM lets the principal a CONTROL-PLANE request speaks for perform the action it
@@ -340,7 +364,28 @@ pub use invoke_authorization::{
 /// whose reading of the request's principal it shares. It is re-exported here for the same
 /// reason as [`capacity_provider`]: a handler names it as `crate::state::…`.
 pub mod caller_authorization;
-pub use caller_authorization::authorize_caller;
+pub use caller_authorization::{authorize_caller, authorize_caller_with_conditions};
+
+/// The CONDITION KEY a call that names a code-signing configuration publishes into that
+/// decision — the value of its own member, which a policy writer narrows the grant by — lives
+/// in [`code_signing_conditions`], beside the gate that carries it. It is re-exported here for
+/// the same reason as [`capacity_provider`]: a handler names it as `crate::state::…`.
+pub mod code_signing_conditions;
+pub use code_signing_conditions::{
+    code_signing_config_conditions, CODE_SIGNING_CONFIG_ARN_CONDITION_KEY,
+    CODE_SIGNING_CONFIG_CONDITION_KEYS,
+};
+
+/// The CONDITION KEYS a call that names a VPC CONFIGURATION publishes into that decision —
+/// the placement the request asks for, which a policy writer narrows the grant to approved
+/// networks by — live in [`vpc_conditions`], beside the gate that carries them and the
+/// attachment reading they share their reading of the lists with. They are re-exported here
+/// for the same reason as [`capacity_provider`]: a handler names them as `crate::state::…`.
+pub mod vpc_conditions;
+pub use vpc_conditions::{
+    vpc_config_conditions, SECURITY_GROUP_IDS_CONDITION_KEY, SUBNET_IDS_CONDITION_KEY,
+    VPC_CONFIG_CONDITION_KEYS, VPC_IDS_CONDITION_KEY,
+};
 
 /// Whether a request may address a layer that belongs to ANOTHER account — the decision every
 /// operation on a layer takes before it resolves the name it was given — lives in
@@ -358,8 +403,10 @@ pub use layer_authorization::{authorize_layer_access, GET_LAYER_VERSION_ACTION};
 /// hang off the function record this module holds.
 pub mod event_invoke_config;
 pub use event_invoke_config::{
-    configured_function_arn, no_event_invoke_config_message, requested_destinations,
-    unwritable_destination, EventInvokeConfigRecord,
+    absent_event_invoke_config_target_message, configured_function_arn,
+    invalid_destination_config, names_fifo_destination, no_event_invoke_config_message,
+    requested_destinations, resolve_event_invoke_config_target, unwritable_destination,
+    EventInvokeConfigRecord, FUNCTION_DOES_NOT_EXIST_MESSAGE,
 };
 
 /// A function's DEAD-LETTER TARGET is a destination of that same kind — the one a failed
@@ -401,11 +448,14 @@ pub use recursion::{
 /// module.
 pub mod execution;
 pub use execution::{
-    durable_data_key_fault, engine_for, environment_key_fault, function_sdk_access,
+    absent_environment_key_refusal, absent_source_key_refusal, durable_data_key_fault, engine_for,
+    environment_key_fault,
+    function_sdk_access, function_sdk_access_in_vpc,
     invocation_trace_context, layer_archives, log_target, mint_request_id,
-    report_environment_key_fault, run_invocation, runs_handler, supplied_trace_header, AwsAccess,
-    Engine, EnvironmentKeyFault, Invocation, Invoked, LogTarget, Unrunnable,
-    FUNCTION_ERROR_UNHANDLED,
+    report_environment_key_fault, run_invocation, runs_handler, supplied_event_source_links,
+    supplied_trace_header, unencryptable_environment_refusal, AwsAccess, Engine,
+    EnvironmentKeyFault, EventSourceTraceLinks,
+    Invocation, Invoked, LogTarget, Unrunnable, FUNCTION_ERROR_UNHANDLED,
 };
 
 /// How large a stored .zip archive is once EXPANDED — the second size Lambda reports for a
@@ -422,6 +472,17 @@ pub use archive::{is_over_the_unzipped_limit, unzipped_bytes, unzipped_limit_mes
 /// `crate::state::…`.
 pub mod invocation_payload;
 pub use invocation_payload::unparseable_payload_message;
+
+/// The managed runtime VERSION a function runs on — the ARN it is addressed by, the digest
+/// that ARN carries, the BUILD an execution environment reports initialising on, and the
+/// runtime an offered ARN names back — lives in [`runtime_version`]. It is re-exported here
+/// for the same reason as [`capacity_provider`]: the configuration it is read off, and the
+/// store that holds it, stay in this module.
+pub mod runtime_version;
+pub use runtime_version::{
+    incompatible_runtime_version_message, runtime_build, runtime_named_by_version_arn,
+    runtime_version_arn, runtime_version_digest,
+};
 
 /// WHERE a function's invocations are logged and IN WHICH FORM — the one reading of
 /// `LoggingConfig$LogGroup` and of the default group, and of `LoggingConfig$LogFormat` and the
@@ -440,11 +501,20 @@ pub use invocation_logs::{
 /// module.
 pub mod durable_run;
 
-/// The step CHECKPOINTS the run of a durable function writes into the execution's history
-/// live in [`durable_steps`], beside the run that writes them: the journal a run reports each
-/// step through, and the history events it appends.
+/// The CHECKPOINTS the run of a durable function writes into the execution's history live in
+/// [`durable_steps`], beside the run that writes them: the journal a run reports each
+/// operation through, and the history events it appends.
 pub mod durable_steps;
 pub use durable_steps::DurableStepJournal;
+
+/// The CHECKPOINT TOKEN one durable execution's next checkpoint must carry lives in
+/// [`durable_checkpoint`], beside the execution it belongs to: what a `CheckpointDurableExecution`
+/// call is validated against, the token it rotates to, and the duplicate request its client
+/// token identifies.
+pub mod durable_checkpoint;
+pub use durable_checkpoint::{
+    mint_checkpoint_token, AnsweredCheckpoint, INVALID_CHECKPOINT_TOKEN_MESSAGE,
+};
 
 /// The EventBridge events a durable execution's status changes OWE the account's default
 /// event bus live in [`durable_events`], beside the record whose statuses they report: one
@@ -1159,6 +1229,15 @@ pub struct FunctionLayer {
     /// than copied, so attaching a layer to a function and invoking it hold one copy of
     /// the archive between them.
     pub zip_bytes: Option<::std::sync::Arc<Vec<u8>>>,
+    /// The signing profile version the archive's OWN signature was verified as coming from,
+    /// when it bears one — the publisher a code-signing configuration's `AllowedPublishers`
+    /// is checked against when a configuration change mounts this layer version
+    /// ([`crate::state::code_signing`]).
+    ///
+    /// Settled when the version was PUBLISHED, for the reason both sizes above are: a
+    /// published layer version is immutable, so neither the archive nor what signed it can
+    /// change, and a mount compares a value rather than verifying a signature again.
+    pub signing_profile_version_arn: Option<String>,
 }
 
 /// The configuration of one function version — the members `FunctionConfiguration`
@@ -1237,6 +1316,16 @@ pub struct FunctionConfig {
     /// modified after function creation", and `UpdateFunctionConfiguration` models no
     /// member for it.
     pub tenancy_config: Option<TenancyConfig>,
+    /// `SigningProfileVersionArn`, "The ARN of the signing profile version": the publisher
+    /// of the deployment package this configuration holds, read out of the signature that
+    /// package itself carries by the deployment that stored it
+    /// ([`crate::state::verified_package_signature`]). `None` for a package bearing no
+    /// signature this emulator could verify, which is what an unsigned deployment is.
+    pub signing_profile_version_arn: Option<String>,
+    /// `SigningJobArn`, "The ARN of the signing job": the job that made that signature, as
+    /// the signing service's own record of it names one. `None` for the same reason the
+    /// member above is, and for a job that service no longer holds.
+    pub signing_job_arn: Option<String>,
 }
 
 /// One published version of a function: its frozen configuration plus when it was
@@ -1248,15 +1337,16 @@ pub struct FunctionVersionRecord {
     /// The configuration this version froze, carrying the version's OWN
     /// [`FunctionConfig::revision_id`] (see [`FunctionRecord::publish_next_version`]).
     pub config: FunctionConfig,
-    /// The revision the unpublished configuration was at when this version was
-    /// published.
+    /// The revision this publish LEFT the unpublished configuration at.
     ///
-    /// A published version is a distinct identity with a revision of its own, so the
-    /// revision it was taken FROM is the only thing that can say whether the unpublished
-    /// configuration has changed since — which is the question
-    /// "Lambda doesn't publish a version if the function's configuration and code haven't
-    /// changed since the last version" asks.
-    pub source_revision_id: String,
+    /// Publishing is itself a change to the function, so it leaves the unpublished
+    /// configuration at a fresh revision ([`FunctionRecord::publish_next_version`]), and
+    /// every later change mints another one. So the unpublished configuration still
+    /// standing at this revision is exactly the statement that nothing has changed since
+    /// this version was published — which is the question "Lambda doesn't publish a version
+    /// if the function's configuration and code haven't changed since the last version"
+    /// asks.
+    pub unpublished_revision_id: String,
     /// The deployment package this version froze.
     ///
     /// A version keeps its own copy of the package: `PublishVersion` "Creates a version
@@ -1986,6 +2076,15 @@ pub const EVENT_TYPE_EXECUTION_STOPPED: &str = "ExecutionStopped";
 pub struct DurableExecutionRecord {
     /// The execution's name, as the call that started it named it.
     pub name: String,
+    /// The `TenantId` the invocation that started it carried, and `None` for one started by
+    /// an invocation that named no tenant.
+    ///
+    /// An execution is the state of ONE tenant's work: "Lambda returns the existing
+    /// execution instead of creating a duplicate" is an answer only the tenant that started
+    /// it may be given, so a start under a name another tenant holds is refused rather than
+    /// de-duplicated onto that tenant's execution, and nothing of it is reported to anyone
+    /// else ([`FunctionRecord::start_durable_execution_for_tenant`]).
+    pub tenant_id: Option<String>,
     /// The id this emulator minted for the execution, which its ARN carries beside the
     /// name; see [`mint_durable_execution_id`].
     pub execution_id: String,
@@ -2039,7 +2138,7 @@ pub struct DurableExecutionRecord {
     ///
     /// The log is APPEND-ONLY and it is the only record of what happened: an event is
     /// appended by the call that made it happen (the start, and the stop), by the RUN of the
-    /// execution as it takes each step ([`durable_steps`]), or by the clock
+    /// execution as it takes each operation ([`durable_steps`]), or by the clock
     /// transition that fell due ([`DurableExecutionRecord::materialize`]), so nothing
     /// reading the history ever invents an event. `EventId` is "the unique identifier for
     /// this event. Event IDs increment sequentially", which is the position in this
@@ -2048,9 +2147,23 @@ pub struct DurableExecutionRecord {
     /// It is bounded by what can append to it: one event for the start, one for the
     /// TERMINAL transition — the timeout the clock owes, or the stop a caller makes —
     /// which can happen only once, because neither moves an execution that has already
-    /// ended, and the step checkpoints of its run, which stop at
+    /// ended, and the checkpoints of its run, which stop at
     /// [`durable_steps::MAX_STEP_EVENTS`].
     pub history: Vec<Event>,
+    /// The CHECKPOINT TOKEN this execution's next checkpoint must carry: "a unique token
+    /// that identifies the current checkpoint state […] Each checkpoint operation consumes
+    /// this token and returns a new one."
+    ///
+    /// Minted when the execution starts and rotated by every checkpoint that is applied
+    /// ([`durable_checkpoint`]), so a token a checkpoint already consumed is no longer the
+    /// current one — which is what makes the history append-only rather than a log two
+    /// out-of-order checkpoints can rewrite.
+    pub checkpoint_token: String,
+    /// The last checkpoint a `ClientToken` identified, and the token it was answered:
+    /// "an optional idempotency token to ensure that duplicate checkpoint requests are
+    /// handled correctly. If provided, Lambda uses this token to detect and handle duplicate
+    /// requests within a 15-minute window."
+    pub answered_checkpoint: Option<AnsweredCheckpoint>,
 }
 
 impl DurableExecutionRecord {
@@ -2231,8 +2344,8 @@ pub fn event_payload(payload: &[u8]) -> EventInput {
 /// An execution's start and end instants are each reported TWICE: as the modelled
 /// timestamps of a read (`GetDurableExecution$StartTimestamp` / `$EndTimestamp`) and of the
 /// call that ended it (`StopDurableExecution$StopTimestamp`), and as the instants the
-/// status-change event of the same move carries, which that event reports as whole
-/// milliseconds since the epoch ([`durable_events::StatusChange::detail`]). One instant has
+/// status-change event of the same move carries, which that event reports to the
+/// millisecond ([`durable_events::StatusChange::detail`]). One instant has
 /// ONE value, so it is recorded at the resolution those reports share: a finer reading of
 /// the clock would leave the two reports of the same instant disagreeing below the
 /// millisecond, and a client that compares the `StopTimestamp` it was answered with the end
@@ -2421,6 +2534,26 @@ pub const WEIGHTED_ALIAS_ON_UNPUBLISHED_MESSAGE: &str =
 pub const WEIGHTED_ALIAS_ROLE_MISMATCH_MESSAGE: &str =
     "Weighted alias cannot be mapped to versions with different execution roles";
 
+/// The refusal a `RoutingConfig` whose `AdditionalVersionWeights` names the version the
+/// alias itself invokes gets.
+///
+/// Traffic shifting splits invocations between the version the alias invokes and a SECOND
+/// one, so naming the first one again names no second version at all: the value is refused
+/// as an invalid function version, and the sentence states both halves of why — the version
+/// offered as the additional one, and that same version being the one the routing
+/// configuration already covers. `version` is that one value, which both halves name,
+/// taken from the request.
+///
+/// Shared by every operation that takes a `RoutingConfig` (`CreateAlias`, `UpdateAlias`),
+/// so one condition has one wording wherever it is reached.
+#[must_use]
+pub fn routing_includes_invoked_version_message(version: &str) -> String {
+    format!(
+        "Invalid function version {version}. Function version {version} is already included in \
+         routing configuration."
+    )
+}
+
 /// Whether the two versions an alias would split its invocations between run as DIFFERENT
 /// execution roles, and so the sentence refusing that alias — `None` when they run as the
 /// same role, and for a version this store holds no configuration for, which the caller
@@ -2494,7 +2627,8 @@ pub mod alias_routing;
 /// module's own header.
 pub mod execution_slot;
 pub use execution_slot::{
-    admit_invocation, Admitted, ExecutionSlot, Throttled, ACCOUNT_CONCURRENCY_REASON,
+    admit_invocation, Admitted, ExecutionSlot, ProvisionedConcurrencyUse, Throttled,
+    ACCOUNT_CONCURRENCY_REASON,
 };
 
 /// The FUNCTION RECORD: one Lambda function as this emulator holds it, and everything a
@@ -2505,7 +2639,7 @@ pub use execution_slot::{
 /// HOLDS the records ([`ComAmazonawsLambdaAwsgirapiserviceState::functions`]) stays here,
 /// as do the records one function carries and the ARN and message helpers it reads.
 pub mod function_record;
-pub use function_record::FunctionRecord;
+pub use function_record::{FunctionRecord, ServingDeployment};
 
 /// `CapacityProviderState` values this slice moves a capacity provider through, from
 /// the model's `CapacityProviderState` enum (`Pending | Active | Failed | Deleting`).
@@ -2690,20 +2824,23 @@ pub use event_source_mapping::{
     event_source_is_mappable_by_this_account, event_source_mapping_arn,
     event_source_mapping_transition_reason, event_source_vendor, is_kafka_source, is_shard_source,
     is_stream_source, metrics_config_refusal, mint_event_source_mapping_uuid, names_event_source,
-    queue_visibility_refusal, queue_visibility_timeout_seconds, supports_at_timestamp,
+    queue_visibility_refusal, queue_visibility_timeout_seconds, scaling_config_sets_no_limit,
+    supports_at_timestamp,
     DEFAULT_BATCHING_WINDOW_SECONDS,
     DEFAULT_BATCH_SIZE_QUEUE, DEFAULT_BATCH_SIZE_STREAM, DEFAULT_PARALLELIZATION_FACTOR,
     DYNAMODB_STREAM_SEGMENT, EVENT_SOURCE_MAPPING_DELETE_DELAY,
     EVENT_SOURCE_MAPPING_DELETE_IN_USE_MESSAGE, EVENT_SOURCE_MAPPING_SETTLE_DELAY,
     EVENT_SOURCE_MAPPING_STATE_CREATING, EVENT_SOURCE_MAPPING_STATE_DELETING,
-    EVENT_SOURCE_MAPPING_STATE_DISABLED, EVENT_SOURCE_MAPPING_STATE_ENABLED,
+    EVENT_SOURCE_MAPPING_STATE_DISABLED, EVENT_SOURCE_MAPPING_STATE_DISABLING,
+    EVENT_SOURCE_MAPPING_STATE_ENABLED, EVENT_SOURCE_MAPPING_STATE_ENABLING,
     EVENT_SOURCE_MAPPING_STATE_UPDATING, EVENT_SOURCE_MAPPING_USER_ACTION,
     EVENT_SOURCE_MAPPING_USER_INITIATED,
     EVENT_SOURCE_RESOURCE_BROKER, EVENT_SOURCE_RESOURCE_CLUSTER, EVENT_SOURCE_RESOURCE_STREAM,
     EVENT_SOURCE_RESOURCE_TABLE, EVENT_SOURCE_RESOURCE_VPC_CONNECTION,
     EVENT_SOURCE_VENDOR_DOCUMENT_DB, EVENT_SOURCE_VENDOR_DYNAMODB, EVENT_SOURCE_VENDOR_KAFKA,
     EVENT_SOURCE_VENDOR_KINESIS, EVENT_SOURCE_VENDOR_MQ, EVENT_SOURCE_VENDOR_QUEUE,
-    INFINITE_RETENTION, LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
+    INFINITE_RETENTION, LAST_PROCESSING_RESULT_CONNECTION_ERROR,
+    LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
     LAST_PROCESSING_RESULT_NO_RECORDS, LAST_PROCESSING_RESULT_OK,
     MAX_EVENT_SOURCE_MAPPINGS, MAX_EVENT_SOURCE_MAPPING_PAGE_SIZE,
     STARTING_POSITION_AT_TIMESTAMP, STARTING_POSITION_LATEST, STARTING_POSITION_TRIM_HORIZON,
@@ -2717,11 +2854,19 @@ pub use event_source_mapping::{EventSourceMappingRecord, ShardCursor, ShardSourc
 /// item is re-exported here, so a handler names them as `crate::state::…`.
 pub mod event_source_request;
 pub use event_source_request::{
-    absent_event_source_message, event_source_arn_refusal, filter_criteria_refusal,
-    names_fifo_queue, queue_batch_window_refusal, unrecognized_event_source,
-    ABSENT_BROKER_MESSAGE, FIFO_BATCHING_WINDOW_MESSAGE, INVALID_FILTER_PATTERN_MESSAGE,
-    MAX_QUEUE_BATCH_SIZE_WITHOUT_WINDOW, QUEUE_BATCH_WINDOW_MESSAGE,
+    absent_event_source_message, absent_mapping_function_message, event_source_arn_refusal,
+    filter_criteria_refusal, names_fifo_queue, propagated_queue_read_failure,
+    queue_batch_window_refusal, queue_event_source_read_refusal, unrecognized_event_source,
+    ABSENT_BROKER_MESSAGE, ABSENT_MAPPING_FUNCTION_MESSAGE, FIFO_BATCHING_WINDOW_MESSAGE,
+    INVALID_FILTER_PATTERN_MESSAGE, MAX_QUEUE_BATCH_SIZE_WITHOUT_WINDOW,
+    QUEUE_BATCH_WINDOW_MESSAGE, QUEUE_SOURCE_READ_CALL,
 };
+
+/// Whether the QUEUE such a mapping would poll is one the queue service answers for lives in
+/// [`event_source_queue_probe`], apart from the readings above, because it is the one of them
+/// that asks ANOTHER service: see the module's own header.
+pub mod event_source_queue_probe;
+pub use event_source_queue_probe::absent_queue_event_source_refusal;
 
 /// WHICH destinations such a mapping may hand a record of a failed batch to lives in
 /// [`event_source_mapping_destination`], beside the slice above, and is re-exported here for
@@ -2729,8 +2874,19 @@ pub use event_source_request::{
 /// `crate::state::…`.
 pub mod event_source_mapping_destination;
 pub use event_source_mapping_destination::{
-    is_supported_mapping_destination, unsupported_mapping_destination,
-    unwritable_mapping_destination, UNSUPPORTED_MAPPING_DESTINATION_MESSAGE,
+    is_supported_mapping_destination, kafka_destination_is_a_consumed_topic_message,
+    kafka_destination_topic, unsupported_kafka_topic_destination, unsupported_mapping_destination,
+    unwritable_mapping_destination, KAFKA_DESTINATION_WITHOUT_PROVISIONED_MODE_MESSAGE,
+    UNSUPPORTED_MAPPING_DESTINATION_MESSAGE,
+};
+
+/// What such a mapping's KAFKA SCHEMA REGISTRY configuration has to state lives in
+/// [`kafka_schema_registry`], for the same reason and re-exported here the same way: the two
+/// calls that state a mapping's registry configuration name it as `crate::state::…`.
+pub mod kafka_schema_registry;
+pub use kafka_schema_registry::{
+    required_registry_field_message, schema_registry_config_refusal,
+    SCHEMA_REGISTRY_WITHOUT_PROVISIONED_MODE_MESSAGE, SCHEMA_VALIDATION_CONFIGS_MEMBER,
 };
 
 /// Which functions Lambda SnapStart can be applied to, and the refusals for asking for it
@@ -2764,18 +2920,13 @@ pub struct ComAmazonawsLambdaAwsgirapiserviceState {
     /// Every event source mapping this emulator holds, keyed by its UUID so
     /// `ListEventSourceMappings` pages through them in a stable order.
     pub event_source_mappings: BTreeMap<String, EventSourceMappingRecord>,
-    /// The UUIDs of the mappings a shard-source poller is already running for, so at most
-    /// one runs per mapping; see [`Self::claim_event_source_poller`].
+    /// The UUIDs of the mappings a poller is already running for, so at most one runs per
+    /// mapping; see [`Self::claim_event_source_poller`].
     pub event_source_pollers: BTreeSet<String>,
-    /// Whether a poll loop is already running over this store's queue mappings; see
-    /// [`sqs_poller::drive_sqs_pollers`], which is the only thing that sets it.
+    /// Whether a CALLER is making the passes of this store's queue mappings itself, in which
+    /// case this service starts no poller of its own; see
+    /// [`sqs_poller::claim_poll_passes`], which is the only thing that sets it.
     pub sqs_poller_running: bool,
-    /// Which claim on that loop is the current one, so a loop standing down because nothing
-    /// polls any more releases only its OWN claim and never one a later call is holding.
-    pub sqs_poller_generation: u64,
-    /// The running poll loop's task handle, kept so the loop it replaces is aborted rather
-    /// than merely forgotten.
-    pub sqs_poller: Option<::tokio::task::JoinHandle<()>>,
     /// Whether a concurrency sampler is already running over this account; see
     /// [`concurrency_metering::drive_concurrency_metering`], which is the only thing that
     /// sets it.
@@ -3043,8 +3194,8 @@ impl ComAmazonawsLambdaAwsgirapiserviceState {
     ///
     /// `false` means a poller is already running for that mapping, so the caller starts
     /// none: an event source is polled for one function by at most one mapping, and a
-    /// mapping is polled by at most one poller, so two tasks never read the same shard on
-    /// behalf of the same mapping.
+    /// mapping is polled by at most one poller, so two tasks never read the same event
+    /// source on behalf of the same mapping.
     pub fn claim_event_source_poller(&mut self, uuid: &str) -> bool {
         self.event_source_pollers.insert(uuid.to_string())
     }
@@ -3425,36 +3576,6 @@ pub fn mint_code_signing_config_id() -> String {
 #[must_use]
 pub fn default_log_group(name: &str) -> String {
     format!("/aws/lambda/{name}")
-}
-
-/// The ARN of the managed runtime version a function is pinned to:
-/// `arn:aws:lambda:<region>::runtime:<digest>`, the first form the model's
-/// `RuntimeVersionArn` pattern admits.
-///
-/// The resource position of that form holds the SHA-256 DIGEST of the runtime build the
-/// version is, which AWS reports in full: 64 lowercase hexadecimal digits, the width a
-/// client that pins or compares a runtime version (runtime-management configuration, drift
-/// detection) reads it at. So it is the whole digest rather than a prefix of one, and it is
-/// DERIVED from the runtime identifier — two reads of a function on one runtime report the
-/// same runtime version, two runtimes report different ones, and nothing is taken from the
-/// clock or from the request.
-#[must_use]
-pub fn runtime_version_arn(region: &str, runtime: &str) -> String {
-    format!(
-        "arn:aws:lambda:{region}::runtime:{}",
-        runtime_version_digest(runtime)
-    )
-}
-
-/// The 64 lowercase hexadecimal digits of the runtime build `runtime` names: the SHA-256
-/// of the identifier, rendered whole.
-///
-/// The digest comes from the maintained `sha2` crate and its hexadecimal from `hex`, so
-/// neither is written out here; it is the one place the width of a runtime-version digest
-/// is decided.
-#[must_use]
-pub fn runtime_version_digest(runtime: &str) -> String {
-    ::hex::encode(sha2::Sha256::digest(runtime.as_bytes()))
 }
 
 /// The unqualified ARN of a layer: `arn:aws:lambda:<region>:<account>:layer:<name>`,
@@ -3876,15 +3997,17 @@ pub fn layer_version_without_policy_message(layer_version_arn: &str) -> String {
 /// one rendering serves them all, and a caller parsing any of them with the offset form
 /// reads every one of them.
 ///
-/// A function URL's own instants are the one exception, and a recorded one: see
-/// [`function_url::FUNCTION_URL_UTC_DESIGNATOR`].
+/// A function URL's own instants are the one exception among the modelled members, and a
+/// recorded one: see [`function_url::FUNCTION_URL_UTC_DESIGNATOR`]. The instants a
+/// status-change EVENT states carry the designator its envelope does
+/// ([`durable_events`]), which is not a modelled member at all.
 pub const UTC_DESIGNATOR: &str = "+0000";
 
 /// `at` as an ISO-8601 instant ("in ISO-8601 format (YYYY-MM-DDThh:mm:ss.sTZD)") whose
 /// time-zone designator is `designator` — the ONE rendering of an instant this service
-/// has, so the two designators it reports an instant under
-/// ([`UTC_DESIGNATOR`], [`function_url::FUNCTION_URL_UTC_DESIGNATOR`]) cannot differ in
-/// anything else.
+/// has, so the designators it reports an instant under
+/// ([`UTC_DESIGNATOR`], [`function_url::FUNCTION_URL_UTC_DESIGNATOR`],
+/// [`durable_events::EVENT_UTC_DESIGNATOR`]) cannot differ in anything else.
 ///
 /// The subsecond field is TRUNCATED to whole milliseconds and rendered at a fixed three
 /// digits, so two instants this service reports always compare the same way as strings
@@ -4248,40 +4371,70 @@ pub fn resolve_durable_execution<'a>(
 }
 
 /// The ARN one INVOCATION addresses: the function the `FunctionName`/`Qualifier` pair names,
-/// at the version it resolves.
+/// spelled with exactly the qualifier the REQUEST named.
 ///
 /// `Qualifier` "specif[ies] a version or alias to invoke a published version of the
-/// function", and an invocation naming none runs the unpublished version — which is what an
-/// invocation's answer reports as `ExecutedVersion` — so the qualifier is the one the name
-/// carries, else the `Qualifier` parameter's, else [`VERSION_LATEST`]. ONE construction,
-/// shared by every operation that INVOKES (`Invoke`, `InvokeWithResponseStream`), because
-/// the resource they address is the same one: a refusal naming no single resolved ARN is
-/// what a client comparing it against the ARN it invoked cannot match.
+/// function", so the qualifier is the one the name carries, else the `Qualifier`
+/// parameter's, and NONE where the request named neither — the same reading
+/// [`invoked_function_arn`] makes of what the caller addressed, and the same spelling
+/// [`qualified_arn`] gives the unpublished version.
 ///
-/// `None` is a `FunctionName` this operation resolves NO version for, so there is no
-/// resolved ARN to name and the refusal is the resolution's own: a value that names no
-/// function at all (which the resolution refuses as malformed), and an ARN of another
-/// Region, which is refused on the Region before any version is resolved
+/// This is the resource an ASYNCHRONOUS invocation says it could not find: the event is
+/// handed on rather than run for the caller, so no version is resolved on its behalf and the
+/// refusal names the identifier it sent. A SYNCHRONOUS invocation waits on the version that
+/// would have run and names that instead ([`resolved_invocation_arn`]).
+///
+/// `None` is a reference this endpoint resolves NO function of, so there is no ARN of this
+/// Region to name and the refusal is the resolution's own: an ARN of another Region, which is
+/// refused on the Region before any version is resolved
 /// ([`foreign_region_function_message`]).
-#[must_use]
-pub fn addressed_function_arn(
-    region: &str,
-    function_name: &str,
-    qualifier: Option<&str>,
-) -> Option<String> {
-    let reference = parse_function_reference(function_name)?;
-    addressed_arn_of(region, &reference, qualifier)
-}
-
-/// [`addressed_function_arn`] for a caller that has ALREADY parsed the reference, so no
-/// caller carries a second reading of the same `FunctionName` — and none needs a fallback
-/// for a parse that cannot fail twice.
 #[must_use]
 pub fn addressed_arn_of(
     region: &str,
     reference: &FunctionReference,
     qualifier: Option<&str>,
 ) -> Option<String> {
+    let (arn, named) = invocation_target(region, reference, qualifier)?;
+    Some(invoked_function_arn(&arn, named))
+}
+
+/// The ARN a SYNCHRONOUS invocation RESOLVES: the function the `FunctionName`/`Qualifier`
+/// pair names, at the version such an invocation would run.
+///
+/// `Qualifier` "specif[ies] a version or alias to invoke a published version of the function",
+/// and an invocation naming none runs the unpublished version — which is what the answer
+/// reports as `ExecutedVersion` — so the qualifier is the one the name carries, else the
+/// `Qualifier` parameter's, else [`VERSION_LATEST`], and the ARN always CARRIES it. This is
+/// the resource a SYNCHRONOUS invocation's `ResourceNotFoundException` names, where the caller
+/// is waiting on the version that would have run; the ASYNCHRONOUS path hands the event on
+/// without resolving a version for the caller and names the identifier it was given
+/// ([`addressed_arn_of`]).
+///
+/// `None` for the same reason [`addressed_arn_of`] answers `None`.
+#[must_use]
+pub fn resolved_invocation_arn(
+    region: &str,
+    reference: &FunctionReference,
+    qualifier: Option<&str>,
+) -> Option<String> {
+    let (arn, named) = invocation_target(region, reference, qualifier)?;
+    Some(format!("{arn}:{}", named.unwrap_or(VERSION_LATEST)))
+}
+
+/// What the two readings of an invocation's target are both built from: the function's own
+/// unqualified ARN in this endpoint's Region, and the qualifier the CALL named — the one the
+/// name carries, else the `Qualifier` parameter's, and `None` where it named neither.
+///
+/// ONE place for the Region decision and the qualifier precedence, so the identifier an
+/// asynchronous refusal names ([`addressed_arn_of`]) and the version a synchronous one resolves
+/// ([`resolved_invocation_arn`]) cannot drift apart in anything but that last step. `None`
+/// where the reference names a function of ANOTHER Region: a function is regional, so this
+/// endpoint resolves none for it ([`foreign_region_function_message`]).
+fn invocation_target<'a>(
+    region: &str,
+    reference: &'a FunctionReference,
+    qualifier: Option<&'a str>,
+) -> Option<(String, Option<&'a str>)> {
     if reference
         .region
         .as_deref()
@@ -4289,15 +4442,31 @@ pub fn addressed_arn_of(
     {
         return None;
     }
-    let addressed = reference
-        .qualifier
-        .as_deref()
-        .or(qualifier)
-        .unwrap_or(VERSION_LATEST);
-    Some(format!(
-        "{}:{addressed}",
-        function_arn(region, &reference.name)
-    ))
+    let named = reference.qualifier.as_deref().or(qualifier);
+    Some((function_arn(region, &reference.name), named))
+}
+
+/// The ARN an invocation ADDRESSED, as `context.invoked_function_arn` reports it to the
+/// handler: the function's own ARN with exactly the qualifier the CALL named appended, and
+/// the unqualified ARN only for a call that named no qualifier at all.
+///
+/// `invoked_function_arn` is "the Amazon Resource Name (ARN) that's used to invoke the
+/// function" and "indicates if the invoker specified a version number or alias", so what the
+/// handler reads back is the identifier the caller invoked: a call that named a version
+/// number, an alias or the unpublished version by name reads that name back, and only a call
+/// that named nothing reads the unqualified ARN. It is therefore NOT [`qualified_arn`], which
+/// spells the unpublished version as the unqualified ARN wherever this service names the
+/// RESOURCE a version is.
+///
+/// `function_arn` is the function's unqualified ARN; `named_qualifier` is the qualifier the
+/// call carried, in the name or in `Qualifier`, and `None` where it carried neither — which
+/// is the one reading [`named_qualifier`] makes.
+#[must_use]
+pub fn invoked_function_arn(function_arn: &str, named_qualifier: Option<&str>) -> String {
+    match named_qualifier {
+        Some(qualifier) => format!("{function_arn}:{qualifier}"),
+        None => function_arn.to_string(),
+    }
 }
 
 /// The refusal a `FunctionName` that names a function of ANOTHER Region gets, or `None` when
@@ -4625,6 +4794,14 @@ pub use policy_identity::{
 /// What the code-signing configuration a function is attached to does to a DEPLOYMENT of a
 /// package to it; see the module's own header.
 mod code_signing;
+/// WHO signed a deployment package, verified against the signing service that signs for that
+/// publisher; see the module's own header.
+mod package_signature;
+pub use package_signature::{verified_package_signature, DeploymentSignature, SignerState};
+/// What a function's TENANT ISOLATION configuration requires of an invocation of it; see the
+/// module's own header.
+mod tenant_isolation;
+pub use tenant_isolation::{untenanted_invocation_refusal, ABSENT_TENANT_ID_MESSAGE};
 /// The LAYER records: a layer, its versions and where each version's archive came from; see
 /// the module's own header.
 mod layer_records;
@@ -4637,5 +4814,11 @@ pub use policy_record::*;
 pub use layer_records::*;
 pub use code_signing::{
     code_verification_failed_message, untrusted_deployment_refusal, DeployedArtifact,
-    CODE_SIGNING_POLICY_ENFORCE,
+    CODE_SIGNING_POLICY_ENFORCE, CODE_SIGNING_UNSUPPORTED_FOR_IMAGE_MESSAGE,
 };
+
+/// WHICH values a member whose `@pattern` alternates whole-value branches admits — the "an
+/// ARN, or nothing at all" members no request boundary judges as a whole value; see the
+/// module's own header.
+mod arn_member_form;
+pub use arn_member_form::{arn_or_empty_refusal, is_arn_or_empty, ARN_OR_EMPTY_PATTERN};

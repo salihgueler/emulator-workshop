@@ -20,13 +20,17 @@
 //! families is refused with `InvalidSubnet` naming the subnet and the type.
 //! `ServiceName` is RESOLVED before anything is
 //! written, against the one catalogue of endpoint services `DescribeVpcEndpointServices`
-//! reports from ([`crate::state::endpoint_service_name_is_offered`]): the services Amazon
-//! Web Services publishes in the Region the name carries and the account's own
-//! configurations, so a name neither offers is refused with `InvalidServiceName` instead of
-//! yielding an endpoint to a service that does not exist. The resolved service also decides
-//! which endpoint TYPES it can be reached through, so a type that service does not offer is
-//! refused with `InvalidParameter` naming the requested type and the service's own
-//! ([`crate::state::endpoint_type_mismatch`]). It decides TWO more things about the endpoint:
+//! reports from ([`crate::state::endpoint_service_name_is_offered`]), in the Region that HOSTS
+//! the service — the one `ServiceRegion` names, or the Region the name itself carries: the
+//! services Amazon Web Services publishes in that Region and the account's own configurations
+//! hosted there, so a name neither offers is refused with `InvalidServiceName` instead of
+//! yielding an endpoint to a service that does not exist.
+//! The resolved service also decides
+//! which endpoint TYPES it can be reached through, narrowed to the ones that reach a service of
+//! ITS Region from THIS one ([`crate::state::endpoint_types_available`]): a service hosted in
+//! another Region is reached across Regions, which only an interface endpoint does, so a type
+//! that cannot reach it is refused with `InvalidParameter` naming the requested type and the
+//! types available ([`crate::state::endpoint_type_mismatch`]). It decides TWO more things about the endpoint:
 //! whether an endpoint to it takes a policy that narrows access at all — a service that
 //! supports no endpoint policy allows full access to itself whatever document were attached,
 //! so a document granting less is refused with `InvalidParameter`
@@ -39,6 +43,11 @@
 //! endpoint to one of the
 //! account's own services also owes the `pendingAcceptance` state and a
 //! `VpcEndpointConnection` row, which is that operation's change rather than this one's.
+//!
+//! A repeat of a request under one `ClientToken` is answered with the endpoint that request
+//! already created and creates nothing — asked BEFORE the questions about what the store
+//! already holds, so a retry is never refused for state the first of the two calls wrote
+//! itself (the route a gateway endpoint added to each table it associated).
 //!
 //! This is the ONLY file to touch for this operation.
 //!
@@ -474,7 +483,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the current Region, so the name is what the default is read from rather than a
         // second source that could disagree with it. A name of ANOTHER Region therefore
         // reports that Region as the one hosting the service, which is what the member
-        // means, rather than the Region the request was signed for.
+        // means, rather than the Region the request was signed for: an endpoint to it is a
+        // CROSS-REGION endpoint, which is held to the types such an endpoint can be created
+        // as below.
+        let region = state::request_region(ctx.parts());
         let service_region = match input.service_region.as_deref() {
             None => service.region.clone(),
             Some(named) if state::region_name_is_well_formed(named) => named.to_string(),
@@ -540,7 +552,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         let endpoints = state::require_service_state(&*self.engine)?;
-        let region = state::request_region(ctx.parts());
         let mut store = endpoints.lock();
         // Every move the clock already owed is applied before this request reads the store,
         // so the endpoint an idempotent replay answers with is not a stale one.
@@ -554,28 +565,46 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // "… and the specified endpoint service": the name is RESOLVED against the endpoint
-        // services this caller can reach — the ones Amazon Web Services publishes in the
-        // Region the name carries, and the account's own service configurations — before any
-        // state is written ([`crate::state::endpoint_service_name_is_offered`]). One
-        // catalogue serves both this create and `DescribeVpcEndpointServices`, so a name that
-        // describe refuses as naming no service cannot have an endpoint created to it either:
-        // a typo yields EC2's own refusal rather than an endpoint to a service that does not
-        // exist, which nothing could ever reach.
-        if !state::endpoint_service_name_is_offered(&store, service_name) {
+        // services this caller can reach in the Region that HOSTS the service — the ones
+        // Amazon Web Services publishes there, and the account's own service configurations
+        // hosted there — before any state is written
+        // ([`crate::state::endpoint_service_name_is_offered`]). One catalogue serves both this
+        // create and `DescribeVpcEndpointServices`, so a name that describe refuses as naming
+        // no service cannot have an endpoint created to it either: a typo yields EC2's own
+        // refusal rather than an endpoint to a service that does not exist, which nothing
+        // could ever reach.
+        if !state::endpoint_service_name_is_offered(&store, &service_region, service_name) {
             return Err(state::invalid_service_name(service_name));
         }
 
-        // "The type of endpoint" (`VpcEndpointType`) has to be one the SERVICE is reachable
-        // through ("the type of service", `ServiceDetail$ServiceType`): a gateway endpoint
-        // reaches a service only through that service's route-table prefix list and an
-        // interface endpoint only through endpoint network interfaces the service answers
-        // on, so an endpoint of a type the service does not offer would reach nothing at
-        // all. The types come from the one catalogue the describe reports from
-        // ([`crate::state::endpoint_service_types`]), so the pair the refusal names is the
-        // pair that describe shows, and a service whose types this emulator cannot know —
-        // one another account or a Marketplace partner offers — is held to its name's form
-        // alone rather than to a type list that does not exist here.
-        if let Some(service_types) = state::endpoint_service_types(&store, service_name) {
+        // The endpoint SERVICE the name resolved to, where it is one of the ACCOUNT's own
+        // configurations rather than one the Region publishes — read through the one
+        // resolution of such a service ([`crate::state::account_endpoint_service_record_of`]),
+        // which is what the question above resolved the name against. "When a consumer
+        // creates an endpoint to your service, a connection request is sent to you" (the
+        // PrivateLink User Guide's "Manage endpoint connection requests"): an endpoint to a
+        // service with an OWNER records the connection that owner acts on, and whether the
+        // owner must accept it before the endpoint comes into service is what the
+        // configuration's `AcceptanceRequired` says.
+        let account_service =
+            state::account_endpoint_service_record_of(&store, &service_region, service_name);
+
+        // "The type of endpoint" (`VpcEndpointType`) has to be one the endpoint can REACH the
+        // service through ("the type of service", `ServiceDetail$ServiceType`): a gateway
+        // endpoint reaches a service only through that service's route-table prefix list and
+        // an interface endpoint only through endpoint network interfaces the service answers
+        // on, so an endpoint of a type the service is not available through would reach
+        // nothing at all. The types come from the one catalogue the describe reports from,
+        // narrowed to the ones an endpoint of THIS VPC's Region can be created as
+        // ([`crate::state::endpoint_types_available`]) — a service hosted in another Region is
+        // reached across Regions, which only an interface endpoint does — so the pair the
+        // refusal names is the pair that describe shows for a service of this Region, and a
+        // service whose types this emulator cannot know — one another account or a Marketplace
+        // partner offers — is held to its name's form alone rather than to a type list that
+        // does not exist here.
+        if let Some(service_types) =
+            state::endpoint_types_available(&store, &region, &service_region, service_name)
+        {
             if !service_types.contains(&endpoint_type) {
                 return Err(state::endpoint_type_mismatch(&endpoint_type, &service_types));
             }
@@ -596,6 +625,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // * the VPC has to have both DNS attributes on, which is what makes a private hosted
         //   zone resolve inside it at all.
         //
+        // BOTH are asked BELOW, after the dry-run probe: each reads a resource the request
+        // NAMED — the endpoint service's own published name, the VPC's own attributes —
+        // against what the request asked for, rather than reading the request, so they are
+        // part of carrying the create out.
+        //
         // The model publishes no DEFAULT for the member (`smithy_query(query="doc",
         // shape="CreateVpcEndpointRequest",member="PrivateDnsEnabled")` states the rule above
         // and no default), and the service's own default is ON for a service that publishes a
@@ -609,21 +643,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             && input
                 .private_dns_enabled
                 .unwrap_or(service_private_dns_name.is_some());
-        let private_dns_domain = match (private_dns_enabled, service_private_dns_name.as_deref()) {
-            (false, _) => None,
-            // A service that publishes no such name has nothing to turn on, through the one
-            // wording this crate refuses that with.
-            (true, None) => return Err(state::private_dns_unsupported_service(service_name)),
-            (true, Some(domain)) => Some(domain),
-        };
-        if private_dns_domain.is_some() {
-            let attributes = store
-                .vpc_attributes_of(&input.vpc_id)
-                .ok_or_else(|| state::invalid_vpc_id_not_found(&input.vpc_id))?;
-            if !(attributes.enable_dns_support && attributes.enable_dns_hostnames) {
-                return Err(state::private_dns_unsupported_vpc(&input.vpc_id));
-            }
-        }
+        // The domain the zone would answer, where the service publishes one at all; a service
+        // that publishes none has nothing to turn on, which is the refusal below.
+        let private_dns_domain = service_private_dns_name
+            .as_deref()
+            .filter(|_| private_dns_enabled);
+        let private_dns_has_no_domain = private_dns_enabled && service_private_dns_name.is_none();
 
         // "The IDs of the subnets in which to create endpoint network interfaces"
         // (`SubnetIds`): each subnet is what an interface's Availability Zone and address
@@ -747,9 +772,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The destination of the route a gateway endpoint adds to each of those tables: "the
         // route … uses the prefix list for the service as the destination" (same guide), and
         // the prefix lists a Region publishes are exactly the services it serves gateway
-        // endpoints for ([`crate::state::service_prefix_lists_in_region`]). A route-table
-        // association to any other name therefore names no gateway endpoint service, which
-        // is the refusal EC2 answers for a service name it does not serve.
+        // endpoints for ([`crate::state::service_prefix_lists_in_region`]). A service of
+        // another Region publishes no list here, which is why only an interface endpoint
+        // reaches one ([`crate::state::endpoint_types_available`], asked above); a name this
+        // Region publishes no list for under a type it does offer names no gateway endpoint
+        // service at all, which is the refusal EC2 answers for a service name it does not
+        // serve.
         let endpoint_prefix_list = state::service_prefix_lists_in_region(&region)
             .into_iter()
             .find(|published| published.prefix_list_name == service_name)
@@ -757,21 +785,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if !requested_route_tables.is_empty() && endpoint_prefix_list.is_none() {
             return Err(state::invalid_service_name(service_name));
         }
-        // Each named table has to have ROOM for that one route, and must not already route
-        // its destination: "the route identified by <x> already exists" and the per-table
-        // route quota are the table's own bounds, asked here — before anything is written —
-        // so an endpoint is never stored reporting a table it does not actually route to.
-        if let Some(prefix_list_id) = endpoint_prefix_list.as_deref() {
-            for route_table_id in &requested_route_tables {
-                if store.route_table_holds_destination(route_table_id, prefix_list_id) {
-                    return Err(state::route_already_exists(prefix_list_id));
-                }
-                if store.route_count(route_table_id) >= state::MAX_ROUTES_PER_ROUTE_TABLE {
-                    return Err(state::route_limit_exceeded());
-                }
-            }
-        }
-
         // "Unique, case-sensitive identifier that you provide to ensure the idempotency of
         // the request": a repeat of a request this store already served answers with the
         // endpoint it created then, and creates nothing. Compared on what the REQUEST chose
@@ -854,6 +867,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             });
         }
 
+        // Each named table has to have ROOM for that one route, and must not already route
+        // its destination: a table that already routes the service's prefix list and the
+        // per-table route quota are the table's own bounds, asked before anything is written
+        // — so an endpoint is never stored reporting a table it does not actually route to,
+        // and a request naming an occupied table BESIDE a clean one leaves the clean one
+        // untouched. The refusal names the occupied TABLE as well as the destination
+        // ([`crate::state::vpc_endpoint_route_already_exists`]), which is the only way a
+        // caller that named several tables learns which of them is the one in the way.
+        //
+        // Asked AFTER the replay above, because both questions are about what this store
+        // already holds rather than about the request: the route the FIRST of two identical
+        // calls added is exactly what the destination question would find, so asking it first
+        // would refuse the caller's own retry of a request that has already been served — the
+        // one thing a client token exists to prevent.
+        if let Some(prefix_list_id) = endpoint_prefix_list.as_deref() {
+            for route_table_id in &requested_route_tables {
+                if store.route_table_holds_destination(route_table_id, prefix_list_id) {
+                    return Err(state::vpc_endpoint_route_already_exists(
+                        route_table_id,
+                        prefix_list_id,
+                    ));
+                }
+                if store.route_count(route_table_id) >= state::MAX_ROUTES_PER_ROUTE_TABLE {
+                    return Err(state::route_limit_exceeded());
+                }
+            }
+        }
+
         // The private hosted zone this endpoint would associate answers ONE domain inside the
         // VPC, so it belongs to at most one endpoint per VPC per service: a request that is not
         // the replay answered above, and that would claim a domain another endpoint of this VPC
@@ -883,6 +924,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         if !store.has_vpc_endpoint_capacity() {
             return Err(state::vpc_endpoint_limit_exceeded());
         }
+        // An endpoint to one of the account's own services also stores the CONNECTION its
+        // owner acts on, so that store's ceiling is asked here too — before anything is
+        // written, so this create never leaves behind an endpoint whose service holds no
+        // connection for it.
+        if account_service.is_some() && !store.has_vpc_endpoint_connection_capacity(1) {
+            return Err(state::vpc_endpoint_limit_exceeded());
+        }
         // What this request would retain: the record itself and its tags (what
         // `insert_vpc_endpoint` charges), the caller-chosen policy, service name and client
         // token, and an upper bound on the derived DNS names of an interface endpoint.
@@ -910,6 +958,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Nothing has been written yet, and nothing is.
         if input.dry_run.unwrap_or(false) {
             return Err(state::dry_run_operation());
+        }
+
+        // "The private hosted zone contains a record set for the default public DNS name for
+        // the service for the Region" (`PrivateDnsEnabled`): that record set is the whole
+        // content of the zone, so a service publishing no such name has no zone to associate
+        // — through the one wording this crate refuses that with. Asked AFTER the probe
+        // above, with the VPC's attributes below: it reads the named service's own published
+        // name against what the request asked for.
+        if private_dns_has_no_domain {
+            return Err(state::private_dns_unsupported_service(service_name));
+        }
+        // "To use a private hosted zone, you must set the following VPC attributes to true:
+        // enableDnsHostnames and enableDnsSupport" (`PrivateDnsEnabled`): the zone this
+        // endpoint would associate resolves nothing inside a VPC that resolves no private
+        // names at all, so the association is refused rather than recorded as one no name
+        // would answer.
+        //
+        // Asked AFTER the dry-run probe above, for the reason the policy-support refusal
+        // below is: this reads the VPC's attributes against what the request asked for —
+        // two resources against each other — rather than reading the request, so it is part
+        // of carrying the create out. A recorded `DryRun` probe over a VPC whose attributes
+        // are off is answered `DryRunOperation`, and the real call is answered this.
+        if private_dns_domain.is_some() {
+            let attributes = store
+                .vpc_attributes_of(&input.vpc_id)
+                .ok_or_else(|| state::invalid_vpc_id_not_found(&input.vpc_id))?;
+            if !(attributes.enable_dns_support && attributes.enable_dns_hostnames) {
+                return Err(state::private_dns_unsupported_vpc(&input.vpc_id));
+            }
         }
 
         // "Indicates whether the service supports endpoint policies"
@@ -1041,13 +1118,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The record itself. It is stored in the state this call ANSWERS with — the
         // terminal one for an endpoint that stands up nothing, the non-terminal one for an
-        // endpoint whose network interfaces are still being provisioned
-        // ([`created_state`]) — and "Indicates whether the endpoint is being managed by its
+        // endpoint whose network interfaces are still being provisioned, and the one an
+        // endpoint waiting for its service's owner sits in ([`created_state`]) — and
+        // "Indicates whether the endpoint is being managed by its
         // service" (`RequesterManaged`) is false for one a caller created. Every ID LIST the
         // endpoint has is reported as a list — the ids the request named for it, empty where it
         // named none — while a member that is not a list is set only for a type that has one,
         // so a gateway endpoint does not report an address type it has none of.
-        let created_state = created_state(gateway);
+        let acceptance_required = account_service
+            .as_ref()
+            .is_some_and(|service| service.acceptance_required);
+        let created_state = created_state(gateway, acceptance_required);
         let endpoint = VpcEndpoint {
             vpc_endpoint_type: Some(endpoint_type.clone()),
             vpc_id: Some(input.vpc_id.clone()),
@@ -1114,8 +1195,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // — the same span, off the same monotonic clock, as every other move this store
         // owes. The span is never zero, so a caller that reads the endpoint straight after
         // this call still sees it `pending`. An endpoint this call already answered
-        // `available` owes no move at all ([`created_state`]).
-        if created_state != state::VPC_ENDPOINT_STATE_AVAILABLE {
+        // `available` owes no move at all, and neither does one waiting for the owner of its
+        // service to answer its connection request: that is an action rather than an instant
+        // ([`created_state`]).
+        if created_state == state::VPC_ENDPOINT_STATE_PENDING {
             store.vpc_endpoint_moves.insert(
                 endpoint_id.clone(),
                 state::PendingStateMove::starting_now(state::VPC_ENDPOINT_STATE_AVAILABLE),
@@ -1195,13 +1278,65 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 stored.dns_entries = Some(entries);
             }
         }
-        // Each endpoint network interface names the endpoint it serves, and is managed by
-        // the service rather than by the caller — "Indicates whether the interface is being
-        // managed by Amazon" (`NetworkInterface$RequesterManaged`).
-        for network_interface_id in &network_interface_ids {
-            if let Some(stored) = store.network_interfaces.get_mut(network_interface_id) {
-                stored.description = Some(format!("VPC Endpoint Interface {endpoint_id}"));
-                stored.requester_managed = Some(true);
+        // Each endpoint network interface names the endpoint it serves, is managed by the
+        // service rather than by the caller, and is HELD by the endpoint for as long as the
+        // endpoint exists — recorded through the one seam that records it
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::hold_endpoint_network_interfaces`]).
+        store.hold_endpoint_network_interfaces(&endpoint_id, &network_interface_ids);
+        // The CONNECTION the owner of the service acts on, for an endpoint to one of the
+        // account's own endpoint services: "when a consumer creates an endpoint to your
+        // service, a connection request is sent to you" (the PrivateLink User Guide's "Manage
+        // endpoint connection requests"), and that request is what
+        // `DescribeVpcEndpointConnections` reports and what
+        // `AcceptVpcEndpointConnections` / `RejectVpcEndpointConnections` act on — so an
+        // endpoint to such a service is never one its service knows nothing about. It carries
+        // the state the endpoint itself is in and the load balancers the service is behind,
+        // read off the one record describe reports each from, and goes in through the one
+        // writer of a connection, whose ceiling was asked before anything was written.
+        if let Some(service) = account_service.as_ref() {
+            let endpoint_dns_entries = store
+                .vpc_endpoints
+                .get(&endpoint_id)
+                .and_then(|stored| stored.dns_entries.clone())
+                .unwrap_or_default();
+            let behind = store.vpc_endpoint_services.get(&service.service_id);
+            let network_load_balancer_arns = behind
+                .and_then(|configuration| configuration.network_load_balancer_arns.clone())
+                .unwrap_or_default();
+            let gateway_load_balancer_arns = behind
+                .and_then(|configuration| configuration.gateway_load_balancer_arns.clone())
+                .unwrap_or_default();
+            store.insert_vpc_endpoint_connection(state::VpcEndpointConnectionSpec {
+                service_id: service.service_id.clone(),
+                vpc_endpoint_id: endpoint_id.clone(),
+                // "The ID of the Amazon Web Services account that owns the VPC endpoint"
+                // (`VpcEndpointConnection$VpcEndpointOwner`): the account this emulator
+                // serves, which is the account that just created it.
+                vpc_endpoint_owner: ::engine::emulator_account_id().to_string(),
+                vpc_endpoint_state: created_state.to_string(),
+                creation_timestamp: SystemTime::now(),
+                vpc_endpoint_region: region.clone(),
+                ip_address_type: interface.then(|| ip_address_type.to_string()),
+                dns_entries: endpoint_dns_entries,
+                network_load_balancer_arns,
+                gateway_load_balancer_arns,
+                // A payer responsibility is a setting of the endpoint something modified; a
+                // create asks for none, so the connection carries none.
+                payer_responsibilities: Vec::new(),
+                // The tags belong to the endpoint the request tagged, not to the connection
+                // its service holds for it.
+                tags: Vec::new(),
+            });
+            // A service that waived acceptance accepts it itself — "if you don't enable
+            // acceptance required, endpoint connections are automatically accepted" (the same
+            // guide) — so the connection is in the endpoint's own non-terminal state with the
+            // clock owing it `available`, exactly as the endpoint is. One the owner must
+            // answer owes nothing: that is an action rather than an instant.
+            if created_state == state::VPC_ENDPOINT_STATE_PENDING {
+                store.vpc_endpoint_connection_moves.insert(
+                    endpoint_id.clone(),
+                    state::PendingStateMove::starting_now(state::VPC_ENDPOINT_STATE_AVAILABLE),
+                );
             }
         }
         if let Some(token) = input.client_token.clone() {
@@ -1236,8 +1371,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// contrast, is only in service once the endpoint network interfaces it stood up in its
 /// subnets are, so it is answered in the non-terminal `pending` state with the move to
 /// `available` owed by the clock (see the caller).
-fn created_state(gateway: bool) -> &'static str {
-    if gateway {
+///
+/// An endpoint to a service whose owner must ACCEPT the connection is in neither: "when a
+/// consumer creates an endpoint to your service, a connection request is sent to you" (the
+/// PrivateLink User Guide's "Manage endpoint connection requests"), and until that request is
+/// answered the endpoint is `pendingAcceptance` — an ACTION rather than an instant, so
+/// nothing is owed on it and it stays there until the owner accepts or rejects it
+/// (`ComAmazonawsEc2Amazonec2State::accept_vpc_endpoint_connection` /
+/// `reject_vpc_endpoint_connection`).
+fn created_state(gateway: bool, acceptance_required: bool) -> &'static str {
+    if acceptance_required {
+        crate::state::VPC_ENDPOINT_STATE_PENDING_ACCEPTANCE
+    } else if gateway {
         crate::state::VPC_ENDPOINT_STATE_AVAILABLE
     } else {
         crate::state::VPC_ENDPOINT_STATE_PENDING
@@ -1271,7 +1416,7 @@ pub(crate) struct EndpointPlacement {
 ///
 /// AWS gives an interface endpoint endpoint-specific regional and zonal names under
 /// [`crate::state::ENDPOINT_DNS_SUFFIX`] —
-/// `<endpoint>-<suffix>.<service>.<region>.vpce.amazonaws.com` and one
+/// `<endpoint>-<suffix>.<service>.<region>.<endpoint domain>` and one
 /// `<endpoint>-<suffix>-<zone>.…` per Availability Zone its interfaces sit in, where `<suffix>`
 /// is the endpoint's own DNS suffix ([`crate::state::vpc_endpoint_dns_suffix`]) — and, when a
 /// private hosted zone was asked for, the names the SERVICE publishes: "the default public DNS

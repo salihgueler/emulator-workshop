@@ -48,6 +48,48 @@ pub const NETWORK_INTERFACE_ID_PREFIX: &str = "eni";
 /// `NetworkInterfaceAttachmentId` ids in EC2's own documentation read).
 pub const NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX: &str = "eni-attach";
 
+/// The id prefix EC2 mints the attachment of a network interface NO INSTANCE of the account
+/// holds with — one an Amazon Web Services service made, for a resource of its own, out of an
+/// address of the account's subnet (a VPC-attached function's interface, a task's, a cache
+/// node's).
+///
+/// A different KIND of attachment from the one above, and EC2 prints it in a different form
+/// (`ela-attach-…`): the attachment belongs to the service that made it, not to the account,
+/// which is why reading the prefix is enough to tell a caller that this is not an attachment
+/// it may manage ([`attachment_is_not_the_accounts_to_manage`] words that refusal with the
+/// kind). The one definition of the form, so every seam that places such an interface mints
+/// an id a reader can tell apart from an instance attachment's.
+pub const SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX: &str = "ela-attach";
+
+/// The KIND of attachment `attachment_id` names, as its printed form says: the
+/// service-managed kind for an id of that form
+/// ([`SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`]), and the instance-attachment kind for
+/// every other.
+///
+/// Read off the ID rather than off the record it resolves to, because this is what a refusal
+/// names before anything is looked up, and because the form is what a caller holding the id
+/// can see.
+#[must_use]
+pub fn network_interface_attachment_id_kind(attachment_id: &str) -> &'static str {
+    if prefixed_id_is_well_formed(
+        SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX,
+        attachment_id,
+    ) {
+        SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX
+    } else {
+        NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX
+    }
+}
+
+/// Whether `attachment_id` is an attachment of the SERVICE-MANAGED kind
+/// ([`SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`]) — the question an operation that
+/// would MANAGE the attachment asks, the account holding none of these.
+#[must_use]
+pub fn is_service_network_interface_attachment_id(attachment_id: &str) -> bool {
+    network_interface_attachment_id_kind(attachment_id)
+        == SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX
+}
+
 /// "The type of network interface. The default is interface"
 /// (`CreateNetworkInterfaceRequest$InterfaceType`) — the `NetworkInterfaceType` member an
 /// interface a caller creates without asking for another type carries
@@ -150,15 +192,20 @@ pub fn invalid_network_interface_attachment_id_malformed<E>(attachment_id: &str)
 /// Refuse a readable attachment id the account holds no attachment for: HTTP 400
 /// [`INVALID_ATTACHMENT_ID_NOT_FOUND`].
 ///
-/// Worded the way this family of refusals words one about an id of a NAMED kind — the kind,
-/// the value from the request in single quotes, and that it does not exist — which is the
-/// sentence [`invalid_network_interface_id_not_found`] carries for the interface the
-/// attachment is of.
+/// The sentence a recorded `DetachNetworkInterface` refusal of a well-formed attachment id
+/// nothing is attached under carries: the fixed `The interface attachment '`, the id the
+/// REQUEST named, and `' does not exist.` — the resource named as the ATTACHMENT of an
+/// interface, and the sentence closed with a period, where [`id_not_found_message`] names a
+/// resource kind bare and ends without one. The id is bounded by [`echoed_resource_id`] the
+/// way every refusal of this crate that echoes a caller-chosen id is.
 pub fn invalid_attachment_id_not_found<E>(attachment_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_ATTACHMENT_ID_NOT_FOUND,
         400,
-        format!("The attachment ID '{attachment_id}' does not exist"),
+        format!(
+            "The interface attachment '{}' does not exist.",
+            echoed_resource_id(attachment_id)
+        ),
     )
 }
 
@@ -190,13 +237,16 @@ pub fn primary_network_interface_cannot_be_detached<E>(
 /// resource — an interface VPC endpoint's, say — so its attachment is not the account's to
 /// take down, and the refusal is about the ATTACHMENT rather than about the interface's state.
 ///
-/// The sentence names the KIND of attachment the caller may not manage — the id PREFIX of that
-/// kind, [`NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`] — which is the form EC2 words this class
-/// of refusal in, rather than the one id the request happened to name: what the caller may not
-/// do is manage attachments of that kind at all, so the text carries no per-request value.
-pub fn attachment_is_not_the_accounts_to_manage<E>() -> Scaffolded<E> {
+/// The sentence names the KIND of attachment the caller may not manage — the id PREFIX of
+/// that kind, read off the attachment the request named
+/// ([`network_interface_attachment_id_kind`]) — which is the form EC2 words this class of
+/// refusal in, rather than the one id the request happened to name: what the caller may not do
+/// is manage attachments of that kind at all, so the text carries no per-request value beyond
+/// the kind.
+pub fn attachment_is_not_the_accounts_to_manage<E>(attachment_id: &str) -> Scaffolded<E> {
     Scaffolded::operation_not_permitted(format!(
-        "You are not allowed to manage '{NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX}' attachments."
+        "You are not allowed to manage '{kind}' attachments.",
+        kind = network_interface_attachment_id_kind(attachment_id),
     ))
 }
 
@@ -402,19 +452,64 @@ impl ComAmazonawsEc2Amazonec2State {
             .filter(|attachment| !attachment_is_detached(attachment))
     }
 
-    /// Whether `attachment_id` is a network interface attachment id this service could have
-    /// ISSUED, which is what an operation that resolves a `NetworkInterfaceAttachmentId`
-    /// reads one as.
+    /// Whether anything HOLDS the network interface `network_interface_id` — an attachment,
+    /// or the service that manages it for a resource of the account.
     ///
-    /// [`Self::id_was_issued`] under this resource's own
-    /// [`NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`]: AWS was recorded refusing a hand-written
-    /// long-form `eni-attach-…` id — a value inside the generic EC2 id form that it never
-    /// issued — with [`INVALID_NETWORK_INTERFACE_ATTACHMENT_ID_MALFORMED`] BEFORE any
-    /// attachment was looked up, so this id kind is read as the ids the service issues rather
-    /// than as anything that merely looks hexadecimal. An id it DID issue is looked up, and is
-    /// answered [`invalid_attachment_id_not_found`] when the attachment it named is gone.
+    /// A READ ONLY, and the one definition of "held" this crate has: it is what
+    /// `NetworkInterface$Status` reports ([`NETWORK_INTERFACE_STATUS_IN_USE`] against
+    /// [`NETWORK_INTERFACE_STATUS_AVAILABLE`]) and what a delete refuses
+    /// ([`network_interface_in_use`]), so the status a describe reports and the refusal a
+    /// delete answers cannot disagree about one interface.
+    ///
+    /// Two things can hold one. An ATTACHMENT does — "you must detach the network interface
+    /// before you can delete it" (`DeleteNetworkInterface`) — unless it has been taken away
+    /// ([`Self::network_interface_attachment`]). So does the SERVICE that created the
+    /// interface to serve a resource of the account, for as long as that resource exists:
+    /// "indicates whether the interface is being managed by Amazon Web Services"
+    /// (`NetworkInterface$RequesterManaged`) is exactly the interface a caller does not
+    /// manage, and the resource it serves — an interface VPC endpoint and its endpoint
+    /// network interfaces — is what releases it when that resource is deleted.
+    pub fn network_interface_is_held(&self, network_interface_id: &str) -> bool {
+        if self
+            .network_interface_attachment(network_interface_id)
+            .is_some()
+        {
+            return true;
+        }
+        self.network_interfaces
+            .get(network_interface_id)
+            .is_some_and(|interface| interface.requester_managed == Some(true))
+    }
+
+    /// Whether `attachment_id` is a network interface attachment id EC2 could have ISSUED,
+    /// which is what an operation that resolves a `NetworkInterfaceAttachmentId` reads one as.
+    ///
+    /// [`prefixed_id_is_well_formed`] under this resource's own
+    /// [`NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`]: the printed id form — the prefix and
+    /// hexadecimal digits in one of the two widths EC2 issues ids in. A value of that form the
+    /// account holds no attachment under is LOOKED UP and answered
+    /// [`invalid_attachment_id_not_found`], in BOTH widths: the recorded contract of
+    /// `DetachNetworkInterface` answers [`INVALID_ATTACHMENT_ID_NOT_FOUND`] for a
+    /// hand-written long-form `eni-attach-…` id nothing is attached under, and the sentence
+    /// that refusal carries was recorded for a SHORT-form one whose leading digit is above
+    /// zero. That supersedes the earlier reading of this id kind, which refused both as
+    /// malformed on the strength of the mint's own counter. A caller cleaning up has to be
+    /// able to read "that attachment is gone" rather than "that is not an id" — the reading
+    /// the INTERFACE the attachment is of already takes
+    /// ([`invalid_network_interface_id_not_found`]'s callers) — and
+    /// [`INVALID_NETWORK_INTERFACE_ATTACHMENT_ID_MALFORMED`] is left for a value outside the
+    /// form, which names no attachment that could ever have existed.
+    /// An id of the SERVICE-MANAGED kind
+    /// ([`SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX`]) is one EC2 issues too, so it is
+    /// well formed here as well: a caller that holds such an id — off an interface a service
+    /// attached — is told that this is not an attachment it may manage rather than that the
+    /// id it just read is not an id.
     pub fn network_interface_attachment_id_is_well_formed(&self, attachment_id: &str) -> bool {
-        self.id_was_issued(NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX, attachment_id)
+        prefixed_id_is_well_formed(NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX, attachment_id)
+            || prefixed_id_is_well_formed(
+                SERVICE_NETWORK_INTERFACE_ATTACHMENT_ID_PREFIX,
+                attachment_id,
+            )
     }
 
     /// The network interface the attachment `attachment_id` holds, or `None` when no interface
@@ -645,6 +740,85 @@ impl ComAmazonawsEc2Amazonec2State {
     }
 }
 
+/// The public hostname type a caller has CHOSEN for the interface `interface`
+/// (`ModifyPublicIpDnsNameOptions`), or `None` for one no call has chosen a type for.
+///
+/// The choice is held on the stored record's own
+/// `NetworkInterface$PublicIpDnsNameOptions$DnsHostnameType` — the member that reports it —
+/// rather than in a second map beside the interface, so a writer and the reports below cannot
+/// disagree about which type one interface answers to, and the choice goes when the interface
+/// does. The hostnames in that structure are DERIVED where the interface is reported
+/// ([`interface_public_ip_dns_name_options`]), so the stored structure carries the type alone.
+pub fn chosen_public_ip_dns_hostname_type(interface: &NetworkInterface) -> Option<&str> {
+    interface
+        .public_ip_dns_name_options
+        .as_ref()
+        .and_then(|options| options.dns_hostname_type.as_deref())
+}
+
+/// Record that the interface `interface` answers to the public hostname type `hostname_type`,
+/// which has to be a member of the modelled `PublicIpDnsOption` catalog
+/// (`crate::ops::types::PUBLIC_IP_DNS_OPTION_VALUES`) — the one write behind
+/// `ModifyPublicIpDnsNameOptions`, read back by [`chosen_public_ip_dns_hostname_type`].
+///
+/// "The public hostname type" is a single setting, so choosing one REPLACES the type chosen
+/// before it and leaves everything else about the interface — the addresses it holds and the
+/// hostnames naming them — exactly as it stands.
+pub fn choose_public_ip_dns_hostname_type(interface: &mut NetworkInterface, hostname_type: &str) {
+    interface.public_ip_dns_name_options = Some(PublicIpDnsNameOptions {
+        dns_hostname_type: Some(hostname_type.to_string()),
+        ..PublicIpDnsNameOptions::default()
+    });
+}
+
+/// The "Public hostname type options" (`PublicIpDnsNameOptions`) one stored network interface
+/// reports: the type it answers to, and the public hostnames it actually holds.
+///
+/// The ONE derivation of an interface's options, read by every report of one — the interface's
+/// own shape (`NetworkInterface$PublicIpDnsNameOptions`) and the projection of it the instance
+/// holding it carries ([`instance_network_interface_view`]) — so the two cannot disagree.
+/// Two facts meet in it:
+///
+/// * the hostnames are those of the public addresses the interface HOLDS, derived from the
+///   public hostname on the record ([`public_ip_dns_name_options`]), so no option names a
+///   hostname nothing answers to;
+/// * the type is the one a caller chose ([`chosen_public_ip_dns_hostname_type`]), and for an
+///   interface nobody has chosen one for it is the IPv4 one that names the only kind of public
+///   hostname anything here holds ([`PUBLIC_IP_DNS_OPTION_IPV4`]).
+///
+/// An interface that holds no public hostname and that nobody has chosen a type for has no
+/// options at all: there is nothing for them to report.
+pub fn interface_public_ip_dns_name_options(
+    interface: &NetworkInterface,
+) -> Option<PublicIpDnsNameOptions> {
+    let held =
+        public_ip_dns_name_options(interface.public_dns_name.as_deref().unwrap_or_default());
+    let Some(chosen) = chosen_public_ip_dns_hostname_type(interface) else {
+        return held;
+    };
+    Some(PublicIpDnsNameOptions {
+        dns_hostname_type: Some(chosen.to_string()),
+        ..held.unwrap_or_default()
+    })
+}
+
+/// One stored network interface as the operations that report the interface's OWN shape
+/// answer with it (`NetworkInterface`).
+///
+/// The stored record with the members DERIVED from the public hostname it holds filled in:
+/// the public-hostname options NAME that hostname
+/// ([`interface_public_ip_dns_name_options`]), so they are computed where the interface is
+/// reported rather than written beside the hostname by every caller that assigns, moves or
+/// releases a public address — which is what keeps the two from disagreeing. The same
+/// derivation the instance's projection of an interface takes
+/// ([`instance_network_interface_view`]).
+pub fn reported_network_interface(interface: &NetworkInterface) -> NetworkInterface {
+    NetworkInterface {
+        public_ip_dns_name_options: interface_public_ip_dns_name_options(interface),
+        ..interface.clone()
+    }
+}
+
 /// One stored network interface as the INSTANCE that holds it reports it
 /// (`Instance$NetworkInterfaces`, whose entries are `InstanceNetworkInterface`).
 ///
@@ -657,6 +831,20 @@ pub(super) fn instance_network_interface_view(
     interface: &NetworkInterface,
     attachment: &NetworkInterfaceAttachment,
 ) -> InstanceNetworkInterface {
+    // The public hostname of the address this interface holds, and the public-hostname
+    // options naming it, are members of the interface's OWN shape
+    // (`NetworkInterface$PublicDnsName` and `NetworkInterface$PublicIpDnsNameOptions`) that
+    // `InstanceNetworkInterface` declares none of, so they are handed to the one seam that
+    // renders an element this model does not declare — off the SAME stored record this
+    // projection reads everything else from, so the two reports of one interface cannot
+    // disagree about the name it answers to.
+    if let Some(network_interface_id) = interface.network_interface_id.as_deref() {
+        crate::service::recorded_response_members::hold_instance_interface_public_hostname(
+            network_interface_id,
+            interface.public_dns_name.as_deref().unwrap_or_default(),
+            interface_public_ip_dns_name_options(interface),
+        );
+    }
     // The public address the interface holds, in the shape the INSTANCE report carries it
     // in: the same stored association, which has no member for the allocation or the
     // association id — those belong to the Elastic IP address record `DescribeAddresses`
@@ -670,16 +858,11 @@ pub(super) fn instance_network_interface_view(
             public_dns_name: association.public_dns_name.clone(),
             public_ip: association.public_ip.clone(),
         };
-    // The same association as the private ADDRESS it is bound to reports it: the addressing
-    // members alone. The public DNS name belongs to the interface — it is reported once, by
-    // the interface's own association, and by the instance as its `dnsName` — so a per-address
-    // association carries none, and a client walking the addresses reads a name against the
-    // interface rather than against every address of it.
-    let address_association =
-        |association: &NetworkInterfaceAssociation| InstanceNetworkInterfaceAssociation {
-            public_dns_name: None,
-            ..interface_association(association)
-        };
+    // The same association as the INTERFACE reports: a public address is bound to one
+    // private address of the interface, and AWS reports it against both — the interface and
+    // that private address — with the same addressing members, the public hostname included.
+    // So the one stored association is projected once and read the same way wherever a
+    // client walks to it.
     InstanceNetworkInterface {
         association: interface.association.as_ref().map(interface_association),
         attachment: Some(InstanceNetworkInterfaceAttachment {
@@ -714,7 +897,7 @@ pub(super) fn instance_network_interface_view(
             addresses
                 .iter()
                 .map(|address| InstancePrivateIpAddress {
-                    association: address.association.as_ref().map(address_association),
+                    association: address.association.as_ref().map(interface_association),
                     primary: address.primary,
                     private_dns_name: address.private_dns_name.clone(),
                     private_ip_address: address.private_ip_address.clone(),
@@ -1299,8 +1482,22 @@ pub const TRANSIT_GATEWAY_STATE_MODIFYING: &str = "modifying";
 /// A transit gateway whose deletion has been asked for: the `TransitGatewayState` enum's
 /// `deleting` member (`smithy_query(query="shape",shape="TransitGatewayState")`), which is what
 /// `DeleteTransitGateway` answers with until the clock's own
-/// [`ComAmazonawsEc2Amazonec2State::transit_gateway_delete_at`] instant removes the gateway.
+/// [`ComAmazonawsEc2Amazonec2State::transit_gateway_delete_at`] instant carries the deletion
+/// out ([`TRANSIT_GATEWAY_STATE_DELETED`]).
 pub const TRANSIT_GATEWAY_STATE_DELETING: &str = "deleting";
+
+/// A transit gateway the delete has FINISHED with: the `TransitGatewayState` enum's `deleted`
+/// member, the TERMINAL state of the resource.
+///
+/// A gateway in it is still stored and still reported, which is the whole of what the member
+/// means: a state a resource is reported in is a state a read can report, so the record stays
+/// readable instead of being dropped — and that is what makes a repeat delete of a gateway the
+/// account has already deleted answer the resource in its terminal state rather than reporting
+/// an id the account never held
+/// ([`ComAmazonawsEc2Amazonec2State::finish_transit_gateway_deletion`]). It attaches nothing
+/// and carries no further work, so the account no longer HOLDS it
+/// ([`ComAmazonawsEc2Amazonec2State::transit_gateway_in_service`]).
+pub const TRANSIT_GATEWAY_STATE_DELETED: &str = "deleted";
 
 /// VPC Encryption Control being turned ON for a transit gateway: the
 /// `EncryptionStateValue` enum's `enabling` member, the transient state a modification that
@@ -1861,8 +2058,31 @@ pub fn needs_default_transit_gateway_route_table(options: Option<&TransitGateway
         && options.propagation_default_route_table_id.is_none()
 }
 
+/// The Region a stored transit gateway is in: the one its own ARN names, and
+/// [`DEFAULT_REGION`] for a record whose ARN names none.
+///
+/// `TransitGateway` carries no Region member (`smithy_query(query="shape",shape="TransitGateway")`),
+/// so a gateway's Region is read off the `TransitGatewayArn` the create built from the Region
+/// it was signed for — through the crate's one ARN reader ([`arn_region`]), so the field this
+/// takes is the field the published ARN format gives it. The ONE place that fact is derived,
+/// for every operation that has to place a gateway in a Region rather than assume the
+/// caller's: this store holds the gateways of ONE account across every Region a caller has
+/// created one in.
+pub fn transit_gateway_region(transit_gateway: &TransitGateway) -> &str {
+    transit_gateway
+        .transit_gateway_arn
+        .as_deref()
+        .and_then(arn_region)
+        .unwrap_or(DEFAULT_REGION)
+}
+
 /// Refuse a request that named a transit gateway id no transit gateway of the account has:
 /// HTTP 400 `InvalidTransitGatewayID.NotFound`.
+///
+/// This is the sentence the operations that act on the GATEWAY itself — read it, modify it,
+/// delete it, create something under it — are recorded answering. An operation that resolves
+/// a transit gateway as the TARGET of a route it is writing words the same code the way the
+/// route's other targets are worded ([`transit_gateway_route_target_not_found`]).
 pub fn invalid_transit_gateway_id_not_found<E>(transit_gateway_id: &str) -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_TRANSIT_GATEWAY_ID_NOT_FOUND,
@@ -1870,6 +2090,40 @@ pub fn invalid_transit_gateway_id_not_found<E>(transit_gateway_id: &str) -> Scaf
         format!("Transit Gateway {transit_gateway_id} was deleted or does not exist."),
     )
 }
+
+/// Refuse a ROUTE whose transit gateway target names no transit gateway of the account: HTTP
+/// 400 `InvalidTransitGatewayID.NotFound`, worded the way a route's targets are worded.
+///
+/// A route's target is reported by the MEMBER that carried it — "The <member> ID '<id>' does
+/// not exist" ([`id_not_found_message`], the sentence `gatewayId` and `routeTableId` already
+/// answer in `crate::ops::create_route`) — so the gateway the route points at is named as
+/// the request's `transitGatewayId` rather than as the gateway the transit-gateway
+/// operations above act on, and the sentence closes with a full stop as the recorded refusal
+/// of a route to a gateway that is not there does.
+///
+/// The ONE place that sentence lives: `crate::ops::create_route` and
+/// `crate::ops::replace_route` resolve a target through one function, so neither can word an
+/// unreachable gateway differently from the other. The id is the one the REQUEST sent,
+/// bounded by [`echoed_resource_id`] the way every refusal of this crate that echoes a
+/// caller-chosen id is.
+pub fn transit_gateway_route_target_not_found<E>(transit_gateway_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_TRANSIT_GATEWAY_ID_NOT_FOUND,
+        400,
+        format!(
+            "{}.",
+            id_not_found_message(
+                TRANSIT_GATEWAY_ROUTE_TARGET_KIND,
+                &echoed_resource_id(transit_gateway_id)
+            )
+        ),
+    )
+}
+
+/// How a route's refusal NAMES the transit gateway it could not reach: the request member
+/// that carried the id, the way the route's other targets name theirs (`gateway ID`,
+/// `routeTable ID`).
+pub const TRANSIT_GATEWAY_ROUTE_TARGET_KIND: &str = "transitGateway ID";
 
 /// Refuse a value that is no transit gateway id at all: HTTP 400
 /// `InvalidTransitGatewayID.Malformed`, in the sentence EC2 words for this resource —
@@ -2496,4 +2750,81 @@ pub fn associate_transit_gateway_route_table<E>(
         record,
     );
     Ok(view)
+}
+
+/// Take the association of the transit gateway attachment `transit_gateway_attachment_id`
+/// with the transit gateway route table `transit_gateway_route_table_id` down, and answer the
+/// association as it now stands.
+///
+/// The rule `DisassociateTransitGatewayRouteTable` follows — "disassociates a resource
+/// attachment from a transit gateway route table" — in [`crate::state`] beside the associating
+/// writer, so the reports of what each wrote cannot disagree:
+///
+/// * the route table must be one the account holds, and then the attachment must be
+///   ([`invalid_transit_gateway_route_table_id_not_found`],
+///   [`invalid_transit_gateway_attachment_id_not_found`]) — the same two resources
+///   [`associate_transit_gateway_route_table`] resolves, in the order the operation's members
+///   name them;
+/// * a pair the account holds no association for is refused for the STATE it is in rather
+///   than written: `IncorrectState` is the code this resource family answers a request its
+///   current state does not admit ([`incorrect_state`], the code a route table its
+///   associations still hold refuses a delete with), and nothing is written, so a caller that
+///   disassociates twice can tell the disassociation it performed from one it did not;
+/// * the disassociation puts the association into the TRANSIENT
+///   [`TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATING`] state with the clock owing it
+///   [`TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATED`] — the span is never zero, so a caller
+///   acting straight after this call still sees the association being taken down, and the
+///   route table it holds still refuses its delete — and reaching that terminal state is what
+///   REMOVES the record
+///   ([`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]), so the attachment holds
+///   no route table from then on and nothing reports an association the account no longer has.
+///
+/// A record already being taken down is answered AS IT STANDS, with nothing written and its
+/// own deadline untouched: a repeat of a call whose work is already owed to the clock must not
+/// put the terminal state further away than the first call left it.
+pub fn disassociate_transit_gateway_route_table<E>(
+    store: &mut ComAmazonawsEc2Amazonec2State,
+    transit_gateway_route_table_id: &str,
+    transit_gateway_attachment_id: &str,
+) -> Result<TransitGatewayAssociation, Scaffolded<E>> {
+    // The clock first: an association whose move has fallen due is in the state it was owed —
+    // and one the clock has finished taking down is not in the store at all — so what this
+    // call is asked against is the state the store is ACTUALLY in.
+    store.materialize_due_transitions();
+
+    if !store
+        .transit_gateway_route_tables
+        .contains_key(transit_gateway_route_table_id)
+    {
+        return Err(invalid_transit_gateway_route_table_id_not_found(
+            transit_gateway_route_table_id,
+        ));
+    }
+    if !store
+        .transit_gateway_attachments
+        .contains_key(transit_gateway_attachment_id)
+    {
+        return Err(invalid_transit_gateway_attachment_id_not_found(
+            transit_gateway_attachment_id,
+        ));
+    }
+
+    let key = (
+        transit_gateway_route_table_id.to_string(),
+        transit_gateway_attachment_id.to_string(),
+    );
+    let Some(record) = store.transit_gateway_associations.get_mut(&key) else {
+        return Err(incorrect_state(format!(
+            "{transit_gateway_attachment_id} is not associated with \
+             {transit_gateway_route_table_id}"
+        )));
+    };
+    if record.state == TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATING {
+        return Ok(record.view());
+    }
+    record.state = TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATING.to_string();
+    record.pending = Some(PendingStateMove::starting_now(
+        TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATED,
+    ));
+    Ok(record.view())
 }

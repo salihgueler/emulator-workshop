@@ -203,16 +203,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ))
         };
 
-        // Both ARN-typed members are read as ARNs before anything else is decided, the way
-        // every ARN-typed member of this service is: a value that is not an ARN at all names
-        // no resource, and the refusal states which member could not be parsed.
-        for (member, value) in [
-            ("importSourceArn", input.import_source_arn.as_str()),
-            ("importRoleArn", input.import_role_arn.as_str()),
-        ] {
-            if let Some(message) = crate::state::unparsable_arn_message(member, value) {
-                return Err(invalid(message));
-            }
+        // The role is read as an ARN before anything else is decided, the way every ARN-typed
+        // member of this service is: a value that is not an ARN at all names no resource, and
+        // the refusal states which member could not be parsed. The SOURCE is not read that
+        // way: it is the one member this operation reads as an event data store ARN
+        // specifically, and every value that is not one is refused in those terms below.
+        if let Some(message) =
+            crate::state::unparsable_arn_message("importRoleArn", &input.import_role_arn)
+        {
+            return Err(invalid(message));
         }
 
         // "The startEventTime must be less than or equal to endEventTime": the window is a
@@ -235,11 +234,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // id the caller would then poll for data nothing will move. `ctx` carries the
         // credential scope the resolution is addressed in; nothing else about the request
         // enters into it.
+        //
+        // The two ways a source can fail to name a readable store are two different refusals,
+        // because they are two different conditions:
+        //
+        // * a value in NO FORM an event data store is named by — a resource of another kind or
+        //   another service, or an event data store ARN whose resource suffix is no identifier
+        //   the owning service mints — is a defect in the VALUE the request carried, so it is
+        //   refused as the parameter it is, echoing the value back so the caller can see which
+        //   one was rejected. No store can ever answer to it, whatever is created later;
+        // * a WELL-FORMED event data store ARN the owning service holds no store under names a
+        //   resource that is simply not there, which is the modelled missing-resource refusal.
+        //   A caller may yet create that store, which is the distinction the two classes carry:
+        //   one is a request to fix, the other a resource to make.
         match crate::state::import_source::resolve(ctx, &region, &input.import_source_arn).await {
+            crate::state::import_source::ImportSource::Malformed => {
+                return Err(invalid(crate::state::invalid_event_data_store_arn_message(
+                    &input.import_source_arn,
+                )));
+            }
             crate::state::import_source::ImportSource::Absent => {
                 return Err(CreateImportTaskErrorModeled::ResourceNotFoundException(
                     ResourceNotFoundException {
-                        message: Some(crate::state::resource_not_found_message("import source")),
+                        message: Some(crate::state::resource_not_found_message(
+                            crate::state::EVENT_DATA_STORE_RESOURCE_KIND,
+                        )),
                     },
                 )
                 .into());

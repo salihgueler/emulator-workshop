@@ -9,6 +9,52 @@
 
 use super::*;
 
+impl InstanceRecord {
+    /// The state the clock owes an instance that has just reached `state`, or `None` when
+    /// `state` is the end of the move it was making.
+    ///
+    /// The ONE statement of the one pair of instance states that CHAINS: `shutting-down` is
+    /// not a state an instance stays in — an instance that is going is `terminated` a
+    /// transition span later — so a move INTO it owes that second move, exactly as the
+    /// termination a caller asks for records both halves at once
+    /// ([`ComAmazonawsEc2Amazonec2State::begin_instance_termination`]). Every other move
+    /// stands alone: the state a stop, a start or a launch owes is the end of what that call
+    /// owed.
+    ///
+    /// Read by the clock, which records the second move as it applies the first
+    /// ([`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]), and by
+    /// [`Self::owed_transitions`], so what is published about an instance and what the store
+    /// then does to it cannot disagree.
+    #[must_use]
+    pub fn state_after(state: InstanceStateName) -> Option<InstanceStateName> {
+        (state == InstanceStateName::ShuttingDown).then_some(InstanceStateName::Terminated)
+    }
+
+    /// Every state the clock still owes this instance, in the order it will reach them, each
+    /// with the instant that move falls due.
+    ///
+    /// The move recorded on the instance ([`InstanceRecord::pending_transition`]) followed by
+    /// the rest of the chain it starts ([`Self::state_after`]), one transition span apart — so
+    /// a reader that has to know where an instance is HEADED, and not only where it is, reads
+    /// it in one place. Empty for an instance the clock owes nothing.
+    #[must_use]
+    pub fn owed_transitions(&self) -> Vec<(InstanceStateName, Instant)> {
+        let mut owed: Vec<(InstanceStateName, Instant)> = Vec::new();
+        let Some(pending) = self.pending_transition.as_ref() else {
+            return owed;
+        };
+        let mut state = pending.to;
+        let mut due_at = pending.due_at;
+        owed.push((state, due_at));
+        while let Some(next) = Self::state_after(state) {
+            state = next;
+            due_at += TRANSITION_DELAY;
+            owed.push((state, due_at));
+        }
+        owed
+    }
+}
+
 impl ComAmazonawsEc2Amazonec2State {
     /// A fresh, unused `r-` reservation id.
     pub fn mint_reservation_id(&mut self) -> String {
@@ -185,13 +231,49 @@ impl ComAmazonawsEc2Amazonec2State {
             .stored_bytes
             .saturating_add(instance_payload_bytes(&record));
         let instance_id = record.instance_id.clone();
+        let ran_in_reservation = record.detail.capacity_reservation_id.clone();
         self.instances.insert(record.instance_id.clone(), record);
+        // An instance launched INTO a Capacity Reservation takes that much of its capacity:
+        // recorded here, where the instance enters the store — so no launch path can place an
+        // instance in a reservation without the reservation reporting it — and AFTER the
+        // insert, so the usage it publishes counts the instance just stored.
+        if let Some(capacity_reservation_id) = ran_in_reservation {
+            self.take_capacity_reservation_capacity(&capacity_reservation_id);
+        }
         self.mint_launched_root_volume(&instance_id);
+        // And the other Amazon EBS volumes the launch's own block device mapping names, by
+        // the same rule and in the same place ([`Self::mint_launched_data_volumes`]).
+        self.mint_launched_data_volumes(&instance_id);
         if interfaces.is_empty() {
             self.mint_launched_primary_interface(&instance_id);
             return true;
         }
         self.mint_launched_interfaces(&instance_id, interfaces)
+    }
+
+    /// How many instances of the account are RUNNING IN the Capacity Reservation
+    /// `capacity_reservation_id` names: the instances whose launch targeted it that have not
+    /// started terminating.
+    ///
+    /// "The number of instances the Amazon Web Services account currently has in the Capacity
+    /// Reservation" (`InstanceUsage$UsedInstanceCount`), read off the instances themselves —
+    /// the one place that fact lives ([`super::InstanceDetail::capacity_reservation_id`]) —
+    /// so the usage a reservation reports and the instances a describe reports for it cannot
+    /// disagree. An instance on its way to `terminated` has already given its capacity back
+    /// ([`Self::begin_instance_termination`]) and so is not counted.
+    ///
+    /// A pass over the instance store, which [`MAX_STORED_INSTANCES`] bounds.
+    pub fn instances_in_capacity_reservation(&self, capacity_reservation_id: &str) -> i32 {
+        let running = self
+            .instances
+            .values()
+            .filter(|instance| {
+                instance.detail.capacity_reservation_id.as_deref()
+                    == Some(capacity_reservation_id)
+                    && !instance.state.is_terminating()
+            })
+            .count();
+        i32::try_from(running).unwrap_or(i32::MAX)
     }
 
     /// Start the termination of the instance `instance_id` names, as of `at`, and answer the
@@ -211,6 +293,7 @@ impl ComAmazonawsEc2Amazonec2State {
         let instance = self.instances.get_mut(instance_id)?;
         let previous = instance.state;
         let placed_by = instance.spot_instance_request_id.clone();
+        let ran_in_reservation = instance.detail.capacity_reservation_id.clone();
         if !previous.is_terminating() {
             instance.state = InstanceStateName::ShuttingDown;
             instance.pending_transition =
@@ -232,6 +315,14 @@ impl ComAmazonawsEc2Amazonec2State {
                     EVENT_SUB_TYPE_TERMINATED,
                     at,
                 );
+            }
+            // An instance on its way out no longer runs in the Capacity Reservation it was
+            // launched into, so that capacity is available again. Written on the SAME
+            // idempotent arm as the move itself, so a second termination cannot give the
+            // same capacity back twice, and after the state has moved, so the usage it
+            // publishes no longer counts this instance.
+            if let Some(capacity_reservation_id) = ran_in_reservation {
+                self.release_capacity_reservation_capacity(&capacity_reservation_id);
             }
         }
         Some(previous)
@@ -407,7 +498,14 @@ impl ComAmazonawsEc2Amazonec2State {
     /// modification reaching `fulfilled` with the purchases it mints
     /// ([`Self::fulfill_due_reserved_instances_modifications`]), and a purchase whose upfront
     /// payment has settled — or whose queued purchase time has come — reaching `active`
-    /// ([`Self::activate_due_reserved_instances`]).
+    /// ([`Self::activate_due_reserved_instances`]). So is the outcome of the verification a
+    /// `StartVpcEndpointServicePrivateDnsVerification` began, which carries an endpoint
+    /// service's private DNS name out of `pendingVerification`
+    /// ([`Self::materialize_due_private_dns_name_verifications`]).
+    ///
+    /// So is the public IPv4 address Amazon maps to a RUNNING instance: the address is
+    /// released at the instant a stop completes and a fresh one assigned at the instant a
+    /// start does ([`crate::state::instance_mapped_public_ipv4`]).
     pub fn materialize_due_transitions(&mut self) {
         let now = Instant::now();
         // The one clock-owed REMOVAL: a recycled AMI whose retention period has run out was
@@ -439,20 +537,47 @@ impl ComAmazonawsEc2Amazonec2State {
         // at `terminated` has no transition left to apply, so a later sweep collects nothing
         // for it and cannot free an address a new holder has since been given.
         let mut released: Vec<String> = Vec::new();
+        // The instances whose STOP and whose START completed in this sweep: a mapped public
+        // IPv4 address is released at the first instant and a fresh one assigned at the
+        // second ([`crate::state::instance_mapped_public_ipv4`]), and both are applied after
+        // this walk because each reaches the account's interfaces as well as the instance.
+        let mut stopped: Vec<String> = Vec::new();
+        let mut started: Vec<String> = Vec::new();
         for instance in self.instances.values_mut() {
             let due = instance
                 .pending_transition
                 .as_ref()
                 .filter(|pending| now >= pending.due_at)
-                .map(|pending| pending.to);
-            if let Some(state) = due {
+                .map(|pending| (pending.to, pending.due_at, pending.reason.clone()));
+            if let Some((state, due_at, reason)) = due {
                 instance.state = state;
                 instance.pending_transition = None;
+                // The reason the move was made FOR, where the move carried one: it is the
+                // reason for the transition that has just happened, so it is recorded as that
+                // transition is applied rather than while the instance was still on its way.
+                if let Some(reason) = reason {
+                    instance.state_reason = Some(reason);
+                }
+                // The SECOND half of a move that chains: an instance that has just begun
+                // shutting down is `terminated` a span later, whether or not anybody calls
+                // again ([`InstanceRecord::state_after`], the one statement of that pair).
+                if let Some(next) = InstanceRecord::state_after(state) {
+                    instance.pending_transition = Some(PendingTransition {
+                        to: next,
+                        due_at: due_at + TRANSITION_DELAY,
+                        reason: None,
+                    });
+                }
                 // A completed termination releases the instance's primary private address:
                 // the interface that held it goes at this same instant (below), so EC2 has
                 // freed the address for reuse and a later launch may be given it.
                 if state == InstanceStateName::Terminated {
                     released.push(instance.private_ip.clone());
+                }
+                match state {
+                    InstanceStateName::Stopped => stopped.push(instance.instance_id.clone()),
+                    InstanceStateName::Running => started.push(instance.instance_id.clone()),
+                    _ => {}
                 }
             }
             // The monitoring move the clock owes the same instance: `pending` -> `enabled`
@@ -472,6 +597,23 @@ impl ComAmazonawsEc2Amazonec2State {
         for address in released {
             self.release_private_ip(&address);
         }
+        // "The public IPv4 address is released when you stop… your instance" and a new one is
+        // assigned when it starts again (the EC2 User Guide's "Public IPv4 addresses"): both
+        // were owed at the instant the move above completed, whether or not anybody called
+        // again. An Elastic IP the account allocated is left associated, which is what makes
+        // it survive a stop.
+        for instance_id in stopped {
+            self.release_mapped_public_ipv4(&instance_id);
+        }
+        for instance_id in started {
+            self.assign_mapped_public_ipv4(&instance_id);
+        }
+        // Which instances are ON a Dedicated Host follows from the states just applied: an
+        // instance that has reached `terminated` — or `stopped` — has left the host it was
+        // launched on, so the hosts' own `Instances` is recomputed here rather than left
+        // naming an instance that is no longer running. A recompute of a derived member, owed
+        // at the same instant the moves above were.
+        self.resync_dedicated_host_instances();
         // The guest boots the clock already owes: an instance that has just finished starting
         // has brought its operating system up, and one whose queued reboot fell due has
         // brought it up again. Applied after the state moves above, so an instance that
@@ -485,6 +627,12 @@ impl ComAmazonawsEc2Amazonec2State {
         // called again, and with them the subnet addresses and security group references
         // they held.
         self.delete_interfaces_of_terminated_instances();
+        // And it no longer holds the EBS volumes it was launched with either: "indicates
+        // whether the volume is deleted on instance termination"
+        // (`EbsBlockDevice$DeleteOnTermination`) was answered at that same instant, so a
+        // volume marked for it is gone from the account's volume store and a volume marked
+        // otherwise is attached to nothing.
+        self.release_volumes_of_terminated_instances();
         let vpcs = &mut self.vpcs;
         self.vpc_available_at.retain(|vpc_id, due_at| {
             if now < *due_at {
@@ -548,6 +696,15 @@ impl ComAmazonawsEc2Amazonec2State {
                 Some(ManagedPrefixListMove::Settled(state)) => {
                     record.view.state = Some(state.to_string());
                     record.pending = None;
+                    // The entry set a modification or a restore accepted comes into force
+                    // with the state it settles into, and so does the version it is the
+                    // entry set of: "adding or removing entries in a prefix list creates a
+                    // new version of the prefix list", and that version is created when the
+                    // change is carried out rather than when it was asked for.
+                    if let Some(revision) = record.pending_revision.take() {
+                        record.entries = revision.entries;
+                        record.view.version = Some(revision.version);
+                    }
                 }
                 Some(ManagedPrefixListMove::Removed) => deleted.push(prefix_list_id.clone()),
                 None => {}
@@ -764,6 +921,9 @@ impl ComAmazonawsEc2Amazonec2State {
         // `associating` is `associated` once its due instant has passed, whether or not
         // anybody called again — the same contract as a `pending` VPC's move above.
         self.materialize_due_client_vpn_target_networks(now);
+        // A Client VPN endpoint `DeleteClientVpnEndpoint` answered as `deleting` is `deleted`
+        // once its due instant has passed, on the same contract.
+        self.materialize_due_client_vpn_endpoints(now);
         // A route `CreateClientVpnRoute` answered as `creating` is `active` once its due
         // instant has passed, whether or not anybody called again — the same contract as the
         // target network association above.
@@ -772,6 +932,10 @@ impl ComAmazonawsEc2Amazonec2State {
         // `terminated` once its due instant has passed, whether or not anybody called again —
         // the same contract as the route above.
         self.materialize_due_client_vpn_connections(now);
+        // An authorization rule `AuthorizeClientVpnIngress` answered as `authorizing` is
+        // `active` once its due instant has passed, whether or not anybody called again —
+        // the same contract as the client connection above.
+        self.materialize_due_client_vpn_authorization_rules(now);
         // An IPAM pool `CreateIpamPool` answered as `create-in-progress` reaches
         // `create-complete` once its due instant has passed, whether or not anybody called —
         // the same contract as the `pending` VPC above, and the reason the pool's due
@@ -844,6 +1008,10 @@ impl ComAmazonawsEc2Amazonec2State {
                 // The transition is applied once; nothing is owed on this resolver any more.
                 false
             });
+        // A resolver `ModifyIpamPrefixListResolver` answered as `modify-in-progress` reaches
+        // `modify-complete` once its due instant has passed, whether or not anybody called —
+        // the same contract as its creation above, on the same clock.
+        self.materialize_due_ipam_prefix_list_resolver_modifications(now);
         // A resolver `DeleteIpamPrefixListResolver` answered as `delete-in-progress` reaches
         // `delete-complete` once its due instant has passed, whether or not anybody called —
         // the other end of the same resolver's life, owed and applied exactly as its creation
@@ -853,24 +1021,27 @@ impl ComAmazonawsEc2Amazonec2State {
         // `create-in-progress` reaches `create-complete` once its due instant has passed,
         // whether or not anybody called — the same contract as the scope above, and the reason
         // the target's due instant is kept beside the target rather than on the modelled shape.
-        let resolver_targets = &mut self.ipam_prefix_list_resolver_targets;
-        self.ipam_prefix_list_resolver_target_create_complete_at
-            .retain(|target_id, due_at| {
-                if now < *due_at {
-                    return true;
-                }
-                if let Some(target) = resolver_targets.get_mut(target_id) {
-                    if target.state.as_deref()
-                        == Some(IPAM_PREFIX_LIST_RESOLVER_TARGET_STATE_CREATE_IN_PROGRESS)
-                    {
-                        target.state = Some(
-                            IPAM_PREFIX_LIST_RESOLVER_TARGET_STATE_CREATE_COMPLETE.to_string(),
-                        );
-                    }
-                }
-                // The transition is applied once; nothing is owed on this target any more.
-                false
-            });
+        // Reaching it is also when the target SYNCHRONIZES the prefix list it was created
+        // against, which is what records the version it synchronized
+        // ([`Self::complete_ipam_prefix_list_resolver_target_creation`]) — so the due ids are
+        // collected first and each move applied through that one seam.
+        let due_targets: Vec<String> = self
+            .ipam_prefix_list_resolver_target_create_complete_at
+            .iter()
+            .filter(|(_, due_at)| now >= **due_at)
+            .map(|(target_id, _)| target_id.clone())
+            .collect();
+        for target_id in due_targets {
+            // The transition is applied once; nothing is owed on this target any more.
+            self.ipam_prefix_list_resolver_target_create_complete_at
+                .remove(&target_id);
+            self.complete_ipam_prefix_list_resolver_target_creation(&target_id);
+        }
+        // A target `ModifyIpamPrefixListResolverTarget` answered as `modify-in-progress` reaches
+        // `modify-complete` once its due instant has passed, whether or not anybody called —
+        // the same contract as its creation above, on the same clock, and it synchronizes the
+        // version the modification left it configured for.
+        self.materialize_due_ipam_prefix_list_resolver_target_modifications(now);
         // A resource discovery `CreateIpamResourceDiscovery` answered as `create-in-progress`
         // reaches `create-complete` once its due instant has passed, whether or not anybody
         // called — the same contract as the scope above. The DEFAULT discovery of an IPAM is
@@ -1258,6 +1429,14 @@ impl ComAmazonawsEc2Amazonec2State {
                 }
                 false
             });
+        // A route server association `DisassociateRouteServer` answered `disassociating` is
+        // GONE at its own due instant: the disassociation was carried out at that instant
+        // whether or not anybody called, and a pair it has taken apart is not an association
+        // the account holds — which is also what gives its slot in the store's record
+        // ceiling back. The record holds no caller-supplied bytes, so there is nothing to
+        // give back to the byte budget.
+        self.route_server_associations
+            .retain(|_, record| !record.disassociation_settled_at(now));
         // A secondary subnet goes down the same way: `DeleteSecondarySubnet` answers it in
         // the non-terminal `delete-in-progress` state with its IPv4 CIDR blocks
         // `disassociating`, so the clock owes it `delete-complete` with those blocks
@@ -1318,25 +1497,58 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         // The end of a path analysis `StartNetworkInsightsAnalysis` answered as `running`,
         // on the same contract as the access scope analysis above: at its due instant the
-        // analysis reaches the terminal `AnalysisStatus` the start recorded for it, whether
-        // or not anybody called again.
-        for record in self.network_insights_analyses.values_mut() {
-            let Some(pending) = record
-                .pending
-                .as_ref()
-                .filter(|pending| now >= pending.due_at)
-                .cloned()
-            else {
+        // analysis reaches its terminal `AnalysisStatus`, whether or not anybody called
+        // again. The analyses due are collected first because reading the VERDICT of one
+        // borrows the networks it traces.
+        let due_analyses: Vec<(String, &'static str, String)> = self
+            .network_insights_analyses
+            .iter()
+            .filter_map(|(analysis_id, record)| {
+                let pending = record.pending.as_ref().filter(|pending| now >= pending.due_at)?;
+                Some((
+                    analysis_id.clone(),
+                    pending.to,
+                    record
+                        .view
+                        .network_insights_path_id
+                        .clone()
+                        .unwrap_or_default(),
+                ))
+            })
+            .collect();
+        for (analysis_id, owed, path_id) in due_analyses {
+            // The verdict is read off the network as it stands at the due instant — the
+            // security groups, network ACLs and routes the path runs through — so an analysis
+            // reports what the stored network does to its packet.
+            let traced = (owed == ANALYSIS_STATUS_SUCCEEDED)
+                .then(|| self.trace_stored_network_insights_path(&path_id))
+                .flatten();
+            let Some(record) = self.network_insights_analyses.get_mut(&analysis_id) else {
                 continue;
             };
-            record.view.status = Some(pending.to.to_string());
-            record.view.status_message =
-                Some(PATH_ANALYSIS_UNSUPPORTED_STATUS_MESSAGE.to_string());
-            // "Indicates whether the destination is reachable from the source"
-            // (`NetworkInsightsAnalysis$NetworkPathFound`): nothing traced this path, so
-            // whether it is reachable was never determined, and a boolean either way would
-            // be a result no engine produced. It stays absent, as do the path components,
-            // the explanations and the hints that only a trace could fill in.
+            match traced {
+                Some(trace) => {
+                    record.view.status = Some(ANALYSIS_STATUS_SUCCEEDED.to_string());
+                    // "The status message, if the status is `failed`"
+                    // (`NetworkInsightsAnalysis$StatusMessage`): this analysis produced a
+                    // result, so there is no failure to report.
+                    record.view.status_message = None;
+                    // "Indicates whether the destination is reachable from the source"
+                    // (`$NetworkPathFound`), with the components the trace walked and the
+                    // explanation of a packet that stopped at one of them.
+                    record.view.network_path_found = Some(trace.network_path_found);
+                    record.view.forward_path_components = Some(trace.forward_path_components);
+                    record.view.explanations = Some(trace.explanations);
+                }
+                None => {
+                    // A path this emulator does not trace: the analysis ends carrying the
+                    // reason it has no result rather than a verdict nothing computed, and the
+                    // path components, the explanations and the hints stay absent with it.
+                    record.view.status = Some(ANALYSIS_STATUS_FAILED.to_string());
+                    record.view.status_message =
+                        Some(PATH_ANALYSIS_UNSUPPORTED_STATUS_MESSAGE.to_string());
+                }
+            }
             record.pending = None;
         }
         // Each IPAM whose `create-complete` has fallen due, with the scopes, resource
@@ -1384,10 +1596,11 @@ impl ComAmazonawsEc2Amazonec2State {
         self.materialize_due_ipam_scope_deletions(now);
         // The resources whose own record carries the move the clock owes it
         // ([`PendingStateMove`]): a transit gateway attachment an acceptance or a rejection
-        // left transient, one subnet association of a multicast domain, a route table
-        // announcement a delete started on, and a BYOIP range whose advertisement was asked
-        // for. Each move was due at its instant whether or not anybody called, so applying
-        // it here changes nothing a later caller would not have seen anyway.
+        // left transient, a multicast domain a create left `pending` and one subnet
+        // association of such a domain, a route table announcement a delete started on, and a
+        // BYOIP range whose advertisement was asked for. Each move was due at its instant
+        // whether or not anybody called, so applying it here changes nothing a later caller
+        // would not have seen anyway.
         for record in self.transit_gateway_attachments.values_mut() {
             if let Some(state) = record
                 .pending
@@ -1400,6 +1613,17 @@ impl ComAmazonawsEc2Amazonec2State {
             }
         }
         for domain in self.transit_gateway_multicast_domains.values_mut() {
+            // The domain's OWN move first: one a create answered `pending` is `available`
+            // once its due instant has passed, whether or not anybody called.
+            if let Some(state) = domain
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.due_by(now))
+                .map(str::to_string)
+            {
+                domain.state = state;
+                domain.pending = None;
+            }
             for association in &mut domain.associations {
                 if let Some(state) = association
                     .pending
@@ -1466,18 +1690,40 @@ impl ComAmazonawsEc2Amazonec2State {
                 }
             }
         }
+        // A policy table a `DeleteTransitGatewayPolicyTable` left `deleting` was GONE at the
+        // instant that call recorded for it, with the entries held in it — whether or not
+        // anybody called again. Removed rather than parked in a terminal state, for the reason
+        // [`Self::begin_transit_gateway_policy_table_deletion`] gives: a deleted policy table
+        // is one `DescribeTransitGatewayPolicyTables` stops carrying.
+        self.materialize_due_transit_gateway_policy_table_deletions(now);
         // One attachment's association with a ROUTE table, which
         // `AssociateTransitGatewayRouteTable` leaves in the transient `associating` state
         // with `associated` owed: the same contract as the policy table associations above.
-        for association in self.transit_gateway_associations.values_mut() {
+        // The other direction ends the record rather than moving it: an association
+        // `DisassociateTransitGatewayRouteTable` left `disassociating` has REACHED
+        // `disassociated` once that move falls due, and a disassociated association is one
+        // the account no longer holds — so the record goes, giving its bytes back, whether or
+        // not anybody calls again. That is what frees its attachment to be associated again
+        // and its route table to be deleted.
+        let mut taken_down: Vec<(String, String)> = Vec::new();
+        for (key, association) in &mut self.transit_gateway_associations {
             if let Some(state) = association
                 .pending
                 .as_ref()
                 .and_then(|pending| pending.due_by(now))
                 .map(str::to_string)
             {
+                if state == TRANSIT_GATEWAY_ASSOCIATION_STATE_DISASSOCIATED {
+                    taken_down.push(key.clone());
+                    continue;
+                }
                 association.state = state;
                 association.pending = None;
+            }
+        }
+        for key in taken_down {
+            if self.transit_gateway_associations.remove(&key).is_some() {
+                self.release_stored_bytes(STORED_RECORD_OVERHEAD_BYTES);
             }
         }
         // A metering policy `CreateTransitGatewayMeteringPolicy` left `pending`: it reaches
@@ -1907,6 +2153,11 @@ impl ComAmazonawsEc2Amazonec2State {
                 }
             }
         }
+        // The outcome of a verification a `StartVpcEndpointServicePrivateDnsVerification`
+        // began: the private DNS name of an endpoint service is out of
+        // `pendingVerification` once its instant has passed, whether or not anybody called
+        // again — the same contract, on the same clock, as the moves above.
+        self.materialize_due_private_dns_name_verifications(now);
         // A NAT gateway address an association or an assignment left in a transient
         // `NatGatewayAddressStatus` reaches its terminal status once its instant has
         // passed, whether or not anybody called again — the same contract as the moves
@@ -1950,6 +2201,12 @@ impl ComAmazonawsEc2Amazonec2State {
             // The move is applied once; nothing is owed on this gateway any more.
             false
         });
+        // The end of the drain an `UnassignPrivateNatGatewayAddress` started: the private
+        // address it took out of service is RELEASED once its wait has run out, whether or
+        // not anybody called again — "A private IP address will only be released at the end
+        // of MaxDrainDurationSeconds" — which takes it off the gateway and hands it back to
+        // the subnet's pool.
+        self.release_drained_nat_gateway_addresses(now);
         // An Elastic IP address transfer the clock has taken past the end of what the
         // source account is shown: the offer expired and ownership returned to that
         // account, or an accepted transfer's 14 days of visibility ran out. Both were due
@@ -2184,18 +2441,11 @@ impl ComAmazonawsEc2Amazonec2State {
     /// belongs to is no longer one of the instance's — the same reading
     /// [`Self::network_interface_attachment`] takes.
     pub fn instance_network_interfaces(&self, instance_id: &str) -> Vec<InstanceNetworkInterface> {
-        let Some(held) = self.network_interfaces_by_instance.get(instance_id) else {
-            return Vec::new();
-        };
-        let mut attached: Vec<(i32, InstanceNetworkInterface)> = held
-            .iter()
-            .filter_map(|network_interface_id| {
-                let interface = self.network_interfaces.get(network_interface_id)?;
-                let attachment = interface
-                    .attachment
-                    .as_ref()
-                    .filter(|attachment| !attachment_is_detached(attachment))
-                    .filter(|attachment| attachment.instance_id.as_deref() == Some(instance_id))?;
+        let mut attached: Vec<(i32, InstanceNetworkInterface)> = self
+            .attached_network_interface_records(instance_id)
+            .into_iter()
+            .filter_map(|interface| {
+                let attachment = interface.attachment.as_ref()?;
                 Some((
                     attachment.device_index.unwrap_or_default(),
                     instance_network_interface_view(interface, attachment),
@@ -2320,10 +2570,17 @@ impl ComAmazonawsEc2Amazonec2State {
             // Documented on `Instance$privateDnsName`: the private hostname names the
             // private address the instance HOLDS, which is assigned by the launch, so the
             // name is reported from the launch's own answer on. A TERMINATED instance holds
-            // no address any more (its interfaces were deleted with it), so it reports no
-            // name for one either.
-            private_dns_name: (instance.state != InstanceStateName::Terminated)
-                .then(|| instance.private_dns_name.clone()),
+            // no address any more (its interfaces were deleted with it), so it has no name
+            // for one either — reported as the EMPTY name rather than left out, which is
+            // what EC2 renders for an instance that has none while it still reports the
+            // instance at all.
+            private_dns_name: Some(
+                if instance.state == InstanceStateName::Terminated {
+                    String::new()
+                } else {
+                    instance.private_dns_name.clone()
+                },
+            ),
             public_ip_address: instance.public_ip.clone(),
             launch_time: Some(system_time_to_date_time(instance.launch_time)),
             ami_launch_index: Some(instance.ami_launch_index),
@@ -2460,6 +2717,13 @@ impl ComAmazonawsEc2Amazonec2State {
             "instance-state-code" => single(Some(instance.state.code().to_string())),
             "instance-state-name" => single(Some(instance.state.as_str().to_string())),
             "instance-type" => single(Some(instance.instance_type.clone())),
+            // "capacity-reservation-id - The ID of the Capacity Reservation into which the
+            // instance was launched" (`DescribeInstancesRequest$Filters`): read off the same
+            // member the instance report carries (`Instance$CapacityReservationId`), so a
+            // filter and a report cannot disagree about which reservation an instance runs
+            // in. An instance whose launch targeted none holds no value for it, so a filter
+            // naming one selects only instances that do.
+            "capacity-reservation-id" => single(instance.detail.capacity_reservation_id.clone()),
             // "instance.group-id - The ID of the security group for the instance" and
             // "instance.group-name - The name of the security group for the instance"
             // (`DescribeInstancesRequest$Filters`): read off the SAME projection the
@@ -2571,6 +2835,17 @@ impl ComAmazonawsEc2Amazonec2State {
             // that are in one.
             "vpc-id" => single(self.instance_vpc_id_of(instance, attached)),
             "tag-key" => Some(instance.tags.keys().cloned().collect()),
+            // "tag-value - The value of a tag assigned to the resource": the values of the
+            // instance's own tags, the companion of `tag-key` beside it.
+            "tag-value" => Some(instance.tags.values().cloned().collect()),
+            // "group-id" and "group-name": the EC2-Classic group filters, which read a
+            // reservation's own group list (`Reservation$Groups`) — the member AWS documents
+            // as "not supported" and which every reservation of this store reports EMPTY,
+            // because a VPC instance's groups live on its primary network interface and are
+            // filtered by `instance.group-id` / `instance.group-name` above. So a request
+            // naming one is answered with the instances it selects, which is none, rather
+            // than refused.
+            "group-id" | "group-name" => Some(Vec::new()),
             // The `network-interface.*` family: the members of the interfaces attached to
             // this instance, each read off the SAME projection the instance report carries
             // ([`Self::instance_network_interfaces`]), so a filter cannot select on
@@ -2765,15 +3040,32 @@ impl ComAmazonawsEc2Amazonec2State {
         let needs_interfaces = filters
             .iter()
             .any(|filter| filter_reads_network_interfaces(&filter.name));
-        let attached = if needs_interfaces {
-            let held = self.instance_network_interfaces(&instance.instance_id);
-            if !budget.spend_steps(u64::try_from(held.len()).unwrap_or(u64::MAX)) {
-                return false;
-            }
-            held
-        } else {
-            Vec::new()
+        // And the instance's own REPORT, for the filters answered off it
+        // ([`filter_reads_instance_report`]): projected ONCE per instance here, like the
+        // interfaces above and charged like them, because a projection per filter would
+        // multiply the store's ceilings by the filter count. A request whose filters all read
+        // the stored record pays for no projection at all.
+        let reported = filters
+            .iter()
+            .any(|filter| filter_reads_instance_report(&filter.name))
+            .then(|| self.instance_view(instance));
+        let attached = match &reported {
+            // The report already carries this instance's interfaces, projected from the same
+            // store, so the record-based filters read them off it rather than scanning for
+            // them a second time.
+            Some(view) => view.network_interfaces.clone().unwrap_or_default(),
+            None if needs_interfaces => self.instance_network_interfaces(&instance.instance_id),
+            None => Vec::new(),
         };
+        // The interfaces, and the whole report's own projection, are each charged to the same
+        // budget: the report costs more than one interface to assemble, so it is charged a
+        // step of its own beside them, and the PRODUCT of stored instances and filters stays
+        // bounded however the caller combines them.
+        let projections = u64::from(reported.is_some())
+            .saturating_add(u64::try_from(attached.len()).unwrap_or(u64::MAX));
+        if !budget.spend_steps(projections) {
+            return false;
+        }
         filters.iter().all(|filter| {
             // One step per FILTER as well as per candidate, so the filter count cannot
             // multiply this instance's projections for free however many filters one
@@ -2781,9 +3073,22 @@ impl ComAmazonawsEc2Amazonec2State {
             if !budget.spend() {
                 return false;
             }
-            let Some(held) = self.filter_values(reservation, instance, &filter.name, &attached)
-            else {
-                return false;
+            let held = match self.filter_values(reservation, instance, &filter.name, &attached) {
+                Some(values) => values,
+                // A name the stored record does not resolve is one the REPORT answers, read
+                // off the projection made above.
+                None => {
+                    let Some(values) = reported.as_ref().and_then(|view| {
+                        self.reported_instance_filter_values(
+                            view,
+                            &instance.instance_id,
+                            &filter.name,
+                        )
+                    }) else {
+                        return false;
+                    };
+                    values
+                }
             };
             filter.patterns.iter().any(|pattern| {
                 held.iter()
@@ -2849,12 +3154,20 @@ impl CompiledFilter {
 
 /// Whether this slice resolves `name` as a `DescribeInstances` filter.
 ///
+/// The documented catalog: the names read off the stored record
+/// ([`SUPPORTED_INSTANCE_FILTERS`]) and those read off the instance report
+/// ([`REPORTED_INSTANCE_FILTERS`]). Every name EC2 documents for the operation is resolved —
+/// a request carrying one is answered with the instances whose value matches, and with an
+/// empty reservation set when none does — so only a name the operation does not document is
+/// refused.
+///
 /// A `tag:` prefix with no key names no tag, so it is as undocumented as any other
 /// misspelling — the same reading every other describe of this service takes.
 pub fn filter_name_supported(name: &str) -> bool {
     name.strip_prefix(TAG_FILTER_PREFIX)
         .is_some_and(|key| !key.is_empty())
         || SUPPORTED_INSTANCE_FILTERS.contains(&name)
+        || filter_reads_instance_report(name)
 }
 
 /// The Region an instance runs in: the Region of its own Availability Zone.
@@ -2895,8 +3208,27 @@ pub fn instance_payload_bytes(record: &InstanceRecord) -> usize {
             .placement_group_name
             .as_ref()
             .map_or(0, String::len)
+        + record
+            .detail
+            .host_resource_group_arn
+            .as_ref()
+            .map_or(0, String::len)
         + tag_bytes(&record.tags)
+        // The tags the launch asked for on the resources it creates beside the instance are
+        // caller-chosen too, and the record holds them for the store's writers of those
+        // resources to read ([`InstanceRecord::launched_volume_tags`]), so the copy on THIS
+        // record is charged here — each resource's own copy is charged by the writer that
+        // stores it.
+        + tag_list_bytes(&record.launched_volume_tags)
+        + tag_list_bytes(&record.launched_interface_tags)
         + root_block_device_bytes(record.root_block_device.as_ref())
+        // The other Amazon EBS devices the launch resolved count the same way: each is a
+        // device the REQUEST named, cloned onto every instance the launch mints.
+        + record
+            .data_block_devices
+            .iter()
+            .map(|(device_name, ebs)| device_name.len() + root_block_device_bytes(Some(ebs)))
+            .sum::<usize>()
         + record
             .security_groups
             .iter()

@@ -27,14 +27,17 @@
 use std::time::Instant;
 
 use crate::ops::types::{
-    CAPACITY_RESERVATION_PREFERENCE_VALUES, CapacityReservationSpecificationResponse, CpuOptions,
+    AMD_SEV_SNP_SPECIFICATION_VALUES, CAPACITY_RESERVATION_PREFERENCE_VALUES,
+    CapacityReservationSpecificationResponse,
+    CapacityReservationTargetResponse, CpuOptions, CpuOptionsRequest,
     EbsInstanceBlockDevice, EnclaveOptions, EnclaveOptionsRequest, HOSTNAME_TYPE_VALUES,
     HTTP_TOKENS_STATE_VALUES, HibernationOptions, INSTANCE_AUTO_RECOVERY_STATE_VALUES,
     INSTANCE_BANDWIDTH_WEIGHTING_VALUES, INSTANCE_METADATA_ENDPOINT_STATE_VALUES,
     INSTANCE_METADATA_PROTOCOL_STATE_VALUES, INSTANCE_METADATA_TAGS_STATE_VALUES, Instance,
     InstanceBlockDeviceMapping, InstanceMaintenanceOptions, InstanceMaintenanceOptionsRequest,
     InstanceMetadataOptionsRequest, InstanceMetadataOptionsResponse,
-    InstanceNetworkPerformanceOptions, InstanceNetworkPerformanceOptionsRequest, Placement,
+    InstanceNetworkPerformanceOptions, InstanceNetworkPerformanceOptionsRequest,
+    NESTED_VIRTUALIZATION_SPECIFICATION_VALUES, Placement,
     PrivateDnsNameOptionsRequest, PrivateDnsNameOptionsResponse, RequestLaunchTemplateData,
     SHUTDOWN_BEHAVIOR_VALUES, TENANCY_VALUES,
 };
@@ -48,7 +51,8 @@ use super::{
     IMDS_SUPPORT_V2, ImageSpec, InstanceRecord, InstanceStateName, MAX_METADATA_HOP_LIMIT,
     MIN_METADATA_HOP_LIMIT,
     TRANSITION_DELAY, catalog_member, due_instant, echoed_resource_id, image_creation_time,
-    instance_type_record, invalid_parameter_value, region_of_zone_name, supported_boot_modes,
+    instance_type_record, invalid_parameter_combination, invalid_parameter_value,
+    region_of_zone_name, supported_boot_modes,
     unmanaged_operator,
     zone_id_for_zone_name,
 };
@@ -57,6 +61,16 @@ use super::{
 /// successfully applied on the instance"
 /// (`InstanceMetadataOptionsResponse$State`).
 pub const METADATA_OPTIONS_STATE_APPLIED: &str = "applied";
+
+/// The value an INSTANCE's `Platform` reports for a Windows instance: "this value is
+/// `windows` for Windows instances; otherwise, it is empty" (`Instance$Platform`).
+///
+/// The lower-case word the member's own documentation publishes, which is also the one the
+/// `platform` filter of every instance read documents ("to list only Windows instances, use
+/// `windows`") — the modelled `PlatformValues` spells its enum member `Windows`, which is
+/// the value an IMAGE reports ([`super::IMAGE_PLATFORM_WINDOWS`]), so the two spellings live
+/// one beside the other rather than one being derived from the other by case folding.
+pub const INSTANCE_PLATFORM_WINDOWS: &str = "windows";
 
 /// `InstanceMetadataOptionsState`'s `pending`: "the metadata options are being updated and
 /// the instance is not ready to process metadata traffic with the new selection"
@@ -103,11 +117,25 @@ pub const DEFAULT_METADATA_HOP_LIMIT: i32 = MIN_METADATA_HOP_LIMIT;
 /// runs on single-tenant hardware" (`Placement$Tenancy`).
 pub const TENANCY_DEFAULT: &str = "default";
 
+/// `HostTenancy`'s `host`: an instance that runs on a Dedicated Host of the account — the one
+/// tenancy a host resource group or an affinity for a host makes sense under, and the one a
+/// tenancy change cannot leave ("you can't change the tenancy from `host` to `dedicated` or
+/// `default`", `ModifyInstancePlacementRequest$Tenancy`).
+pub const TENANCY_HOST: &str = "host";
+
 /// `CapacityReservationPreference`'s `open`: "the instance can run in any `open` Capacity
 /// Reservation that has matching attributes" — and the preference of a launch that named
 /// none, "the instance's Capacity Reservation preference defaults to open"
 /// (`RunInstancesRequest$CapacityReservationSpecification`).
 pub const CAPACITY_RESERVATION_PREFERENCE_OPEN: &str = "open";
+
+/// `CapacityReservationPreference`'s `capacity-reservations-only`: "the instance will only
+/// run in a Capacity Reservation or Capacity Reservation group. If capacity isn't available,
+/// the instance will fail to launch" — the ONE preference a launch may name beside a
+/// `CapacityReservationTarget`: "you can only specify `CapacityReservationPreference` and
+/// `CapacityReservationTarget` if the `CapacityReservationPreference` is
+/// `capacity-reservations-only`" (`CapacityReservationSpecification`).
+pub const CAPACITY_RESERVATION_PREFERENCE_ONLY: &str = "capacity-reservations-only";
 
 /// `InstanceAutoRecoveryState`'s `default`: Amazon EC2's own recovery behaviour, which is
 /// what an instance whose launch asked for nothing else has
@@ -177,12 +205,41 @@ pub struct InstanceDetail {
     pub instance_initiated_shutdown_behavior: &'static str,
     /// `CapacityReservationSpecificationResponse$CapacityReservationPreference`.
     pub capacity_reservation_preference: &'static str,
+    /// The Capacity Reservation this instance was launched INTO
+    /// (`Instance$CapacityReservationId`), or `None` for an instance whose launch targeted
+    /// none.
+    ///
+    /// The id the launch TARGETED, already resolved against the reservation store by the
+    /// handler that served the launch — so an instance never reports a reservation the
+    /// account does not hold. Fixed-size: the value is an id of the form
+    /// [`super::capacity_reservation_id_is_well_formed`] admits rather than text the caller
+    /// chose the length of.
+    pub capacity_reservation_id: Option<String>,
     /// `InstanceMaintenanceOptions$AutoRecovery`.
     pub auto_recovery: &'static str,
+    /// `InstanceMaintenanceOptions$RebootMigration` — the reboot-migration behaviour the
+    /// instance carries, which a launch cannot name (`InstanceMaintenanceOptionsRequest`
+    /// declares only `AutoRecovery`) and `ModifyInstanceMaintenanceOptions` writes.
+    pub reboot_migration: &'static str,
     /// `InstanceNetworkPerformanceOptions$BandwidthWeighting`.
     pub bandwidth_weighting: &'static str,
     /// `Placement$Tenancy`.
     pub tenancy: &'static str,
+    /// "The affinity setting for the instance on the Dedicated Host" (`Placement$Affinity`),
+    /// or `None` for an instance nothing has set one for — which is every instance a launch
+    /// mints, the member being one `ModifyInstancePlacement` writes rather than one a launch
+    /// carries. A catalog member of the modelled `Affinity` enum, never the request's text.
+    pub affinity: Option<&'static str>,
+    /// "The number of the partition that the instance is in"
+    /// (`Placement$PartitionNumber`), or `None` for an instance in no partition — already
+    /// checked against the partition count of the group it is in by the writer, so the
+    /// instance never reports a partition its group does not have.
+    pub partition_number: Option<i32>,
+    /// "The ARN of the host resource group in which to launch the instances"
+    /// (`Placement$HostResourceGroupArn`), or `None` for an instance in none. Caller-chosen
+    /// text, so it is charged against the store's byte budget by
+    /// [`super::instance_payload_bytes`] like every other such string of the record.
+    pub host_resource_group_arn: Option<String>,
     /// The NAME of the placement group the launch put the instance in
     /// (`Placement$GroupName`), or `None` for an instance in none. Stored as the caller's
     /// own text because that is what the member is — a name the account chose — and charged
@@ -190,6 +247,34 @@ pub struct InstanceDetail {
     /// caller-chosen string of the record; the launch has already resolved it against the
     /// placement group store, so a name no group of the account has is never stored.
     pub placement_group_name: Option<String>,
+    /// The DEDICATED HOST the launch placed the instance on (`Placement$HostId`), or `None`
+    /// for an instance on no host of the account. Already resolved against the host store by
+    /// the launch, so an instance never reports a host no describe can report; held on the
+    /// detail because the host an instance runs on is a fact of where it was launched, and it
+    /// is what makes the host's own `Instances` report that instance
+    /// ([`ComAmazonawsEc2Amazonec2State::resync_dedicated_host_instances`]).
+    pub host_id: Option<String>,
+    /// "The number of CPU cores for the instance" as the LAUNCH asked for it
+    /// (`CpuOptionsRequest$CoreCount`, reported as `CpuOptions$CoreCount`), or `None` for a
+    /// launch that named none — which leaves the instance on the core count its own
+    /// instance type comes with ([`InstanceDetail::cpu_options`]).
+    pub cpu_core_count: Option<i32>,
+    /// "The number of threads per CPU core" the launch asked for
+    /// (`CpuOptionsRequest$ThreadsPerCore` -> `CpuOptions$ThreadsPerCore`): "to disable
+    /// multithreading for the instance, specify a value of `1`. Otherwise, specify the
+    /// default value of `2`". `None` for a launch that named none, which leaves the instance
+    /// on its instance type's own default.
+    pub cpu_threads_per_core: Option<i32>,
+    /// "Indicates whether the instance is enabled for AMD SEV-SNP"
+    /// (`CpuOptions$AmdSevSnp`), as the launch asked for it
+    /// (`CpuOptionsRequest$AmdSevSnp`) — a catalog member of the modelled
+    /// `AmdSevSnpSpecification` enum, never the request's text. `None` for a launch that
+    /// asked for neither setting, which is a fact AWS reports no member for.
+    pub amd_sev_snp: Option<&'static str>,
+    /// "Indicates whether the instance is enabled for nested virtualization"
+    /// (`CpuOptions$NestedVirtualization`), read on the same terms as
+    /// [`Self::amd_sev_snp`].
+    pub nested_virtualization: Option<&'static str>,
     /// `PrivateDnsNameOptionsResponse$HostnameType`, or `None` to follow the subnet's.
     pub private_dns_hostname_type: Option<&'static str>,
     /// `PrivateDnsNameOptionsResponse$EnableResourceNameDnsARecord`, or `None` to follow
@@ -216,10 +301,20 @@ impl Default for InstanceDetail {
             disable_api_stop: DEFAULT_DISABLE_API_STOP,
             instance_initiated_shutdown_behavior: DEFAULT_SHUTDOWN_BEHAVIOR,
             capacity_reservation_preference: CAPACITY_RESERVATION_PREFERENCE_OPEN,
+            capacity_reservation_id: None,
             auto_recovery: AUTO_RECOVERY_DEFAULT,
+            reboot_migration: REBOOT_MIGRATION_DEFAULT,
             bandwidth_weighting: BANDWIDTH_WEIGHTING_DEFAULT,
             tenancy: TENANCY_DEFAULT,
+            affinity: None,
+            partition_number: None,
+            host_resource_group_arn: None,
             placement_group_name: None,
+            host_id: None,
+            cpu_core_count: None,
+            cpu_threads_per_core: None,
+            amd_sev_snp: None,
+            nested_virtualization: None,
             private_dns_hostname_type: None,
             private_dns_a_record: None,
             private_dns_aaaa_record: None,
@@ -301,6 +396,11 @@ impl InstanceDetail {
                     DEFAULT_METADATA_HOP_LIMIT
                 }),
         };
+        // The cores and threads per core this launch asked for, checked ONCE here against
+        // the counts its instance type offers, so both members are resolved before the
+        // record is built and a count the type does not offer refuses the launch.
+        let (cpu_core_count, cpu_threads_per_core) =
+            requested_cpu_topology(spec.instance_type, spec.cpu_options)?;
         Ok(Self {
             http_tokens,
             http_put_response_hop_limit,
@@ -332,6 +432,7 @@ impl InstanceDetail {
                 CAPACITY_RESERVATION_PREFERENCE_VALUES,
             )?
             .unwrap_or(CAPACITY_RESERVATION_PREFERENCE_OPEN),
+            capacity_reservation_id: spec.capacity_reservation_id.map(str::to_string),
             auto_recovery: requested_word(
                 "AutoRecovery",
                 spec.maintenance_options
@@ -339,16 +440,52 @@ impl InstanceDetail {
                 INSTANCE_AUTO_RECOVERY_STATE_VALUES,
             )?
             .unwrap_or(AUTO_RECOVERY_DEFAULT),
-            bandwidth_weighting: requested_word(
-                "BandwidthWeighting",
+            // A launch names no reboot-migration behaviour — the shape it asks for
+            // maintenance options with carries only `AutoRecovery`
+            // (`InstanceMaintenanceOptionsRequest`) — so an instance starts on the
+            // `default` behaviour and only a modify of its maintenance options changes it.
+            reboot_migration: REBOOT_MIGRATION_DEFAULT,
+            bandwidth_weighting: requested_bandwidth_weighting(
                 spec.network_performance_options
                     .and_then(|options| options.bandwidth_weighting.as_deref()),
-                INSTANCE_BANDWIDTH_WEIGHTING_VALUES,
             )?
             .unwrap_or(BANDWIDTH_WEIGHTING_DEFAULT),
             tenancy: requested_word("Tenancy", spec.tenancy, TENANCY_VALUES)?
                 .unwrap_or(TENANCY_DEFAULT),
+            // Neither an affinity nor a host resource group is something a launch carries:
+            // each is a setting `ModifyInstancePlacement` writes, so a fresh instance holds
+            // neither.
+            affinity: None,
+            // "The number of the partition that the instance is in"
+            // (`Placement$PartitionNumber`) IS something a launch names, already read against
+            // the partition count of the group the launch places the instance in by the handler
+            // that serves it ([`super::require_partition_of_group`]) — so the instance reports
+            // the partition its launch asked for, and `None` for a launch that named none.
+            partition_number: spec.partition_number,
+            host_resource_group_arn: None,
             placement_group_name: spec.placement_group_name.map(str::to_string),
+            host_id: spec.host_id.map(str::to_string),
+            // "The CPU options for the instance" (`RunInstancesRequest$CpuOptions`): the
+            // topology the launch ASKED for, checked against what its instance type can be
+            // configured with ([`requested_cpu_topology`]), so an instance reports the cores
+            // and threads per core its launch chose rather than the type's default — and a
+            // count the type does not offer refuses the launch instead of being stored.
+            cpu_core_count,
+            cpu_threads_per_core,
+            // The two settings of the same member that are WORDS, resolved to a member of
+            // their own modelled catalog like every other word of this record.
+            amd_sev_snp: requested_word(
+                "AmdSevSnp",
+                spec.cpu_options
+                    .and_then(|options| options.amd_sev_snp.as_deref()),
+                AMD_SEV_SNP_SPECIFICATION_VALUES,
+            )?,
+            nested_virtualization: requested_word(
+                "NestedVirtualization",
+                spec.cpu_options
+                    .and_then(|options| options.nested_virtualization.as_deref()),
+                NESTED_VIRTUALIZATION_SPECIFICATION_VALUES,
+            )?,
             private_dns_hostname_type: requested_word(
                 "HostnameType",
                 spec.private_dns_name_options
@@ -391,6 +528,21 @@ impl InstanceDetail {
         }
     }
 
+    /// These maintenance options as the modelled response shape reports them.
+    ///
+    /// The ONE reading of the stored maintenance settings, so the instance report and the
+    /// answer a modify of them gives cannot disagree about one instance: both the `Instance`
+    /// view ([`ComAmazonawsEc2Amazonec2State::report_instance_detail`]) and
+    /// `ModifyInstanceMaintenanceOptions` report them from here. Neither member carries a
+    /// transient state of its own — the shape declares none — so a setting a modify writes
+    /// is reported from that instant on.
+    pub fn maintenance_options(&self) -> InstanceMaintenanceOptions {
+        InstanceMaintenanceOptions {
+            auto_recovery: Some(self.auto_recovery.to_string()),
+            reboot_migration: Some(self.reboot_migration.to_string()),
+        }
+    }
+
     /// Start the move the clock owes a CHANGE of these options: they are `pending`, "being
     /// updated and the instance is not ready to process metadata traffic with the new
     /// selection" (`InstanceMetadataOptionsResponse$State`), until the span every
@@ -398,6 +550,131 @@ impl InstanceDetail {
     /// from that instant on. The due instant is stored; nothing sleeps for it.
     pub fn metadata_options_changed(&mut self) {
         self.metadata_applied_at = due_instant(TRANSITION_DELAY);
+    }
+
+    /// "The CPU options for the instance" (`Instance$CpuOptions`) for an instance of
+    /// `instance_type`: the cores and threads per core its LAUNCH asked for, and the counts
+    /// its instance type comes with for each member the launch left out.
+    ///
+    /// The ONE reading of an instance's CPU topology, so every report of one instance
+    /// answers the same. The type's own counts are read off the one derivation of an
+    /// instance type's facts this crate has ([`instance_type_record`]), so the instance
+    /// report and `DescribeInstanceTypes` cannot disagree about one type; a type this
+    /// emulator does not publish contributes no default, so an instance of one reports only
+    /// what its launch named — and nothing at all where the launch named nothing either.
+    ///
+    /// AMD SEV-SNP and nested virtualization are reported only for a launch that ASKED for
+    /// a setting: neither is a fact of the instance type, so an instance whose launch named
+    /// neither carries neither member.
+    pub fn cpu_options(&self, instance_type: &str) -> Option<CpuOptions> {
+        let record = instance_type_record(instance_type);
+        let core_count = self
+            .cpu_core_count
+            .or_else(|| record.as_ref().map(|record| record.default_cores));
+        let threads_per_core = self
+            .cpu_threads_per_core
+            .or_else(|| record.as_ref().map(|record| record.default_threads_per_core));
+        if core_count.is_none()
+            && threads_per_core.is_none()
+            && self.amd_sev_snp.is_none()
+            && self.nested_virtualization.is_none()
+        {
+            return None;
+        }
+        Some(CpuOptions {
+            core_count,
+            threads_per_core,
+            amd_sev_snp: self.amd_sev_snp.map(str::to_string),
+            nested_virtualization: self.nested_virtualization.map(str::to_string),
+        })
+    }
+}
+
+/// The cores and threads per core a launch asks for, or `None` for each member it named
+/// none of — and `InvalidParameterValue` for a count the instance type cannot be configured
+/// with.
+///
+/// "The CPU options for the instance. Both the core count and threads per core must be
+/// specified in the request" (`CpuOptionsRequest`), whose `CoreCount` is "the number of CPU
+/// cores for the instance" and whose `ThreadsPerCore` is "the number of threads per CPU
+/// core. To disable multithreading for the instance, specify a value of `1`. Otherwise,
+/// specify the default value of `2`" — so what the launch asks for is what the instance
+/// RUNS AS, and a request naming ONE of the two counts without the other asks for a
+/// topology the member does not carry: it is refused rather than completed from the type's
+/// defaults. A launch that names NEITHER count asks for no topology at all and runs on the
+/// counts its instance type comes with, which is also what one naming only an option word of
+/// the same member (`$AmdSevSnp`, `$NestedVirtualization`) asks for.
+///
+/// The counts a type offers are the ones it publishes: "the number of cores that can be
+/// configured for the instance type" (`VCpuInfo$ValidCores`) and the threads per core it
+/// can be configured with (`VCpuInfo$ValidThreadsPerCore`), read off the one derivation of
+/// an instance type's facts this crate has ([`instance_type_record`]) so a launch and
+/// `DescribeInstanceTypes` cannot disagree about one type. A type this emulator does not
+/// publish has no counts to check against, so the request's own values stand.
+pub fn requested_cpu_topology<E>(
+    instance_type: Option<&str>,
+    requested: Option<&CpuOptionsRequest>,
+) -> Result<(Option<i32>, Option<i32>), Scaffolded<E>> {
+    let Some(requested) = requested else {
+        return Ok((None, None));
+    };
+    // The two counts are asked for TOGETHER, so one without the other is a combination the
+    // request cannot carry — stated in the words the member states the requirement in.
+    if requested.core_count.is_some() != requested.threads_per_core.is_some() {
+        return Err(invalid_parameter_combination(
+            "Both the core count and threads per core must be specified in the request",
+        ));
+    }
+    let record = instance_type.and_then(instance_type_record);
+    let offered = |counts: fn(&super::InstanceTypeRecord) -> Vec<i32>| -> Option<Vec<i32>> {
+        record.as_ref().map(counts)
+    };
+    Ok((
+        checked_cpu_count(
+            CPU_CORE_COUNT_MEMBER,
+            requested.core_count,
+            offered(super::InstanceTypeRecord::valid_cores),
+        )?,
+        checked_cpu_count(
+            CPU_THREADS_PER_CORE_MEMBER,
+            requested.threads_per_core,
+            offered(super::InstanceTypeRecord::valid_threads_per_core),
+        )?,
+    ))
+}
+
+/// The name `CpuOptionsRequest$CoreCount` carries in a refusal that names the parameter.
+///
+/// EC2's parameter layer names a NESTED member by its path, in the lower camel case the wire
+/// spells it — which is what the recorded refusal of a launch naming an unknown instance
+/// profile carries for `IamInstanceProfile$Name` ("Value (…) for parameter
+/// iamInstanceProfile.name is invalid …").
+const CPU_CORE_COUNT_MEMBER: &str = "cpuOptions.coreCount";
+
+/// The name `CpuOptionsRequest$ThreadsPerCore` carries in one, read the same way.
+const CPU_THREADS_PER_CORE_MEMBER: &str = "cpuOptions.threadsPerCore";
+
+/// `asked`, when the type `offered` it — and the refusal EC2's parameter layer gives a
+/// member's invalid value otherwise, naming the parameter, the value and the counts the
+/// type does offer ([`unpublished_word_message`] is the same clause for a member whose
+/// values are words).
+fn checked_cpu_count<E>(
+    member: &str,
+    asked: Option<i32>,
+    offered: Option<Vec<i32>>,
+) -> Result<Option<i32>, Scaffolded<E>> {
+    match (asked, offered) {
+        (Some(asked), Some(offered)) if !offered.contains(&asked) => {
+            Err(invalid_parameter_value(format!(
+                "Value ({asked}) for parameter {member} is invalid. Valid values are {}",
+                offered
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            )))
+        }
+        (asked, _) => Ok(asked),
     }
 }
 
@@ -458,17 +735,36 @@ pub struct InstanceDetailSpec<'request> {
     /// `CapacityReservationSpecification$CapacityReservationPreference`, as the launch
     /// named it.
     pub capacity_reservation_preference: Option<&'request str>,
+    /// `CapacityReservationTarget$CapacityReservationId` — the Capacity Reservation the
+    /// launch targeted, already resolved against the reservation store by the handler that
+    /// serves the launch.
+    pub capacity_reservation_id: Option<&'request str>,
     /// `RunInstancesRequest$MaintenanceOptions`.
     pub maintenance_options: Option<&'request InstanceMaintenanceOptionsRequest>,
     /// `RunInstancesRequest$NetworkPerformanceOptions`.
     pub network_performance_options: Option<&'request InstanceNetworkPerformanceOptionsRequest>,
     /// `RunInstancesRequest$PrivateDnsNameOptions`.
     pub private_dns_name_options: Option<&'request PrivateDnsNameOptionsRequest>,
+    /// `RunInstancesRequest$CpuOptions` — the CPU topology the launch asks the instance to
+    /// run as.
+    pub cpu_options: Option<&'request CpuOptionsRequest>,
+    /// The instance type every instance of this launch runs, which decides the counts its
+    /// `CpuOptions` may name ([`requested_cpu_topology`]) and the ones it reports for a
+    /// member the launch left out.
+    pub instance_type: Option<&'request str>,
     /// `Placement$Tenancy`, as the launch named it.
     pub tenancy: Option<&'request str>,
     /// `Placement$GroupName` — the placement group the launch named, already resolved
     /// against the placement group store by the handler that serves the launch.
     pub placement_group_name: Option<&'request str>,
+    /// `Placement$PartitionNumber` — the partition of that group the launch places the
+    /// instance in, already read against the group's own partition count by the handler that
+    /// serves the launch ([`super::require_partition_of_group`]), so the instance never reports
+    /// a partition its group does not have.
+    pub partition_number: Option<i32>,
+    /// `Placement$HostId` — the Dedicated Host the launch named, already resolved against the
+    /// Dedicated Host store by the handler that serves the launch.
+    pub host_id: Option<&'request str>,
     /// The account's own IMDS defaults, which stand in for every metadata option the
     /// request left out.
     pub account_metadata_defaults: AccountInstanceMetadataDefaults,
@@ -496,13 +792,90 @@ pub fn requested_word<E>(
     };
     match catalog_member(catalog, requested) {
         Some(word) => Ok(Some(word)),
-        None => Err(invalid_parameter_value(format!(
-            "Value ({}) for parameter {member} is invalid. Valid values are {}",
-            echoed_resource_id(requested),
-            catalog.join(", ")
+        None => Err(invalid_parameter_value(unpublished_word_message(
+            member, requested, catalog,
         ))),
     }
 }
+
+/// How EC2 states a value `member` does not publish: the submitted value, the parameter that
+/// refused it and the words that parameter accepts — "Value (`<value>`) for parameter
+/// `<member>` is invalid. Valid values are …".
+///
+/// The ONE place that sentence is built, so a value outside a catalog is worded the same way
+/// whichever side of dispatch refused it: [`requested_word`], which is where a handler
+/// resolves one, and the service's own wording of a MODELLED catalog violation
+/// (`crate::service::parameter_refusals`), which is where the request boundary refuses one
+/// before a handler runs. The value is bounded by the one echo every refusal of this crate
+/// quotes a request value through ([`echoed_resource_id`]).
+pub fn unpublished_word_message(
+    member: &str,
+    requested: &str,
+    catalog: &'static [&'static str],
+) -> String {
+    format!(
+        "Value ({}) for parameter {member} is invalid. Valid values are {}",
+        echoed_resource_id(requested),
+        catalog.join(", ")
+    )
+}
+
+/// Is `allowed` the `InstanceBandwidthWeighting` catalog — the value set the model declares
+/// for how an instance's baseline bandwidth is split between its network and its EBS traffic
+/// ([`INSTANCE_BANDWIDTH_WEIGHTING_VALUES`])?
+///
+/// Keyed to the TYPE's value set, the way every catalog-keyed refusal of this crate is
+/// ([`super::is_modelled_catalog`] records that rule), so every member of this model that
+/// names a bandwidth weighting — a launch's own network performance options and the modify of
+/// one instance's — is refused an unpublished one in the same words.
+pub fn is_instance_bandwidth_weighting_catalog(allowed: &[String]) -> bool {
+    super::is_modelled_catalog(allowed, INSTANCE_BANDWIDTH_WEIGHTING_VALUES)
+}
+
+/// How EC2 states a `BandwidthWeighting` the catalog does not hold: `"<value>" is not a
+/// valid value for bandwidth weighting. Specify a valid value and try again.`
+///
+/// RECORDED: EC2 does not state this refusal as the generic "Value (…) for parameter …"
+/// clause [`unpublished_word_message`] words — it names the SETTING in words, quotes the
+/// value the request sent and says what to do next — so the sentence lives with the TYPE it
+/// belongs to, where both sides of dispatch read it: the service's wording of a modelled
+/// catalog violation (`crate::service::parameter_refusals`) and the handlers that resolve the
+/// member themselves ([`requested_bandwidth_weighting`]). The value is bounded by the one
+/// echo every refusal of this crate quotes a request value through
+/// ([`echoed_resource_id`]).
+pub fn instance_bandwidth_weighting_refusal_message(value: &str) -> String {
+    format!(
+        "\"{}\" is not a valid value for bandwidth weighting. Specify a valid value and try \
+         again.",
+        echoed_resource_id(value)
+    )
+}
+
+/// The `InstanceBandwidthWeighting` member `requested` names, or `None` when the request
+/// named none — and the refusal EC2 words for that parameter type
+/// ([`instance_bandwidth_weighting_refusal_message`]) for a word the catalog does not hold.
+///
+/// [`requested_word`] for the one member whose refusal EC2 does not word as that generic
+/// clause: shared by the launch that chooses a weighting and the modify that changes one, so
+/// the two cannot refuse the same value differently.
+pub fn requested_bandwidth_weighting<E>(
+    requested: Option<&str>,
+) -> Result<Option<&'static str>, Scaffolded<E>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    match catalog_member(INSTANCE_BANDWIDTH_WEIGHTING_VALUES, requested) {
+        Some(word) => Ok(Some(word)),
+        None => Err(invalid_parameter_value(
+            instance_bandwidth_weighting_refusal_message(requested),
+        )),
+    }
+}
+
+/// The name the `InstanceBandwidthWeighting` member carries in a refusal that names the
+/// parameter: `BandwidthWeighting`, the member's own name on both the launch's options and
+/// the modify's request.
+pub const BANDWIDTH_WEIGHTING_MEMBER: &str = "BandwidthWeighting";
 
 impl ComAmazonawsEc2Amazonec2State {
     /// The detail an instance launched FROM a launch template version carries: every option
@@ -576,6 +949,15 @@ impl ComAmazonawsEc2Amazonec2State {
                     enable_resource_name_dns_aaaa_record: options
                         .enable_resource_name_dns_aaaa_record,
                 });
+        // The template's own CPU options, read across into the shape a launch carries them
+        // in, so the topology an instance minted from a version runs as is resolved exactly
+        // as one a launch names itself is ([`requested_cpu_topology`]).
+        let cpu_options = data.cpu_options.as_ref().map(|options| CpuOptionsRequest {
+            core_count: options.core_count,
+            threads_per_core: options.threads_per_core,
+            amd_sev_snp: options.amd_sev_snp.clone(),
+            nested_virtualization: options.nested_virtualization.clone(),
+        });
         let image_imds_support = self.image_imds_support(image_id);
         let placement_group_name = data
             .placement
@@ -583,6 +965,26 @@ impl ComAmazonawsEc2Amazonec2State {
             .and_then(|placement| placement.group_name.as_deref())
             .filter(|group_name| !group_name.is_empty())
             .filter(|group_name| self.placement_group_id_for_name(group_name).is_some());
+        // The Dedicated Host the version places the instance on, read on the same terms as the
+        // placement group above: a host the account holds none of is NOT carried, the instance
+        // would otherwise report a host no describe can report.
+        //
+        // Read LENIENTLY, as the placement group beside it is, because this projection also
+        // serves a reader of a stored template VERSION rather than only the launch that names
+        // one: a consumer of the template (an Auto Scaling group's capacity change) brings no
+        // request this could be refused against. The launch a CALLER sends is held to the
+        // stricter rule, where an unresolvable `Placement.HostId` refuses the request with
+        // `InvalidHostID.NotFound` (`crate::ops::run_instances`).
+        let host_id = data
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.host_id.as_deref())
+            .filter(|host_id| !host_id.is_empty())
+            .filter(|host_id| {
+                self.dedicated_hosts
+                    .get(*host_id)
+                    .is_some_and(|host| !crate::state::host_is_released(host))
+            });
         InstanceDetail::launched::<()>(InstanceDetailSpec {
             metadata_options: metadata_options.as_ref(),
             enclave_options: enclave_options.as_ref(),
@@ -594,14 +996,38 @@ impl ComAmazonawsEc2Amazonec2State {
                 .capacity_reservation_specification
                 .as_ref()
                 .and_then(|specification| specification.capacity_reservation_preference.as_deref()),
+            // A template-driven launch resolves the reservation it targets in the handler
+            // that serves it, exactly as a launch naming the member itself does, so the
+            // detail this reader builds for a VERSION carries none.
+            capacity_reservation_id: None,
             maintenance_options: maintenance_options.as_ref(),
             network_performance_options: network_performance_options.as_ref(),
             private_dns_name_options: private_dns_name_options.as_ref(),
+            cpu_options: cpu_options.as_ref(),
+            instance_type: data.instance_type.as_deref(),
             tenancy: data
                 .placement
                 .as_ref()
                 .and_then(|placement| placement.tenancy.as_deref()),
             placement_group_name,
+            // "The number of the partition that the instance is in" the version names, read
+            // against that group's own partition count through the ONE reading of that rule —
+            // and LENIENTLY, for the reason the placement group above is: a number that names
+            // no partition of the group is not carried, the instance would otherwise report a
+            // partition the group does not have.
+            partition_number: data
+                .placement
+                .as_ref()
+                .and_then(|placement| placement.partition_number)
+                .filter(|partition_number| {
+                    crate::state::require_partition_of_group::<()>(
+                        self,
+                        placement_group_name,
+                        *partition_number,
+                    )
+                    .is_ok()
+                }),
+            host_id,
             account_metadata_defaults: self.instance_metadata_defaults(),
             image_imds_support: image_imds_support.as_deref(),
         })
@@ -655,6 +1081,56 @@ impl ComAmazonawsEc2Amazonec2State {
             .collect();
         mappings.sort_by(|left, right| left.device_name.cmp(&right.device_name));
         mappings
+    }
+
+    /// "The boot mode that was specified by the AMI" (`Instance$BootMode`): the mode the
+    /// image the instance was launched from declares, and — for an AMI this store does not
+    /// hold — the mode of the EBS-backed x86_64 HVM Linux image this crate publishes by
+    /// default ([`BOOT_MODE_UEFI_PREFERRED`]), the same fallback the instance's other
+    /// AMI-derived facts take and the same reading
+    /// [`ComAmazonawsEc2Amazonec2State::instance_sriov_net_support`] takes.
+    ///
+    /// The ONE reading of that fact, so the instance projection and anything else that asks
+    /// how an instance boots cannot answer differently.
+    pub fn instance_image_boot_mode(&self, instance: &InstanceRecord) -> Option<String> {
+        match instance
+            .image_id
+            .as_deref()
+            .and_then(|image_id| self.images.get(image_id))
+        {
+            Some(image) => image.boot_mode.clone(),
+            None => Some(BOOT_MODE_UEFI_PREFERRED.to_string()),
+        }
+    }
+
+    /// Whether the instance `instance` BOOTS UEFI — what `Instance$CurrentInstanceBootMode`
+    /// reports as "the boot mode that is used to boot the instance at launch or start".
+    ///
+    /// The mode the AMI REQUIRES where it requires one ([`Self::instance_image_boot_mode`]),
+    /// and — for an AMI that "supports both UEFI and Legacy BIOS" (`uefi-preferred`) — the
+    /// mode its INSTANCE TYPE offers, which is UEFI for a type that supports it and the
+    /// legacy BIOS for one that does not (the EC2 User Guide's "Boot modes": Graviton types
+    /// support UEFI only, the Nitro x86 types support both, and a pre-Nitro type only the
+    /// legacy BIOS). Read off the one derivation of an instance type's supported boot modes
+    /// this crate has ([`supported_boot_modes`]), so the instance report and
+    /// `DescribeInstanceTypes`' own `SupportedBootModes` cannot disagree about one type.
+    ///
+    /// The ONE reading of that fact: the instance projection reports it, and the UEFI
+    /// variable store an instance's firmware holds
+    /// ([`ComAmazonawsEc2Amazonec2State::instance_uefi_data`]) exists only for an instance
+    /// that boots that way.
+    pub fn instance_boots_uefi(&self, instance: &InstanceRecord) -> bool {
+        let type_supports_uefi = instance_type_record(&instance.instance_type)
+            .is_some_and(|record| {
+                supported_boot_modes(&record.architecture, record.nitro)
+                    .iter()
+                    .any(|mode| mode == INSTANCE_BOOT_MODE_UEFI)
+            });
+        match self.instance_image_boot_mode(instance).as_deref() {
+            Some(INSTANCE_BOOT_MODE_UEFI) => true,
+            Some(BOOT_MODE_UEFI_PREFERRED) => type_supports_uefi,
+            _ => false,
+        }
     }
 
     /// Report every FIXED member of `instance` onto `view` — see the module docs for the
@@ -727,41 +1203,26 @@ impl ComAmazonawsEc2Amazonec2State {
         view.usage_operation_update_time =
             image.and_then(|image| image_creation_time(image.creation_date.as_deref()));
         // "The platform. This value is `windows` for Windows instances; otherwise, it is
-        // empty" (`Instance$Platform`), and the same reading for NitroTPM support: both are
-        // facts of the AMI, reported only for an AMI that carries them.
-        view.platform = image.and_then(|image| image.platform.clone());
+        // empty" (`Instance$Platform`): the member's own documented value, which is the
+        // lower-case word — the modelled `PlatformValues` spells the enum member `Windows`,
+        // and the value an INSTANCE reports for it is the one that sentence publishes, the
+        // same word the operation's own `platform` filter documents ("to list only Windows
+        // instances, use `windows`"). An instance launched from an AMI that carries no
+        // platform at all reports none, which is the "otherwise" half.
+        view.platform = image
+            .and_then(|image| image.platform.as_deref())
+            .map(|_| INSTANCE_PLATFORM_WINDOWS.to_string());
+        // The same reading for NitroTPM support: a fact of the AMI, reported only for an AMI
+        // that carries it.
         view.tpm_support = image.and_then(|image| image.tpm_support.clone());
-        // "The boot mode that was specified by the AMI" (`Instance$BootMode`) — the mode
-        // the image the instance was launched from declares, and, for an AMI this store
-        // does not hold, the mode of the EBS-backed x86_64 HVM Linux image this crate
-        // publishes by default ([`BOOT_MODE_UEFI_PREFERRED`]), the same fallback the
-        // instance's other AMI-derived facts above take and the same reading
-        // [`ComAmazonawsEc2Amazonec2State::instance_sriov_net_support`] takes.
-        let boot_mode = match image {
-            Some(image) => image.boot_mode.clone(),
-            None => Some(BOOT_MODE_UEFI_PREFERRED.to_string()),
-        };
-        // "The boot mode that is used to boot the instance at launch or start"
-        // (`Instance$CurrentInstanceBootMode`): the mode the AMI REQUIRES where it requires
-        // one, and — for an AMI that "supports both UEFI and Legacy BIOS"
-        // (`uefi-preferred`) — the mode its INSTANCE TYPE offers, which is UEFI for a type
-        // that supports it and the legacy BIOS for one that does not (the EC2 User Guide's
-        // "Boot modes": Graviton types support UEFI only, the Nitro x86 types support both,
-        // and a pre-Nitro type only the legacy BIOS). Read off the one derivation of an
-        // instance type's supported boot modes this crate has
-        // ([`supported_boot_modes`]), so the instance report and
-        // `DescribeInstanceTypes`' own `SupportedBootModes` cannot disagree about one type.
-        let type_supports_uefi = instance_type_record(&instance.instance_type).is_some_and(|record| {
-            supported_boot_modes(&record.architecture, record.nitro)
-                .iter()
-                .any(|mode| mode == INSTANCE_BOOT_MODE_UEFI)
-        });
-        let boots_uefi = match boot_mode.as_deref() {
-            Some(INSTANCE_BOOT_MODE_UEFI) => true,
-            Some(BOOT_MODE_UEFI_PREFERRED) => type_supports_uefi,
-            _ => false,
-        };
-        view.current_instance_boot_mode = Some(if boots_uefi {
+        // "The boot mode that was specified by the AMI" (`Instance$BootMode`) and "the boot
+        // mode that is used to boot the instance at launch or start"
+        // (`Instance$CurrentInstanceBootMode`), both read through the ONE derivation of an
+        // instance's boot mode this crate has ([`Self::instance_image_boot_mode`] and
+        // [`Self::instance_boots_uefi`]), so every report of how one instance boots — this
+        // projection and the UEFI variable store its firmware holds — answers the same.
+        let boot_mode = self.instance_image_boot_mode(instance);
+        view.current_instance_boot_mode = Some(if self.instance_boots_uefi(instance) {
             INSTANCE_BOOT_MODE_UEFI.to_string()
         } else {
             INSTANCE_BOOT_MODE_LEGACY_BIOS.to_string()
@@ -781,18 +1242,12 @@ impl ComAmazonawsEc2Amazonec2State {
         });
 
         // "The CPU options for the instance" (`Instance$CpuOptions`): the cores and threads
-        // per core of its own instance type, read off the one derivation of an instance
-        // type's facts this crate has ([`instance_type_record`]), so the instance report and
-        // `DescribeInstanceTypes` cannot disagree about one type. A type this emulator does
-        // not offer has no CPU layout to report.
-        view.cpu_options = instance_type_record(&instance.instance_type).map(|record| CpuOptions {
-            core_count: Some(record.default_cores),
-            threads_per_core: Some(record.default_threads_per_core),
-            // AMD SEV-SNP and nested virtualization are enabled by a launch that asks for
-            // them; nothing here asks, so neither is reported.
-            amd_sev_snp: None,
-            nested_virtualization: None,
-        });
+        // per core the LAUNCH asked for, and its instance type's own counts for each member
+        // it left out — read through the one reading of an instance's CPU topology this
+        // crate has ([`InstanceDetail::cpu_options`]), which takes the type's counts off the
+        // one derivation of an instance type's facts ([`instance_type_record`]) so the
+        // instance report and `DescribeInstanceTypes` cannot disagree about one type.
+        view.cpu_options = detail.cpu_options(&instance.instance_type);
 
         // "The location where the instance launched" (`Instance$Placement`): its zone, that
         // zone's id, the tenancy of the hardware it runs on and the placement group it is
@@ -808,18 +1263,29 @@ impl ComAmazonawsEc2Amazonec2State {
             group_name: Some(detail.placement_group_name.clone().unwrap_or_default()),
             group_id: placement_group,
             tenancy: Some(detail.tenancy.to_string()),
-            // A Dedicated Host, a partition and a host resource group are all things a
-            // launch asks for; this one asked for none.
-            affinity: None,
-            host_id: None,
-            host_resource_group_arn: None,
-            partition_number: None,
+            // The Dedicated Host the launch placed this instance on, where it placed it on
+            // one — resolved against the host store by the launch, so this reports a host the
+            // account holds. The affinity, the partition and the host resource group are the
+            // settings `ModifyInstancePlacement` writes: each is reported for an instance a
+            // call set it for and absent for one nothing did.
+            affinity: detail.affinity.map(str::to_string),
+            host_id: detail.host_id.clone(),
+            host_resource_group_arn: detail.host_resource_group_arn.clone(),
+            partition_number: detail.partition_number,
             spread_domain: None,
         });
 
         // The option sets the launch chose (and a modify of them since), reported back
-        // from the record that stored them.
-        view.metadata_options = Some(detail.metadata_options_at(now));
+        // from the record that stored them. A TERMINATED instance is the one exception:
+        // `applied` means "the metadata options have been successfully applied on the
+        // instance" (`InstanceMetadataOptionsResponse$State`), and an instance that no
+        // longer runs is "not ready to process metadata traffic" — the sentence that
+        // member's `pending` carries — so the options it reports are not applied ones.
+        let mut metadata_options = detail.metadata_options_at(now);
+        if instance.state == InstanceStateName::Terminated {
+            metadata_options.state = Some(METADATA_OPTIONS_STATE_PENDING.to_string());
+        }
+        view.metadata_options = Some(metadata_options);
         view.enclave_options = Some(EnclaveOptions {
             enabled: Some(detail.enclave_enabled),
         });
@@ -832,18 +1298,25 @@ impl ComAmazonawsEc2Amazonec2State {
             ),
             // "The action returns the `capacityReservationTarget` response element if the
             // instance explicitly targets a specific Capacity Reservation or Capacity
-            // Reservation group" (`CapacityReservationSpecificationResponse`): this launch
-            // targets none, so it reports the preference alone.
-            capacity_reservation_target: None,
+            // Reservation group" (`CapacityReservationSpecificationResponse`), so an
+            // instance whose launch targeted one reports it and one that targeted none
+            // reports the preference alone.
+            capacity_reservation_target: detail.capacity_reservation_id.as_ref().map(|id| {
+                CapacityReservationTargetResponse {
+                    capacity_reservation_id: Some(id.clone()),
+                    capacity_reservation_resource_group_arn: None,
+                }
+            }),
         });
-        view.maintenance_options = Some(InstanceMaintenanceOptions {
-            auto_recovery: Some(detail.auto_recovery.to_string()),
-            // "This setting only applies to supported instances that have a scheduled
-            // reboot event" (`InstanceMaintenanceOptions$RebootMigration`), and the setting
-            // itself is a property of the instance either way: an instance nothing has
-            // disabled migration for reports the `default` behaviour.
-            reboot_migration: Some(REBOOT_MIGRATION_DEFAULT.to_string()),
-        });
+        // "The ID of the Capacity Reservation" (`Instance$CapacityReservationId`): the
+        // reservation the instance RUNS IN, which is the one its launch targeted.
+        view.capacity_reservation_id = detail.capacity_reservation_id.clone();
+        // "This setting only applies to supported instances that have a scheduled reboot
+        // event" (`InstanceMaintenanceOptions$RebootMigration`), and the setting itself is a
+        // property of the instance either way: an instance nothing has disabled migration
+        // for reports the `default` behaviour, and one a modify has disabled it for reports
+        // that — read off the record through the one reading of these options.
+        view.maintenance_options = Some(detail.maintenance_options());
         view.network_performance_options = Some(InstanceNetworkPerformanceOptions {
             bandwidth_weighting: Some(detail.bandwidth_weighting.to_string()),
         });
@@ -895,15 +1368,21 @@ impl ComAmazonawsEc2Amazonec2State {
         // [`ComAmazonawsEc2Amazonec2State::instance_network_interfaces`].
         view.secondary_interfaces = Some(Vec::new());
         // "The public DNS name assigned to the instance … only available if you've enabled
-        // DNS hostnames for your VPC" (`Instance$PublicDnsName`): derived from the public
-        // address the instance holds, and the EMPTY name AWS reports for an instance that
-        // holds none — the member is reported either way.
+        // DNS hostnames for your VPC" (`Instance$PublicDnsName`): the hostname of the public
+        // address the instance holds, read through the one place that VPC attribute is
+        // applied ([`ComAmazonawsEc2Amazonec2State::public_dns_name_in_vpc`]) — so a VPC
+        // that hands out no public hostnames reports the EMPTY name, which is also what an
+        // instance holding no public address reports. The member is reported either way.
         view.public_dns_name = Some(
             instance
                 .public_ip
                 .as_deref()
                 .map(|public_ip| {
-                    super::public_dns_name(public_ip, region_of_zone_name(&instance.placement_az))
+                    self.public_dns_name_in_vpc(
+                        self.instance_vpc_id(instance).as_deref(),
+                        public_ip,
+                        region_of_zone_name(&instance.placement_az),
+                    )
                 })
                 .unwrap_or_default(),
         );

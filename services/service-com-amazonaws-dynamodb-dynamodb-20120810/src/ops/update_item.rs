@@ -297,7 +297,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
-        let name = crate::state::resolve_table_name_in(&input.table_name, &region).map_err(lift)?;
+        // The table this write addresses, resolved in the Region the request reached. A
+        // DATA-plane operation states a refusal about a FIELD of the ARN as the
+        // table-name member's own constraint, the ARN echoed over the `tableName` path
+        // ([`crate::state::resolve_table_name_in_clause`] holds both forms).
+        let name =
+            crate::state::resolve_table_name_in_clause(&input.table_name, &region).map_err(lift)?;
 
         // "For UpdateItem, the valid values are: NONE ... ALL_OLD ... UPDATED_OLD ...
         // ALL_NEW ... UPDATED_NEW" (`UpdateItem$ReturnValues`) — every value the
@@ -454,6 +459,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.expected.as_ref(),
             input.conditional_operator.as_deref(),
             substitutions,
+            // This request carries the update its condition guards, so a refusal about an
+            // `Expected` entry's shape is stated inside the validation envelope
+            // ([`crate::state::ExpectedShapeRefusals`]).
+            crate::state::ExpectedShapeRefusals::Enveloped,
         )
         .map_err(lift)?;
 
@@ -481,6 +490,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // is reported and NOTHING is written
             // ([`crate::state::check_table_key_accessible`]).
             crate::state::check_table_key_accessible(&*self.engine, table).map_err(lift)?;
+            // The one fact of this update's CONDITION that the table settles: a key
+            // attribute is declared as a scalar, so a path reaching inside one addresses no
+            // location this table can hold
+            // ([`crate::state::check_scalar_condition_key_paths`]); the paths the UPDATE
+            // states are held to the same rule below, after the rule a path into the
+            // table's own key breaks.
+            crate::state::check_scalar_condition_key_paths(
+                input.condition_expression.as_deref(),
+                substitutions,
+                table,
+            )
+            .map_err(lift)?;
             (
                 table.key_of_key_map(&input.key).map_err(lift)?,
                 table.partition_key_name().to_string(),
@@ -502,6 +523,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.conditional_operator.as_deref(),
             substitutions,
             before.as_ref(),
+            crate::state::ExpectedShapeRefusals::Enveloped,
         )
         .map_err(lift)?;
         if !satisfied {
@@ -529,8 +551,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // An update of a key that holds no item starts from the key itself, so the
         // created item carries the primary key the request addressed it by.
         let mut item = before.clone().unwrap_or_else(|| input.key.clone());
-        let touched = update.apply(&mut item).map_err(lift)?;
-        for attribute in touched.attributes() {
+        // "You cannot use UpdateItem to update any primary key attributes": an action that
+        // ADDRESSES a key attribute is refused whatever it would have done to it, so the
+        // refusal is read off the attributes the update STATES rather than off what
+        // applying it changed ([`crate::state::ParsedUpdate::stated_attributes`]) — and
+        // before it is applied, because a path that reaches INSIDE a key attribute
+        // addresses no location a scalar key can hold, and the caller is told about the key
+        // it tried to write rather than about the path that could not be walked.
+        for attribute in update.stated_attributes() {
             if attribute.as_str() == partition_key.as_str()
                 || Some(attribute.as_str()) == sort_key.as_deref()
             {
@@ -540,6 +568,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )));
             }
         }
+        // And the paths the update states are held to the key schema the table declares:
+        // a key attribute is a scalar, so a path reaching inside one addresses no location
+        // this table can hold ([`crate::state::check_scalar_key_paths`]). Asked after the
+        // rule above, which is the one a path into the table's OWN key breaks — the caller
+        // is told it cannot write that key — so what reaches here is a path into a key
+        // attribute of one of this table's secondary indexes.
+        crate::state::check_scalar_key_paths(
+            store.active_table(&region, &name, now).map_err(lift)?,
+            update.stated_paths(),
+        )
+        .map_err(lift)?;
+        let touched = update.apply(&mut item).map_err(lift)?;
         // "Edits an existing item's attributes, OR ADDS A NEW ITEM to the table if it
         // does not already exist" (this operation's doc): an update that STATES clauses
         // adds the item at its key only where one of those clauses gave it a value, so an
@@ -573,27 +613,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .map_err(lift)?;
         }
         crate::state::canonicalize_item(&mut item).map_err(lift)?;
-        // What the update ASKED FOR is sized, not only what it leaves behind: the stored
-        // item plus the frame each clause of the request costs
-        // ([`crate::state::ParsedUpdate::request_shape_charge`]), so the largest operand
-        // one write may carry moves with the clauses stated beside it.
-        let size = crate::state::item_size(&item) + update.request_shape_charge();
-        if size > crate::state::MAX_ITEM_SIZE_BYTES {
-            return Err(crate::scaffolded::Scaffolded::validation(
-                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
-            ));
+        {
+            let table = store.active_table(&region, &name, now).map_err(lift)?;
+            // What the update ASKED FOR is sized, not only what it leaves behind: the
+            // stored item plus the frame each clause of the request costs
+            // ([`crate::state::ParsedUpdate::request_shape_charge`]), so the largest
+            // operand one write may carry moves with the clauses stated beside it. The item
+            // itself is charged its non-key bytes plus what its key portion is charged
+            // ([`crate::state::update_size_exceeded`]), whose floor is why the boundary
+            // does not move between two items keyed by different numbers of bytes.
+            if crate::state::update_size_exceeded(table, &item, update.request_shape_charge()) {
+                return Err(crate::scaffolded::Scaffolded::validation(
+                    crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
+                ));
+            }
+            // The item the update leaves is held to the declared type and the documented
+            // key-value limits for every index key it would be projected into, exactly as
+            // the same item written by a `PutItem` is: an update must not leave an item an
+            // index cannot represent. An EMPTY index key is the one of the three the update
+            // is told about as the update's own defect
+            // ([`crate::state::Table::check_index_keys_of_update`]).
+            table.check_index_keys_of_update(&item).map_err(lift)?;
         }
-        // The item the update leaves is held to the declared type and the documented
-        // key-value limits for every index key it would be projected into, exactly as
-        // the same item written by a `PutItem` is: an update must not leave an item an
-        // index cannot represent. An EMPTY index key is the one of the three the update
-        // is told about as the update's own defect
-        // ([`crate::state::Table::check_index_keys_of_update`]).
-        store
-            .active_table(&region, &name, now)
-            .map_err(lift)?
-            .check_index_keys_of_update(&item)
-            .map_err(lift)?;
 
         // The write is ADMITTED before it lands, against the capacity the table is
         // provisioned for and the per-partition-key ceiling beneath it: a write neither
@@ -667,6 +708,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &name,
                 &capacity,
                 crate::state::CapacityKind::Write,
+                crate::state::KindReport::Itemised,
             ),
             item_collection_metrics: item_collection_metrics.flatten(),
         })

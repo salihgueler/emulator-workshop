@@ -198,16 +198,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid or if you exceed the allowed maximum number of tags, then the entire
-        // request fails and the resource is not created" (`$Tags`), which is why this is
-        // checked before anything is written.
+        // "If any one of the tags is invalid or if you exceed the allowed maximum number of
+        // tags, then the entire request fails and the resource is not created" (`$Tags`), so
+        // the whole supplied list is judged before anything is written, through the one
+        // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
+        // every `Tag*` and `Create*` call shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if crate::state::has_reserved_tag_key(tags.iter().flatten().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
+        {
             return Err(CreateVirtualMFADeviceErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
@@ -235,15 +237,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // IAM authorizes its own API: the caller's identity-based policies are evaluated
         // before the device is created and before the store is consulted, on the ARN the
-        // device WOULD carry, with the tags this request attaches handed to the gate — the
-        // same decision the other creates in this crate make. Nothing is created when it
+        // device WOULD carry — which the refusal names too, because the device does not
+        // exist yet — with the tags this request attaches handed to the gate: the same
+        // decision the other creates in this crate make. Nothing is created when it
         // refuses.
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::CREATE_VIRTUAL_MFA_DEVICE,
             &serial_number,
-            &format!("mfa device {}", input.virtual_mfa_device_name),
+            &serial_number,
             crate::state::authorization::WrittenTags::Pairs(tags.as_deref().unwrap_or_default()),
         )?;
 

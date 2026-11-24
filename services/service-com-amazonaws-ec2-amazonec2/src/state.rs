@@ -70,8 +70,10 @@
 //!
 //! [`ComAmazonawsEc2Amazonec2State::managed_prefix_lists`] holds the prefix lists the
 //! ACCOUNT created, keyed by `PrefixListId`, as [`ManagedPrefixListRecord`]s: the modelled
-//! `ManagedPrefixList` shape beside the facts it carries no member for — the list's entries
-//! and the `create-complete` move the clock owes it.
+//! `ManagedPrefixList` shape beside the facts it carries no member for — the list's entries,
+//! the `create-complete` move the clock owes it, and the entry set and version a
+//! modification or a restore has accepted, which come into force with the state the clock
+//! settles the list into ([`ManagedPrefixListRevision`]).
 //! [`ComAmazonawsEc2Amazonec2State::insert_managed_prefix_list`] is the one way one is
 //! stored. The prefix lists AMAZON WEB SERVICES publishes for the services of a Region are
 //! NOT stored: no EC2 operation creates or withdraws one, so
@@ -295,8 +297,9 @@
 //! Instance Connect Endpoints as [`InstanceConnectEndpointRecord`]s, on exactly the terms
 //! the volume store holds a volume: the modelled `Ec2InstanceConnectEndpoint` every
 //! operation that reports one answers with, plus the instant the clock owes the endpoint
-//! its `create-in-progress` -> `create-complete` move, and the instant a delete that has
-//! been asked for owes it its `delete-in-progress` -> `delete-complete` move. Both are
+//! its `create-in-progress` -> `create-complete` move, the instant an accepted modify owes
+//! it its `update-in-progress` -> `update-complete` move, and the instant a delete that has
+//! been asked for owes it its `delete-in-progress` -> `delete-complete` move. All three are
 //! facts of the endpoint's age rather than of the request and so the state is derived on
 //! read
 //! ([`InstanceConnectEndpointRecord::view_at`]) instead of stored. Keyed by
@@ -452,7 +455,20 @@
 //! ([`ComAmazonawsEc2Amazonec2State::verified_access_group_deletion`]) so a retried delete
 //! answers what the first one answered. That report is of the group as the store HELD it, so
 //! a description no caller ever set reads as empty text there rather than as an absent
-//! member, while the create answers the request it was given.
+//! member, while the create answers the request it was given. That reading of a stored group
+//! is [`verified_access_group_reported`], the one every report of a group answers through.
+//!
+//! [`ComAmazonawsEc2Amazonec2State::modify_verified_access_group`] is the one way a stored
+//! group CHANGES, on the same terms a stored instance changes: the members a
+//! `ModifyVerifiedAccessGroup` request carried
+//! ([`VerifiedAccessGroupModification::applied_to`]) replace the stored ones, every other
+//! member stays as it was, the group's `LastUpdatedTime` is stamped with the instant the
+//! modification was applied, and the request is kept under the idempotency token it was given
+//! ([`ComAmazonawsEc2Amazonec2State::verified_access_group_modification_for_token`]) so a
+//! repeat of it applies nothing further and the same token carrying a different request is
+//! refused. Moving a group to another instance brings that group's endpoints back in step with
+//! it ([`ComAmazonawsEc2Amazonec2State::resync_verified_access_group_endpoints`]), because the
+//! instance an endpoint reports is a copy of a fact the group owns.
 //!
 //! [`ComAmazonawsEc2Amazonec2State::verified_access_endpoints`] holds the account's Verified
 //! Access endpoints as [`VerifiedAccessEndpointRecord`]s, keyed by
@@ -466,9 +482,21 @@
 //! this store carries, on the same monotonic clock and the same [`TRANSITION_DELAY`] span as
 //! a `pending` VPC's `available` move, applied by
 //! [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]), and the endpoint-level
-//! policy document the create takes ([`VerifiedAccessEndpointRecord::policy_document`]),
-//! which `GetVerifiedAccessEndpointPolicy` reports and which the endpoint shape itself does
-//! not carry.
+//! policy the create takes ([`VerifiedAccessEndpointRecord::policy_document`] and whether it
+//! is in force, [`VerifiedAccessEndpointRecord::policy_enabled`]), which
+//! `GetVerifiedAccessEndpointPolicy` reports and which the endpoint shape itself does not
+//! carry.
+//!
+//! [`ComAmazonawsEc2Amazonec2State::modify_verified_access_endpoint_policy`] is the one way
+//! that policy CHANGES, on the same terms a stored group changes: the members a
+//! `ModifyVerifiedAccessEndpointPolicy` request carried
+//! ([`VerifiedAccessEndpointPolicyModification::applied_to`]) replace the stored ones, every
+//! other member stays as it was, the endpoint's `LastUpdatedTime` is stamped with the instant
+//! the modification was applied, and the request is kept under the idempotency token it was
+//! given ([`ComAmazonawsEc2Amazonec2State::verified_access_endpoint_policy_modification_for_token`])
+//! so a repeat of it applies nothing further and the same token carrying a different request is
+//! refused. Both that call and `GetVerifiedAccessEndpointPolicy` answer through
+//! [`verified_access_endpoint_policy_reported`], the one reading of a stored policy.
 //!
 //! An endpoint LEAVES that store the way a transit gateway does rather than the way a group
 //! does: `DeleteVerifiedAccessEndpoint` leaves it in the non-terminal `deleting` status the
@@ -913,7 +941,9 @@
 //! account does not hold is refused with [`invalid_network_insights_path_id_not_found`]
 //! rather than analyzed. [`ComAmazonawsEc2Amazonec2State::insert_network_insights_path`] is
 //! its one writer, so every member a path reports is derived there rather than by each
-//! caller, and [`ComAmazonawsEc2Amazonec2State::remove_network_insights_path`] is its one
+//! caller — including the ARN of the resource at each of its two ends, resolved from the
+//! value that end names ([`network_insights_endpoint_arn`]) — and
+//! [`ComAmazonawsEc2Amazonec2State::remove_network_insights_path`] is its one
 //! remover, so the bytes a deleted path held go back to the store's budget with it.
 //!
 //! [`ComAmazonawsEc2Amazonec2State::network_insights_analyses`] holds the analyses started
@@ -933,6 +963,13 @@
 //! [`ComAmazonawsEc2Amazonec2State::network_insights_analysis_client_tokens`] maps one
 //! start's `ClientToken` to the analysis it started, so a replay of the same request answers
 //! that analysis instead of starting a second one.
+//!
+//! `DeleteNetworkInsightsAnalysis` takes an analysis back out through the one removal path
+//! ([`ComAmazonawsEc2Amazonec2State::remove_network_insights_analysis`]), which drops the
+//! client token and the clock-owed move with it and gives the bytes the record held back to
+//! the store's budget: `AnalysisStatus` has no member for a deleted analysis, so a deleted
+//! one has no terminal state to be reported in and its id simply stops resolving for every
+//! reader of this surface.
 //!
 //! ## VPC Block Public Access exclusions
 //!
@@ -1084,7 +1121,12 @@
 //! one pair can hold only one association and `GetRouteServerAssociations` reports one route
 //! server's associations in VPC order. The association's `State` is a fact of the record's
 //! age, derived by [`RouteServerAssociationRecord::view_at`] like a route server's own two
-//! states.
+//! states: the clock carries it from `associating` to `associated`, and from the
+//! `disassociating` a `DisassociateRouteServer` starts to the terminal `disassociated` — at
+//! which instant the pair has been taken apart, so the record is reported no longer and the
+//! clock takes it out of the store. From the disassociate ON it joins its pair no longer
+//! ([`RouteServerAssociationRecord::joins_its_pair`]), so the VPC may be served by another
+//! route server and the route server it held may be deleted.
 //!
 //! [`ComAmazonawsEc2Amazonec2State::route_server_propagations`] holds which route tables
 //! each of those route servers may install its learned routes into, keyed by the (route
@@ -1670,6 +1712,18 @@
 //! [`ComAmazonawsEc2Amazonec2State::capacity_manager_at`], so the operation that reports
 //! the settings and the operations that change them cannot disagree.
 //!
+//! The cross-account aggregation flag turns on a fact of the ORGANIZATION, which is not this
+//! service's resource: `UpdateCapacityManagerOrganizationsAccess` asks the service that owns
+//! one whether this account is in an organization at all
+//! ([`capacity_manager_organization::account_is_in_an_organization`], over the emulator's
+//! in-process callback) and refuses an account that is not
+//! ([`capacity_manager_organization_trusted_access_disabled`]) rather than recording an
+//! aggregation nothing could perform; a narrowing that has nothing to turn off is refused too
+//! ([`capacity_manager_organizations_access_not_enabled`]). The flag itself is written on its
+//! own through
+//! [`ComAmazonawsEc2Amazonec2State::set_capacity_manager_organizations_access`], which leaves
+//! the status and the ingestion where they are.
+//!
 //! The INGESTION an enable starts is a clock-owed move rather than a stored word: "this
 //! starts data ingestion for your EC2 capacity usage" and "initial data processing may
 //! take several hours to complete" (`EnableCapacityManager`), so the enable records when
@@ -1921,7 +1975,7 @@ use crate::ops::types::{
     InstanceIpv6Prefix, InstanceNetworkInterface, InstanceNetworkInterfaceAttachment,
     InstancePrivateIpAddress,
     Ipam, IpamInternetRegistryAssociation, IpamOperatingRegion, IpamPolicy, IpamPool,
-    IpamPoolAllocation, IpamPoolCidr,
+    IpamPoolAllocation, IpamPoolCidr, IpamPoolCidrFailureReason,
     IpamPrefixListResolver, IpamPrefixListResolverRule, IpamPrefixListResolverTarget,
     IpamResourceDiscovery, IpamResourceDiscoveryAssociation, IpamResourceTag,
     IpamRoutingPolicyRegistration, IpamRoutingPolicyRegistrationDelta, IpamScope,
@@ -1940,6 +1994,7 @@ use crate::ops::types::{
     OperatorResponse, PathFilter, PeeringAttachmentStatus,
     PlacementGroup, PrefixListId, PtrUpdateStatus,
     PrivateDnsDetails, PrivateDnsNameConfiguration, PrivateDnsNameOptionsOnLaunch,
+    PublicIpDnsNameOptions,
     ReferencedSecurityGroup,
     SecurityGroupRule, SecurityGroupVpcAssociation,
     DnsEntry, PayerResponsibilityEntry, ProductCode,
@@ -1963,7 +2018,8 @@ use crate::ops::types::{
     TransitGatewayConnect,
     TransitGatewayConnectPeer,
     TransitGatewayMeteringPolicy, TransitGatewayMeteringPolicyEntry,
-    TransitGatewayMulticastDomainAssociation, TransitGatewayOptions,
+    TransitGatewayMulticastDomain, TransitGatewayMulticastDomainAssociation,
+    TransitGatewayMulticastDomainOptions, TransitGatewayOptions,
     TransitGatewayPeeringAttachment, TransitGatewayPolicyTable,
     TransitGatewayAssociation,
     TransitGatewayPolicyTableAssociation, TransitGatewayPolicyTableEntry,
@@ -2068,6 +2124,13 @@ pub use egress_only_internet_gateways::*;
 /// handler reaches them as `crate::state::<item>` like every other primitive of this module.
 pub mod traffic_mirror_filters;
 pub use traffic_mirror_filters::*;
+
+/// The Traffic Mirror filter RULE store's own primitives — the id prefix, the direction
+/// words, the bounds, the byte charge and the error channel the Traffic Mirror filter rule
+/// operations share, with the one write a rule enters the store by. Re-exported, so a
+/// handler reaches them as `crate::state::<item>` like every other primitive of this module.
+pub mod traffic_mirror_filter_rules;
+pub use traffic_mirror_filter_rules::*;
 
 /// What `CreatePublicIpv4Pool` adds to the public IPv4 pool store below: the network border
 /// group a created pool is advertised from, and the refusal for a create the store has no
@@ -2210,12 +2273,25 @@ pub use direct_api_snapshots::*;
 pub mod published_snapshots;
 pub use published_snapshots::*;
 
+/// The STORAGE TIER of one snapshot — the archive or restore action last asked for it and the
+/// tier that action leaves it in — in a module of its own, re-exported so a handler reaches
+/// them as `crate::state::<item>` like every other primitive here.
+pub mod snapshot_tiering;
+pub use snapshot_tiering::*;
+
 /// The ATTRIBUTES of one snapshot of the account-visible inventory — which snapshot an id
 /// names across the three sides that hold one, whether every account may create a volume from
 /// it, and the Marketplace codes it is billed through — in a module of its own, re-exported so
 /// a handler reaches them as `crate::state::<item>` like every other primitive here.
 pub mod snapshot_attributes;
 pub use snapshot_attributes::*;
+
+/// WHO MAY CREATE A VOLUME from one snapshot of the account beside its owner — the create
+/// volume permissions a modify grants, an attribute read reports and a reset clears — in a
+/// module of its own, re-exported so a handler reaches them as `crate::state::<item>` like
+/// every other primitive here.
+pub mod snapshot_create_volume_permissions;
+pub use snapshot_create_volume_permissions::*;
 
 /// The ACM certificates the account holds, as the EC2 operations that take a certificate ARN
 /// resolve one: the certificate is ACM's resource, so this ASKS that service over the
@@ -2224,6 +2300,15 @@ pub use snapshot_attributes::*;
 /// primitive here.
 pub mod acm_certificates;
 pub use acm_certificates::*;
+
+/// The resource groups a Capacity Reservation has been added to, as
+/// `GetGroupsForCapacityReservation` reports them: a resource group is Resource Groups'
+/// resource and the membership is that service's to report, so this ASKS it over the
+/// emulator's in-process callback instead of keeping a second copy of the membership. In a
+/// module of its own, re-exported so a handler reaches it as `crate::state::<item>` like every
+/// other primitive here.
+pub mod capacity_reservation_resource_groups;
+pub use capacity_reservation_resource_groups::*;
 
 /// The fast snapshot restores the account holds — what one (snapshot, Availability Zone)
 /// pair is stored as, the lifecycle the clock owes it and the one reading of the request
@@ -2240,10 +2325,35 @@ pub use launched_root_volumes::{
     block_device_mapping_bytes, root_block_device_bytes, template_block_device_mapping,
 };
 
+/// The tags a LAUNCH asks for on the resources it CREATES, read per resource type, and the
+/// instance tags a launch-template VERSION declares — the readings every launch form shares.
+pub mod launch_resource_tags;
+pub use launch_resource_tags::*;
+pub mod launch_template_instance_tags;
+pub use launch_template_instance_tags::*;
+
+/// The security groups a launch-template VERSION declares — on its own members, or on the
+/// network interfaces it declares, which is where a version that declares them names its
+/// groups. The reading every launch from that version shares, this service's own and the one
+/// Amazon EC2 Auto Scaling makes for a group. Everything it declares is re-exported below.
+pub mod launch_template_security_groups;
+pub use launch_template_security_groups::*;
+
+/// The validation WARNINGS a launch template's parameters earn — the findings a create of a
+/// template, and a create of a new version of one, report back for a combination of
+/// parameters no launch could use. Everything it declares is re-exported below.
+pub mod launch_template_warnings;
+pub use launch_template_warnings::*;
+
 /// The PRIMARY network interface a LAUNCH creates for the instance it stores, in the subnet
 /// the launch places it in — one method on the state, in a module of its own, beside the
 /// root volume the same launch creates.
 mod launched_primary_interfaces;
+
+/// The EBS volumes a TERMINATION takes off the instance that held them — deleted with it
+/// where its attachment says so and detached from it otherwise — in a module of its own,
+/// beside the volume a launch mints and the interfaces the same termination deletes.
+mod terminated_instance_volumes;
 
 /// The network interfaces a launch was TOLD to give its instance
 /// (`RunInstancesRequest$NetworkInterfaces`) — what one of them resolves to and the one
@@ -2285,6 +2395,13 @@ pub use instance_detail::*;
 /// reaches them as `crate::state::<item>` like every other primitive here.
 pub mod iam_instance_profile_associations;
 pub use iam_instance_profile_associations::*;
+
+/// WHETHER an instance gets the credentials of the role its instance profile carries — the
+/// trust that role has to publish for an instance to assume it at all — in a module of its
+/// own, re-exported so a handler reaches its words as `crate::state::<item>` like every other
+/// primitive here. What those credentials ARE is [`instance_role_credentials`].
+pub mod instance_profile_credentials;
+pub use instance_profile_credentials::*;
 
 /// Hand the ONE list of stores whose resources carry the modelled `Tag` list to `consumer`,
 /// which is given the bindings in the brackets ahead of it.
@@ -2583,12 +2700,25 @@ pub use capacity_manager_data_exports::*;
 pub mod instance_console;
 pub use instance_console::*;
 
+/// The non-volatile UEFI variable store one instance holds, which `GetInstanceUefiData`
+/// serves and a register of an AMI can be given an exact copy of — one definition, so the
+/// instance's store and the image attribute reporting one cannot disagree.
+pub mod instance_uefi_variables;
+pub use instance_uefi_variables::*;
+
 /// The BOOTS of one instance's guest — every time its operating system started, which is
 /// what the console it wrote carries one block of. A SUBMODULE for the same reason
 /// [`image_usage_reports`] is one, and `pub use` keeps every name reachable as
 /// `crate::state::<name>`.
 pub mod instance_boots;
 pub use instance_boots::*;
+
+/// The public IPv4 address AMAZON maps to a RUNNING instance: released at the instant a stop
+/// completes and freshly assigned at the instant a start does, an Elastic IP the account
+/// allocated being left where it is. A SUBMODULE for the same reason [`image_usage_reports`]
+/// is one. Nothing is re-exported from it: both seams are the clock's, reached only by
+/// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`].
+pub mod instance_mapped_public_ipv4;
 
 /// The PROGRAM an instance's own user data gives its guest to run at boot — the commands
 /// cloud-init runs on every boot and the ones it runs once. A SUBMODULE for the same reason
@@ -2638,6 +2768,54 @@ pub use guest_commands::*;
 pub mod guest_metadata;
 pub use guest_metadata::*;
 
+/// The CREDENTIALS one instance's guest is served for the IAM role its instance profile
+/// carries — a session of that role, minted by the token service and published by the guest's
+/// own metadata service. A SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod instance_role_credentials;
+pub use instance_role_credentials::*;
+
+/// What one instance's GUEST sees of its own CPUs: the processors, cores and threads the
+/// launch's `CpuOptions` gave it, published to that guest as the files the kernel publishes
+/// them in and the programs that print them. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one.
+pub mod guest_cpu;
+pub use guest_cpu::*;
+
+/// What one instance's GUEST sees of its own BLOCK DEVICES: the volumes attached to it, under
+/// the names the kernel inside it gives them, and the program it lists them with. A SUBMODULE
+/// for the same reason [`image_usage_reports`] is one.
+pub mod guest_block_devices;
+pub use guest_block_devices::*;
+
+/// What one instance's GUEST sees of the filesystems MOUNTED into it, and the programs it
+/// asks about them with. A SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod guest_mounts;
+pub use guest_mounts::*;
+
+/// The SERVICES one instance's guest runs — the web server its own program installed and
+/// started — and what such a server answers for a request to the port it listens on. A
+/// SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod guest_services;
+pub use guest_services::*;
+
+/// The AWS AGENTS one instance's guest can hold — a unit of the machine rather than a server
+/// on a port — and the programs the documented procedure that installs one invokes. A
+/// SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod guest_agents;
+pub use guest_agents::*;
+
+/// The HTTP CLIENT in an instance's guest, reaching a server of the SAME machine through its
+/// loopback interface — the one request a machine makes entirely inside itself. A SUBMODULE for
+/// the same reason [`image_usage_reports`] is one.
+pub mod guest_http_client;
+pub use guest_http_client::*;
+
+/// Whether the security groups on an interface ADMIT one arriving packet — the one decision
+/// every service whose resource is reached through an interface of this account asks of this
+/// crate. A SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod security_group_admission;
+pub use security_group_admission::*;
+
 /// Which capacity resources each of Capacity Manager's metrics measures, and the DIMENSION
 /// VALUES each of those resources carries — the one reading every operation that answers
 /// along Capacity Manager's dimensions shares, so the report of the available dimensions and
@@ -2654,6 +2832,14 @@ pub use capacity_manager_metrics::*;
 /// `crate::state::<name>`.
 pub mod capacity_manager_monitored_tags;
 pub use capacity_manager_monitored_tags::*;
+
+/// Whether the account can reach EC2 Capacity Manager through AWS Organizations: the question
+/// `UpdateCapacityManagerOrganizationsAccess` puts to the service that OWNS the organization,
+/// rather than a flag this store keeps. A SUBMODULE for the same reason
+/// [`acm_certificates`] is one, and `pub use` keeps every name reachable as
+/// `crate::state::<name>`.
+pub mod capacity_manager_organization;
+pub use capacity_manager_organization::*;
 
 // ---------------------------------------------------------------------------
 // Managed resource visibility (the account-wide setting)
@@ -2740,6 +2926,16 @@ mod client_vpn_connections;
 
 pub use client_vpn_connections::*;
 
+/// The ingress authorization rules of those endpoints: what names one, the store's record,
+/// the status codes one moves through, the refusals for a rule an endpoint already has and
+/// for one it does not have, and the writers an authorize and a revoke call — in a file of
+/// its own rather than as more lines here, because a rule is a record of its own beside the
+/// endpoint it is on. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::insert_client_vpn_authorization_rule` like any helper of this module.
+mod client_vpn_authorization_rules;
+
+pub use client_vpn_authorization_rules::*;
+
 /// The IAM roles each ACM certificate is associated with for ACM for Nitro Enclaves: the
 /// store's record, the form of the two ARNs the surface takes, the refusals for a value that
 /// is neither, and the projection every report of an association reads — in a file of their
@@ -2759,6 +2955,12 @@ pub mod flow_log_s3_delivery;
 /// re-exported below, so a handler reaches it as
 /// `crate::state::flow_log_destination_names_its_type` like any helper of this module.
 pub mod flow_log_destinations;
+/// Whether the destination a flow log would publish to EXISTS, asked of the service that owns
+/// it, and the per-resource failure a create reports for one that does not — in a file of its
+/// own rather than as more lines here. Everything it declares is re-exported below, so a
+/// handler reaches it as `crate::state::absent_flow_log_destination` like any helper of this
+/// module.
+pub mod flow_log_destination_existence;
 /// EC2's request-PARAMETER validation refusal — the envelope, the path a parameter is named
 /// by, how a list parameter's value prints, and the refusal for a value outside a
 /// parameter's form — in a file of its own rather than as more lines here. Everything it
@@ -2786,6 +2988,18 @@ mod fleet_placements;
 /// like any helper of this module.
 mod fleet_deletion;
 mod network_insights;
+/// Reading an Amazon Resource Name — the one reader of an ARN's fields and of the resource its
+/// resource field names, in a file of its own rather than as more lines here. Everything it
+/// declares is re-exported below, so a handler reaches it as `crate::state::arn_resource` like
+/// any primitive of this module.
+mod amazon_resource_names;
+pub use amazon_resource_names::*;
+/// Tracing a Reachability Analyzer PATH — the verdict `NetworkPathFound` read off the stored
+/// security groups, network ACLs and routes — in a file of its own rather than as more lines
+/// here. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::<item>` like any primitive of this module.
+mod reachability_trace;
+pub use reachability_trace::*;
 mod nat_gateways_and_vpn_connections;
 /// The CloudWatch series a NAT gateway publishes about the traffic it carries — the namespace
 /// and dimension it is published under, the catalog of its metrics, and the clock the windows
@@ -2807,6 +3021,19 @@ mod spot_fleets;
 /// re-exported below, so a handler reaches it as `crate::state::SpotFleetHistoryEvent` like any
 /// primitive of this module.
 mod spot_fleet_history;
+/// The Spot POOLS a Spot Fleet request's launch template configurations describe: the one
+/// resolution of a `LaunchTemplateConfig` list into the pools a fleet places capacity in,
+/// read both when a fleet is created and when its configurations are modified — in a file of
+/// its own rather than as more lines beside the fleet record. Everything it declares is
+/// re-exported below, so a handler reaches it as `crate::state::spot_fleet_template_pools`
+/// like any helper of this module.
+mod spot_fleet_pools;
+/// What a MODIFICATION does to a stored Spot Fleet request: the states one runs from, the
+/// capacity the fleet holds toward its target, and the one writer that scales a fleet up and
+/// down — in a file of its own rather than as more lines beside the fleet record. Everything
+/// it declares is re-exported below, so a handler reaches it as
+/// `crate::state::SpotFleetRequestModification` like any primitive of this module.
+mod spot_fleet_modification;
 mod spot_instance_requests;
 mod store_image_tasks_and_route_servers;
 /// Which route tables each route server may install its learned routes into: the
@@ -2820,9 +3047,27 @@ mod vpc_block_public_access_options;
 mod image_usage_report_store;
 mod capacity_billing_and_recycle_bins;
 mod ipam;
+/// How a Regional Internet Registry is NAMED where this service reports one — the one
+/// canonical spelling of a registry, in a file of its own rather than as more lines here.
+/// Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::canonical_rir` like any primitive of this module.
+mod regional_internet_registries;
+pub use regional_internet_registries::*;
 mod ipam_deletion;
 mod ipam_policy_enablement;
 mod ipam_prefix_list_resolver_deletion;
+/// The CIDR selection RULES of an IPAM prefix list resolver — the one reading of the rule set a
+/// request names, the IPAM scopes those rules may select from, and what a
+/// `ModifyIpamPrefixListResolver` does to a stored resolver — in a file of its own rather than as
+/// more lines here. Everything it declares is re-exported below, so a handler reaches these as
+/// `crate::state::<item>` like any primitive of this module.
+mod ipam_prefix_list_resolver_rules;
+/// What an IPAM prefix list resolver TARGET synchronizes — the prefix list version a created
+/// target records as synchronized, and what a `ModifyIpamPrefixListResolverTarget` does to a
+/// stored one — in a file of its own rather than as more lines here. Everything it declares is
+/// re-exported below, so a handler reaches these as `crate::state::<item>` like any primitive of
+/// this module.
+mod ipam_prefix_list_resolver_target_sync;
 mod ipam_pool_cidrs;
 /// The CIDRs ALLOCATED out of an IPAM pool — the store `AllocateIpamPoolCidr` writes and
 /// `GetIpamPoolAllocations` reports, the one reading of which space of a pool is already
@@ -2832,6 +3077,12 @@ mod ipam_pool_cidrs;
 mod ipam_pool_allocations;
 mod vpc_endpoints_and_transit_gateway_attachments;
 mod prefix_lists_and_dedicated_hosts;
+/// Which instances are ON a Dedicated Host — the recompute of `Host$Instances` from the
+/// instance store, in a file of its own rather than as more lines here. Everything it declares
+/// is re-exported below, so a handler reaches it as `crate::state::<item>` like any primitive
+/// of this module.
+mod dedicated_host_instances;
+pub use dedicated_host_instances::*;
 /// The Dedicated Host RESERVATION store: the states a reservation takes, its id form, the
 /// stored record `PurchaseHostReservation` writes and `DescribeHostReservations` reports, and
 /// the store's own ceiling — in a file of its own rather than as more lines here. Everything
@@ -2851,6 +3102,11 @@ mod images_and_zone_facts;
 /// declares is re-exported below.
 mod published_amazon_linux;
 pub use published_amazon_linux::*;
+/// The third-party enterprise Linux distributions AWS publishes public AMIs of beside its
+/// own — the rows of the catalog a client resolves by owner and name pattern rather than
+/// through a public parameter alias. Everything it declares is re-exported below.
+mod published_distributions;
+pub use published_distributions::*;
 /// The image-metadata hierarchies AWS publishes in Parameter Store beside an image's id —
 /// the recommended ECS-optimized and Bottlerocket builds — and the ONE projection Parameter
 /// Store reads the whole published catalog through. Everything it declares is re-exported
@@ -2876,17 +3132,45 @@ mod verified_access_trust_provider_attachments;
 /// it as `crate::state::VerifiedAccessTrustProviderModification` like any primitive of this
 /// module.
 mod verified_access_trust_provider_modifications;
+/// What one `ModifyVerifiedAccessGroup` request changes about a stored Verified Access group:
+/// the record of that request its idempotency token is kept under, the one definition of what
+/// applying it leaves behind, the one writer that applies it, and the one reading of a stored
+/// group a report of one answers with — in a file of its own rather than as more lines here.
+/// Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::VerifiedAccessGroupModification` like any primitive of this module.
+mod verified_access_group_modifications;
 mod verified_access_endpoint_deletion;
+/// The policy of a stored Verified Access endpoint: what one `ModifyVerifiedAccessEndpointPolicy`
+/// request changes about it, the record of that request its idempotency token is kept under, the
+/// one definition of what applying it leaves behind, the one writer that applies it, and the one
+/// reading of a stored policy every report of one answers with — in a file of its own rather than
+/// as more lines here. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::VerifiedAccessEndpointPolicyModification` like any primitive of this module.
+mod verified_access_endpoint_policy;
+/// Proving that the owner of an endpoint service owns the private DNS name assigned to it:
+/// the verification a start begins, and the state the clock owes that name once the
+/// verification has run. Everything it declares is re-exported below, so a handler reaches it
+/// as `crate::state::private_dns_name_not_configured` like any primitive of this module.
+mod vpc_endpoint_service_private_dns_verification;
 mod volumes;
 /// Whether the KMS key an encrypted volume is to be created under will produce that
 /// volume's data key, asked of the service that owns the key. Everything it declares is
 /// re-exported below, so a handler reaches it as `crate::state::volume_key_refusal` like any
 /// other primitive of this module.
 mod volume_encryption;
+/// The keys the volumes of a LAUNCH are to be encrypted under, and the instance Amazon EC2
+/// takes back when one of them will not serve. Everything it declares is re-exported below,
+/// so a handler reaches it as `crate::state::launch_volume_encryption_keys` like any other
+/// primitive of this module.
+mod launch_volume_keys;
 /// The event an EBS volume's create OUTCOME is published as, onto the account's default
 /// EventBridge bus. Everything it declares is re-exported below, so a handler reaches it as
 /// `crate::state::VolumeNotification` like any other primitive of this module.
 mod volume_notifications;
+/// The event every change of an INSTANCE's state is published as, onto that same bus.
+/// Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::InstanceStateNotification` like any other primitive of this module.
+mod instance_state_notifications;
 mod local_gateways_and_filter_patterns;
 pub mod outpost_lags;
 mod service_link_virtual_interfaces;
@@ -2896,11 +3180,20 @@ mod service_link_virtual_interfaces;
 /// primitive of this module.
 mod tag_descriptions;
 mod instance_ids_and_instance_types;
+/// The Region scope of a named instance: the one reading of whether an instance is one of
+/// the Region a request was signed for. Re-exported below, so the resolvers and the handlers
+/// reach it as `crate::state::instance_record_in_region` like any other primitive here.
+mod instance_region_scope;
 /// The display data AWS publishes for a Region — its long name, its geography and its
 /// sub-geography — as the zones of that Region report it. Re-exported below, so a zone's
 /// projection reaches it as `crate::state::region_display` like any other primitive here.
 mod availability_zone_display;
 mod instances_and_filters;
+/// The `DescribeInstances` filters answered off the instance REPORT rather than off the
+/// stored record — every documented filter name the record-based catalog beside it does not
+/// cover. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::REPORTED_INSTANCE_FILTERS` like any other primitive of this module.
+mod instance_report_filters;
 mod vpcs_and_security_groups;
 /// The default subnet of one Availability Zone: the block of its default VPC it takes, the one
 /// a zone already has, and the refusals a request for one is answered with. Everything it
@@ -2921,27 +3214,51 @@ mod retired_api_actions;
 /// The published parameter bounds the handlers enforce by hand, and the sentences EC2
 /// refuses a violation of one with.
 mod parameter_bounds;
+/// The path through EC2's topology tree a resource's hardware hangs off, as every topology
+/// report names its nodes. Everything it declares is re-exported below, so a handler reaches
+/// it as `crate::state::topology_network_nodes` like any other primitive of this module.
+mod topology_network_nodes;
+/// What ONE flow log RECORD is: the fields it may carry, the `LogFormat` that lays them out
+/// and the line a published record is written as. Everything it declares is re-exported
+/// below, so a handler reaches it as `crate::state::DEFAULT_FLOW_LOG_FORMAT` like any other
+/// primitive of this module.
+mod flow_log_records;
+/// The DELIVERY of those records: the interfaces a flow log's scope contains, the window the
+/// clock closes, and the write into the CloudWatch Logs group the flow log names. Everything
+/// it declares is re-exported below, so a handler reaches it as
+/// `crate::state::drive_flow_log_delivery` like any other primitive of this module.
+mod flow_log_delivery;
+pub use flow_log_delivery::*;
+pub use flow_log_records::*;
 pub use bundle_tasks::*;
 pub use retired_api_actions::*;
 pub use parameter_bounds::*;
+pub use topology_network_nodes::*;
 pub use store::*;
 pub use vpcs_and_security_groups::*;
 pub use default_subnets::*;
 pub use instances_and_filters::*;
+pub use instance_report_filters::*;
 pub use instance_ids_and_instance_types::*;
+pub use instance_region_scope::*;
 pub use availability_zone_display::*;
 pub use local_gateways_and_filter_patterns::*;
 pub use outpost_lags::*;
 pub use service_link_virtual_interfaces::*;
 pub use tag_descriptions::*;
 pub use volume_encryption::*;
+pub use launch_volume_keys::*;
 pub use volume_notifications::*;
+pub use instance_state_notifications::*;
 pub use volumes::*;
 pub use import_image_tasks_and_verified_access::*;
 pub use export_image_tasks::*;
 pub use verified_access_trust_provider_attachments::*;
 pub use verified_access_trust_provider_modifications::*;
+pub use verified_access_group_modifications::*;
 pub use verified_access_endpoint_deletion::*;
+pub use verified_access_endpoint_policy::*;
+pub use vpc_endpoint_service_private_dns_verification::*;
 pub use images_and_zone_facts::*;
 pub use security_group_rules_and_page_tokens::*;
 pub use resource_dependencies_and_conversion_tasks::*;
@@ -2958,6 +3275,8 @@ pub use ipam::*;
 pub use ipam_deletion::*;
 pub use ipam_policy_enablement::*;
 pub use ipam_prefix_list_resolver_deletion::*;
+pub use ipam_prefix_list_resolver_rules::*;
+pub use ipam_prefix_list_resolver_target_sync::*;
 pub use ipam_pool_cidrs::*;
 pub use ipam_pool_allocations::*;
 pub use capacity_billing_and_recycle_bins::*;
@@ -2969,6 +3288,8 @@ pub use route_server_propagations::*;
 pub use spot_instance_requests::*;
 pub use spot_fleets::*;
 pub use spot_fleet_history::*;
+pub use spot_fleet_modification::*;
+pub use spot_fleet_pools::*;
 pub use nat_gateways_and_vpn_connections::*;
 pub use nat_gateway_metrics::*;
 pub use vpn_connection_creation::*;
@@ -2984,6 +3305,8 @@ pub use enclave_certificate_iam_roles::*;
 pub use flow_log_s3_delivery::*;
 
 pub use flow_log_destinations::*;
+
+pub use flow_log_destination_existence::*;
 
 pub use parameter_validation::*;
 
@@ -3796,178 +4119,6 @@ impl ComAmazonawsEc2Amazonec2State {
 // `DeleteFlowLogs` cannot answer differently about the same flow log. Each operation's
 // own validation stays in its `src/ops/<operation>.rs` file.
 
-/// The record format a flow log created without a `LogFormat` gets: "If you omit this
-/// parameter, the flow log is created using the default format"
-/// (`CreateFlowLogsRequest$LogFormat`), which is the default set of fields AWS documents
-/// for a flow log record, in the order it documents them (Amazon VPC User Guide, "Flow log
-/// records" — the default format's field list).
-///
-/// A CONCRETE value rather than an absent member, because a client reads `LogFormat` to
-/// learn the layout of the records it is about to parse.
-pub const DEFAULT_FLOW_LOG_FORMAT: &str = "${version} ${account-id} ${interface-id} \
-                                           ${srcaddr} ${dstaddr} ${srcport} ${dstport} \
-                                           ${protocol} ${packets} ${bytes} ${start} \
-                                           ${end} ${action} ${log-status}";
-
-/// The field ids a flow log record may name — the vocabulary a `LogFormat` draws its
-/// `${field-id}` tokens from.
-///
-/// "For more information about the available fields, see Flow log records in the Amazon VPC
-/// User Guide or Transit Gateway Flow Log records in the Amazon Web Services Transit Gateway
-/// Guide" (`CreateFlowLogsRequest$LogFormat`): the vocabulary is published PROSE, not a
-/// model shape — the member is a plain `String` — so it is written out here, as the union of
-/// the two published tables. The first block is the Amazon VPC User Guide's available
-/// fields, in the order it lists them (the first fourteen are also the default format,
-/// [`DEFAULT_FLOW_LOG_FORMAT`]); the second is the fields only a transit gateway record has,
-/// from the Transit Gateway Guide's table.
-///
-/// One catalog for both, because `LogFormat` is validated the same way whatever resource
-/// type the create monitors.
-pub const FLOW_LOG_RECORD_FIELDS: [&str; 58] = [
-    // Amazon VPC User Guide, "Flow log records" — available fields.
-    "version",
-    "account-id",
-    "interface-id",
-    "srcaddr",
-    "dstaddr",
-    "srcport",
-    "dstport",
-    "protocol",
-    "packets",
-    "bytes",
-    "start",
-    "end",
-    "action",
-    "log-status",
-    "vpc-id",
-    "subnet-id",
-    "instance-id",
-    "tcp-flags",
-    "type",
-    "pkt-srcaddr",
-    "pkt-dstaddr",
-    "region",
-    "az-id",
-    "sublocation-type",
-    "sublocation-id",
-    "pkt-src-aws-service",
-    "pkt-dst-aws-service",
-    "flow-direction",
-    "traffic-path",
-    "ecs-cluster-arn",
-    "ecs-cluster-name",
-    "ecs-container-instance-arn",
-    "ecs-container-instance-id",
-    "ecs-container-id",
-    "ecs-second-container-id",
-    "ecs-service-name",
-    "ecs-task-definition-arn",
-    "ecs-task-arn",
-    "ecs-task-id",
-    "reject-reason",
-    // Amazon Web Services Transit Gateway Guide, "Flow log records" — the fields a transit
-    // gateway record adds.
-    "resource-type",
-    "tgw-id",
-    "tgw-attachment-id",
-    "tgw-src-vpc-account-id",
-    "tgw-dst-vpc-account-id",
-    "tgw-src-vpc-id",
-    "tgw-dst-vpc-id",
-    "tgw-src-subnet-id",
-    "tgw-dst-subnet-id",
-    "tgw-src-eni",
-    "tgw-dst-eni",
-    "tgw-src-az-id",
-    "tgw-dst-az-id",
-    "tgw-pair-details",
-    "packets-lost-no-route",
-    "packets-lost-blackhole",
-    "packets-lost-mtu-exceeded",
-    "packets-lost-ttl-expired",
-];
-
-/// What separates a field id from the tag key it reads, in a record field that reports a tag
-/// of the monitored resource ("The tag configuration associated with the Flow Logs Amazon
-/// EC2 Tags feature fields in your custom log format" —
-/// `CreateFlowLogsRequest$TagFieldSpecifications`).
-///
-/// A tag field's token ends in a tag KEY the caller chose, so no published table can
-/// enumerate those tokens and [`FLOW_LOG_RECORD_FIELDS`] does not try: a token carrying this
-/// separator names a tag rather than a field of the record, and is read as one.
-const FLOW_LOG_TAG_FIELD_SEPARATOR: char = ':';
-
-/// The `${field-id}` tokens of `log_format`, in the order the format names them.
-///
-/// "Specify the fields using the `${field-id}` format, separated by spaces"
-/// (`CreateFlowLogsRequest$LogFormat`): a token is what one `${` and the next `}` enclose,
-/// and the text between two tokens is separator rather than a field. An unterminated `${`
-/// opens no token, so nothing after it is read as one.
-pub fn flow_log_format_fields(log_format: &str) -> Vec<&str> {
-    let mut fields: Vec<&str> = Vec::new();
-    let mut rest = log_format;
-    while let Some((_, opened)) = rest.split_once("${") {
-        let Some((field, tail)) = opened.split_once('}') else {
-            break;
-        };
-        fields.push(field);
-        rest = tail;
-    }
-    fields
-}
-
-/// The `${field-id}` tokens of `log_format` that name no field a flow log record has, each
-/// listed once and in the order the format names them.
-///
-/// A token is recognised when it names an entry of [`FLOW_LOG_RECORD_FIELDS`], or when it
-/// reads a tag of the monitored resource ([`FLOW_LOG_TAG_FIELD_SEPARATOR`], whose tag key is
-/// the caller's and so is not in any published table). Every other token names a field that
-/// does not exist, and the create that carries it is refused with
-/// [`unknown_flow_log_fields`].
-pub fn unknown_flow_log_format_fields(log_format: &str) -> Vec<&str> {
-    let mut unknown: Vec<&str> = Vec::new();
-    for field in flow_log_format_fields(log_format) {
-        let recognised = FLOW_LOG_RECORD_FIELDS.contains(&field)
-            || field.contains(FLOW_LOG_TAG_FIELD_SEPARATOR);
-        if !recognised && !unknown.contains(&field) {
-            unknown.push(field);
-        }
-    }
-    unknown
-}
-
-/// Refuse a `CreateFlowLogs` whose `LogFormat` names fields a flow log record does not have:
-/// HTTP 400 [`INVALID_PARAMETER`].
-///
-/// The format is a layout of PUBLISHED fields — "For more information about the available
-/// fields, see Flow log records" (`CreateFlowLogsRequest$LogFormat`) — so a token outside
-/// that vocabulary names nothing the service could write, and the whole call is refused
-/// before any flow log is stored rather than one being created that could never deliver the
-/// records it promises.
-///
-/// The message names every unrecognised token, each quoted and spelled as the request
-/// spelled it, in SORTED order rather than the order the format named them — the order a
-/// recorded refusal of this class pins, and the one that makes the sentence a function of
-/// the SET of unrecognised tokens: two formats naming the same fields in different orders
-/// are refused the same way. `unknown` is never empty, because a format whose every token is
-/// a field is not refused at all.
-pub fn unknown_flow_log_fields<E>(unknown: &[&str]) -> Scaffolded<E> {
-    let mut sorted: Vec<&str> = unknown.to_vec();
-    sorted.sort_unstable();
-    Scaffolded::service_error(
-        INVALID_PARAMETER,
-        400,
-        format!(
-            "Unknown fields provided: {fields}",
-            fields = sorted
-                .iter()
-                .map(|field| format!("'{field}'"))
-                .collect::<Vec<String>>()
-                .join(", "),
-        ),
-    )
-}
-
 /// The status a stored flow log reports: "The status of the flow log (`ACTIVE`)"
 /// (`FlowLog$FlowLogStatus`) — the one value the member documents, and the status AWS
 /// answers a flow log in as soon as `CreateFlowLogs` has made it, so this store owes it no
@@ -4528,7 +4679,7 @@ impl ComAmazonawsEc2Amazonec2State {
             "VPC" => self.vpcs.contains_key(resource_id),
             "Subnet" => self.subnets.contains_key(resource_id),
             "NetworkInterface" => self.network_interfaces.contains_key(resource_id),
-            "TransitGateway" => self.transit_gateways.contains_key(resource_id),
+            "TransitGateway" => self.holds_transit_gateway_in_service(resource_id),
             "TransitGatewayAttachment" => {
                 self.transit_gateway_attachments.contains_key(resource_id)
             }
@@ -4574,15 +4725,6 @@ impl ComAmazonawsEc2Amazonec2State {
     pub fn insert_flow_log(&mut self, spec: FlowLogSpec) -> String {
         let payload_bytes = flow_log_payload_bytes(&spec);
         let flow_log_id = self.next_id(FLOW_LOG_ID_PREFIX);
-        // The destination options this flow log is delivered under, every member at the
-        // value in force for it.
-        let (file_format, hive_compatible_partitions, per_hour_partition) =
-            flow_log_destination_options_in_force(spec.destination_options.as_ref());
-        let destination_options = DestinationOptionsResponse {
-            file_format: Some(file_format),
-            hive_compatible_partitions: Some(hive_compatible_partitions),
-            per_hour_partition: Some(per_hour_partition),
-        };
         let view = FlowLog {
             creation_time: Some(system_time_to_date_time(spec.created_at)),
             // "The status of the logs delivery (SUCCESS | FAILED)"
@@ -4613,13 +4755,16 @@ impl ComAmazonawsEc2Amazonec2State {
             ),
             tags: Some(spec.tags),
             max_aggregation_interval: Some(spec.max_aggregation_interval),
-            // "The destination options" (`FlowLog$DestinationOptions`) — reported for EVERY
-            // flow log, at the values they are in force with: a create that named none, or
-            // left a member of them out, gets each at the default its own documentation
-            // gives it ([`flow_log_destination_options_in_force`], the same reading that
-            // decides whether two creates ask for one flow log). Derived HERE, so no writer
-            // can store a flow log whose delivery format a client cannot read.
-            destination_options: Some(destination_options),
+            // "The destination options" (`FlowLog$DestinationOptions`) — reported exactly when
+            // the create ASKED for them, with each member it left out at the default that
+            // member's own documentation gives it (the create fills those in). The options are
+            // properties of the OBJECTS an Amazon S3 delivery writes
+            // (`DestinationOptionsResponse`: a file format, Hive-compatible prefixes, per-hour
+            // partitioning), so a create that named none — which is every create for any
+            // destination type but Amazon S3, those being refused the member outright
+            // ([`flow_log_member_unsupported_for_destination`]) — leaves the member unset
+            // rather than being reported a delivery layout it never configured.
+            destination_options: spec.destination_options,
             tag_field_specifications: spec.tag_field_specifications,
         };
         self.add_stored_bytes(payload_bytes);

@@ -208,23 +208,58 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid or if you exceed the allowed maximum number of tags, then the entire
-        // request fails and the resource is not created" (`$Tags`), which is why this is
-        // checked before anything is written.
-        let supplied_tags = input.tags.unwrap_or_default();
-        if crate::state::has_reserved_tag_key(supplied_tags.iter().map(|tag| tag.key.as_str())) {
-            return Err(CreateSAMLProviderErrorModeled::InvalidInputException(
-                InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+        // A document bounded in SIZE may still describe more than one provider may hold:
+        // the identity providers it describes and the signing keys it publishes are both
+        // quotas, so a document past either is refused LimitExceeded naming the quota that
+        // fired (`crate::state::saml_metadata_over_quota`) and nothing is created — rather
+        // than a provider created from the part of the document that fits.
+        if let Some(message) = crate::state::saml_metadata_over_quota(&metadata) {
+            return Err(CreateSAMLProviderErrorModeled::LimitExceededException(
+                LimitExceededException {
+                    message: Some(message),
                 },
             )
             .into());
         }
-        // A key repeated inside one request settles on its LAST value, the rule every tag
-        // call in this service follows, and the provider's tags are held sorted by key
-        // because "the returned list of tags is sorted by tag key" (`$Tags`).
+
+        // A provider that DEMANDS encrypted assertions can read nothing without a key to
+        // decrypt them with, and the private key the request uploads is the only thing it
+        // would hold that can — so the two members have to hold together, and a request
+        // that names the strict mode without one is refused and no provider is created
+        // (`crate::state::REQUIRED_ASSERTION_ENCRYPTION_MODE`). The same rule
+        // `UpdateSAMLProvider` applies to the state an update would leave.
+        if input.assertion_encryption_mode.as_deref()
+            == Some(crate::state::REQUIRED_ASSERTION_ENCRYPTION_MODE)
+            && input.add_private_key.is_none()
+        {
+            return Err(CreateSAMLProviderErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(
+                        crate::state::ASSERTION_ENCRYPTION_REQUIRES_PRIVATE_KEY.to_string(),
+                    ),
+                },
+            )
+            .into());
+        }
+
+        // "If any one of the tags is invalid or if you exceed the allowed maximum number of
+        // tags, then the entire request fails and the resource is not created" (`$Tags`), so
+        // the whole supplied list is judged before anything is written, through the one
+        // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
+        // every `Tag*` and `Create*` call shares.
+        let supplied_tags = input.tags.unwrap_or_default();
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(supplied_tags.iter().map(|tag| tag.key.as_str()))
+        {
+            return Err(CreateSAMLProviderErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(refusal.to_string()),
+                },
+            )
+            .into());
+        }
+        // The provider's tags are held sorted by key, because "the returned list of tags is
+        // sorted by tag key" (`$Tags`).
         let Some(mut tags) = crate::state::merge_tags(None, supplied_tags) else {
             return Err(CreateSAMLProviderErrorModeled::LimitExceededException(
                 LimitExceededException {
@@ -246,7 +281,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // before the provider is created, and before the store is consulted for a name
         // collision — so a caller that may not create a provider learns that it may not,
         // never which names the account already holds. The decision is made on the ARN the
-        // provider WOULD carry, with the tags the request attaches handed to the gate,
+        // provider WOULD carry — which the refusal names too, because the provider does
+        // not exist yet — with the tags the request attaches handed to the gate,
         // because they are part of the request a statement may be conditioned on
         // (`aws:RequestTag/<key>`, `aws:TagKeys`). Nothing is created when it refuses.
         crate::state::authorization::authorize_written(
@@ -254,7 +290,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ctx,
             crate::state::authorization::CREATE_SAML_PROVIDER,
             &arn,
-            &format!("saml-provider {}", input.name),
+            &arn,
             crate::state::authorization::WrittenTags::Pairs(tags.as_deref().unwrap_or_default()),
         )?;
 

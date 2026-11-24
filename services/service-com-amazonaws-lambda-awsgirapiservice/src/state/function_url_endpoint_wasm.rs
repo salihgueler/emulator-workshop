@@ -29,7 +29,6 @@ pub async fn open_function_url_endpoint<Eng: Send + Sync + 'static>(
     _engine: &Eng,
     _callback: EmbeddedEmulator,
     _url_id: &str,
-    _region: &str,
 ) -> Option<FunctionUrlEndpoint> {
     None
 }

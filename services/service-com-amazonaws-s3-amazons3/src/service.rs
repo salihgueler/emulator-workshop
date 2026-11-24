@@ -69,9 +69,22 @@ pub mod announced_url;
 // the request carries, and the account the request says owns the bucket — see
 // `service/authorization.rs`.
 pub mod authorization;
+// What this service answers the CORS PREFLIGHT — the `OPTIONS` a browser sends before a
+// cross-origin call — from the bucket's own cors configuration; see
+// `service/cors_preflight.rs`.
+pub mod cors_preflight;
+// How the body of a write ARRIVED — the `aws-chunked` framing an SDK streams an object's
+// bytes in, and the checksum trailer it declares — see `service/chunked_upload.rs`.
+pub mod chunked_upload;
 // The calls on the CONTENTS of an object, which CloudTrail delivers as DATA events into the
 // bucket of every trail whose event selectors admit them — see `service/data_events.rs`.
 pub mod data_events;
+// The calls that ADMINISTER a bucket, which CloudTrail records in the account's event history
+// where `LookupEvents` reports them — see `service/management_events.rs`.
+pub mod management_events;
+// The operations a DIRECTORY bucket does not serve, and the refusal a request addressing one
+// of them earns — see `service/directory_bucket.rs`.
+pub mod directory_bucket;
 // The S3 Express session token a Zonal endpoint request presents, and what it authorizes —
 // see `service/express_session.rs`.
 pub mod express_session;
@@ -109,6 +122,10 @@ pub mod request_metrics;
 // modelled operation is bound to — see `service/select_object_content.rs`.
 pub mod select_object_content;
 pub mod sigv4;
+// How a request presenting NO credential — the ANONYMOUS caller, which Amazon S3 serves what a
+// bucket grants to everyone — is ADMITTED and then authorized, rather than refused for a
+// signature it never carried; see `service/unsigned_request.rs`.
+pub mod unsigned_request;
 // The WEBSITE ENDPOINT a bucket configured for static website hosting is served on, which is
 // a different endpoint from the REST API's — see `service/website_endpoint.rs`.
 pub mod website_endpoint;
@@ -315,16 +332,37 @@ fn addressed_bucket_in<Eng: Send + Sync + 'static>(engine: &Eng, address: &str) 
         .map(|route| route.bucket)
 }
 
-/// Whether `host` carries a BUCKET as its first label, by shape alone: a host of at least
-/// two labels whose first could be a bucket name.
+/// Whether `host` carries a BUCKET as its first label, by shape alone: the label and what
+/// REMAINS of the host behind it, for a host of at least two labels whose first could be a
+/// bucket name.
 ///
 /// Shape is not enough to decide the address — an endpoint's own first label can be
 /// bucket-shaped (`s3-us-east-1.amazonaws.com`, `my-emulator.example.com`) — so
-/// [`addressed_in_host`] is what resolves it, against the buckets this emulator holds.
-fn host_style_label(host: &str) -> Option<&str> {
+/// [`addressed_in_host`] is what resolves it, against the buckets this emulator holds and
+/// against the endpoint the remainder names.
+fn host_style_label(host: &str) -> Option<(&str, &str)> {
     let host = host.rsplit('@').next().unwrap_or(host);
     let (label, rest) = host.split_once('.')?;
-    (!rest.is_empty() && bucket_name_shaped(label)).then_some(label)
+    (!rest.is_empty() && bucket_name_shaped(label)).then_some((label, rest))
+}
+
+/// Whether `host` is an endpoint THIS EMULATOR is reached at: the LOOPBACK interface its
+/// listeners are bound on — which is what a client configured with one local endpoint URL
+/// dials, in any of that interface's spellings — or a host AWS itself publishes an endpoint
+/// at.
+///
+/// What tells a virtual-hosted address from an endpoint whose own first label happens to
+/// name a bucket: a virtual-hosted host is the bucket's label put IN FRONT of the endpoint
+/// the client dials ([`addressed_in_host`]), so a remainder that is itself such an endpoint
+/// is the mark of that form. Both readings are the tree's shared ones
+/// (`service_common::data_plane_addressing::names_the_loopback_interface`, which takes the
+/// loopback zone RFC 6761 reserves and a trailing root dot with it, and
+/// `addresses_an_aws_endpoint`), so this service writes no second rule for which host is an
+/// endpoint; neither reads the environment, so one address resolves one way wherever this
+/// emulator runs.
+fn names_a_served_endpoint(host: &str) -> bool {
+    ::service_common::data_plane_addressing::names_the_loopback_interface(host)
+        || ::service_common::data_plane_addressing::addresses_an_aws_endpoint(host)
 }
 
 /// The ADDRESS a VIRTUAL-HOSTED-STYLE request carries in the first label of `host`, when it
@@ -343,11 +381,25 @@ fn host_style_label(host: &str) -> Option<&str> {
 /// WHICH form a request is in cannot be read off the host's shape alone, because an
 /// endpoint's own first label may be bucket-shaped and an emulator's endpoint is reached
 /// under a name nothing here knows. So it is resolved against the buckets this emulator
-/// HOLDS: the first host label addresses a bucket when it names one of them and the
-/// request's first path segment does not. A path-style request's first path segment names
-/// its bucket, so it is never read out of the host; and where both could (a bucket whose
-/// name is also the endpoint's first label), the PATH wins, which leaves every request that
-/// resolves today resolving the same way.
+/// HOLDS: the first host label addresses a bucket when it names one of them.
+///
+/// A request names its bucket ONCE, so where the HOST names it the whole path is the KEY and
+/// no segment of that path is read as a bucket — "the bucket name is part of the domain name"
+/// in that form. Two things say the host names it:
+///
+/// * what REMAINS of the host behind the label is itself an endpoint this emulator is reached
+///   at ([`names_a_served_endpoint`]), so the label was put in front of that endpoint; or
+/// * the path's first segment addresses no bucket OTHER than the label's — a segment
+///   addressing another bucket is the one reading under which the two halves of the address
+///   contradict each other, and the path is where a path-style request names its bucket, so
+///   such a host is read as an endpoint of its own whose first label happens to be a bucket's
+///   name.
+///
+/// A path segment that is NOT read as the bucket is the first segment of the KEY, whatever
+/// text it carries: reading it as the bucket a second time would consume one segment twice
+/// and drop it from the key the request addressed — which is exactly what a key written under
+/// a prefix named after a bucket carries, the convention a report or an export written back
+/// into its own bucket is named by.
 ///
 /// What a bucket-shaped host label naming a bucket this emulator does NOT hold resolves to
 /// is not decided here: this answers `None` for it, and the seams that read an address
@@ -359,11 +411,21 @@ pub(crate) fn addressed_in_host<'h>(
     path: &str,
     addresses_a_bucket: &dyn Fn(&str) -> bool,
 ) -> Option<&'h str> {
-    let label = host_style_label(host)?;
+    let (label, endpoint) = host_style_label(host)?;
     if !addresses_a_bucket(label) {
         return None;
     }
-    if first_path_segment(path).is_some_and(addresses_a_bucket) {
+    // The host IS the label put in front of an endpoint this emulator is reached at, so the
+    // label is the bucket and the whole path is the key — whatever its first segment names.
+    if names_a_served_endpoint(endpoint) {
+        return Some(label);
+    }
+    // Otherwise what the PATH addresses decides, and only a first segment reaching ANOTHER
+    // bucket than the label does is read as the bucket. Compared as the request spelled each:
+    // a bucket name needs no escaping in a host label or in a path segment, so the two texts
+    // are comparable as they stand.
+    let contradicts_the_host = |segment: &str| segment != label && addresses_a_bucket(segment);
+    if first_path_segment(path).is_some_and(contradicts_the_host) {
         return None;
     }
     Some(label)
@@ -646,7 +708,8 @@ fn element_of(member_path_segment: &str) -> String {
 /// `x-amz-object-attributes`, the `encoding-type` the four listings share
 /// ([`crate::state::ENCODING_TYPE_PARAMETER`]), `CreateBucket`'s `x-amz-object-ownership`,
 /// `ListBuckets`'
-/// `max-buckets`, the `id` query parameter the id-addressed bucket configuration operations
+/// `max-buckets`, `ListObjectAnnotations`' `max-annotation-results`, the `id` query parameter
+/// the id-addressed bucket configuration operations
 /// share ([`CONFIGURATION_ID_PARAMETER`]), and `UpdateObjectEncryption`'s `ObjectEncryption`
 /// payload, whose `InvalidRequest` messages that operation's own `@documentation` lists
 /// (`smithy_query(query="doc",shape="UpdateObjectEncryption")`).
@@ -836,17 +899,51 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
         // one member of it the model can refuse by itself, because `TransitionStorageClass`
         // names the six classes a rule may move an object INTO
         // (`smithy_query(query="shape",shape="TransitionStorageClass")`) and `STANDARD` is
-        // not among them — an object is already in it. S3 reports that as a target class
-        // that is not valid for the action naming it, which is an `InvalidArgument` about
-        // the VALUE rather than the generic schema refusal: the caller has to change the
-        // class, not the shape of its document.
+        // not among them — an object is already in it. S3 reports a value that IS one of its
+        // storage classes (`smithy_query(query="shape",shape="StorageClass")`) but not a
+        // transition target as a target class that is not valid for the action naming it,
+        // which is an `InvalidArgument` about the VALUE rather than the generic schema
+        // refusal: the caller has to change the class, not the shape of its document. A value
+        // that names no storage class of this service AT ALL is a different fault — the
+        // element's text is outside the vocabulary the published schema declares for it, so
+        // the DOCUMENT is what did not validate, which is the refusal this function falls
+        // through to.
         //
         // Nothing else in the container is refused here: every other rule it breaks is one
         // the model cannot state, which the handler's own validator refuses
         // ([`crate::state::validate_lifecycle_configuration`]).
         "lifecycleConfiguration" => {
+            // A tag predicate's KEY, which the model constrains at one end (`Tag$Key` targets
+            // `ObjectKey`, `length {min 1}`, and is itself `@required`): a key of no
+            // characters — the element spelled empty, or left out of a predicate that names
+            // its value — is a key outside the published bounds on one, which S3 reports with
+            // the sentence those bounds publish rather than as a document whose shape is
+            // wrong. The same refusal the handler's own validator answers a key it was handed
+            // empty with ([`crate::state::tag_key_bounds_message`]), so the two layers cannot
+            // word one refusal two ways.
+            //
+            // Only for a document the published schema otherwise ADMITS, judged by the one
+            // reading of that question ([`crate::state::lifecycle_document_rejection`], which
+            // the operation itself judges every document by): a predicate whose key element
+            // is misspelled or misnested reaches here as a predicate naming no key, and what
+            // is wrong with that document is its SHAPE, which is the refusal below.
+            if matches!(
+                violation.kind,
+                ViolationKind::MinLength(_) | ViolationKind::MissingRequiredMember
+            ) && violation.path.split('.').any(|segment| segment == "key")
+                && wire::request_document()
+                    .as_deref()
+                    .and_then(crate::state::lifecycle_document_rejection)
+                    .is_none()
+            {
+                return Some(Refused {
+                    code: crate::state::INVALID_REQUEST_CODE.to_string(),
+                    message: crate::state::tag_key_bounds_message(),
+                });
+            }
             let invalid_target = matches!(violation.kind, ViolationKind::EnumValue(_))
-                && segments.any(|segment| segment == "storageClass");
+                && segments.any(|segment| segment == "storageClass")
+                && crate::ops::types::STORAGE_CLASS_VALUES.contains(&rejected);
             if !invalid_target {
                 return None;
             }
@@ -872,6 +969,22 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
         "transitionDefaultMinimumObjectSize" => (
             crate::state::INVALID_REQUEST_CODE,
             format!("Invalid TransitionDefaultMinimumObjectSize found: {rejected}"),
+        ),
+        // `ListObjectAnnotations`' `max-annotation-results`: the value bounds the page the
+        // listing answers, and the member publishes the range it may be asked for within
+        // (`range {min 1, max 1000}`), so a value outside it bounds no page S3 would serve —
+        // which S3 reports against the published BOUNDS, naming the query parameter the value
+        // arrived on, rather than by quoting the modelled member and the constraint clause
+        // the generic walk builds. The sentence is the one this service states for every
+        // integer argument outside its published range
+        // ([`crate::state::integer_argument_bounds_message`], which the `max-buckets` page
+        // bound is answered through as well), so the two cannot word that refusal two ways.
+        "maxAnnotationResults" => (
+            crate::state::INVALID_ARGUMENT_CODE,
+            crate::state::integer_argument_bounds_message(
+                crate::state::MAX_ANNOTATION_RESULTS_ARGUMENT,
+                &crate::state::MAX_ANNOTATION_RESULTS_BOUNDS,
+            ),
         ),
         _ => return None,
     };
@@ -1144,17 +1257,19 @@ fn inventory_configuration_id_wording(
 /// S3's `InvalidArgument` document names the field it rejected and the value that field
 /// carried (Amazon S3 API Reference, *Error responses*), which for a HEADER is the header as
 /// the API publishes it, for a QUERY PARAMETER the parameter as it publishes that, and the
-/// value as the request sent it. The two copy DIRECTIVES and the listings' `encoding-type`
-/// are that case; `x-amz-copy-source` is the one where the refusal is about the value being
-/// unreadable AS a reference, so the document names the FIELD in both halves — there is no
-/// text to echo that is not the caller's own.
+/// value as the request sent it. The two copy DIRECTIVES, the listings' `encoding-type` and
+/// the annotation listing's `max-annotation-results` are that case; `x-amz-copy-source` is the
+/// one where the refusal is about the value being unreadable AS a reference, so the document
+/// names the FIELD in both halves — there is no text to echo that is not the caller's own.
 ///
-/// Reached for a field of EVERY operation of this service, not only the ones served behind a
-/// door ([`ErasedServiceDefinition::refusal_response`] is where the pair is attached): the
-/// rows are the fields whose value the boundary itself can reject — the value is put into the
-/// form the member's pattern is applied to before the pattern sees it
+/// The rows are the fields whose value the BOUNDARY itself can reject — the value is put into
+/// the form the member's pattern is applied to before the pattern sees it
 /// ([`crate::state::canonical_copy_source`]), so what is left for the boundary to reject on
-/// the copies is one of these three headers.
+/// the copies is one of these three headers, and a page bound is rejected by the range its own
+/// member publishes. The pair can only be WRITTEN by this service's own renderer
+/// ([`ErasedServiceDefinition::refusal_response`] is where it is attached), which a boundary
+/// refusal reaches through the FRONT DOOR, so every operation binding a field named here is
+/// served behind that door ([`front_door`]).
 fn refused_argument(violation: &Violation) -> Option<crate::scaffolded::ErrorDetail> {
     let member = violation.path.split('.').next()?;
     let (name, value) = match member {
@@ -1172,6 +1287,15 @@ fn refused_argument(violation: &Violation) -> Option<crate::scaffolded::ErrorDet
         ),
         "encodingType" => (
             crate::state::ENCODING_TYPE_PARAMETER,
+            violation.value.clone().unwrap_or_default(),
+        ),
+        // `ListObjectAnnotations`' page bound, which the model binds to the query parameter
+        // [`crate::state::MAX_ANNOTATION_RESULTS_ARGUMENT`] and bounds with a range of its own,
+        // so a value outside that range is refused by the boundary: the document names the
+        // PARAMETER a caller has to fix — not the modelled member the value was bound to — and
+        // echoes the bound it asked for, exactly as it does for the three fields above.
+        "maxAnnotationResults" => (
+            crate::state::MAX_ANNOTATION_RESULTS_ARGUMENT,
             violation.value.clone().unwrap_or_default(),
         ),
         _ => return None,
@@ -1196,7 +1320,14 @@ const METADATA_DIRECTIVE_HEADER: &str = "x-amz-metadata-directive";
 /// See [`METADATA_DIRECTIVE_HEADER`].
 const TAGGING_DIRECTIVE_HEADER: &str = "x-amz-tagging-directive";
 
-/// The operations served behind this service's FRONT DOOR, and why each is.
+/// The operations this service serves from a table of its OWN — the AUDITED ones, and the
+/// ones behind a FRONT DOOR — and why each is.
+///
+/// Every call that ADMINISTERS a bucket is a management event of the account, so every one of
+/// those operations is here behind the recorder that writes its record
+/// ([`management_events::audited_table`]): this is the one table `override_operation`
+/// resolves an operation out of before the generated one, which is what makes the record a
+/// property of serving the call rather than of the route it arrived on.
 ///
 /// A door re-reads the request it is handed, finds the modelled constraints it breaks, and
 /// words the refusal through the service's own renderer — which is the only way a refusal
@@ -1230,8 +1361,16 @@ const TAGGING_DIRECTIVE_HEADER: &str = "x-amz-tagging-directive";
 /// * The four listings of what a bucket holds — `ListObjects`, `ListObjectsV2`,
 ///   `ListObjectVersions` and `ListMultipartUploads` — each of which binds the
 ///   `encoding-type` whose refusal names the parameter and echoes its value
-///   ([`uri_value_wording`]). They are wrapped where they are COUNTED
-///   ([`request_metrics::serve_metered`]) so that one operation is not served twice.
+///   ([`uri_value_wording`]).
+/// * `ListObjectAnnotations` — the listing of one object's annotations, whose page bound the
+///   model bounds with a range of its own, so the BOUNDARY refuses a value outside it and
+///   S3's document for that refusal names the query parameter and echoes the bound asked for
+///   ([`uri_value_wording`] again).
+///
+/// Those last three groups are bucket-level calls, so they are served where their RECORD is
+/// built ([`management_events::audited_table`]), each with its door — and the listings with
+/// the counting as well — INSIDE the recorder: one entry per operation, so an operation that
+/// is wrapped for its refusal, counted and recorded is still served once.
 ///
 /// The table also holds the one operation this service serves that the model does not
 /// declare at all — the BROWSER-FORM upload ([`post_object`]) — because this is where the
@@ -1239,64 +1378,55 @@ const TAGGING_DIRECTIVE_HEADER: &str = "x-amz-tagging-directive";
 ///
 /// And it is where the operations whose answers are COUNTED into the addressed bucket's
 /// `AWS/S3` request metrics are served from, each wrapped in
-/// [`request_metrics::Metered`]: this is the one table `override_operation` resolves an
-/// operation out of before the generated one, so a wrapped operation is reached by both
-/// address forms and by nothing else. An operation that is both wrapped here for its refusal
-/// and counted is served as ONE entry, the door inside the counting.
+/// [`request_metrics::Metered`], so a wrapped operation is reached by both address forms and
+/// by nothing else. An operation that is both wrapped here for its refusal and counted is
+/// served as ONE entry, the door inside the counting.
 fn front_door<Eng: Send + Sync + 'static>(
     engine: &Arc<Eng>,
 ) -> smithy_server_runtime::OperationRoutingTable {
-    use ::service_common::front_door::{FrontDoor, FrontDoorTable};
+    use ::service_common::front_door::FrontDoor;
     use smithy_server_runtime::Operation;
 
-    let mut door = FrontDoorTable::worded(submitted_value_wording);
-    door.serve(crate::ops::update_object_encryption::UpdateObjectEncryption::new(
-        Arc::clone(engine),
-    ));
-    let mut table = door.finish();
+    // Every call that ADMINISTERS a bucket is a management event of this service, recorded in
+    // the account's event history where CloudTrail's `LookupEvents` reads it — so this table
+    // starts as the AUDIT table ([`management_events::audited_table`]), which holds every one
+    // of those operations behind the recorder, the three configuration calls served behind a
+    // door and the four listings served counted behind one among them. Everything below is
+    // added to it, so one table answers `override_operation` for every request this service
+    // resolves itself.
+    let mut table = management_events::audited_table(engine);
+    // The one object-plane call this service serves behind a door and records as neither
+    // class: the refusal of a KMS key ARN that is not one names WHY, a reason read off the
+    // submitted ARN ([`submitted_value_wording`]). It acts on one object's contents, so no
+    // management record may hold it (see [`management_events`] for which calls are in neither
+    // catalog).
+    table.add_operation(
+        crate::ops::update_object_encryption::UpdateObjectEncryption::<Eng>::NAME,
+        Box::new(FrontDoor::worded(
+            crate::ops::update_object_encryption::UpdateObjectEncryption::new(Arc::clone(engine)),
+            submitted_value_wording,
+        )),
+    );
+    // The listing of one object's ANNOTATIONS, served behind a door for the same reason the
+    // four listings of what a bucket holds are: its page bound is refused by the range the
+    // model publishes for it, and S3's document for that refusal names the query parameter and
+    // echoes the bound asked for ([`uri_value_wording`] words it, [`refused_argument`] names
+    // the pair). It is a call on one object, so no management record may hold it either
+    // (see [`management_events`]).
+    table.add_operation(
+        crate::ops::list_object_annotations::ListObjectAnnotations::<Eng>::NAME,
+        Box::new(
+            FrontDoor::worded(
+                crate::ops::list_object_annotations::ListObjectAnnotations::new(Arc::clone(engine)),
+                submitted_value_wording,
+            )
+            .wording_uri(uri_value_wording),
+        ),
+    );
     // What the account's CloudTrail delivers for the calls on an object's CONTENTS: one
     // recorder for every data-event row below and in [`request_metrics::serve_metered`], so
     // two of them cannot report one call differently ([`data_events`]).
     let data_events = Arc::new(data_events::ObjectDataEvents::new(Arc::clone(engine)));
-    table.add_operation(
-        crate::ops::put_bucket_metrics_configuration::PutBucketMetricsConfiguration::<Eng>::NAME,
-        Box::new(
-            FrontDoor::worded(
-                crate::ops::put_bucket_metrics_configuration::PutBucketMetricsConfiguration::new(
-                    Arc::clone(engine),
-                ),
-                submitted_value_wording,
-            )
-            .wording_uri(configuration_id_wording),
-        ),
-    );
-    table.add_operation(
-        crate::ops::delete_bucket_metrics_configuration::DeleteBucketMetricsConfiguration::<Eng>::NAME,
-        Box::new(
-            FrontDoor::worded(
-                crate::ops::delete_bucket_metrics_configuration::DeleteBucketMetricsConfiguration::new(
-                    Arc::clone(engine),
-                ),
-                submitted_value_wording,
-            )
-            .wording_uri(configuration_id_wording),
-        ),
-    );
-    table.add_operation(
-        crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration::<Eng>::NAME,
-        Box::new(readable_document::ReadableDocument::<
-            crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration<Eng>,
-            _,
-        >::new(
-            FrontDoor::worded(
-                crate::ops::put_bucket_inventory_configuration::PutBucketInventoryConfiguration::new(
-                    Arc::clone(engine),
-                ),
-                submitted_value_wording,
-            )
-            .wording_uri(inventory_configuration_id_wording),
-        )),
-    );
     // The two copies are the operations this service serves BOTH behind a door and with
     // their answers counted into the addressed bucket's request metrics: a copy writes the
     // destination object, so it is a `PUT` request of that object's bucket
@@ -1341,6 +1471,18 @@ fn front_door<Eng: Send + Sync + 'static>(
     for (key, refusal) in express_session::SESSION_DENIED_KEYS {
         table.add_operation(key, Box::new(express_session::SessionDenied::new(refusal)));
     }
+    // And the refusal a request addressing a DIRECTORY bucket earns for naming an operation
+    // that kind of bucket does not serve, one entry per operation of the catalog: the sentence
+    // names the operation, so the answer is built here rather than per request. See
+    // [`directory_bucket`] for the rule and for why it is answered as an operation.
+    for (operation, key, feature) in directory_bucket::UNSUPPORTED_BY_A_DIRECTORY_BUCKET {
+        table.add_operation(
+            key,
+            Box::new(directory_bucket::RefuseUnsupportedOperation::new(
+                operation, feature,
+            )),
+        );
+    }
     // And the refusal a request earns for the bucket NAME it addresses, held here for the
     // same reason and under a key of the same kind
     // ([`invalid_bucket_name::REFUSE_INVALID_BUCKET_NAME`]): it stands in front of every
@@ -1348,6 +1490,14 @@ fn front_door<Eng: Send + Sync + 'static>(
     table.add_operation(
         invalid_bucket_name::REFUSE_INVALID_BUCKET_NAME,
         Box::new(invalid_bucket_name::RefuseInvalidBucketName::new()),
+    );
+    // And the refusal a write earns for the FRAMING of its body: a body sent in the
+    // `aws-chunked` transfer encoding that states no payload length says nothing about how
+    // long the object it carries is ([`chunked_upload`]). Held here for the same reason and
+    // under a key of the same kind: it stands in front of every write of this service.
+    table.add_operation(
+        chunked_upload::REFUSE_UNFRAMED_CHUNKED_BODY,
+        Box::new(chunked_upload::RefuseUnframedChunkedBody::new()),
     );
     // And the refusal a request earns for the CREDENTIAL it presents — a session whose
     // principal no longer exists — held here for the same reason and under a key of the same
@@ -1396,10 +1546,9 @@ fn front_door<Eng: Send + Sync + 'static>(
 pub struct EmulatedService<Eng: Send + Sync + 'static> {
     entry: crate::ServiceDefinition<Eng>,
     /// The SAME shared engine the generated entry threaded into every operation, kept here
-    /// too because the refusal wording below has to ask whether this service ISSUED the
-    /// credential a refused request presented, and the sessions that answer that are the
-    /// ones `CreateSession` recorded ([`Self::issued_credential`]). Never a store of its
-    /// own: it is the `Arc` the router handed to `new`.
+    /// too because several seams of this file read this service's own store — the bucket a
+    /// refused anonymous request addressed ([`Self::anonymous_refusal_message`]) among them.
+    /// Never a store of its own: it is the `Arc` the router handed to `new`.
     engine: Arc<Eng>,
     /// This service's wire protocol, built ONCE here because
     /// [`Service::override_protocol`] hands back a borrow of it. See [`wire`] for what it
@@ -1410,6 +1559,13 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// door can word — see [`front_door`] for the list and the reason. Built from the SAME
     /// shared engine, so a wrapped operation reads and writes the one store.
     door: smithy_server_runtime::OperationRoutingTable,
+    /// The EMPTY table, which is the model's own answer for a request on a surface the model
+    /// declares no operation on at all: the WEBSITE ENDPOINT. Handed to the framework in place
+    /// of the generated routing table while such a request is being served
+    /// ([`ErasedServiceDefinition::routing_table`]), so the endpoint's own operation — and not
+    /// the REST route that happens to share the request's method and path — is what states how
+    /// such a request is authenticated.
+    unmodelled_surface: smithy_server_runtime::OperationRoutingTable,
 }
 
 impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
@@ -1436,6 +1592,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         Self {
             entry: crate::ServiceDefinition::new(Arc::clone(&engine)),
             door: front_door(&engine),
+            unmodelled_surface: OperationRoutingTable::new(),
             engine,
             protocol: UnwrappedXmlRestXml::new()
                 .with_buckets(addresses_a_bucket)
@@ -1500,6 +1657,20 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         self.door.get(key)
     }
 
+    /// The operation the MODEL's own routing table names for `req`, read by the key the
+    /// entry's protocol resolves — the lookup the framework itself would perform if this
+    /// service's routing seam resolved nothing.
+    ///
+    /// Performed HERE, as the last step of that seam, so every request this service serves is
+    /// resolved by the seam: the table the framework falls back to is the one this service
+    /// hands it for the request's own SURFACE
+    /// ([`ErasedServiceDefinition::routing_table`]), which for a request that presents no
+    /// credential is not the generated table.
+    fn modelled_operation(&self, req: &RtRequest) -> Option<&dyn ErasedOperation> {
+        let key = self.entry.protocol().routing_key(req).ok()?.to_string();
+        self.entry.routing_table().get(&key)
+    }
+
     /// Whether `name` is an address this emulator serves a bucket's objects at — a bucket it
     /// holds, or an access point that fronts one — the question an ADDRESS resolves against
     /// (see [`addressed_in_host`] and [`addressed_bucket_in`]). Read-only: the guard is
@@ -1560,23 +1731,6 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 None => Cow::Borrowed(path),
             },
         }
-    }
-
-    /// Whether `access_key_id` names a credential this emulator ISSUED, and so one an
-    /// authentication refusal has RESOLVED: the key pair the process publishes at start, or
-    /// a session `CreateSession` vended and has not released.
-    ///
-    /// Each is read from the record that owns it rather than from a copy, so a session that
-    /// has expired stops resolving at the moment its own record goes
-    /// ([`crate::state::ComAmazonawsS3Amazons3State::release_expired_sessions`]).
-    fn issued_credential(&self, access_key_id: &str) -> bool {
-        if ::emulator_server::request_authentication::SigV4Authenticator::minted_credentials()
-            .is_some_and(|published| published.access_key_id == access_key_id)
-        {
-            return true;
-        }
-        crate::state::service_state(&*self.engine)
-            .is_some_and(|state| state.lock().holds_vended_session(access_key_id))
     }
 
     /// Whether `req` presents a session credential whose PRINCIPAL is gone, so its access key
@@ -1725,6 +1879,39 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         None
     }
 
+    /// The operation that answers `req` for the OPERATION it names, when the bucket it
+    /// addresses is a DIRECTORY bucket and that operation is one such a bucket does not serve
+    /// ([`directory_bucket::UNSUPPORTED_BY_A_DIRECTORY_BUCKET`]) — else `None`, which is every
+    /// request addressing a general purpose bucket, every request addressing no bucket this
+    /// emulator holds, and every operation S3 Express does serve.
+    ///
+    /// The bucket is read in the PATH-STYLE form every route of this service is bound in
+    /// ([`Self::path_style_path`]), so a virtual-hosted-style Zonal request — the form a client
+    /// addresses a directory bucket in — is judged about the bucket its host named; and it is
+    /// resolved against the STORE rather than off the name, so only a bucket this emulator
+    /// really holds as a directory bucket narrows the surface. A name nothing holds keeps the
+    /// answer it would otherwise get, which is the bucket-absent refusal the addressed
+    /// operation itself answers.
+    ///
+    /// Read-only: the guard is taken, the addressed bucket's kind is read, and nothing is
+    /// written.
+    fn refuses_the_addressed_operation(&self, req: &RtRequest) -> Option<&dyn ErasedOperation> {
+        let path = self.path_style_path(req);
+        let addressed = first_path_segment(&path)?;
+        let state = crate::state::service_state(&*self.engine)?;
+        let directory = {
+            let store = state.lock();
+            store
+                .bucket(addressed)
+                .is_some_and(crate::state::Bucket::is_directory)
+        };
+        if !directory {
+            return None;
+        }
+        let operation = self.addressed_operation(req)?;
+        self.door.get(directory_bucket::refusal_key(&operation)?)
+    }
+
     /// The operation of this model `req`'s address names, or `None` for a request whose
     /// address resolves to none.
     ///
@@ -1821,12 +2008,15 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             .or_else(|| self.entry.routing_table().get(operation))
     }
 
-    /// How this service answers the AUTHENTICATION refusal of the request it is serving, or
-    /// `None` for a refusal this service does not word — which keeps the framework's own.
+    /// How this service answers the AUTHENTICATION refusal of the request it is serving,
+    /// `reported` carrying the verdict the emulator's authentication layer reached, or `None`
+    /// for a refusal this service does not word — which keeps the framework's own.
     ///
     /// The framework's structural refusal says only that authentication refused the caller,
     /// so which refusal it is follows from what the REQUEST presented, which [`sigv4`] read
-    /// once for this request and answers from. Rendered through THIS service's own protocol,
+    /// once for this request and answers from, together with that verdict — the one bit the
+    /// request itself cannot tell, since a key id that resolves to nothing and one whose
+    /// signature does not verify present alike. Rendered through THIS service's own protocol,
     /// in the same channel every other refusal of this service goes out in, so the envelope
     /// a client parses — the bare `<Error>` root with its `<Code>`, `<Message>` and
     /// request-correlation elements, and the matching `x-amz-request-id` / `x-amz-id-2`
@@ -1837,13 +2027,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// `None` also on the serializer failure fixed text cannot actually provoke, which
     /// leaves the framework's own refusal to answer rather than panicking in the request
     /// path.
-    fn authentication_refusal_response(&self) -> Option<RtResponse> {
+    fn authentication_refusal_response(&self, reported: &str) -> Option<RtResponse> {
         let presented = sigv4::presented()?;
-        let refusal = sigv4::refusal_for(
-            &presented,
-            &|access_key_id| self.issued_credential(access_key_id),
-            &|bucket| self.anonymous_refusal_message(bucket),
-        )?;
+        let refusal = sigv4::refusal_for(&presented, reported, &|bucket| {
+            self.anonymous_refusal_message(bucket)
+        })?;
         self.protocol
             .serialize_error(
                 &refusal,
@@ -2017,11 +2205,18 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
     }
 
     fn can_handle(&self, parts: &http::request::Parts) -> bool {
+        // How the body of this request was FRAMED, recorded before anything of this service
+        // reads it: the `aws-chunked` transfer encoding is stripped from the request before
+        // any operation is reached, and this is the one seam handed the request as it arrived
+        // (see [`chunked_upload`]). Recorded for EVERY request this service is offered, so
+        // the note can never be read as a previous request's.
+        chunked_upload::remember(parts);
         // The WEBSITE ENDPOINT is this service's before anything about a credential is read:
-        // such a request is addressed to a bucket's website host ([`website_endpoint`]), which
-        // no other service of this emulator is reached under, and it is ANONYMOUS by design —
-        // so no credential scope names a service for the router to resolve it by.
-        if website_endpoint::addressed_bucket(parts).is_some() {
+        // such a request is addressed to a bucket's website host, or to the website path this
+        // emulator serves the same surface at on its own endpoint ([`website_endpoint`]),
+        // which no other service of this emulator is reached under, and it is ANONYMOUS by
+        // design — so no credential scope names a service for the router to resolve it by.
+        if website_endpoint::addressed_website(parts).is_some() {
             return true;
         }
         // This service signs as `s3` — a signing name it SHARES with S3 Control, whose
@@ -2108,14 +2303,42 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // worded from that bucket's own configuration, and the seam that words it is handed
         // no request to read it from.
         sigv4::remember(req, first_path_segment(&self.path_style_path(req)));
-        // The WEBSITE ENDPOINT answers the requests addressed to a bucket's website host, and
-        // the model's routing table cannot name it at all: the endpoint is not the REST API, so
-        // the same method and path mean something else there (`GET /` is the bucket's index
+        // And WHICH SURFACE it reached, read once here for the same reason: the framework
+        // decides whether to authenticate this request before any handler runs, and the seam
+        // that states how an operation is authenticated is handed no request to read it from.
+        // A request presenting no credential is the ANONYMOUS principal — a caller Amazon S3
+        // serves what a bucket grants to everyone, and refuses by that decision rather than by
+        // the signature boundary — and a request on a bucket's website endpoint is on a surface
+        // the model names no operation on at all. See [`unsigned_request`].
+        unsigned_request::remember(match website_endpoint::addressed_website_of(req) {
+            Some(_) => unsigned_request::Admission::WebsiteEndpoint,
+            None if unsigned_request::presents_no_credential(req) => {
+                unsigned_request::Admission::Anonymous
+            }
+            None => unsigned_request::Admission::Credentialed,
+        });
+        // The WEBSITE ENDPOINT answers the requests addressed to a bucket's website host and
+        // the ones addressed to the website path this emulator serves the same surface at on
+        // its own endpoint, and the model's routing table can name neither: the endpoint is
+        // not the REST API, so the same method and path mean something else there (`GET /` is
+        // the bucket's index
         // document, not a listing). Resolved FIRST, so nothing of the REST surface — the
         // bucket-name refusal, a session token, a subresource — is applied to a request that
         // never addressed it. See [`website_endpoint`].
-        if website_endpoint::addressed_bucket_of(req).is_some() {
+        if website_endpoint::addressed_website_of(req).is_some() {
             return self.door.get(website_endpoint::WEBSITE_ENDPOINT);
+        }
+        // A write whose body arrived in the `aws-chunked` transfer encoding without saying how
+        // long its payload is states the length of the object it carries nowhere, so it is
+        // refused for the FRAMING, whichever operation its address names and before anything
+        // is stored. See [`chunked_upload`].
+        if chunked_upload::body_states_no_payload_length() {
+            if let Some(refusal) = self
+                .door
+                .get(chunked_upload::REFUSE_UNFRAMED_CHUNKED_BODY)
+            {
+                return Some(refusal);
+            }
         }
         // A request whose CREDENTIAL resolves to no principal at all — a session of a role the
         // account no longer holds — is refused for the credential, whichever operation its
@@ -2155,16 +2378,28 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         if let Some(refusal) = self.refused_session_token(req) {
             return Some(refusal);
         }
+        // A request addressing a DIRECTORY bucket and naming an operation that kind of bucket
+        // does not serve is refused for the operation, before that operation runs: S3 Express
+        // One Zone serves a narrower API, and a call it does not serve must not configure the
+        // bucket. See [`directory_bucket`] for the catalog and
+        // [`Self::refuses_the_addressed_operation`] for how the bucket and the operation are
+        // resolved.
+        if let Some(refusal) = self.refuses_the_addressed_operation(req) {
+            return Some(refusal);
+        }
         // A `?session` request against a bucket that HAS no session subresource — a general
         // purpose bucket — is the bucket's own listing and not `CreateSession`; see
         // [`LISTING_WITHOUT_SUBRESOURCE`]. Resolved before the model's routing table, which
         // matches the subresource whatever bucket it was addressed to, and from the request's
         // PATH-STYLE address so the two address forms resolve alike.
         if self.addresses_session_of_general_purpose_bucket(req) {
+            // Served from this service's own table where that operation is one of its rows
+            // ([`front_door`]), exactly as a request the generated table resolves is: a
+            // listing resolved here is the same call, and the same management event.
             return self
-                .entry
-                .routing_table()
-                .get(LISTING_WITHOUT_SUBRESOURCE);
+                .door
+                .get(LISTING_WITHOUT_SUBRESOURCE)
+                .or_else(|| self.entry.routing_table().get(LISTING_WITHOUT_SUBRESOURCE));
         }
         // The listing of this account's DIRECTORY buckets, which shares its method and path
         // with the listing of its general purpose ones and is told from it by the endpoint
@@ -2172,7 +2407,11 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // before the model's routing table, which cannot tell two routes apart on a
         // discriminator the request does not carry.
         if self.addresses_directory_bucket_listing(req) {
-            return self.entry.routing_table().get(LIST_DIRECTORY_BUCKETS);
+            // Served from this service's own table for the reason above.
+            return self
+                .door
+                .get(LIST_DIRECTORY_BUCKETS)
+                .or_else(|| self.entry.routing_table().get(LIST_DIRECTORY_BUCKETS));
         }
         // The BROWSER-FORM upload of an object, which the model's routing table cannot name
         // at all: no operation is bound at `POST /{Bucket}`, so the request resolved to
@@ -2222,20 +2461,26 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // For a PATH-STYLE request the generated routing table resolves it exactly as
         // before, except for the one operation served behind the front door below.
         let Some(bucket) = self.host_addressed_bucket(req, wire::request_path(req.uri())) else {
-            return self.front_door_operation(req);
+            return self
+                .front_door_operation(req)
+                .or_else(|| self.modelled_operation(req));
         };
-        let rewritten = with_path_style_address(req, &bucket)?;
+        let rewritten = match with_path_style_address(req, &bucket) {
+            Some(rewritten) => rewritten,
+            // An address this service cannot put back in path-style form resolves the way a
+            // path-style request does, rather than resolving nothing: every request this seam
+            // is asked about ends in an operation of this service.
+            None => {
+                return self
+                    .front_door_operation(req)
+                    .or_else(|| self.modelled_operation(req))
+            }
+        };
         // The ENTRY's protocol, which is the one carrying this service's model-derived
         // routes (this file's own `self.protocol` serializes and deserializes; it was built
         // with no route table, because routing is the entry's job).
-        let operation = self
-            .entry
-            .protocol()
-            .routing_key(&rewritten)
-            .ok()?
-            .to_string();
         self.front_door_operation(&rewritten)
-            .or_else(|| self.entry.routing_table().get(&operation))
+            .or_else(|| self.modelled_operation(&rewritten))
     }
 
     fn override_refusal(&self, refusal: &Refusal) -> Option<Refused> {
@@ -2263,7 +2508,26 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
     fn override_routing_error(&self, req: &RtRequest) -> Option<RtResponse> {
         // The router calls this when a request reached this service but named no
         // modeled operation — neither `override_operation` nor the generated
-        // routing table resolved it. Returning `None` renders the protocol-correct
+        // routing table resolved it.
+        //
+        // The CORS PREFLIGHT is one such request, and is this service's to answer: no
+        // operation of this model is bound to `OPTIONS`, and what S3 answers one is read off
+        // the addressed bucket's own cors configuration rather than from any routing table
+        // (see [`cors_preflight`]). It is answered HERE rather than as an operation because a
+        // preflight is the one request of this service a browser cannot sign — it carries no
+        // credential at all — and this seam is reached before anything about a caller is
+        // asked. The address is read in the PATH-STYLE form every route of this service is
+        // bound in ([`Self::path_style_path`]), so a virtual-hosted-style preflight is
+        // answered from the same bucket's configuration a path-style one is.
+        if let Some(answer) = cors_preflight::answer(
+            &*self.engine,
+            &self.protocol,
+            req,
+            &self.path_style_path(req),
+        ) {
+            return Some(answer);
+        }
+        // Returning `None` renders the protocol-correct
         // default for this service's envelope (query -> 400 InvalidAction text/xml,
         // awsJson -> 404, rpcv2Cbor -> 404, rest -> 501), which is what every one of them
         // keeps: an operation that really is merely unwritten answers the 501 that counts it
@@ -2275,7 +2539,6 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // each needs the store and the calling principal to be answered, which only an
         // operation is given (see [`select_object_content`] for the one this seam used to
         // word).
-        let _ = req;
         None
     }
 
@@ -2319,8 +2582,36 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
         self.entry.protocol()
     }
 
+    /// The table the framework resolves the request's modelled operation out of, which is what
+    /// it reads that operation's AUTH SCHEMES from — the one model-derived datum whose answer
+    /// depends on the SURFACE the request reached, which the generated entry cannot know.
+    ///
+    /// Three answers, one per surface ([`unsigned_request::Admission`], recorded for every
+    /// request by this service's routing seam before the framework authenticates it):
+    ///
+    /// * a request presenting a CREDENTIAL gets the generated table, unchanged: it is the
+    ///   caller that credential names, and the operation the model's routing key names states
+    ///   the schemes its signature is verified under;
+    /// * a request presenting NONE gets this service's own door table, where the operations
+    ///   that judge the ANONYMOUS principal themselves are served behind
+    ///   [`unsigned_request::ServedUnsigned`] — so those state no scheme and are admitted to be
+    ///   authorized by the bucket's own ACL, policy and Block Public Access settings, while
+    ///   every other operation still states the model's SigV4 and the unsigned caller is still
+    ///   refused before any handler runs;
+    /// * a request on the WEBSITE ENDPOINT gets the EMPTY table, because the model declares no
+    ///   operation on that surface at all: the same method and path mean something else there,
+    ///   so the endpoint's own operation is what states how the request is authenticated
+    ///   (nobody — a website endpoint reads no credential).
+    ///
+    /// The framework's own fallback LOOKUP through this table is never reached: every request
+    /// this service serves is resolved by [`Service::override_operation`], which ends in the
+    /// generated table itself ([`EmulatedService::modelled_operation`]).
     fn routing_table(&self) -> &OperationRoutingTable {
-        self.entry.routing_table()
+        match unsigned_request::admission() {
+            unsigned_request::Admission::Credentialed => self.entry.routing_table(),
+            unsigned_request::Admission::Anonymous => &self.door,
+            unsigned_request::Admission::WebsiteEndpoint => &self.unmodelled_surface,
+        }
     }
 
     fn routing_error_response(&self, req: &RtRequest) -> RtResponse {
@@ -2342,8 +2633,8 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
         // Anything else — and an authentication refusal this service declines to word — falls
         // through to the ENTRY's renderer, `chosen` included, so a wording chosen through
         // `override_refusal` is never dropped on the way past.
-        if matches!(error, ProtocolError::Unauthenticated { .. }) {
-            if let Some(response) = self.authentication_refusal_response() {
+        if let ProtocolError::Unauthenticated { code, .. } = &error {
+            if let Some(response) = self.authentication_refusal_response(code) {
                 return response;
             }
         }

@@ -31,7 +31,18 @@
 //!   the batch was read off the shard, is published as this function's
 //!   `IteratorAge` ([`crate::state::metrics`]) — so a batch that sat in the
 //!   shard while the mapping was paused meters that whole wait, and a batch read as its
-//!   records arrive meters almost nothing.
+//!   records arrive meters almost nothing. The age is measured from the WRITE of that record
+//!   ([`stamped_with_the_write`]), never from a stamp a source publishes rounded down to a
+//!   coarser resolution than the write, which would meter longer than the record ever waited.
+//! * AND SO IS WHAT THE PASS DID WITH THE RECORDS, while the mapping's `MetricsConfig` asks
+//!   for it — "the metrics you want your event source mapping to produce" — whichever source
+//!   the mapping reads: how many records the pass took out of the stream, how many its
+//!   `FilterCriteria` rejected and how many an invocation accepted are published per MAPPING
+//!   ([`crate::state::metrics::FunctionMetrics::publish_event_counts`]), with a 0-valued poll
+//!   count for a minute in which the pass read nothing. Nothing is DELETED from a shard — its
+//!   records stay in it for its retention period — so that one count of the family is not a
+//!   quantity this source has at all, which is where it differs from a queue's
+//!   ([`crate::state::sqs_poller`]).
 //! * THE CRITERIA DECIDE WHICH RECORDS ARE HANDED OVER. `FilterCriteria` is "an object that
 //!   defines the filter criteria that determine whether Lambda should process an event", so
 //!   of the records a pass read off a shard exactly those at least one of the mapping's
@@ -41,6 +52,25 @@
 //!   moves past a record an invocation processed — which is what lets the records behind one
 //!   the criteria reject be delivered — and a batch they reject every record of is a pass
 //!   that made no invocation at all.
+//! * A RECORD PAST THE MAPPING'S RECORD AGE IS DISCARDED. "Discard records older than the
+//!   specified age. The default value is infinite (-1)" (`MaximumRecordAgeInSeconds`): a
+//!   mapping stating a finite age hands no record older than that to its function
+//!   ([`record_age`]), and such a record is accounted for by the pass exactly as one the
+//!   criteria rejected — so the shard reads on past it, and a mapping whose whole backlog has
+//!   aged out makes no invocation at all while still reading on. A mapping carrying the
+//!   infinite default discards nothing.
+//! * A MAPPING WITH A TUMBLING WINDOW AGGREGATES OVER IT. "(Kinesis and DynamoDB Streams
+//!   only) The duration in seconds of a processing window" (`TumblingWindowInSeconds`): every
+//!   invocation of such a mapping carries the window ITS OWN RECORDS fall in — the fixed
+//!   window containing the instant their source stamped them as created at, so every record
+//!   an invocation carries lies inside the window that invocation reports — beside the shard
+//!   and the stream they came from and the state that window has reached; the state the
+//!   handler returns is what the next invocation of that window is handed, and each window
+//!   ends in one final invocation carrying that state ([`tumbling_window`]). What is read and
+//!   checkpointed is not changed by a window, but what one invocation is handed is: a batch
+//!   is handed over as the records of one window, and such a mapping reads one shard SERIALLY
+//!   ([`in_flight_batches_of`]) because the state is the shard's and is handed from one
+//!   invocation of the window to the next.
 //! * A BATCH IS CHECKPOINTED PAST ONLY ONCE DELIVERED. An invocation that did not succeed
 //!   leaves the cursor where it was, so the same batch is read again — "The default value
 //!   is infinite (-1). When set to infinite (-1), failed records are retried until the
@@ -100,10 +130,16 @@
 //!   that the pass handled — a record a batch did not take, or one its invocation did not
 //!   process, is where the next read starts.
 //!
-//! Each pass reads what the shard holds and hands it over at once, so a mapping that
-//! configures a `MaximumBatchingWindowInSeconds` above the stream default of 0 is not
-//! waited out here: that yields SMALLER batches than such a mapping would see on AWS,
-//! never a record that is not delivered.
+//! * A BATCH IS GATHERED OVER THE WINDOW THE MAPPING ASKS FOR. "The maximum amount of time,
+//!   in seconds, that Lambda spends gathering records before invoking the function"
+//!   (`MaximumBatchingWindowInSeconds`): a mapping stating one hands a batch over once it
+//!   holds `BatchSize` records or that span has run since the first record of it was read,
+//!   whichever comes first — both are MAXIMA — so such a mapping invokes its function with
+//!   what accumulated over the window rather than with each record as it arrives, and a
+//!   mapping carrying the stream default of 0 seconds hands over what one read found. The
+//!   gathering costs no record and no position: the shard is checkpointed only past a batch
+//!   that was delivered, so a batch still gathering is simply read again, with the records
+//!   that arrived meanwhile, until it is due ([`PollerWork::gathered_for`]).
 //!
 //! Every call this module makes goes to the emulator it is running inside, over the
 //! in-process callback ([`smithy_server_runtime::EmbeddedEmulator`]): the stream is read
@@ -119,7 +155,8 @@ use std::time::{Duration, SystemTime};
 use ::serde_json::{json, Value};
 
 use super::{
-    metrics::FunctionMetrics, ComAmazonawsLambdaAwsgirapiserviceState, ShardCursor, ShardSource,
+    metrics::{EventCounts, FunctionMetrics},
+    ComAmazonawsLambdaAwsgirapiserviceState, ShardCursor, ShardSource,
 };
 
 /// How a DynamoDB table's stream is listed, read and handed over.
@@ -128,8 +165,12 @@ pub mod dynamodb_stream;
 pub mod failure_destination;
 /// How a Kinesis data stream is listed, read and handed over.
 pub mod kinesis_stream;
+/// Which records of a batch are too old for the mapping's own record age to hand over.
+mod record_age;
 /// What a mapping's `FilterCriteria` admit of one batch, and what each record is matched as.
 mod record_filter;
+/// The tumbling window a mapping aggregates one shard's records over.
+mod tumbling_window;
 use record_filter::admitted_of;
 
 /// How long the poller waits before looking at an idle shard again. Short enough that a
@@ -231,6 +272,29 @@ pub(crate) fn in_flight_batches_per_shard(
     )
 }
 
+/// How many batches of ONE shard a mapping has in flight once its TUMBLING WINDOW is taken
+/// into account: what [`in_flight_batches_per_shard`] answers, or exactly one while the
+/// mapping aggregates over a window.
+///
+/// A window's state is the SHARD's: the state one invocation of a window returns is what the
+/// NEXT invocation of that window is handed ([`tumbling_window`]), which only holds while the
+/// invocations of one shard's window are made one after another. Two invocations of the same
+/// window in flight beside each other would each be handed the state the other had not
+/// returned yet, and one of the two aggregates would be lost — a plausible figure that is not
+/// the aggregate over the window. So a mapping that configures a window reads its shard
+/// serially, whatever `ParallelizationFactor` it also carries, and the records it reads are
+/// unchanged: a pass takes one batch instead of several.
+fn in_flight_batches_of(
+    tumbling_window: Option<Duration>,
+    parallelization_factor: Option<i32>,
+    reserved_concurrent_executions: Option<i32>,
+) -> usize {
+    if tumbling_window.is_some() {
+        return ONE_BATCH_PER_SHARD;
+    }
+    in_flight_batches_per_shard(parallelization_factor, reserved_concurrent_executions)
+}
+
 /// Start the in-process poller for the event source mapping `uuid` names, if one is not
 /// already running for it.
 ///
@@ -272,14 +336,15 @@ pub fn drive_mapping<Eng: Send + Sync + 'static>(
         }
     }
     let callback = ctx.callback().clone();
-    // The CloudWatch store this mapping's work is published to, resolved once per poller
-    // because the handle does not change.
-    let metrics = FunctionMetrics::new(super::metrics::cloudwatch_state(&**engine));
-    // The stores the decision about each pass's reads is made from, resolved once per poller
-    // because the handles do not change.
-    let policies = PolicyStores {
-        iam: super::event_source_authorization::iam_state(&**engine),
-        sources: super::event_source_resource_policy::SourcePolicies::of(&**engine),
+    // The stores this poller reads and publishes through, resolved once because none of the
+    // handles changes while it runs ([`PollerStores`]).
+    let stores = PollerStores {
+        metrics: FunctionMetrics::new(super::metrics::cloudwatch_state(&**engine)),
+        policies: PolicyStores {
+            iam: super::event_source_authorization::iam_state(&**engine),
+            sources: super::event_source_resource_policy::SourcePolicies::of(&**engine),
+        },
+        arrivals: super::event_source_arrival::SourceArrivals::of(&**engine),
     };
     let claim = PollerClaim {
         state: ::engine::ServiceState::clone(&state),
@@ -287,8 +352,22 @@ pub fn drive_mapping<Eng: Send + Sync + 'static>(
         held: true,
     };
     runtime.spawn(async move {
-        poll_mapping(&callback, claim, metrics, policies).await;
+        poll_mapping(&callback, claim, stores).await;
     });
+}
+
+/// The engine-resolved stores ONE poller holds for as long as it runs: where the work it does
+/// is published, what each pass's reads are decided against, and where the instant a record was
+/// written is read from.
+///
+/// Resolved once per poller, because none of the handles changes while it runs.
+struct PollerStores {
+    /// The CloudWatch store this mapping's work is published to.
+    metrics: FunctionMetrics,
+    /// The stores each pass's reads are decided against.
+    policies: PolicyStores,
+    /// The store the instant a record was WRITTEN is read from.
+    arrivals: super::event_source_arrival::SourceArrivals,
 }
 
 /// The stores the decision about a pass's reads is made from: the IAM store the invoked
@@ -308,17 +387,20 @@ struct PolicyStores {
 /// backstop for every OTHER way the task can end — the runtime shutting down, or a panic
 /// inside the poller — because a claim left behind would stop this mapping from ever being
 /// polled again.
-struct PollerClaim {
-    state: ::engine::ServiceState<ComAmazonawsLambdaAwsgirapiserviceState>,
-    uuid: String,
+///
+/// Shared with the reader of the other kind of event source ([`super::sqs_poller`]), since
+/// "one poller per mapping" is one rule whichever source the mapping names.
+pub(crate) struct PollerClaim {
+    pub(crate) state: ::engine::ServiceState<ComAmazonawsLambdaAwsgirapiserviceState>,
+    pub(crate) uuid: String,
     /// Whether this claim is still the live one. Set to `false` by [`Self::release`], so
     /// the `Drop` cannot release a claim a LATER poller has since taken.
-    held: bool,
+    pub(crate) held: bool,
 }
 
 impl PollerClaim {
     /// Release the claim through a store lock the caller already holds.
-    fn release(&mut self, store: &mut ComAmazonawsLambdaAwsgirapiserviceState) {
+    pub(crate) fn release(&mut self, store: &mut ComAmazonawsLambdaAwsgirapiserviceState) {
         if self.held {
             store.release_event_source_poller(&self.uuid);
             self.held = false;
@@ -349,9 +431,19 @@ struct ShardRecord {
     /// "the sequence number of the data record in the shard": how a report of this source
     /// names one record, and what the mapping's cursor reads on from.
     sequence_number: String,
-    /// When the source stamped the record, which is what the age of a batch is measured
-    /// from; `None` for a record the source reports no instant for.
+    /// The stamp the SOURCE published for the record, which is what a report OF the record
+    /// carries ([`failure_destination`]) — the member that source's own data plane answers,
+    /// at the resolution it answers it at; `None` for a record it reports no instant for.
     arrived_at: Option<::aws_smithy_types::DateTime>,
+    /// When the record was WRITTEN to the shard — the one instant its age is measured from,
+    /// for the age a pass meters and for the age the mapping discards a record past
+    /// ([`stamped_with_the_write`], [`record_age::age_of`]).
+    ///
+    /// The stamp above is an APPROXIMATION of this instant for a source that publishes it
+    /// rounded down to a coarser resolution than the write, so the two are the same instant
+    /// for one source and apart by less than that resolution for the other. `None` for a
+    /// record no instant could be read for.
+    written_at: Option<::aws_smithy_types::DateTime>,
     /// The envelope the function is handed for this record.
     envelope: Value,
 }
@@ -377,6 +469,11 @@ struct ShardSourcedMapping {
     /// How many records one batch holds at most, from `BatchSize`, clamped to what this
     /// emulator reads in one go ([`MAX_RECORDS_PER_BATCH`]).
     batch_size: i32,
+    /// How long one batch may be GATHERED for before it is handed over, from
+    /// `MaximumBatchingWindowInSeconds` ([`super::sqs_poller::batching_window`]); zero for a
+    /// mapping stating none, which is the stream default, and which hands over what one read
+    /// found.
+    batching_window: Duration,
     /// How many batches of ONE shard the mapping has in flight at once, from
     /// `ParallelizationFactor` ([`in_flight_batches_per_shard`]).
     in_flight_batches: usize,
@@ -397,6 +494,19 @@ struct ShardSourcedMapping {
     /// The destination the mapping's `DestinationConfig$OnFailure` names, when it names one:
     /// where the record of a discarded batch is written ([`failure_destination`]).
     on_failure_destination: Option<String>,
+    /// How old a record of this mapping may be and still be handed to the function, from
+    /// `MaximumRecordAgeInSeconds`; `None` for the infinite default, which discards no
+    /// record at all ([`record_age`]).
+    maximum_record_age: Option<Duration>,
+    /// The tumbling window this mapping aggregates each shard's records over, from
+    /// `TumblingWindowInSeconds`; `None` for a mapping with no window ([`tumbling_window`]).
+    tumbling_window: Option<Duration>,
+    /// Whether this mapping's `MetricsConfig` asks for the per-mapping EVENT COUNTS — what
+    /// each pass did with the records it took out of the stream
+    /// ([`super::metrics::publishes_event_counts`]). The switch is the mapping's own and the
+    /// quantities are the poller's, whichever kind of source it reads, so a mapping on a
+    /// stream meters a pass exactly as one on a queue does ([`super::sqs_poller`]).
+    meters_event_counts: bool,
     /// Where the mapping reads next in each shard it has already read from.
     cursors: BTreeMap<String, ShardCursor>,
     /// Where it reads a shard it has not read from yet.
@@ -477,8 +587,7 @@ pub(crate) struct Answered {
 async fn poll_mapping(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     mut claim: PollerClaim,
-    metrics: FunctionMetrics,
-    policies: PolicyStores,
+    stores: PollerStores,
 ) {
     let uuid = claim.uuid.clone();
     // A handle of its own, so the store can be locked while the claim is borrowed.
@@ -515,7 +624,9 @@ async fn poll_mapping(
                 // cursor moves — and the mapping resumes where it left off once the grant is
                 // back (see [`super::event_source_authorization`], including the cases that
                 // show nothing about a role and withhold nothing).
-                if let Some(detail) = withheld_shard_read(&policies, &run, SystemTime::now()) {
+                if let Some(detail) =
+                    withheld_shard_read(&stores.policies, &run, SystemTime::now())
+                {
                     failures = failures.saturating_add(1);
                     if failures == 1 || failures.is_multiple_of(FAILURE_LOG_INTERVAL) {
                         ::tracing::warn!(
@@ -530,16 +641,7 @@ async fn poll_mapping(
                     ::tokio::time::sleep(retry_backoff(failures)).await;
                     continue;
                 }
-                match move_batches(
-                    callback,
-                    &mut work,
-                    &state,
-                    &metrics,
-                    &policies,
-                    &uuid,
-                    &run,
-                )
-                .await
+                match move_batches(callback, &mut work, &state, &stores, &uuid, &run).await
                 {
                     Outcome::Delivered => failures = 0,
                     Outcome::Idle => {
@@ -643,6 +745,38 @@ struct PollerWork {
     /// on is being SPLIT, keyed by shard id ([`BisectedBatch`]). Bounded and given up like
     /// [`Self::attempts`], and empty for a mapping that does not ask for the split.
     bisected: BTreeMap<String, BisectedBatch>,
+    /// The tumbling window each shard is aggregating into, keyed by shard id
+    /// ([`tumbling_window`]). Bounded like [`Self::attempts`] by the shards of the one
+    /// stream this poller reads, an entry is given up as soon as its window is finalised,
+    /// and the map is empty for a mapping that configures no window.
+    windows: BTreeMap<String, tumbling_window::OpenWindow>,
+    /// When the batch at the head of each shard was first read, keyed by shard id, which is
+    /// when that batch's batching window opened ([`GatheringBatch`]). Bounded and given up
+    /// like [`Self::attempts`], and never consulted for a mapping whose batching window is
+    /// the stream default of zero.
+    gathering: BTreeMap<String, GatheringBatch>,
+    /// The minute this mapping last published a 0-valued poll count for, for a mapping that
+    /// meters its passes: such a zero says the poller looked and found nothing, and it is
+    /// published once per minute, which is the resolution the series is aggregated at
+    /// ([`claims_idle_minute`]). `None` while the poller has published none.
+    idle_minute: Option<i64>,
+}
+
+/// When the batch at the head of ONE shard was first read, and which batch that is.
+///
+/// "The maximum amount of time, in seconds, that Lambda spends gathering records before
+/// invoking the function" (`MaximumBatchingWindowInSeconds`) is measured from the first
+/// record of the batch being gathered, so the instant belongs to the records it was opened
+/// for: it is keyed by the position that batch starts at and given up as soon as the shard
+/// has moved on, because a batch read from a moved position is a different batch and gathers
+/// over its own window.
+#[derive(Debug)]
+struct GatheringBatch {
+    /// The sequence number of the first record of the batch being gathered, which is the
+    /// position the shard is still at.
+    head: String,
+    /// When that record was first read, which is when this batch's window opened.
+    opened_at: SystemTime,
 }
 
 /// How many records one batch of ONE shard holds while the mapping is splitting a batch its
@@ -699,11 +833,35 @@ impl PollerWork {
         half
     }
 
+    /// How long the batch at `head` of `shard` has been GATHERING at `now`, opening its
+    /// window at this instant for a batch not seen at that position before.
+    ///
+    /// The window is measured from the first record of the batch, not from the pass that
+    /// found the shard empty, so it opens when there is something to gather.
+    fn gathered_for(&mut self, shard: &str, head: &str, now: SystemTime) -> Duration {
+        let opened_at = match self.gathering.get(shard) {
+            Some(held) if held.head == head => held.opened_at,
+            _ => {
+                self.gathering.insert(
+                    shard.to_string(),
+                    GatheringBatch {
+                        head: head.to_string(),
+                        opened_at: now,
+                    },
+                );
+                now
+            }
+        };
+        now.duration_since(opened_at).unwrap_or_default()
+    }
+
     /// The shard has MOVED ON, so neither the attempts spent on the batch it was at nor the
-    /// split that batch was being read in says anything about what it reads next.
+    /// split that batch was being read in says anything about what it reads next, and the
+    /// window the batch it handed over was gathered over is over with it.
     fn moved_on(&mut self, shard: &str) {
         self.attempts.remove(shard);
         self.bisected.remove(shard);
+        self.gathering.remove(shard);
     }
 }
 
@@ -802,6 +960,11 @@ fn run_of(
         ));
     };
     let region = parsed.region.to_string();
+    // "The duration in seconds of a processing window" (`TumblingWindowInSeconds`), for a
+    // mapping that states one ([`tumbling_window`]). Read before the batches in flight,
+    // because a window decides how many of them one shard may have
+    // ([`in_flight_batches_of`]).
+    let tumbling_window = tumbling_window::tumbling_window(mapping.tumbling_window_in_seconds);
     // The role the invocation is attributed to, read from the VERSION this mapping
     // invokes: "The ARN of the Lambda function" the mapping carries may be qualified, and
     // an alias names the version it invokes.
@@ -821,14 +984,25 @@ fn run_of(
         function_name: mapping.function_name.clone(),
         invoke_identity_arn,
         batch_size: mapping.batch_size.clamp(1, MAX_RECORDS_PER_BATCH),
+        // "The maximum amount of time, in seconds, that Lambda spends gathering records
+        // before invoking the function": the one rule whichever source the mapping polls,
+        // so it is read where the queue reader reads it.
+        batching_window: super::sqs_poller::batching_window(
+            mapping.maximum_batching_window_in_seconds,
+        ),
         // "The number of batches to process from each shard concurrently", held to what the
-        // function's own concurrency admits ([`in_flight_batches_per_shard`]).
-        in_flight_batches: in_flight_batches_per_shard(
+        // function's own concurrency admits and to what the mapping's own tumbling window
+        // admits ([`in_flight_batches_of`]).
+        in_flight_batches: in_flight_batches_of(
+            tumbling_window,
             mapping.parallelization_factor,
             store
                 .functions
                 .get(&mapping.function_name)
                 .and_then(|function| function.reserved_concurrent_executions),
+        ),
+        meters_event_counts: super::metrics::publishes_event_counts(
+            mapping.metrics_config.as_ref(),
         ),
         filters: super::event_source_filter::patterns_of(mapping.filter_criteria.as_ref()),
         reports_batch_item_failures: super::reports_batch_item_failures(
@@ -841,6 +1015,10 @@ fn run_of(
         on_failure_destination: failure_destination::on_failure_destination(
             mapping.destination_config.as_ref(),
         ),
+        // "Discard records older than the specified age" (`MaximumRecordAgeInSeconds`),
+        // for a mapping that states a finite one ([`record_age`]).
+        maximum_record_age: record_age::maximum_record_age(mapping.maximum_record_age_in_seconds),
+        tumbling_window,
         cursors: mapping.shard_cursors.clone(),
         initial_cursor: mapping.initial_shard_cursor(),
     })
@@ -869,8 +1047,7 @@ async fn move_batches(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     work: &mut PollerWork,
     state: &::engine::ServiceState<ComAmazonawsLambdaAwsgirapiserviceState>,
-    metrics: &FunctionMetrics,
-    policies: &PolicyStores,
+    stores: &PollerStores,
     uuid: &str,
     run: &ShardSourcedMapping,
 ) -> Outcome {
@@ -885,6 +1062,11 @@ async fn move_batches(
     };
     let mut delivered = false;
     let mut failure: Option<String> = None;
+    // What this pass did with the records it takes out of the stream, for a mapping that
+    // meters its passes: the quantities are counted as the pass does the work and published
+    // ONCE for the whole pass below, so a reader summing a period over any of the series
+    // gets the records of that period.
+    let mut counts = EventCounts::default();
     // The criteria this pass decides each record it reads by, read once for the pass rather
     // than per shard: the patterns are the mapping's and do not change while it runs.
     let criteria = super::event_source_filter::Filters::of(uuid, &run.filters);
@@ -893,15 +1075,30 @@ async fn move_batches(
     let mut undelivered = false;
     for shard in &listed.shards {
         let shard = shard.as_str();
+        // The instant this shard's pass is decided at: ONE reading of the clock, so the
+        // window a hand-over is grouped by, the window the shard is reported as aggregating
+        // into and the window that is finalised for it are all decided against the same
+        // instant rather than against three readings a boundary could fall between.
+        let read_at = SystemTime::now();
         let cursor = run
             .cursors
             .get(shard)
             .cloned()
             .unwrap_or_else(|| run.initial_cursor.clone());
-        let read = match read_window(callback, &mut work.clients, run, shard, &cursor).await {
+        let read = match read_window(
+            callback,
+            &mut work.clients,
+            &stores.arrivals,
+            run,
+            shard,
+            &cursor,
+        )
+        .await
+        {
             // "If the shard has been closed, the shard iterator can't return more data":
-            // such a shard has no position left to read from.
-            Ok(None) => continue,
+            // such a shard has no position left to read from, so this pass reads nothing off
+            // it — which is what a shard holding nothing comes to as well.
+            Ok(None) => Vec::new(),
             Ok(Some(read)) => read,
             Err(detail) => {
                 failure = Some(detail);
@@ -912,6 +1109,14 @@ async fn move_batches(
         // batches it read, one after the other.
         let records: Vec<ShardRecord> = read.concat();
         if records.is_empty() {
+            // The shard holds nothing for this mapping, so a tumbling window of it that is
+            // over is owed no further record and is finalised here ([`close_due_window`]).
+            if let Err(detail) =
+                close_due_window(callback, work, run, shard, None, read_at).await
+            {
+                failure = Some(detail);
+                undelivered = true;
+            }
             continue;
         }
         // The grant is asked about once more now that the records are in hand, because the
@@ -919,7 +1124,7 @@ async fn move_batches(
         // at the instant it started: a grant taken away while this pass was reading means
         // nothing is handed over, nothing is metered and the shard's position does not move,
         // so the records stay for the pass that follows the grant coming back.
-        if let Some(detail) = withheld_shard_read(policies, run, SystemTime::now()) {
+        if let Some(detail) = withheld_shard_read(&stores.policies, run, SystemTime::now()) {
             failure = Some(detail);
             continue;
         }
@@ -932,25 +1137,93 @@ async fn move_batches(
         // The position the shard is at, which is the record the batch at its head starts
         // with: what the attempts spent on that batch, and a split of it, are keyed by.
         let position: &str = sequence_numbers.first().map_or("", String::as_str);
+        // How many records ONE batch of this mapping holds here: its `BatchSize`, or the half
+        // a batch its function errored on was split into, while the shard is still at that
+        // batch's own position ([`PollerWork::batch_limit`]).
+        let limit = work.batch_limit(shard, position, batch_records(run));
+        // What the mapping's own record age discards of what was read: "Discard records
+        // older than the specified age" (`MaximumRecordAgeInSeconds`), decided at the
+        // instant the batch was read, so a record past that age is handed to no invocation
+        // and the pass itself accounts for it ([`record_age`]).
+        let aged_out = record_age::aged_out(run.maximum_record_age, &records, SystemTime::now());
+        // What the mapping's criteria admit of the records it did not discard, decided
+        // before anything is handed over: a record no pattern matches is not handed to the
+        // function at all, and the shard still reads on past it ([`admitted_of`]).
+        let admitted = admitted_of(&criteria, run, &records, &aged_out);
+        // The records this pass is to hand over, which for a mapping that aggregates over a
+        // TUMBLING WINDOW are the records of ONE window: the window a record belongs to is
+        // the window containing the instant its source stamped it as created at, so the
+        // records at the head of what was read that fall in the same window as the first of
+        // them go over together and the ones behind that boundary are read again for the
+        // window they belong to ([`tumbling_window::of_one_window`]).
+        let handing_over = admitted.invoking().map(|invoking| match run.tumbling_window {
+            Some(duration) => tumbling_window::of_one_window(invoking, duration, read_at),
+            None => invoking,
+        });
+        // The window those records belong to, which is the window this shard is aggregating
+        // into: a window is finalised once every record of it has been handed over, so what
+        // is waiting here is what decides whether the window that is over is still owed
+        // records ([`tumbling_window::over`]).
+        let waiting = run.tumbling_window.and_then(|duration| {
+            handing_over.map(|records| tumbling_window::window_of(records, duration, read_at))
+        });
+        // A tumbling window nothing more aggregates into — one the clock has ENDED, or one the
+        // shard's own records have moved on from — is finalised, once its own records have all
+        // been handed over, before anything more goes over from this shard, so the records that
+        // follow aggregate into the window they belong to rather than into the one that is over
+        // ([`close_due_window`]).
+        if let Err(detail) = close_due_window(callback, work, run, shard, waiting, read_at).await {
+            failure = Some(detail);
+            undelivered = true;
+            continue;
+        }
+        // "The maximum amount of time, in seconds, that Lambda spends gathering records
+        // before invoking the function" (`MaximumBatchingWindowInSeconds`): a mapping that
+        // states a window holds what it read until that batch is full or the window has run,
+        // whichever comes first ([`super::sqs_poller::batch_is_due`], the one place that
+        // decision is taken whichever source the mapping polls). Gathering costs neither a
+        // record nor a position: the cursor moves only past a batch that was DELIVERED, so
+        // the pass that follows reads these records again together with whatever arrived
+        // meanwhile, and nothing is metered or handed over for a batch that is still
+        // gathering — what its criteria and its record age make of the records it holds so far
+        // is read above, because that is what decides which window the batch would go over in,
+        // and it is read again, over the records that arrived meanwhile, on the pass that hands
+        // it over.
+        if !run.batching_window.is_zero()
+            && !super::sqs_poller::batch_is_due(
+                records.len(),
+                limit,
+                work.gathered_for(shard, position, SystemTime::now()),
+                run.batching_window,
+            )
+        {
+            continue;
+        }
         // One age per BATCH read, because the age is a property of that read: a pass that
-        // took several batches off one shard meters each of them.
+        // took several batches off one shard meters each of them, from the instant its newest
+        // record was WRITTEN ([`stamped_with_the_write`]).
         for batch in &read {
             if let Some(last) = batch.last() {
-                metrics.publish_iterator_age(
+                stores.metrics.publish_iterator_age(
                     &run.function_name,
-                    iterator_age_millis(last.arrived_at.as_ref(), SystemTime::now()),
+                    iterator_age_millis(last.written_at.as_ref(), SystemTime::now()),
                 );
             }
         }
-        // What the mapping's criteria admit of what was read, decided before anything is
-        // handed over: a record no pattern matches is not handed to the function at all, and
-        // the shard still reads on past it ([`admitted_of`]).
-        let admitted = admitted_of(&criteria, run, &records);
-        let Some(invoking) = admitted.invoking() else {
-            // The criteria admitted nothing of what was read, so there is no invocation to
-            // make for it: the pass handled it all by discarding what the filter rejected,
-            // which is a pass that came to no problem, and the shard reads on from past
-            // those records so the ones behind them are delivered.
+        // What the pass took out of this shard, and what the mapping's criteria rejected of
+        // it: the records are in hand, so both are counted whatever the hand-over then comes
+        // to. A record the pass discarded for a reason of its own — one past the mapping's
+        // record age — is no part of what the criteria rejected ([`Admitted::filtered_out`]).
+        counts.polled = counts.polled.saturating_add(count_of(records.len()));
+        counts.filtered_out = counts
+            .filtered_out
+            .saturating_add(count_of(admitted.filtered_out(&aged_out)));
+        let Some(invoking) = handing_over else {
+            // The pass handed nothing over for what it read — its criteria admitted none of
+            // it, or the mapping's record age discarded all of it — so there is no
+            // invocation to make for it: the pass handled it all by discarding it, which is
+            // a pass that came to no problem, and the shard reads on from past those records
+            // so the ones behind them are delivered.
             checkpoint(
                 state,
                 uuid,
@@ -971,16 +1244,35 @@ async fn move_batches(
             invoking,
             &grouping_keys(run, listed.partition_key_attribute.as_deref(), invoking),
             run.in_flight_batches,
-            work.batch_limit(shard, position, batch_records(run)),
+            limit,
         );
+        // The tumbling window this pass's invocations aggregate into, for a mapping that
+        // configures one: the window the records being handed over were CREATED in, opened
+        // for a shard aggregating into none yet, which every invocation of it carries the
+        // bounds, the shard, the stream and the state of ([`tumbling_window`]). The records
+        // of one hand-over all fall in it ([`tumbling_window::of_one_window`]), so a handler
+        // aggregating per window is handed exactly the records of the window it is told it is
+        // in.
+        let window = run.tumbling_window.map(|duration| {
+            tumbling_window::open(
+                &mut work.windows,
+                shard,
+                duration,
+                tumbling_window::aggregating_at(invoking, read_at),
+            )
+        });
         // What each of them is handed over as, and the records it is the function's report
         // about ([`super::batch_item_failures`]): a function can only report about the
         // records it was HANDED.
         let handing: Vec<(Value, Vec<String>)> = batches
             .iter()
             .map(|batch| {
+                let mut payload = batch_event(batch);
+                if let Some(window) = window.as_ref() {
+                    tumbling_window::attach(&mut payload, &run.stream_arn, shard, window, false);
+                }
                 (
-                    batch_event(batch),
+                    payload,
                     batch
                         .iter()
                         .map(|record| record.sequence_number.clone())
@@ -1002,13 +1294,35 @@ async fn move_batches(
             )
             .await,
         );
+        // The records the invocations of this shard ACCEPTED, which is what the mapping's
+        // invoked count meters: a record a batch was handed but whose invocation did not
+        // process it is read again on a later pass, and counted by the pass that gets it
+        // through.
+        counts.invoked = counts
+            .invoked
+            .saturating_add(count_of(attempt.processed.len()));
+        // What an invocation of a TUMBLING WINDOW returned as its state is what the next
+        // invocation of that window is handed, and a state that outgrew its bound ends the
+        // window at once ([`tumbling_window::carry_state`]). Only an attempt the function
+        // processed the batch in carries its state on: a batch that is to be attempted again
+        // is aggregated once, when it is processed.
+        if window.is_some() && attempt.failure.is_none() {
+            if let Some(answered) = attempt.answered.as_ref() {
+                tumbling_window::carry_state(
+                    &mut work.windows,
+                    shard,
+                    answered.payload.as_deref(),
+                );
+            }
+        }
         // The mapping reads on from past the records the pass processed, and the attempt at
         // the head of what it read is reported as what the mapping last came to. A shard has
         // ONE position, so what it reads on from is the run of records at the head that were
         // processed: the first record its function reported it did not process — or one no
         // batch of this pass took — is where the next read starts, whatever became of the
-        // records behind that one. A record the criteria REJECTED is consumed by the pass
-        // itself, so it counts as handled for that position.
+        // records behind that one. A record the pass itself discarded — one the criteria
+        // REJECTED, or one past the mapping's record age — is consumed by the pass, so it
+        // counts as handled for that position.
         let through = attempt
             .failure
             .is_none()
@@ -1108,13 +1422,21 @@ async fn move_batches(
             // The batch is gone from the shard's reach, so a split it was being read in is
             // over too: the records behind it are read at the mapping's own `BatchSize`.
             work.bisected.remove(shard);
+            // What the invocation of that batch was MADE WITH, which a BUCKET destination's
+            // record carries whole beside the pointer to the batch
+            // ([`failure_destination::object_record`]): the event as the function was handed
+            // it, so nothing of it is composed a second time here.
+            let handed_over = handing
+                .first()
+                .map_or_else(|| batch_event(given_up), |(payload, _)| payload.clone());
             // The records are gone from the function's reach, so the only thing a client can
             // still learn about them is what the mapping's own failure destination says.
             failure_destination::discard_batch(
                 callback,
                 &mut work.clients,
-                policies,
+                &stores.policies,
                 &failure_destination::FailedBatch {
+                    uuid,
                     run,
                     shard,
                     // The batch the mapping gave up on is the one it HANDED OVER: a record
@@ -1123,12 +1445,27 @@ async fn move_batches(
                     records: given_up,
                     attempts,
                     answered: attempt.answered.as_ref(),
+                    event: &handed_over,
                 },
             )
             .await;
         }
         failure = Some(failed.detail);
         undelivered = true;
+    }
+    // What the pass came to is published ONCE, for the mapping rather than per shard: the
+    // counts are quantities of this mapping's own work, and a pass that read nothing out of
+    // any shard says so with a 0-valued poll count, at most once a minute
+    // ([`claims_idle_minute`]) — which is what makes an empty window mean "the poller looked
+    // and found nothing" rather than "it is not publishing".
+    if run.meters_event_counts {
+        let at_secs = epoch_secs(SystemTime::now());
+        if counts.polled > 0 {
+            stores.metrics.publish_event_counts(uuid, &counts, at_secs);
+            work.idle_minute = None;
+        } else if claims_idle_minute(work, at_secs) {
+            stores.metrics.publish_idle_poll(uuid, at_secs);
+        }
     }
     match failure {
         Some(detail) => Outcome::Failed {
@@ -1138,6 +1475,31 @@ async fn move_batches(
         None if delivered => Outcome::Delivered,
         None => Outcome::Idle,
     }
+}
+
+/// A count of records as a metric carries it.
+fn count_of(records: usize) -> u32 {
+    u32::try_from(records).unwrap_or(u32::MAX)
+}
+
+/// `at` as epoch seconds, which is how a CloudWatch datapoint carries its instant.
+fn epoch_secs(at: SystemTime) -> f64 {
+    at.duration_since(::std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// Whether this poller may publish a 0-valued poll count at `at_secs` — true once per
+/// minute, which is the resolution such a series is aggregated at — and claim that minute
+/// when it may.
+fn claims_idle_minute(work: &mut PollerWork, at_secs: f64) -> bool {
+    const SECONDS_PER_MINUTE: f64 = 60.0;
+    let minute = (at_secs / SECONDS_PER_MINUTE).trunc() as i64;
+    if work.idle_minute == Some(minute) {
+        return false;
+    }
+    work.idle_minute = Some(minute);
+    true
 }
 
 /// How many records ONE batch of this mapping holds at most, as a count of records.
@@ -1158,6 +1520,7 @@ fn batch_records(run: &ShardSourcedMapping) -> usize {
 async fn read_window(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     clients: &mut Clients,
+    arrivals: &super::event_source_arrival::SourceArrivals,
     run: &ShardSourcedMapping,
     shard: &str,
     cursor: &ShardCursor,
@@ -1166,7 +1529,7 @@ async fn read_window(
     let mut held = 0usize;
     let mut at = cursor.clone();
     for _ in 0..run.in_flight_batches.max(ONE_BATCH_PER_SHARD) {
-        let Some(batch) = read_batch(callback, clients, run, shard, &at).await? else {
+        let Some(batch) = read_batch(callback, clients, arrivals, run, shard, &at).await? else {
             // "If the shard has been closed, the shard iterator can't return more data":
             // such a shard has no position left to read from.
             return Ok((!read.is_empty()).then_some(read));
@@ -1420,6 +1783,74 @@ fn batch_event(records: &[ShardRecord]) -> Value {
     })
 }
 
+/// Make the FINAL invocation the tumbling window of `shard` owes, for a window that is over.
+///
+/// A window that has ended is finalised before anything more goes over from that shard: the
+/// function is invoked once more with NO records, the state the window reached and
+/// `isFinalInvokeForWindow` true ([`tumbling_window`]), which is where a handler aggregating
+/// over the window writes its result. Only then does the shard hand over more, so the records
+/// that follow aggregate into the window they belong to rather than into the one that is over.
+///
+/// `waiting` is the window the records this shard holds belong to, and `None` when it holds
+/// none to hand over: a window is finalised once every record OF IT has been handed over, so
+/// a window whose own records are still waiting is not finalised yet
+/// ([`tumbling_window::over`]) — its state would otherwise be reported as the window's result
+/// while records of that very window had still to be aggregated into it. Records of ANOTHER
+/// window waiting on the shard say the window is over as much as the clock passing its end
+/// does, so the state it reached is reported by its own final invocation rather than given up.
+///
+/// An invocation the function did not answer leaves the window where it is and reports the
+/// pass as failed, so nothing is handed over from the shard on this pass and the final
+/// invocation is attempted again — until the mapping has spent on it every attempt it allows,
+/// which is the same allowance a batch its function keeps failing gets
+/// ([`attempts_allowed`]). A mapping that configures no window, and a shard whose window is
+/// still open, owe nothing here.
+async fn close_due_window(
+    callback: &smithy_server_runtime::EmbeddedEmulator,
+    work: &mut PollerWork,
+    run: &ShardSourcedMapping,
+    shard: &str,
+    waiting: Option<(SystemTime, SystemTime)>,
+    now: SystemTime,
+) -> Result<(), String> {
+    if run.tumbling_window.is_none() {
+        return Ok(());
+    }
+    let Some(window) = tumbling_window::over(&work.windows, shard, waiting, now) else {
+        return Ok(());
+    };
+    // "Lambda ... a final invocation": the records of the window have already been handed
+    // over, so what this invocation carries is the window itself and the state it reached.
+    let mut payload = batch_event(&[]);
+    tumbling_window::attach(&mut payload, &run.stream_arn, shard, &window, true);
+    let client = work.clients.lambda(callback, &run.region).clone();
+    let detail = match invoke_function(&client, run, &payload).await {
+        Ok(answered) => match answered.function_error {
+            None => {
+                tumbling_window::closed(&mut work.windows, shard);
+                return Ok(());
+            }
+            // "If present, indicates that an error occurred during function execution"
+            // (`InvocationResponse$FunctionError`): the window was not finalised.
+            Some(failure) => format!(
+                "{} answered a {failure} error for the final invocation of {shard}'s tumbling \
+                 window",
+                run.function_arn
+            ),
+        },
+        Err(detail) => detail,
+    };
+    if tumbling_window::final_attempt_failed(&mut work.windows, shard, run.attempts_allowed) {
+        return Err(format!(
+            "{detail}, and the mapping allows no further attempt at it, so that window is \
+             given up on and {shard} aggregates into the window its records belong to"
+        ));
+    }
+    Err(format!(
+        "{detail}, so the final invocation of that window is attempted again"
+    ))
+}
+
 /// Every open and closed shard of the mapped stream, in the order the stream reports them,
 /// and how the records of one shard are grouped into the concurrent batches of a pass —
 /// through the listing the source's own data plane publishes.
@@ -1450,22 +1881,72 @@ pub(super) struct StreamShards {
 
 
 /// The records one batch holds: what `shard` has at `cursor`, up to the mapping's batch
-/// size, each already rendered as the envelope its own source hands a record over as.
+/// size, each already rendered as the envelope its own source hands a record over as and
+/// stamped with the instant it was WRITTEN ([`stamped_with_the_write`]).
 ///
 /// `None` for a shard that has no position left to read from.
 async fn read_batch(
     callback: &smithy_server_runtime::EmbeddedEmulator,
     clients: &mut Clients,
+    arrivals: &super::event_source_arrival::SourceArrivals,
     run: &ShardSourcedMapping,
     shard: &str,
     cursor: &ShardCursor,
 ) -> Result<Option<Vec<ShardRecord>>, String> {
-    match run.source {
+    let read = match run.source {
         ShardSource::Kinesis => {
-            kinesis_stream::read_batch(callback, clients, run, shard, cursor).await
+            kinesis_stream::read_batch(callback, clients, run, shard, cursor).await?
         }
         ShardSource::DynamoDbStream => {
-            dynamodb_stream::read_batch(callback, clients, run, shard, cursor).await
+            dynamodb_stream::read_batch(callback, clients, run, shard, cursor).await?
+        }
+    };
+    Ok(read.map(|batch| stamped_with_the_write(arrivals, run, batch)))
+}
+
+/// `batch` with every record carrying the instant it was WRITTEN to the shard, which is the
+/// one instant a record's age is measured from ([`record_age::age_of`]) — both the
+/// `IteratorAge` a pass meters and the age `MaximumRecordAgeInSeconds` discards a record for.
+///
+/// Which instant that is belongs to the SOURCE, and the stamp the read carried is it for one
+/// of the two:
+///
+/// * an Amazon Kinesis record's `ApproximateArrivalTimestamp` is "the approximate time that
+///   the record was inserted into the stream" at the resolution that service stamped it, so
+///   the batch is taken as read;
+/// * a DynamoDB stream record's `ApproximateCreationDateTime` is "rounded down to the closest
+///   second", so it names a moment up to a second BEFORE the write and an age measured from it
+///   is that much too long. The instant of the write is read out of the store of the service
+///   that holds the record ([`super::event_source_arrival`]), in one lock for the batch, and
+///   the stamp the read carried stands for a record that service no longer retains.
+///
+/// Only what the age is measured FROM moves: the stamp each record was read with is left as
+/// the source published it, so what a report of the record carries — its envelope, and the
+/// arrival members of the record written to the mapping's failure destination — is the member
+/// that source answers, at the resolution it answers it at.
+fn stamped_with_the_write(
+    arrivals: &super::event_source_arrival::SourceArrivals,
+    run: &ShardSourcedMapping,
+    batch: Vec<ShardRecord>,
+) -> Vec<ShardRecord> {
+    match run.source {
+        ShardSource::Kinesis => batch,
+        ShardSource::DynamoDbStream => {
+            let sequence_numbers: Vec<String> = batch
+                .iter()
+                .map(|record| record.sequence_number.clone())
+                .collect();
+            let written = arrivals.table_stream_writes(&run.stream_arn, &sequence_numbers);
+            batch
+                .into_iter()
+                .zip(written)
+                .map(|(mut record, written)| {
+                    if let Some(written) = written {
+                        record.written_at = Some(::aws_smithy_types::DateTime::from(written));
+                    }
+                    record
+                })
+                .collect()
         }
     }
 }
@@ -1502,17 +1983,16 @@ fn checkpoint(
 }
 
 /// How long the newest record of a batch had been in the shard when the batch was read,
-/// in milliseconds: never negative, and 0 for a record this emulator holds no arrival
+/// in milliseconds: never negative, and 0 for a record this emulator holds no write
 /// instant for.
 fn iterator_age_millis(
-    arrived_at: Option<&::aws_smithy_types::DateTime>,
+    written_at: Option<&::aws_smithy_types::DateTime>,
     read_at: SystemTime,
 ) -> f64 {
-    let Some(arrived_at) = arrived_at else {
-        return 0.0;
-    };
-    let read_at = ::aws_smithy_types::DateTime::from(read_at);
-    ((read_at.as_secs_f64() - arrived_at.as_secs_f64()) * 1_000.0).max(0.0)
+    // The age itself is the ONE reading of how old a record is ([`record_age::age_of`]) —
+    // the same one the mapping's own record age is decided by — so the figure a client
+    // reads and the decision the poller takes cannot drift apart.
+    record_age::age_of(written_at, read_at).map_or(0.0, |age| age.as_secs_f64() * 1_000.0)
 }
 
 /// Hand one batch to the function and read what became of the records it held: the ones the
@@ -1641,11 +2121,16 @@ pub(crate) struct Clients {
     kinesis: Option<(String, ::aws_sdk_kinesis::Client)>,
     dynamodbstreams: Option<(String, ::aws_sdk_dynamodbstreams::Client)>,
     lambda: Option<(String, ::aws_sdk_lambda::Client)>,
-    /// The two destination services the record of a discarded batch is written through
+    /// The destination services the record of a discarded batch is written through
     /// ([`failure_destination`]).
     sqs: Option<(String, ::aws_sdk_sqs::Client)>,
     /// See [`Self::sqs`].
     sns: Option<(String, ::aws_sdk_sns::Client)>,
+    /// See [`Self::sqs`]. Built by the workspace's one construction of the Amazon S3 client
+    /// an emulated service writes an object through rather than by the macro below, since an
+    /// object store takes a configuration of its own: it is addressed path-style, and the
+    /// object it stores carries the properties the write set and no others.
+    s3: Option<(String, ::aws_sdk_s3::Client)>,
 }
 
 /// Build each client the same way: over the in-process callback into this same emulator,
@@ -1697,6 +2182,26 @@ macro_rules! callback_client {
 }
 
 impl Clients {
+    /// The Amazon S3 client the record of a discarded batch is written as an object through,
+    /// remembering the Region it was built for exactly as every slot above does.
+    pub(crate) fn s3(
+        &mut self,
+        callback: &smithy_server_runtime::EmbeddedEmulator,
+        region: &str,
+    ) -> &::aws_sdk_s3::Client {
+        if self.s3.as_ref().is_none_or(|(held, _)| held != region) {
+            self.s3 = Some((
+                region.to_string(),
+                ::service_common::s3_client::s3_client(callback, region),
+            ));
+        }
+        &self
+            .s3
+            .as_ref()
+            .expect("the client for this region was just built")
+            .1
+    }
+
     callback_client!(kinesis, aws_sdk_kinesis, "kinesis");
     callback_client!(dynamodbstreams, aws_sdk_dynamodbstreams, "streams.dynamodb");
     callback_client!(lambda, aws_sdk_lambda, "lambda");
@@ -1708,14 +2213,45 @@ impl Clients {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{batch_event, checkpointed_through, iterator_age_millis, ShardRecord};
+    use super::{
+        batch_event, checkpointed_through, iterator_age_millis, stamped_with_the_write,
+        ShardCursor, ShardRecord, ShardSource, ShardSourcedMapping,
+    };
 
     /// A record carrying `sequence_number`, as the poller routes one.
     fn record(sequence_number: &str) -> ShardRecord {
         ShardRecord {
             sequence_number: sequence_number.to_string(),
             arrived_at: None,
+            written_at: None,
             envelope: ::serde_json::json!({ "eventID": sequence_number }),
+        }
+    }
+
+    /// A pass over `stream_arn` of `source`, with everything a pass carries beside those two
+    /// left at what a mapping configuring nothing has: the one thing the stamping reads off a
+    /// pass is WHICH source it is over.
+    fn run_over(source: ShardSource, stream_arn: &str) -> ShardSourcedMapping {
+        ShardSourcedMapping {
+            source,
+            stream_arn: stream_arn.to_string(),
+            region: "us-east-1".to_string(),
+            function_arn: "arn:aws:lambda:us-east-1:000000000000:function:metered".to_string(),
+            function_name: "metered".to_string(),
+            invoke_identity_arn: None,
+            batch_size: 1,
+            batching_window: Duration::ZERO,
+            in_flight_batches: 1,
+            filters: Vec::new(),
+            reports_batch_item_failures: false,
+            attempts_allowed: None,
+            bisects_on_function_error: false,
+            on_failure_destination: None,
+            maximum_record_age: None,
+            tumbling_window: None,
+            meters_event_counts: false,
+            cursors: ::std::collections::BTreeMap::new(),
+            initial_cursor: ShardCursor::TrimHorizon,
         }
     }
 
@@ -1757,6 +2293,44 @@ mod tests {
                 actual, expected,
                 "case {case:?}: a mapping configuring {configured:?} with a reservation of \
                  {reserved:?} must have {expected} batch(es) of one shard in flight, got \
+                 {actual}"
+            );
+        }
+    }
+
+    /// RULE: a mapping that aggregates over a tumbling window reads one shard SERIALLY —
+    /// one batch of it in flight — whatever `ParallelizationFactor` it also carries, because
+    /// the state of that window is the shard's and is handed from one invocation of it to the
+    /// next; a mapping with no window has what that factor asks for.
+    ///
+    /// The rows differ along what the rule generalises over: the window configured (none,
+    /// durations either side of the range it admits) crossed with the factor configured.
+    #[test]
+    fn a_mapping_aggregating_over_a_window_reads_its_shard_serially() {
+        // (case, the tumbling window, `ParallelizationFactor`, the batches in flight)
+        let rows: Vec<(&str, Option<Duration>, Option<i32>, usize)> = vec![
+            ("no-window-no-factor", None, None, 1),
+            ("no-window-with-a-factor", None, Some(4), 4),
+            ("a-one-second-window", Some(Duration::from_secs(1)), None, 1),
+            (
+                "a-window-with-a-factor-beside-it",
+                Some(Duration::from_secs(30)),
+                Some(4),
+                1,
+            ),
+            (
+                "the-largest-window-with-the-largest-factor",
+                Some(Duration::from_secs(900)),
+                Some(10),
+                1,
+            ),
+        ];
+        for (case, window, configured, expected) in rows {
+            let actual = super::in_flight_batches_of(window, configured, None);
+            assert_eq!(
+                actual, expected,
+                "case {case:?}: a mapping aggregating over {window:?} and configuring \
+                 {configured:?} must have {expected} batch(es) of one shard in flight, got \
                  {actual}"
             );
         }
@@ -1886,18 +2460,139 @@ mod tests {
         }
     }
 
+    /// RULE: a record a pass read carries the instant it was WRITTEN to the shard, which is
+    /// the one instant its age is measured from — read out of the store of the service that
+    /// holds the record where the stamp that service PUBLISHES for it is rounded down to a
+    /// coarser resolution than the write, and taken as read where that stamp is the write
+    /// instant itself.
+    ///
+    /// The rows differ along what the rule generalises over: the sub-second phase the write
+    /// fell on (the second's boundary, a millisecond in, the middle, a recorded phase, and
+    /// the last nanosecond before the next second), which is exactly what rounding a stamp
+    /// down to the second discards. Each row asserts BOTH sources, so the choice is the
+    /// source's own rather than one arm's.
+    #[test]
+    fn a_record_a_pass_read_carries_the_instant_it_was_written() {
+        use ::service_com_amazonaws_dynamodbstreams_dynamodbstreams_20120810::ops::types::{
+            AttributeValue, KeySchemaElement,
+        };
+        use ::service_com_amazonaws_dynamodbstreams_dynamodbstreams_20120810::state as streams;
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        // (case, the sub-second phase the write fell on)
+        let rows: Vec<(&str, Duration)> = vec![
+            ("on-the-second", Duration::ZERO),
+            ("one-millisecond-in", Duration::from_millis(1)),
+            ("mid-second", Duration::from_millis(500)),
+            ("403-milliseconds-in", Duration::from_millis(403)),
+            ("the-last-nanosecond", Duration::new(0, 999_999_999)),
+        ];
+        for (case, phase) in rows {
+            let engine = ::engine::InMemoryEngine::new();
+            let store = engine
+                .state::<streams::ComAmazonawsDynamodbstreamsDynamodbstreams20120810State>();
+            let stream_arn = store
+                .lock()
+                .register_stream(
+                    &streams::StreamRegistration {
+                        table_name: "metered".to_string(),
+                        stream_view_type: streams::StreamViewType::NewImage,
+                        key_schema: vec![KeySchemaElement {
+                            attribute_name: "Id".to_string(),
+                            key_type: "HASH".to_string(),
+                        }],
+                        region: "us-east-1".to_string(),
+                    },
+                    base,
+                )
+                .expect("the registry takes the registration");
+            let keys: streams::AttributeMap = [(
+                "Id".to_string(),
+                AttributeValue::S("metered".to_string()),
+            )]
+            .into_iter()
+            .collect();
+            let written = base + Duration::from_secs(10) + phase;
+            let sequence_number = store
+                .lock()
+                .append_record(
+                    &stream_arn,
+                    &streams::RecordAppend {
+                        event_name: streams::OperationType::Insert,
+                        keys: keys.clone(),
+                        new_image: Some(keys),
+                        old_image: None,
+                    },
+                    written,
+                )
+                .expect("the registry takes the record");
+            // The stamp a READ of this source carries: the write instant "rounded down to
+            // the closest second", which is the member `GetRecords` reports.
+            let stamp = ::aws_smithy_types::DateTime::from(streams::floor_to_second(written));
+            let read = vec![ShardRecord {
+                sequence_number,
+                arrived_at: Some(stamp),
+                written_at: Some(stamp),
+                envelope: ::serde_json::json!({ "eventID": "metered" }),
+            }];
+            let arrivals = super::super::event_source_arrival::SourceArrivals::of(&engine);
+
+            let stamped = stamped_with_the_write(
+                &arrivals,
+                &run_over(ShardSource::DynamoDbStream, &stream_arn),
+                read.clone(),
+            );
+            let measured = stamped.first().and_then(|record| record.written_at);
+            assert_eq!(
+                measured,
+                Some(::aws_smithy_types::DateTime::from(written)),
+                "case {case:?}: expected a table-stream record to carry the write {written:?}, \
+                 got {measured:?}"
+            );
+            // What the record REPORTS is left as its source published it, so nothing a client
+            // reads about the record moves with the instant its age is measured from.
+            let reported = stamped.first().and_then(|record| record.arrived_at);
+            assert_eq!(
+                reported,
+                Some(stamp),
+                "case {case:?}: expected the published stamp {stamp:?} to be left as read, got \
+                 {reported:?}"
+            );
+            // Measured from the write, a batch read two seconds later waited exactly those two
+            // seconds — whatever phase the write fell on.
+            let aged = iterator_age_millis(measured.as_ref(), written + Duration::from_secs(2));
+            assert!(
+                (aged - 2_000.0).abs() < 1.0,
+                "case {case:?}: expected an age of 2000 ms, got {aged:?} ms"
+            );
+
+            let stamped = stamped_with_the_write(
+                &arrivals,
+                &run_over(ShardSource::Kinesis, &stream_arn),
+                read,
+            );
+            let measured = stamped.first().and_then(|record| record.written_at);
+            assert_eq!(
+                measured,
+                Some(stamp),
+                "case {case:?}: expected a data-stream record to keep the stamp the read \
+                 carried {stamp:?}, got {measured:?}"
+            );
+        }
+    }
+
     /// RULE: the age one batch meters is how long the NEWEST record of that batch had been
     /// in the shard when the batch was read — never negative, and 0 for a record with no
-    /// arrival instant to measure from.
+    /// write instant to measure from.
     ///
-    /// The rows differ along what the rule generalises over: how long ago the record
-    /// arrived (now, a second ago, a minute and a half ago — above one CloudWatch period),
-    /// a record whose arrival is ahead of the read, and one carrying no arrival instant at
+    /// The rows differ along what the rule generalises over: how long ago the record was
+    /// written (now, a second ago, a minute and a half ago — above one CloudWatch period),
+    /// a record whose write is ahead of the read, and one carrying no write instant at
     /// all.
     #[test]
     fn the_age_a_batch_meters_is_the_wait_of_its_newest_record() {
         let read_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        // (case, when the newest record arrived, the age in milliseconds)
+        // (case, when the newest record was written, the age in milliseconds)
         let rows: Vec<(&str, Option<SystemTime>, f64)> = vec![
             ("read-as-it-arrives", Some(read_at), 0.0),
             (
@@ -1911,15 +2606,15 @@ mod tests {
                 90_000.0,
             ),
             (
-                "arrived-after-the-read",
+                "written-after-the-read",
                 Some(read_at + Duration::from_secs(5)),
                 0.0,
             ),
-            ("no-arrival-instant", None, 0.0),
+            ("no-write-instant", None, 0.0),
         ];
-        for (case, arrived_at, expected) in rows {
-            let arrived_at = arrived_at.map(::aws_smithy_types::DateTime::from);
-            let actual = iterator_age_millis(arrived_at.as_ref(), read_at);
+        for (case, written_at, expected) in rows {
+            let written_at = written_at.map(::aws_smithy_types::DateTime::from);
+            let actual = iterator_age_millis(written_at.as_ref(), read_at);
             assert!(
                 (actual - expected).abs() < 1.0,
                 "case {case:?}: expected an age of {expected} ms, got {actual:?} ms"
@@ -1958,6 +2653,7 @@ mod tests {
                 .map(|(index, envelope)| ShardRecord {
                     sequence_number: format!("1000000000000000000{index}"),
                     arrived_at: None,
+                    written_at: None,
                     envelope: envelope.clone(),
                 })
                 .collect();

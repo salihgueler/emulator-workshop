@@ -174,22 +174,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // "If you include a value, it must be between 1 and 50, inclusive"
-        // (`smithy_query(query="doc",shape="ListResourceTagsRequest",member="Limit")`).
-        // `LimitType`'s modelled range is 1..1000 — it is shared with the other
-        // listings — so the boundary validator passes a value this operation's own
-        // documented bound refuses; the refusal names the member and the constraint.
-        if let Some(limit) = input.limit {
-            if limit > MAX_LIMIT {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
-                     have value less than or equal to {MAX_LIMIT}"
-                )));
-            }
-        }
-
         let region = crate::state::request_region(ctx);
         let state = state.lock();
+
+        // "Specify the key ID or key ARN of the KMS key"
+        // (`smithy_query(query="doc",shape="ListResourceTagsRequest",member="KeyId")`):
+        // an alias is not one of the forms this member accepts, so it is refused for its
+        // KIND before anything is resolved
+        // (`crate::state::aliases_not_supported`).
+        if crate::state::names_an_alias(&input.key_id) {
+            return Err(ListResourceTagsErrorModeled::InvalidArnException(
+                crate::state::aliases_not_supported(),
+            )
+            .into());
+        }
+
         // Reporting a key's tags is reporting the key: an identifier that names no key
         // of this account and Region has no tag list at all. A key in any key state
         // has one — this operation models no state error, and "to confirm that the
@@ -244,11 +243,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // "If you do not include a value, it defaults to 50." A `Limit` that reached
-        // here is already within 1..=MAX_LIMIT — the modelled `LimitType` range floors
-        // it at 1 and the check above refuses anything larger — so the clamp only
-        // carries that bound into the `usize` the page size needs.
-        let limit =
-            usize::try_from(input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)).unwrap_or(1);
+        // here is already within the modelled `LimitType` range — the boundary validator
+        // floors it at 1 and refuses anything past
+        // [`crate::state::MAX_PAGE_LIMIT`] — so the clamp only carries that bound into
+        // the `usize` the page size needs.
+        let limit = usize::try_from(
+            input
+                .limit
+                .unwrap_or(DEFAULT_LIMIT)
+                .clamp(1, crate::state::MAX_PAGE_LIMIT),
+        )
+        .unwrap_or(1);
         let page: Vec<Tag> = listed.iter().skip(start).take(limit).cloned().collect();
 
         let truncated = start + page.len() < listed.len();
@@ -269,7 +274,3 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// include a value, it defaults to 50."
 /// (`smithy_query(query="doc",shape="ListResourceTagsRequest",member="Limit")`).
 const DEFAULT_LIMIT: i32 = 50;
-
-/// The largest page this operation accepts: "If you include a value, it must be
-/// between 1 and 50, inclusive." (same member's documentation).
-const MAX_LIMIT: i32 = 50;

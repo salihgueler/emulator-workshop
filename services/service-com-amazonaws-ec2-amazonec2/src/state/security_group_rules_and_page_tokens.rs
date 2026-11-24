@@ -1156,6 +1156,41 @@ pub fn tags_from_specifications<E>(
     resource_type: &str,
     operation: &str,
 ) -> Result<Vec<Tag>, Scaffolded<E>> {
+    tags_from_specifications_of(specifications, resource_type, operation, false)
+}
+
+/// [`tags_from_specifications`] for a create reached over this emulator's own in-process
+/// callback rather than from a client: the reserved `aws:` namespace is ADMITTED on the tag
+/// specification, exactly as `CreateTags` admits it on the same path
+/// ([`is_cross_service_request`] records why).
+///
+/// "Do not use the `aws:` prefix … it is reserved for AWS use" is a rule about a CALLER's
+/// request: the AWS services that provision resources on a caller's behalf are what SET those
+/// tags on what they provision, so a resource one of them creates for a stack of its own
+/// carries them. Every other bound a tag payload is held to is the same one a client's request
+/// is held to.
+pub fn cross_service_tags_from_specifications<E>(
+    parts: &::http::request::Parts,
+    specifications: Option<&[TagSpecification]>,
+    resource_type: &str,
+    operation: &str,
+) -> Result<Vec<Tag>, Scaffolded<E>> {
+    tags_from_specifications_of(
+        specifications,
+        resource_type,
+        operation,
+        is_cross_service_request(parts),
+    )
+}
+
+/// The one walk both readings above make, with `sets_aws_managed_tags` saying whether the
+/// reserved namespace is admitted — the same name and the same meaning `CreateTags` gives it.
+fn tags_from_specifications_of<E>(
+    specifications: Option<&[TagSpecification]>,
+    resource_type: &str,
+    operation: &str,
+    sets_aws_managed_tags: bool,
+) -> Result<Vec<Tag>, Scaffolded<E>> {
     let mut tags: Vec<Tag> = Vec::new();
     for specification in specifications.unwrap_or_default() {
         match specification.resource_type.as_deref() {
@@ -1187,7 +1222,7 @@ pub fn tags_from_specifications<E>(
         if key.is_empty() {
             return Err(invalid_parameter_value("A tag key cannot be empty"));
         }
-        if key.starts_with(RESERVED_TAG_PREFIX) {
+        if !sets_aws_managed_tags && key.starts_with(RESERVED_TAG_PREFIX) {
             return Err(invalid_parameter_value(format!(
                 "Tag key '{key}' is invalid: the '{prefix}' prefix is reserved",
                 prefix = RESERVED_TAG_PREFIX,
@@ -1440,14 +1475,19 @@ impl ComAmazonawsEc2Amazonec2State {
         let retained_bytes =
             network_interface_spec_bytes(&spec).saturating_add(STORED_RECORD_OVERHEAD_BYTES);
         // "The status of the network interface" (`NetworkInterface$Status`): an interface
-        // something holds is `in-use`, one attached to nothing is `available`, and an
-        // attachment that has reached `detached` holds nothing. Derived here rather than
-        // taken from the writer, so a stored interface cannot claim to be `available` while
-        // something holds it — a create, which attaches nothing, always gets `available`.
+        // something holds is `in-use` and one nothing holds is `available`. Derived here
+        // rather than taken from the writer, so a stored interface cannot claim to be
+        // `available` while something holds it — and derived on the same terms a later read
+        // asks ([`ComAmazonawsEc2Amazonec2State::network_interface_is_held`]): an attachment
+        // that has not been taken away holds it, and so does the SERVICE that created it to
+        // serve a resource of the account, for as long as that resource exists. A create the
+        // CALLER made for itself attaches nothing and names no such service, so it always
+        // gets `available`.
         let held = spec
             .attachment
             .as_ref()
-            .is_some_and(|attachment| !attachment_is_detached(attachment));
+            .is_some_and(|attachment| !attachment_is_detached(attachment))
+            || spec.requester.is_some();
         let status = if held {
             NETWORK_INTERFACE_STATUS_IN_USE
         } else {
@@ -2074,6 +2114,61 @@ pub fn protocol_is_icmp(protocol: &str) -> bool {
     protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMP) || protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMPV6)
 }
 
+/// Whether `protocol` is one whose rules HAVE a port range: the four protocols the model
+/// names, for which "you must specify a port range" (`tcp`, `udp`, `icmp`) or "the port
+/// range is optional" (`icmpv6`) — `IpPermission$IpProtocol`.
+///
+/// Every other protocol — `-1`, or a protocol number — admits none: "specifying `-1` or a
+/// protocol number other than `tcp`, `udp`, `icmp`, or `icmpv6` allows traffic on all ports,
+/// regardless of any port range you specify" (the same member), which is what
+/// [`rule_port_range`] and [`permission_port_range`] report such a rule with.
+pub fn protocol_admits_port_range(protocol: &str) -> bool {
+    protocol_requires_port_range(protocol) || protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMPV6)
+}
+
+/// The port range a STORED rule on `protocol` carries, given the one its permission named.
+///
+/// A rule on a protocol that admits no port range ([`protocol_admits_port_range`]) is on
+/// every port — "regardless of any port range you specify" (`IpPermission$IpProtocol`) — so
+/// the range the request named is not part of the rule: it carries [`ALL_PORTS`] at both
+/// ends, the value the model gives for "all" (`IpPermission$FromPort` and `$ToPort`), which
+/// is the form `DescribeSecurityGroupRules` and the authorize echo report the rule in. A
+/// rule on one of the four named protocols keeps the range exactly as given.
+///
+/// The ONE normalisation of a rule's range, so the stored rule, the aggregate permission
+/// ([`permission_port_range`]) and a rule's identity cannot come to read one rule's ports
+/// differently.
+pub fn rule_port_range(
+    protocol: &str,
+    from_port: Option<i32>,
+    to_port: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    if protocol_admits_port_range(protocol) {
+        return (from_port, to_port);
+    }
+    (Some(ALL_PORTS), Some(ALL_PORTS))
+}
+
+/// The port range an [`IpPermission`] on `protocol` reports, given the one the rules under
+/// it carry.
+///
+/// The aggregate view a security group reports its rules in names a port range only where
+/// the protocol has one: a rule on a protocol that admits none
+/// ([`protocol_admits_port_range`]) is on every port, which that view says by carrying
+/// NEITHER end rather than the sentinel a single rule reports ([`rule_port_range`]). The
+/// same reading serves a permission a request named and one recomputed from stored rules, so
+/// what a group reports and what its rules say cannot disagree.
+pub fn permission_port_range(
+    protocol: &str,
+    from_port: Option<i32>,
+    to_port: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    if protocol_admits_port_range(protocol) {
+        return (from_port, to_port);
+    }
+    (None, None)
+}
+
 /// `protocol` in the one form a stored rule carries it in.
 ///
 /// The model spells every protocol name in lower case (`tcp`, `udp`, `icmp`, `icmpv6` —
@@ -2446,6 +2541,17 @@ pub fn prepared_ip_permission<E>(
     })
 }
 
+/// The sentence EC2 answers when two resources ONE request names sit in different networks,
+/// as it words it: fixed text with no variable part at all — it names neither resource nor
+/// either network.
+///
+/// A rule's referenced group is refused with it under
+/// [`crate::state::INVALID_GROUP_NOT_FOUND`]: from the rule's own VPC there is no such group,
+/// and what the caller has to correct is the cross-network reference rather than a missing
+/// resource, which is why the wording is about the two networks and not about the group.
+pub const RESOURCES_IN_DIFFERENT_NETWORKS: &str =
+    "You have specified two resources that belong to different networks.";
+
 /// One referenced-group grant in the form the rule that names it is stored in: the group by
 /// the ID a rule references it by, and the account that owns it.
 ///
@@ -2552,11 +2658,13 @@ pub fn prepared_user_id_group_pair<E>(
                 if !visible {
                     // The group exists, in another network the request did not identify, so
                     // from the rule's VPC there is no such group — in EC2's own wording for
-                    // this class, which names the network the lookup was scoped to.
+                    // this class, the generic sentence it answers whenever two resources a
+                    // request names sit in different networks, which names neither the group
+                    // nor either network.
                     return Err(Scaffolded::service_error(
                         INVALID_GROUP_NOT_FOUND,
                         400,
-                        format!("The security group '{group_id}' does not exist in VPC '{vpc_id}'"),
+                        RESOURCES_IN_DIFFERENT_NETWORKS.to_string(),
                     ));
                 }
             }
@@ -2842,6 +2950,25 @@ pub fn vpc_id_is_malformed<E>(vpc_id: &str) -> Scaffolded<E> {
 }
 
 impl ComAmazonawsEc2Amazonec2State {
+    /// Whether this service can READ `group_id` as a security group id at all.
+    ///
+    /// [`security_group_id_is_well_formed`]'s printed form PLUS the decode EC2 makes of a
+    /// long-form id before it resolves anything: a long-form value whose obfuscated
+    /// identifier this service never issued names no group it could ever have held
+    /// ([`Self::long_form_id_was_never_issued`], where that clause and its reasoning live) —
+    /// the `sg-0123456789abcdef0` shape documentation examples and hand-written probes reach
+    /// for. The retired SHORT form carries no identifier to decode, so a short-form id the
+    /// account holds no group for is reported absent instead.
+    ///
+    /// Which of the two readings an operation takes is a fact of that operation, the way it
+    /// is for an instance id ([`instance_id_reads_as_one`]): this is the reading of one
+    /// recorded telling a value it cannot read apart from a group that is not there, while
+    /// an operation recorded reporting every unresolvable id absent keeps
+    /// [`security_group_id_is_well_formed`].
+    pub fn security_group_id_is_readable(&self, group_id: &str) -> bool {
+        security_group_id_is_well_formed(group_id) && !self.long_form_id_was_never_issued(group_id)
+    }
+
     /// Whether this service can READ `vpc_id` as a VPC id at all.
     ///
     /// The printed form the model publishes for one

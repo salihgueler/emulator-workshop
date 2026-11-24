@@ -336,6 +336,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             None => crate::state::ResourcePolicySlot::default(),
         };
 
+        // The capacity the table is created with, settled BEFORE the key schema it is
+        // created on: the two are independent declarations, and a request that gets both
+        // wrong is told about the CAPACITY first ([`validated_declared_throughput`]) — so a
+        // caller repairing it follows the same sequence against this service as against
+        // AWS.
+        let (billing_mode, provisioned_throughput) = validated_declared_throughput(
+            input.billing_mode.as_deref(),
+            input.table_throughput_mode.as_deref(),
+            input.provisioned_throughput.as_ref(),
+        )
+        .map_err(lift)?;
+        // And the per-table throughput quota the capacity it asks for is held to, which is
+        // a fact of the figures the request states ([`crate::state::check_table_capacity_quota`]).
+        if let Some(refusal) =
+            crate::state::check_table_capacity_quota(&region, requested_capacities(&input))
+        {
+            return Err(CreateTableErrorModeled::LimitExceededException(
+                LimitExceededException {
+                    message: Some(refusal),
+                },
+            )
+            .into());
+        }
         // A request that carries NO key schema at all states no primary key, which the
         // create requires: the member is absent rather than wrong, so what it earns is the
         // validating walk's own absent-member clause over it
@@ -360,12 +383,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map(str::to_string),
             None => None,
         };
-        let (billing_mode, provisioned_throughput) = validated_declared_throughput(
-            input.billing_mode.as_deref(),
-            input.table_throughput_mode.as_deref(),
-            input.provisioned_throughput.as_ref(),
-        )
-        .map_err(lift)?;
         // An on-demand capacity ceiling cannot hold on a table created in the
         // PROVISIONED capacity mode, whichever resource it was named for
         // ([`crate::state::check_on_demand_ceilings`]). That contradiction is in the
@@ -435,6 +452,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ),
         )
         .map_err(lift)?;
+
+        // WHO this request speaks for, and whether the policies in force let it create this
+        // table: the table does not exist yet, so no resource-based policy is in force and
+        // the decision rests on the caller's own documents, against the ARN the table would
+        // carry ([`crate::state::authorization`]). Taken before the store is locked, so a
+        // refused create reads and writes nothing.
+        let caller = crate::state::request_caller(&*self.engine, ctx);
+        if let Some(denial) = crate::state::authorization::identity_only_denial(
+            &caller,
+            "dynamodb:CreateTable",
+            &crate::state::table_arn(&region, &name),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
 
         let mut store = state.lock();
         store.apply_due_transitions(now);
@@ -709,17 +740,22 @@ fn requested_capacities(input: &CreateTableInput) -> impl Iterator<Item = &Provi
         .flatten()
 }
 
+/// The two members a table's secondary indexes are declared in, as the model spells them
+/// on the wire — which is how every refusal about one of those lists names it.
+const GLOBAL_SECONDARY_INDEXES_MEMBER: &str = "GlobalSecondaryIndexes";
+const LOCAL_SECONDARY_INDEXES_MEMBER: &str = "LocalSecondaryIndexes";
+
 /// Every secondary-index list this request carries, with the number of indexes it states
 /// for each — the pairs [`crate::state::check_lists_not_empty`] holds to a list that names
 /// at least one index, in the order this handler reads them.
 fn declared_index_lists(input: &CreateTableInput) -> [(&'static str, Option<usize>); 2] {
     [
         (
-            "GlobalSecondaryIndexes",
+            GLOBAL_SECONDARY_INDEXES_MEMBER,
             input.global_secondary_indexes.as_ref().map(Vec::len),
         ),
         (
-            "LocalSecondaryIndexes",
+            LOCAL_SECONDARY_INDEXES_MEMBER,
             input.local_secondary_indexes.as_ref().map(Vec::len),
         ),
     ]
@@ -807,14 +843,11 @@ impl<'d> DeclaredTable<'d> {
                 crate::state::MAX_ATTRIBUTE_DEFINITIONS
             )));
         }
-        let indexes = self.global_secondary_indexes.len();
-        if indexes > crate::state::MAX_GLOBAL_SECONDARY_INDEXES {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid GlobalSecondaryIndexes: a table may carry at most {} global secondary \
-                 indexes, got {indexes}",
-                crate::state::MAX_GLOBAL_SECONDARY_INDEXES
-            )));
-        }
+        crate::state::check_index_count(
+            GLOBAL_SECONDARY_INDEXES_MEMBER,
+            self.global_secondary_indexes.len(),
+            crate::state::MAX_GLOBAL_SECONDARY_INDEXES,
+        )?;
         for index in self.global_secondary_indexes {
             if index.key_schema.len() > crate::state::MAX_INDEX_KEY_ELEMENTS {
                 return Err(crate::state::RequestError::Validation(format!(
@@ -826,14 +859,11 @@ impl<'d> DeclaredTable<'d> {
                 )));
             }
         }
-        let local_indexes = self.local_secondary_indexes.len();
-        if local_indexes > crate::state::MAX_LOCAL_SECONDARY_INDEXES {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid LocalSecondaryIndexes: a table may carry at most {} local secondary \
-                 indexes, got {local_indexes}",
-                crate::state::MAX_LOCAL_SECONDARY_INDEXES
-            )));
-        }
+        crate::state::check_index_count(
+            LOCAL_SECONDARY_INDEXES_MEMBER,
+            self.local_secondary_indexes.len(),
+            crate::state::MAX_LOCAL_SECONDARY_INDEXES,
+        )?;
         for index in self.local_secondary_indexes {
             if index.key_schema.len() > crate::state::MAX_INDEX_KEY_ELEMENTS {
                 return Err(crate::state::RequestError::Validation(format!(
@@ -845,14 +875,9 @@ impl<'d> DeclaredTable<'d> {
                 )));
             }
         }
-        let vector_indexes = self.vector_indexes.len();
-        if vector_indexes > crate::state::MAX_VECTOR_INDEXES {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid VectorIndexes: a table may carry at most {} vector indexes, got \
-                 {vector_indexes}",
-                crate::state::MAX_VECTOR_INDEXES
-            )));
-        }
+        // The per-table vector-index quota, which bounds this walk and is the table's own
+        // limit either way ([`crate::state::check_vector_index_count`]).
+        crate::state::check_vector_index_count(self.vector_indexes.len())?;
         for index in self.vector_indexes {
             clamped_search_schema(
                 &index.index_name,
@@ -939,6 +964,32 @@ fn check_distinct_key_attributes(
     Ok(())
 }
 
+/// Refuse an `AttributeDefinitions` list that defines one attribute name more than once.
+///
+/// "An array of attributes that describe the key schema for the table and indexes"
+/// (`CreateTable$AttributeDefinitions`) declares the TYPE of each key attribute, and an
+/// item has one attribute per name: a list naming one attribute twice states two
+/// declarations for the one attribute, so there is no single type a key could be built on,
+/// and the whole call is refused before any table is created or changed.
+///
+/// The fact is a duplicated NAME in a declared list, stated in AWS's own fixed text for it
+/// over the name the list repeated. The TYPES the two entries state do not enter it: one
+/// name is one attribute whether or not the entries agree about its type.
+pub(crate) fn check_distinct_definitions(
+    definitions: &[AttributeDefinition],
+) -> Result<(), crate::state::RequestError> {
+    let mut named: ::std::collections::HashSet<&str> = ::std::collections::HashSet::new();
+    for definition in definitions {
+        if !named.insert(definition.attribute_name.as_str()) {
+            return Err(crate::state::RequestError::Validation(format!(
+                "Attribute Name is duplicated: {}",
+                definition.attribute_name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// AWS's fixed text for a TABLE's own primary key whose partition key and sort key are
 /// one attribute: the sentence names the two key ROLES the one attribute was given, and
 /// nothing of the attribute or of the table.
@@ -1002,10 +1053,55 @@ fn validated_key_type_order(
     Ok(())
 }
 
+/// The member path a table's own `KeySchema` is reported under: the lowerCamel path the
+/// request validator builds for a top-level member, which is what the recorded refusals of
+/// that member state.
+const TABLE_KEY_SCHEMA_MEMBER_PATH: &str = "keySchema";
+
+/// A submitted `KeySchema` list as the refusal of that member quotes it.
+///
+/// This is the OBJECT rendering the service's own request validator states a refused
+/// structure value with — `[KeySchemaElement(attributeName=<name>, keyType=<type>), …]` —
+/// rather than the JSON the request arrived as, the same form the refusal of another
+/// structured member of this service quotes its value in
+/// (`crate::state::rendered_batch_write_request_items`). Every value in it comes from the
+/// request; the field names and their order are the renderer's fixed frame, and are the
+/// members in the order the model declares them (`smithy_query(query="shape",
+/// shape="KeySchemaElement")` gives `AttributeName` then `KeyType`).
+///
+/// The list's length is the caller's, so the rendering is held to the ceiling every clause
+/// of this service echoes a value at ([`crate::state::echoed_clause_value`]): elements stop
+/// being rendered once that much text is in hand, and the elision marker names how much the
+/// caller sent.
+fn rendered_key_schema(elements: &[KeySchemaElement]) -> String {
+    let mut rendered = String::from("[");
+    for (at, element) in elements.iter().enumerate() {
+        if at > 0 {
+            rendered.push_str(", ");
+        }
+        if rendered.len() > crate::state::MAX_ECHOED_CLAUSE_VALUE {
+            break;
+        }
+        rendered.push_str(&format!(
+            "KeySchemaElement(attributeName={}, keyType={})",
+            element.attribute_name, element.key_type
+        ));
+    }
+    rendered.push(']');
+    crate::state::echoed_clause_value(&rendered).into_owned()
+}
+
 /// The table's key schema, refused unless it is one `HASH` attribute optionally
 /// followed by one `RANGE` attribute, each defined in `AttributeDefinitions` as a
 /// scalar type — "The attributes in KeySchema must also be defined in the
 /// AttributeDefinitions array" (`CreateTable$KeySchema`).
+///
+/// The SCHEMA the table would be created on is settled first — every element paired with
+/// the definition it keys on, the type that definition states, the two key roles distinct
+/// and the elements in the order their roles require — and only then the declared list's
+/// own defects: a name it defines twice and a definition no schema of the table uses. So a
+/// request that gets both wrong is told about the key schema, which is what the table could
+/// not be built from, rather than about the declaration it draws its types from.
 ///
 /// [`DeclaredTable::clamped`] has already bounded every list this walks.
 pub fn validated_key_schema(
@@ -1019,17 +1115,19 @@ pub fn validated_key_schema(
     }
     let definitions = declared.attribute_definitions.to_vec();
     if key_schema.len() > crate::state::MAX_TABLE_KEY_ELEMENTS {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid KeySchema: a table's primary key may declare at most {} \
-             KeySchemaElement(s), got {}",
-            crate::state::MAX_TABLE_KEY_ELEMENTS,
-            key_schema.len()
-        )));
+        // The LIST itself is what broke a bound here — a primary key may carry one
+        // partition key and at most one sort key, so a longer list is outside the length
+        // the member admits — which is the class of defect the request validator reports:
+        // the lowerCamel member path, the submitted list echoed, and the length
+        // requirement, inside the envelope that counts the clauses
+        // ([`crate::state::invalid_member`]). The checks below are about what the
+        // ELEMENTS say, and state their own sentences.
+        return Err(crate::state::invalid_member(
+            TABLE_KEY_SCHEMA_MEMBER_PATH,
+            Some(&rendered_key_schema(&key_schema)),
+            &crate::state::max_length_requirement(crate::state::MAX_TABLE_KEY_ELEMENTS),
+        ));
     }
-    // A table's primary key is "one KeySchemaElement (for the partition key)" and, when
-    // composite, "another KeySchemaElement for the sort key": position 1 holds the only
-    // HASH element and position 2, when present, the only RANGE one.
-    validated_key_type_order(None, &key_schema, crate::state::MAX_TABLE_PARTITION_KEYS)?;
     // The key attributes of every requested index, collected ONCE: the loop below asks
     // whether each definition is used, and a per-definition scan of every index's key
     // schema would be the product of two request-chosen counts. Both index kinds declare
@@ -1055,35 +1153,22 @@ pub fn validated_key_schema(
                 .flat_map(vector_index_attributes),
         )
         .collect();
-    // Whether the request's key schemas and its definitions name the same attributes in
-    // ONE direction only — every definition used, so the sets can differ only by a key
-    // with nothing declared for it. That is what decides WHICH sentence an undefined
-    // table key earns below.
-    let every_definition_used = definitions.iter().all(|definition| {
-        let name = definition.attribute_name.as_str();
-        key_schema
-            .iter()
-            .any(|element| element.attribute_name == name)
-            || index_key_attributes.contains(name)
-    });
     for element in &key_schema {
         let name = element.attribute_name.as_str();
         let Some(definition) = definitions
             .iter()
             .find(|definition| definition.attribute_name == name)
         else {
-            // A key with no definition, with every definition used, is the ONE fact there
-            // is to state, and DynamoDB states it with its fixed sentence, which
-            // interpolates nothing. A request that ALSO declares an attribute no key
-            // schema uses has the two sets differing both ways round, and is told what
-            // each of them holds instead ([`undefined_schema_keys`]) — the same wording a
-            // secondary index's key schema earns.
-            return Err(match every_definition_used {
-                true => crate::state::RequestError::Validation(
-                    KEY_WITHOUT_DEFINITION_MESSAGE.to_string(),
-                ),
-                false => undefined_schema_keys(&key_schema, &definitions),
-            });
+            // A key element the request declares no definition for has no attribute to key
+            // on, and WHICH sentence states that follows from the COUNT the request
+            // declared against the number of elements this schema has
+            // ([`undefined_key_refusal`]) — the table's primary key is a key schema like
+            // any other here, and earns the same two sentences a SECONDARY INDEX's key
+            // schema does. Whether the declaration carries anything else does not enter
+            // it: a request that also defines an attribute no schema uses breaks two
+            // rules, and this is the one it is told about, because a key with nothing
+            // declared for it is what the primary key itself cannot be built from.
+            return Err(undefined_key_refusal(&key_schema, &definitions));
         };
         if !matches!(definition.attribute_type.as_str(), "S" | "N" | "B") {
             return Err(crate::state::RequestError::Validation(format!(
@@ -1101,8 +1186,8 @@ pub fn validated_key_schema(
     // number of `AttributeDefinitions` entries it carries, against the number of elements
     // this schema has. A request that declares fewer definitions than there are key
     // elements cannot have one per element, so it is told the element left without a
-    // definition ([`KEY_WITHOUT_DEFINITION_MESSAGE`]) — the same sentence an element with
-    // nothing declared for it earns above. A request that declared at least as many is
+    // definition ([`KEY_WITHOUT_DEFINITION_MESSAGE`]). A request that declared at least as
+    // many is
     // told what is actually wrong with the schema instead: the table's primary key is the
     // one schema with a check of the two key ROLES, so it names them. The count is over
     // the whole declared list, which is the member the rule is about and the one every
@@ -1113,6 +1198,25 @@ pub fn validated_key_schema(
         KEY_WITHOUT_DEFINITION_MESSAGE
     };
     check_distinct_key_attributes(&key_schema, duplicated)?;
+    // A table's primary key is "one KeySchemaElement (for the partition key)" and, when
+    // composite, "another KeySchemaElement for the sort key": position 1 holds the only
+    // HASH element and position 2, when present, the only RANGE one.
+    //
+    // AFTER the elements have been paired with their definitions: each element is resolved
+    // to the attribute it keys on before the ROLE that element plays is read, so a schema
+    // naming an attribute the request declares no definition for is refused for the missing
+    // definition whatever its key types say ([`undefined_key_refusal`]) — a key
+    // with nothing declared for it has no attribute to key on at all, which is the earlier
+    // defect of the two.
+    validated_key_type_order(None, &key_schema, crate::state::MAX_TABLE_PARTITION_KEYS)?;
+    // The key schema the table is created ON is settled above; what is left are the defects
+    // of the DECLARED list itself, which is a different member and is read only once the
+    // schema drawing on it holds together. Two entries defining the same attribute state two
+    // types for one attribute of the item ([`check_distinct_definitions`]), and an entry no
+    // schema of the table uses is declared for nothing (below) — so a request that gets both
+    // its key schema and its declaration wrong is told about the SCHEMA, which is what the
+    // table could not be built from.
+    check_distinct_definitions(&definitions)?;
     for definition in &definitions {
         // "Some AttributeDefinitions are not used in any KeySchema": every defined
         // attribute must be consumed by a schema of the table — its own key, the key of
@@ -1172,10 +1276,7 @@ pub(crate) fn validated_indexes(
     let mut indexes: Vec<crate::state::GlobalSecondaryIndex> = Vec::new();
     for index in &requested {
         if indexes.iter().any(|stored| stored.name == index.index_name) {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid GlobalSecondaryIndex: duplicate index name {}",
-                index.index_name
-            )));
+            return Err(crate::state::duplicate_index_name(&index.index_name));
         }
         validated_index_key_schema(
             &index.index_name,
@@ -1213,6 +1314,9 @@ pub(crate) fn validated_indexes(
             reported_counters: crate::state::MeteredCounters::new(now),
             // Off on a new index, for the same reason it is off on a new table.
             contributor_insights: crate::state::ContributorInsights::default(),
+            // Defined WITH the table, so there is no table data to read and the member
+            // "does not appear in the DescribeTable output" (the `Backfilling` doc).
+            backfill: crate::state::IndexBackfill::WithTable,
         });
     }
     Ok(indexes)
@@ -1251,10 +1355,7 @@ fn validated_local_indexes(
                 .iter()
                 .any(|stored| stored.name == index.index_name)
         {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid LocalSecondaryIndex: duplicate index name {}",
-                index.index_name
-            )));
+            return Err(crate::state::duplicate_index_name(&index.index_name));
         }
         validated_index_key_schema(
             &index.index_name,
@@ -1269,11 +1370,13 @@ fn validated_local_indexes(
             .find(|element| element.key_type == "HASH")
             .map_or("", |element| element.attribute_name.as_str());
         if hash_key != partition_key {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid KeySchema for index {}: a local secondary index must have the table's \
-                 partition key {partition_key} as its HASH key, got {hash_key}",
-                index.index_name
-            )));
+            return Err(crate::state::RequestError::Validation(
+                crate::state::index_leading_hash_key_message(
+                    &index.index_name,
+                    hash_key,
+                    partition_key,
+                ),
+            ));
         }
         indexes.push(crate::state::LocalSecondaryIndex {
             arn: crate::state::index_arn(region, table, &index.index_name),
@@ -1331,10 +1434,7 @@ pub(crate) fn validated_vector_indexes(
                 .iter()
                 .any(|stored| stored.name == index.index_name);
         if taken {
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid VectorIndex: duplicate index name {}",
-                index.index_name
-            )));
+            return Err(crate::state::duplicate_index_name(&index.index_name));
         }
         indexes.push(
             DeclaredVectorIndex {
@@ -1345,9 +1445,13 @@ pub(crate) fn validated_vector_indexes(
                 dimensions: index.dimensions,
                 distance_function: &index.distance_function,
             }
-            .validated(&definitions, region, table, now)?,
+            .validated(&definitions, region, table, crate::state::IndexBackfill::WithTable, now)?,
         );
     }
+    // The dimensions are a property of the vectors the ATTRIBUTE holds, so every index
+    // over one has to agree about them ([`crate::state::check_vector_dimensions_agree`]);
+    // asked of the whole list, since a pair is what disagrees.
+    crate::state::check_vector_dimensions_agree(&indexes)?;
     Ok(indexes)
 }
 
@@ -1378,27 +1482,50 @@ impl DeclaredVectorIndex<'_> {
     ///
     /// The stored index starts `CREATING` and becomes `ACTIVE` when the clock makes the
     /// transient span due, and it carries the ARN this service mints for an index of
-    /// `table` in `region`.
+    /// `table` in `region`. What it has to BACKFILL is the caller's to state
+    /// ([`crate::state::IndexBackfill`]): an index declared with the table has no table
+    /// data to read, while one added to a table that already holds items does.
     pub(crate) fn validated(
         &self,
         definitions: &[AttributeDefinition],
         region: &str,
         table: &str,
+        backfill: crate::state::IndexBackfill,
         now: ::std::time::SystemTime,
     ) -> Result<crate::state::VectorIndex, crate::state::RequestError> {
         validated_projection(self.index_name, self.projection)?;
         check_vector_dimensions(self.dimensions)?;
+        // "HASH - A partition key that partitions the vector index for independent
+        // scaling" (`SearchSchemaElement$SearchSchemaElementType`): ONE partition key
+        // partitions the index, so a schema declaring the role twice declares two
+        // partitionings of one index and has exceeded the count that role admits — the
+        // violation a key schema's second `HASH` element is, refused with the sentence
+        // this service already states for it
+        // ([`key_schema_exceeds_key_kind_message`]). The role every further element may
+        // take is the `INLINE_FILTER` one, of which a schema may declare as many as it
+        // carries elements.
+        let partition_keys = self
+            .search_schema
+            .unwrap_or_default()
+            .iter()
+            .filter(|element| {
+                element.search_schema_element_type == crate::state::SEARCH_SCHEMA_PARTITION_KEY
+            })
+            .count();
+        if partition_keys > crate::state::MAX_VECTOR_SEARCH_SCHEMA_PARTITION_KEYS {
+            return Err(crate::state::RequestError::Validation(
+                key_schema_exceeds_key_kind_message(crate::state::SEARCH_SCHEMA_PARTITION_KEY),
+            ));
+        }
         for element in self.search_schema.unwrap_or_default() {
             let name = element.attribute_name.as_str();
             if !definitions
                 .iter()
                 .any(|definition| definition.attribute_name == name)
             {
-                return Err(crate::state::RequestError::Validation(format!(
-                    "Invalid SearchSchema for index {}: no AttributeDefinition was provided for \
-                     search schema attribute {name}",
-                    self.index_name
-                )));
+                return Err(crate::state::RequestError::Validation(
+                    crate::state::SEARCH_SCHEMA_ATTRIBUTE_UNDECLARED_MESSAGE.to_string(),
+                ));
             }
         }
         Ok(crate::state::VectorIndex {
@@ -1410,8 +1537,13 @@ impl DeclaredVectorIndex<'_> {
             dimensions: self.dimensions,
             distance_function: self.distance_function.to_string(),
             transient_status: crate::state::IndexStatus::Creating,
-            active_at: now + crate::state::STATUS_TRANSITION,
+            // An index is built when it has read what it was given to read
+            // ([`crate::state::IndexBackfill::complete_at`]): one declared with the table
+            // settles with the table, and one added to a table that already holds items
+            // keeps building after the table's own update has settled.
+            active_at: backfill.settled_at(now + crate::state::STATUS_TRANSITION),
             reported_counters: crate::state::MeteredCounters::new(now),
+            backfill,
         })
     }
 }
@@ -1461,13 +1593,44 @@ impl IndexKeyShape {
     };
 }
 
+/// How many elements of `key_schema` claim `key_type`.
+fn count_of_key_type(key_schema: &[KeySchemaElement], key_type: &str) -> usize {
+    key_schema
+        .iter()
+        .filter(|element| element.key_type == key_type)
+        .count()
+}
+
+/// AWS's fixed text for a key schema carrying more keys of one KIND than it admits: the
+/// sentence names the kind whose count was exceeded and nothing else — not the index, not
+/// the maximum, not the count that was sent — because the fact is about that kind's limit,
+/// which is the same limit for every index of every table.
+///
+/// A vector index's SEARCH SCHEMA is the schema that index is partitioned and filtered by
+/// — "the search schema that defines partition key and inline filter attributes"
+/// (`VectorIndex$SearchSchema`), with "HASH - A partition key that partitions the vector
+/// index" as the role a key schema's `HASH` plays — so a search schema declaring more than
+/// the one partitioning element its index admits
+/// ([`crate::state::MAX_VECTOR_SEARCH_SCHEMA_PARTITION_KEYS`]) has exceeded that same
+/// count, and earns this same sentence over the same role. One rule, one sentence, and no
+/// text invented for the vector surface: the wording here is the one this service already
+/// states for a key schema past that count.
+fn key_schema_exceeds_key_kind_message(key_type: &str) -> String {
+    format!(
+        "{}: The KeySchema exceeds the maximum allowed number of {key_type} key attributes",
+        crate::state::INVALID_PARAMETER_CLAUSE
+    )
+}
+
 /// One index's key schema: at least one `HASH` element, within the key counts its KIND
 /// admits ([`IndexKeyShape`]), with every attribute declared in `AttributeDefinitions` as
 /// a scalar type.
 ///
-/// An index key is validated by position like a table's — the leading positions hold the
-/// partition keys and the sort keys follow — so an element out of place is named by its
-/// ordinal.
+/// An index key is read COUNT first and POSITION second, for the kind of index that admits
+/// several keys of a role: a schema with more partition keys or more sort keys than that
+/// kind admits is refused by the count, and one within both counts is then validated by
+/// position like a table's — the leading positions hold the partition keys and the sort
+/// keys follow — so an element out of place is named by its ordinal.
 pub(crate) fn validated_index_key_schema(
     index_name: &str,
     key_schema: &[KeySchemaElement],
@@ -1480,11 +1643,29 @@ pub(crate) fn validated_index_key_schema(
              attribute"
         )));
     }
+    // HOW MANY elements claim each role, before WHICH position claims which — for the kind
+    // of index that admits SEVERAL keys of a role. Such a schema with more of a role than
+    // its kind admits has broken that role's COUNT rather than put one element out of
+    // place: with several partition keys allowed no single position is the one at fault, so
+    // AWS states the count's own fixed sentence
+    // ([`key_schema_exceeds_key_kind_message`]) instead of naming an element.
+    //
+    // A kind that admits ONE key of each role has no such count to exceed: its second
+    // partition key is an element in the wrong ROLE for its position, which is how the
+    // TABLE's own primary key — one partition key and at most one sort key — is refused
+    // too, by its ordinal ([`validated_key_type_order`]).
+    let range_keys = count_of_key_type(key_schema, "RANGE");
+    if shape.partition_keys > 1 && count_of_key_type(key_schema, "HASH") > shape.partition_keys {
+        return Err(crate::state::RequestError::Validation(
+            key_schema_exceeds_key_kind_message("HASH"),
+        ));
+    }
+    if shape.sort_keys > 1 && range_keys > shape.sort_keys {
+        return Err(crate::state::RequestError::Validation(
+            key_schema_exceeds_key_kind_message("RANGE"),
+        ));
+    }
     validated_key_type_order(Some(index_name), key_schema, shape.partition_keys)?;
-    let range_keys = key_schema
-        .iter()
-        .filter(|element| element.key_type == "RANGE")
-        .count();
     if range_keys > shape.sort_keys {
         return Err(crate::state::RequestError::Validation(format!(
             "Invalid KeySchema for index {index_name}: an index key may declare at most {} RANGE \
@@ -1507,10 +1688,12 @@ pub(crate) fn validated_index_key_schema(
             .iter()
             .find(|definition| definition.attribute_name == name)
         else {
-            // The WHOLE key schema of this index is named, not just the attributes with
-            // no definition: AWS reports the keys the index is built on beside the
-            // attribute names the request defined, so the caller sees both lists.
-            return Err(undefined_schema_keys(key_schema, definitions));
+            // The same two sentences a TABLE's own key schema earns, chosen the same way
+            // ([`undefined_key_refusal`]): a request that declared at least as many
+            // definitions as this schema has elements is told both lists — the keys the
+            // index is built on beside the attribute names the request defined — and one
+            // that declared fewer is told the element left with no definition.
+            return Err(undefined_key_refusal(key_schema, definitions));
         };
         if !matches!(definition.attribute_type.as_str(), "S" | "N" | "B") {
             return Err(crate::state::RequestError::Validation(format!(
@@ -1534,6 +1717,10 @@ pub(crate) fn validated_index_key_schema(
 /// ProjectionType of INCLUDE" (`Projection$ProjectionType` /
 /// `Projection$NonKeyAttributes`).
 ///
+/// A projection that states NO type states no value of that enum, so it describes an index
+/// the service cannot build and the whole declaration is refused
+/// ([`UNKNOWN_PROJECTION_TYPE_MESSAGE`]) — there is no type the member falls back to.
+///
 /// So the member pair is checked BOTH ways: a projection that names non-key attributes
 /// under another type projects something no type projects, and an `INCLUDE` projection
 /// that names none states which attributes are projected nowhere. Either way the index
@@ -1542,11 +1729,17 @@ pub(crate) fn validated_projection(
     index_name: &str,
     projection: &Projection,
 ) -> Result<(), crate::state::RequestError> {
-    let projection_type = projection.projection_type.as_deref().unwrap_or("ALL");
-    if !matches!(projection_type, "ALL" | "KEYS_ONLY" | "INCLUDE") {
+    // A projection that states no type states nothing the enum names, so there is no
+    // projection to build: AWS reports the value it could not place, and the value a
+    // request left out — or sent as JSON `null` — reads as `null`
+    // ([`UNKNOWN_PROJECTION_TYPE_VALUE`]).
+    let projection_type = projection
+        .projection_type
+        .as_deref()
+        .unwrap_or(UNKNOWN_PROJECTION_TYPE_VALUE);
+    if !PROJECTION_TYPE_VALUES.contains(&projection_type) {
         return Err(crate::state::RequestError::Validation(format!(
-            "Invalid Projection for index {index_name}: ProjectionType {projection_type} must be \
-             ALL, KEYS_ONLY or INCLUDE"
+            "{UNKNOWN_PROJECTION_TYPE_MESSAGE}{projection_type}"
         )));
     }
     let non_key = projection
@@ -1566,6 +1759,20 @@ pub(crate) fn validated_projection(
     }
     Ok(())
 }
+
+/// AWS's fixed text for a projection whose `ProjectionType` is not one of the enum's
+/// values, with the value the request carried appended after it.
+///
+/// `Projection$ProjectionType` targets the `ProjectionType` enum, whose value set is
+/// [`PROJECTION_TYPE_VALUES`] (ALL, KEYS_ONLY, INCLUDE); a projection that names none of
+/// them describes an index the service cannot build, so no table is created for it.
+pub(crate) const UNKNOWN_PROJECTION_TYPE_MESSAGE: &str =
+    "One or more parameter values were invalid: Unknown ProjectionType: ";
+
+/// How that refusal reports a `ProjectionType` the request did not state: an absent member
+/// and a JSON `null` are one and the same value to a reader of the request, and `null` is
+/// what AWS names it.
+pub(crate) const UNKNOWN_PROJECTION_TYPE_VALUE: &str = "null";
 
 /// AWS's fixed text for an `INCLUDE` projection that names no `NonKeyAttributes`: the
 /// whole sentence is fixed, naming the two members rather than the index — the pair is
@@ -1622,16 +1829,23 @@ pub(crate) const CAPACITY_WITH_PAY_PER_REQUEST_MESSAGE: &str =
 /// AWS's fixed text for a `PROVISIONED` table that states no `ProvisionedThroughput`:
 /// "If you set BillingMode as PROVISIONED, you must specify this property"
 /// (`CreateTable$ProvisionedThroughput`).
+///
+/// The sentence names the two CAPACITY members the block carries rather than the block
+/// itself, exactly as the on-demand half of the same rule does
+/// ([`CAPACITY_WITH_PAY_PER_REQUEST_MESSAGE`]): those are the members a `PROVISIONED` table
+/// has no setting for unless the request states them.
 pub(crate) const THROUGHPUT_WITHOUT_PROVISIONED_MESSAGE: &str =
-    "One or more parameter values were invalid: ProvisionedThroughput must be specified when \
-     BillingMode is PROVISIONED";
+    "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must \
+     both be specified when BillingMode is PROVISIONED";
 
-/// AWS's fixed text for a key schema left with fewer attribute definitions than it has
-/// elements: a TABLE's own `KeySchema` naming an attribute `AttributeDefinitions` does not
-/// declare — "The attributes in KeySchema must also be defined in the AttributeDefinitions
-/// array" (`CreateTable$KeySchema`) — and a SECONDARY INDEX's key schema that names one
-/// attribute in two of its elements, which leaves one of them with no definition of its
-/// own ([`check_distinct_key_attributes`]). The sentence interpolates nothing.
+/// AWS's fixed text for a key schema the request declared fewer attribute definitions
+/// than it has elements for: a schema that names one attribute in two of its elements,
+/// which leaves one of them with no definition of its own
+/// ([`check_distinct_key_attributes`]), and a schema naming an attribute nothing declares
+/// where the request declared too few definitions to have one per element
+/// ([`undefined_key_refusal`]). The sentence interpolates nothing. A schema whose request
+/// declared at least as many definitions as it has elements is refused over the two lists
+/// instead ([`undefined_schema_keys`]).
 pub(crate) const KEY_WITHOUT_DEFINITION_MESSAGE: &str =
     "Invalid KeySchema: Some index key attribute have no definition";
 
@@ -1642,6 +1856,31 @@ pub(crate) const HASH_AFTER_RANGE_MESSAGE: &str =
     "One or more parameter values were invalid: All HASH key attributes must precede RANGE key \
      attributes in the KeySchema";
 
+/// The refusal one key schema earns for an element `AttributeDefinitions` does not
+/// declare, in the wording the COUNT the request declared selects.
+///
+/// A request that declares FEWER `AttributeDefinitions` entries than the schema at fault
+/// has elements cannot have one per element whatever the names say, so the fact stated is
+/// the element left with no definition at all, in a sentence that interpolates nothing
+/// ([`KEY_WITHOUT_DEFINITION_MESSAGE`]). A request that declared at least as many has
+/// stated enough definitions for the schema and got the NAMES wrong, so it is told what
+/// each of the two lists holds and has to reconcile them ([`undefined_schema_keys`]).
+///
+/// This is the one comparison that settles every key-schema sentence of a declaration —
+/// the same count that decides which sentence a REPEATED key attribute earns
+/// ([`check_distinct_key_attributes`]) — and it holds for each schema the declaration
+/// carries: the table's own primary key and every secondary index's key, which draw their
+/// definitions from the one `AttributeDefinitions` list the request declared.
+pub(crate) fn undefined_key_refusal(
+    key_schema: &[KeySchemaElement],
+    definitions: &[AttributeDefinition],
+) -> crate::state::RequestError {
+    if definitions.len() < key_schema.len() {
+        return crate::state::RequestError::Validation(KEY_WITHOUT_DEFINITION_MESSAGE.to_string());
+    }
+    undefined_schema_keys(key_schema, definitions)
+}
+
 /// The refusal for KEY attributes `AttributeDefinitions` does not declare: AWS's
 /// parameter-value template over the WHOLE key schema the request declared and the
 /// attribute names it defined.
@@ -1650,8 +1889,10 @@ pub(crate) const HASH_AFTER_RANGE_MESSAGE: &str =
 /// schema is built on rather than only the ones with no definition, which is what tells
 /// the caller which of the two lists to extend — and the definitions are the ones the
 /// request declared. Neither list is in the order the request stated it
-/// ([`hash_table_order`]). A TABLE's own key schema is refused with its own fixed
-/// sentence instead ([`KEY_WITHOUT_DEFINITION_MESSAGE`]).
+/// ([`hash_table_order`]). A TABLE's own primary key is a key schema like any other and is
+/// refused with this same sentence; which requests reach it is [`undefined_key_refusal`]'s
+/// count, and the sentences a schema earns instead are
+/// [`KEY_WITHOUT_DEFINITION_MESSAGE`] and [`DUPLICATE_KEY_ATTRIBUTE_MESSAGE`].
 pub(crate) fn undefined_schema_keys(
     key_schema: &[KeySchemaElement],
     definitions: &[AttributeDefinition],

@@ -56,8 +56,8 @@ use crate::ops::types::{
     ActionConfiguration, AlarmHistoryItem, AnomalyDetector, CompositeAlarm, Dimension,
     EvaluationCriteria, EvaluationWindow, GetMetricStreamOutput, LogAlarm, MetricAlarm,
     MetricDataQuery, MetricMathAnomalyDetector, OTelEnrichmentMetricSelector,
-    ResourceNotFoundException, ScheduledQueryConfiguration, SingleMetricAnomalyDetector, Tag,
-    WarmUpConfiguration,
+    ResourceMetricsConfiguration, ResourceNotFoundException, ScheduledQueryConfiguration,
+    SingleMetricAnomalyDetector, Tag, WarmUpConfiguration,
 };
 
 /// The action notifications an alarm state transition owes, and how they are delivered to
@@ -92,6 +92,13 @@ pub mod alarm_reads;
 
 pub use alarm_reads::*;
 
+/// The anomaly detection models this store holds: the identifier a write mints for one, the
+/// record it stores, and what a read of that record reports. Re-exported below, so a handler
+/// reaches them as `crate::state::…` like every other part of this store.
+pub mod anomaly_detector_reads;
+
+pub use anomaly_detector_reads::*;
+
 /// The Contributor Insights rule syntax a `RuleDefinition` carries, evaluated over the log
 /// events ingested into the log groups a rule names, and the report `GetInsightRuleReport`
 /// answers from what that evaluation collected.
@@ -115,6 +122,10 @@ pub use resource_insight_rules::*;
 /// evaluated over the series this store holds.
 pub mod metric_math;
 
+/// The CloudWatch Metrics Insights query a `MetricDataQuery$Expression` may carry instead,
+/// evaluated over the series this store holds.
+pub mod metrics_insights;
+
 /// A `MetricDataQuery` array — what `GetMetricData` answers from and what a metric-math
 /// alarm's configuration is — resolved over the series this store holds.
 pub mod metric_query;
@@ -134,6 +145,13 @@ pub mod dataset_kms_key;
 /// The one in-process KMS client this service asks another service's facts about a key through.
 pub(crate) mod kms_in_process;
 
+/// How the metric-stream switches refuse a `Names` entry outside the constraints the list's
+/// element shape declares.
+pub mod metric_stream_names;
+
+/// Whether a composite alarm's actions are SUPPRESSED, and by which of the modelled reasons.
+pub mod composite_suppression;
+
 /// The usage telemetry this service publishes about its own API: the `CallCount` series every
 /// served call is counted into.
 pub mod usage;
@@ -145,7 +163,37 @@ pub use statistics::*;
 /// part of this store.
 pub mod alarm_rule;
 
+/// The one write that turns an alarm's ACTIONS on or off, which is a configuration write like
+/// any other — the writer `EnableAlarmActions` and `DisableAlarmActions` share.
+mod alarm_action_switch;
+
+/// How a composite alarm's state is COMPUTED from the alarms its rule references: the
+/// evaluation passes this store makes, and the one evaluation of one alarm they are made of.
+mod composite_evaluation;
+
 pub use alarm_rule::*;
+
+/// The resource metrics configurations this store holds, and which resources CloudWatch
+/// collects the detailed metrics one of them configures for. Re-exported below, so a handler
+/// reaches them as `crate::state::…` like every other part of this store.
+pub mod resource_metrics_configurations;
+
+pub use resource_metrics_configurations::*;
+
+/// The JSON document every alarm history item carries (`AlarmHistoryItem$HistoryData`), built
+/// from the alarm as this store holds it. Re-exported below, so a handler reaches it as
+/// `crate::state::…` like every other part of this store.
+pub mod alarm_history_documents;
+
+pub use alarm_history_documents::*;
+
+/// The dashboard document this store holds for a dashboard — the submitted body completed with
+/// the top-level members the service defaults — and how many bytes it holds, which is the size a
+/// dashboard is listed with. Re-exported below, so a handler reaches it as `crate::state::…`
+/// like every other part of this store.
+pub mod dashboard_document;
+
+pub use dashboard_document::*;
 
 /// A dimension set, normalised: dimension name to value, ordered by name, so the same set
 /// keys the same time series whatever order a request listed it in.
@@ -899,16 +947,17 @@ fn upper_camel(segment: &str) -> String {
 /// `range min 1`) and so do the members above. Stated here as well, so the rule the windows
 /// are built on does not depend on the boundary validator having run.
 ///
-/// The REQUIREMENT a period broke is what CloudWatch states, and which of the two it is depends
-/// on where the period sits. "For metrics with regular resolution, a period can be as short as
-/// one minute (60 seconds) and must be a multiple of 60. For high-resolution metrics […] the
-/// period can be 1, 5, 10, 20, 30, 60, or any multiple of 60" (`MetricStat$Period`) — the
-/// sub-minute granularities are the ADDITIONAL periods a high-resolution metric admits, so a
-/// value that is none of them broke the rule every metric is read under, which is the multiple
-/// a period has to be of. A period at or below zero is not that: a granularity is a span of
-/// seconds, so a value naming no span at all is stated against the bound it broke
-/// ([`non_positive_period_message`]) rather than against a step it could never have been a
-/// multiple of.
+/// The REQUIREMENT a period broke is what CloudWatch states, and which of the three it is
+/// depends on where the period sits. "For metrics with regular resolution, a period can be as
+/// short as one minute (60 seconds) and must be a multiple of 60. For high-resolution metrics
+/// […] the period can be 1, 5, 10, 20, 30, 60, or any multiple of 60" (`MetricStat$Period`) —
+/// so a period BELOW a minute is admitted only as one of the enumerated sub-minute
+/// granularities, and such a value is stated against that SET ([`SUB_MINUTE_PERIODS`], the only
+/// granularities shorter than a minute there are), while a period of a minute or more is
+/// admitted as any whole number of minutes and is stated against that multiple. A period at or
+/// below zero is neither: a granularity is a span of seconds, so a value naming no span at all
+/// is stated against the bound it broke ([`non_positive_period_message`]) rather than against a
+/// set or a step it could never have belonged to.
 pub fn period_error(period: i32) -> Option<String> {
     let documented = period >= SHORTEST_PERIOD_SECS
         && (SUB_MINUTE_PERIODS.contains(&period) || period % REGULAR_PERIOD_SECS == 0);
@@ -917,6 +966,15 @@ pub fn period_error(period: i32) -> Option<String> {
     }
     if period < SHORTEST_PERIOD_SECS {
         return Some(non_positive_period_message());
+    }
+    if period < REGULAR_PERIOD_SECS {
+        return Some(value_in_set_message(
+            PERIOD_PARAMETER,
+            &SUB_MINUTE_PERIODS
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<String>>(),
+        ));
     }
     Some(format!(
         "The parameter {PERIOD_PARAMETER} must be a multiple of {REGULAR_PERIOD_SECS}."
@@ -1053,8 +1111,28 @@ pub fn retention_secs_at_period(period: i32) -> f64 {
 /// its own second for a high-resolution one — reaches into `[start, end)`. A regular-resolution
 /// datapoint stands for the minute it is stored in rather than for the instant inside that
 /// minute it happened to be published at, so a range that opens or closes part way through that
-/// minute holds it, and it is reported under the whole minute either way — which may be an
-/// instant before the range's own start, that minute having no other instant to be reported at.
+/// minute holds it, and it is reported under the whole minute — which may be an instant before
+/// the range's own start, that minute having no other instant to be reported at.
+///
+/// A period FINER than the span a datapoint is stored at can only be answered with that whole
+/// span's aggregate, and it IS answered with it, at the start of the span the datapoint is
+/// stored in: "For metrics with regular resolution, a period can be as short as one minute (60
+/// seconds) and must be a multiple of 60. For high-resolution metrics that are collected at
+/// intervals of less than one minute, the period can be 1, 5, 10, 20, 30, 60, or any multiple of
+/// 60. High-resolution metrics are those metrics stored by a `PutMetricData` call that includes a
+/// `StorageResolution` of 1 second." (`GetMetricStatisticsInput$Period`) — a read asking for a
+/// granularity the series does not hold is answered at the granularity it DOES hold rather than
+/// with nothing, so a regular-resolution datapoint is reported to a read at any of the
+/// sub-minute divisions of a minute a read's windows are laid on
+/// ([`FINEST_WINDOW_DIVISION_SECS`]) exactly as it is reported at the minute it is stored at.
+///
+/// The ONE period that asks for detail no regular-resolution span holds at all is the
+/// one-second period, which resolves the per-second detail only high-resolution storage keeps
+/// ("CloudWatch stores the metric with sub-minute resolution down to one second",
+/// `MetricDatum$StorageResolution`): a coarser-stored span is reported to such a read only as
+/// the whole aggregate it is, and only once the clock has LEFT that span, more observations
+/// being publishable into a span that is still running.
+///
 /// A window holding no datapoint is never inserted, so what this allocates is bounded by the
 /// datapoints the series holds in the range rather than by the range the request spans. A
 /// datapoint the retention tier of `period` no longer holds is not in any window
@@ -1080,14 +1158,30 @@ pub fn windows_by_unit<'a>(
     unit: Option<&str>,
     now: f64,
 ) -> BTreeMap<(i64, &'a str), Vec<&'a StoredDatum>> {
-    let span = f64::from(period);
+    // The window width, guarded exactly as the sibling that lays the same windows out guards
+    // it ([`first_window_start`]): a non-positive period is refused at the request boundary
+    // before any read reaches here, and the guard keeps the two helpers' notion of a window's
+    // width one notion rather than an invariant each assumes separately.
+    let span = f64::from(period.max(1));
     let mut windows: BTreeMap<(i64, &str), Vec<&StoredDatum>> = BTreeMap::new();
     for datum in data {
         // The span the datapoint is stored as: a read sees it at the granularity it is stored
         // at, not at a finer one the read asks for, so what the range is judged against is
         // that whole span rather than the instant inside it the observation was published at.
         let instant = datum.aggregated_instant();
-        if instant >= end || instant + datum.aggregated_span() <= start {
+        let stored_span = datum.aggregated_span();
+        if instant >= end || instant + stored_span <= start {
+            continue;
+        }
+        // A period FINER than the span the datapoint is stored as can only be answered with
+        // that WHOLE span's aggregate, and that is what such a read is answered with, at the
+        // start of the span the datapoint is stored in — a read at a granularity the series
+        // does not hold is answered at the granularity it does hold rather than with nothing.
+        // Only the one-second period asks for detail a coarser-stored span holds none of at
+        // all ([`FINEST_WINDOW_DIVISION_SECS`]), and there the span is reported only once the
+        // clock has LEFT it and no further observation can land inside it.
+        if stored_span > span && span < FINEST_WINDOW_DIVISION_SECS && now < instant + stored_span
+        {
             continue;
         }
         if unit.is_some_and(|wanted| datum.unit() != wanted) {
@@ -1100,7 +1194,16 @@ pub fn windows_by_unit<'a>(
         }
         // The window the stored span's start falls in, which is where the datapoint is
         // REPORTED: a span that began before the range did is reported at its own start, so
-        // the index may reach back past the range's first window.
+        // the index may reach back past the range's first window. A read at a period FINER
+        // than the granularity the datapoint is stored at is answered from it at the start of
+        // the span it IS stored in rather than at an instant the series holds no detail for:
+        // "Setting this to 1 specifies this metric as a high-resolution metric, so that
+        // CloudWatch stores the metric with sub-minute resolution down to one second. Setting
+        // this to 60 specifies this metric as regular resolution, which CloudWatch stores at
+        // 1-minute resolution." (`MetricDatum$StorageResolution`) — so a sub-minute period
+        // over a regular-resolution datapoint buckets it by the minute it is stored in, which
+        // is what the alarm evaluator grades such a series on as well
+        // ([`crate::state::alarm_evaluation`]'s window of a datapoint's stored instant).
         #[allow(clippy::cast_possible_truncation)]
         let index = ((instant - start) / span).floor() as i64;
         windows.entry((index, datum.unit())).or_default().push(datum);
@@ -1168,6 +1271,21 @@ const SIXTY_THREE_DAYS_SECS: f64 = 63.0 * 24.0 * 60.0 * 60.0;
 /// [`SUB_MINUTE_PERIODS`] admits.
 const START_TIME_ROUNDING_PERIODS: [i32; 4] = [5, 10, 20, 30];
 
+/// The FINEST division of a minute a read's own window grid is laid on, in seconds: "If you set
+/// Period to 5, 10, 20, or 30, the start time of your request is rounded down to the nearest time
+/// that corresponds to even 5-, 10-, 20-, or 30-second divisions of a minute."
+/// (`GetMetricDataInput$StartTime`, in the same words as `GetMetricStatisticsInput$StartTime`) —
+/// the smallest of [`START_TIME_ROUNDING_PERIODS`].
+///
+/// A period at or above it reads a series at one of those divisions, and is answered from every
+/// datapoint the range holds at the granularity that datapoint is STORED at. The one period
+/// BELOW it — the one second [`SUB_MINUTE_PERIODS`] also admits — resolves the per-second detail
+/// only high-resolution storage keeps ("CloudWatch stores the metric with sub-minute resolution
+/// down to one second", `MetricDatum$StorageResolution`), which is what makes it the one period a
+/// span stored coarser than it is reported to only once that span has closed
+/// ([`windows_by_unit`]).
+const FINEST_WINDOW_DIVISION_SECS: f64 = 5.0;
+
 /// The start of the first window a read searches: the requested start time rounded DOWN to the
 /// boundary its age and its period put it on.
 ///
@@ -1195,6 +1313,30 @@ pub fn rounded_start(requested_start: f64, period: i32, now: f64) -> f64 {
         }
     };
     (requested_start / interval).floor() * interval
+}
+
+/// The start of the FIRST window a read lays over the range a request named: the start of the
+/// `period`-long clock window that the request's rounded start time falls INSIDE.
+///
+/// A read is of whole PERIODS. Each datapoint it answers aggregates one `period`-long window and
+/// is stamped with that window's own start ("The time stamp used for the data point",
+/// `Datapoint$Timestamp`), so the window the range opens in is read WHOLE rather than cut off at
+/// an instant in the middle of it: the datapoint of that period is answered even though the
+/// period began before the instant the caller named, and — because a window is stamped with its
+/// own start — every stamp a read answers with is the start of a clock window of that period.
+///
+/// The documented rounding of the requested start is applied first and unchanged
+/// ([`rounded_start`]: the whole minute, the 5-minute or the 1-hour clock interval the age of the
+/// range puts it on, and its own division of a minute for a sub-minute period). It decides the
+/// instant the range opens at; this is the window that instant falls inside. For a sub-minute
+/// period the two coincide, which is the case the model spells out: a query "at 15:07:17 for the
+/// previous 5 minutes of data, using a period of 5 seconds" receives "data timestamped between
+/// 15:02:15 and 15:07:15" (`GetMetricStatisticsInput$StartTime`) — each stamp the start of one of
+/// that period's own clock windows, the first of them before the instant the query named.
+pub fn first_window_start(requested_start: f64, period: i32, now: f64) -> f64 {
+    let rounded = rounded_start(requested_start, period, now);
+    let interval = f64::from(period.max(1));
+    (rounded / interval).floor() * interval
 }
 
 /// One series ONE write stored datapoints into: its identity, and the unit each of those
@@ -1249,6 +1391,53 @@ pub struct StoredAlarm {
     /// takes it back FORWARD of that instant — not an arriving datapoint of the series the
     /// alarm watches, which would otherwise leave the forced state visible to nobody at all.
     pub forced_state_until_secs: f64,
+    /// The instant, in epoch seconds, at which this alarm's WARM-UP window ends; `None` for an
+    /// alarm configured with no `WarmUpConfiguration`.
+    ///
+    /// "Use these settings to delay alarm evaluation after you create or update the alarm […]
+    /// During the warm-up period, the alarm stays in `INSUFFICIENT_DATA` and does not perform
+    /// alarm actions." (`WarmUpConfiguration`) — so the window is an instant this store holds
+    /// rather than a span it sleeps: the evaluation that is due while it stands is WITHHELD, and
+    /// the alarm reports the warm-up evaluation state meanwhile
+    /// ([`alarm_evaluation::warm_up`]). Stored rather than derived from the configuration's own
+    /// time stamp, because a window can also end EARLY, once the series hold enough data to
+    /// fill the alarm's evaluation window, and because a later write never brings back one that
+    /// has already passed.
+    pub warm_up_ends_secs: Option<f64>,
+    /// What this alarm's CONTRIBUTORS stood at when its evaluation last graded them, in the
+    /// order the query that returns them ranked them; empty for an alarm that is graded on one
+    /// series and so has no contributors at all.
+    ///
+    /// "Represents an individual contributor to a multi-timeseries alarm, containing information
+    /// about a specific time series and its contribution to the alarm's state."
+    /// (`AlarmContributor`) — an entry of the vector the alarm's query returns
+    /// ([`alarm_evaluation::grades_a_vector_of_series`]). Kept rather than recomputed by the
+    /// read, because an entry's own transition instant is a fact about when its state last
+    /// changed, which only the evaluation that changed it knows.
+    pub contributors: Vec<StoredAlarmContributor>,
+}
+
+/// One CONTRIBUTOR of a multi-time-series alarm, as the evaluation that graded it left it: the
+/// members `DescribeAlarmContributors` reports for one entry of the alarm's query result.
+#[derive(Debug, Clone, Default)]
+pub struct StoredAlarmContributor {
+    /// "The unique identifier for this alarm contributor." (`AlarmContributor$ContributorId`) —
+    /// derived from the alarm and the series this entry is
+    /// ([`alarm_evaluation::contributor_id`]), so it is stable across reads.
+    pub contributor_id: String,
+    /// "A map of attributes that describe the contributor, such as metric dimensions and other
+    /// identifying characteristics." (`AlarmContributor$ContributorAttributes`) — the labels
+    /// that identify this entry among the result's entries.
+    pub attributes: std::collections::BTreeMap<String, String>,
+    /// The state this entry's own grading put it in, one of the alarm state values.
+    pub state_value: String,
+    /// "An explanation for the contributor's current state, providing context about why it is in
+    /// its current condition." (`AlarmContributor$StateReason`) — the decision record of the
+    /// grading of THIS entry.
+    pub state_reason: String,
+    /// "The timestamp when the contributor last transitioned to its current state."
+    /// (`AlarmContributor$StateTransitionedTimestamp`), in epoch seconds.
+    pub state_transitioned_secs: f64,
 }
 
 /// A stored composite alarm: the modelled shape `DescribeAlarms` returns, plus what the
@@ -1285,9 +1474,26 @@ pub struct StoredCompositeAlarm {
     ///
     /// "When this operation creates an alarm, the alarm state is immediately set to
     /// INSUFFICIENT_DATA. The alarm is then evaluated and its state is set appropriately."
-    /// (`PutCompositeAlarm`) — so a write starts a span during which the alarm still reports
-    /// the state the write left it in, and the evaluation becomes due at its end.
+    /// (`PutCompositeAlarm`) — the state the write leaves is `INSUFFICIENT_DATA` and the
+    /// evaluation is owed from the write itself, a composite alarm's state being a value
+    /// DERIVED from its children's current states rather than a transition a clock owes.
     pub evaluation_due_secs: f64,
+    /// The instant, in epoch seconds, at which the timed suppression period this alarm's
+    /// actions are held by ends; `None` when they are held by none.
+    ///
+    /// Opened by the evaluation that moves this alarm into `ALARM` while its suppressor is not
+    /// in that state (the WAIT period) and by the one that sees the suppressor LEAVE `ALARM`
+    /// while it was suppressing this alarm's actions (the EXTENSION period), and read by every
+    /// later evaluation until it passes ([`composite_suppression`]).
+    pub actions_suppressed_until_secs: Option<f64>,
+    /// Whether a transition of this alarm had its configured actions WITHHELD by the
+    /// suppression and has not had them performed yet.
+    ///
+    /// "After this time, the composite alarm performs its actions."
+    /// (`CompositeAlarm$ActionsSuppressorWaitPeriod`) — the actions a suppressed transition did
+    /// not execute are owed once nothing suppresses them any more, so the evaluation that ends
+    /// the suppression performs them, and this is what tells it there are any to perform.
+    pub actions_withheld: bool,
     /// The states of the alarms this one's rule references, as they stood when
     /// `SetAlarmState` last forced this alarm's state; `None` when the alarm's state is its
     /// own evaluated one.
@@ -1359,10 +1565,19 @@ pub struct StoredMetricStream {
 /// DashboardBody as the template for the new dashboard when you call PutDashboard"
 /// (`GetDashboard`) — a document that round-trips character for character, which is what lets
 /// a caller copy a dashboard by putting back what it read.
+///
+/// The dashboard the service HOLDS is that body completed with the top-level members the body
+/// left to the service ([`stored_dashboard_document`]), and the size of that document is what a
+/// listing reports — so it is counted once, by the write, and kept beside the body.
 #[derive(Debug, Clone, Default)]
 pub struct StoredDashboard {
     /// The dashboard document, exactly as the write that stored it was given.
     pub body: String,
+    /// How many bytes the document this dashboard HOLDS holds — the body above completed with
+    /// the top-level members the service defaults ([`stored_dashboard_document`]) — as the write
+    /// that stored the dashboard counted them: "The size of the dashboard, in bytes."
+    /// (`DashboardEntry$Size`)
+    pub document_bytes: usize,
     /// When this dashboard was last written, as epoch seconds: "The time stamp of when the
     /// dashboard was last modified, either by an API call or through the console."
     /// (`DashboardEntry$LastModified`)
@@ -1455,7 +1670,9 @@ pub fn o_tel_enrichment_filters(
 ///
 /// Held as the modelled [`AnomalyDetector`] itself rather than a parallel record, so every
 /// member `PutAnomalyDetector` accepts round-trips through `DescribeAnomalyDetectors` without
-/// a field-by-field copy that can silently drop one — the same way an alarm is held.
+/// a field-by-field copy that can silently drop one — the same way an alarm is held. The record
+/// is created and projected for a read in one place
+/// ([`anomaly_detector_reads`]).
 #[derive(Debug, Clone, Default)]
 pub struct StoredAnomalyDetector {
     /// The detector as `DescribeAnomalyDetectors` reports it.
@@ -1597,7 +1814,8 @@ impl AnomalyDetectorForm {
         }
     }
 
-    /// The unique identifier of the detector this form names.
+    /// WHICH model this form names: the identity of the thing it watches, under which this store
+    /// keys the models it holds.
     ///
     /// A detector is identified by WHAT it watches — the metric, its dimensions and the
     /// statistic for a single-metric detector, and the queries for a metric-math one — so a
@@ -1607,17 +1825,25 @@ impl AnomalyDetectorForm {
     /// training configuration and the metric characteristics are NOT part of the identity:
     /// they are properties of the model rather than of the series it is trained on.
     ///
-    /// The identifier is a digest of that identity in hex, which keeps it inside the modelled
-    /// `AnomalyDetectorId` (1..128, `^[A-Za-z0-9_./:%()+-]+$`) whatever a metric, a dimension
-    /// or an expression is spelled with.
-    pub fn detector_id(&self) -> String {
+    /// This is the store's own key, NOT the identifier a read reports: that one is minted for
+    /// the model by the write that created it
+    /// ([`super::anomaly_detector_reads::minted_anomaly_detector_id`]), so a model deleted and
+    /// created again for the same metric is a different model under the same key.
+    ///
+    /// The key is a digest of that identity in hex, so one bounded key serves whatever a metric,
+    /// a dimension or an expression is spelled with.
+    pub fn detector_key(&self) -> String {
         ::hex::encode(<::sha2::Sha256 as ::sha2::Digest>::digest(
             self.identity().as_bytes(),
         ))
     }
 
     /// What this form watches, rendered canonically: the dimension set is normalised, so the
-    /// same metric named with its dimensions in another order is the same detector.
+    /// same metric named with its dimensions in another order is the same detector, and the
+    /// account is resolved — "If you omit this parameter, the current account is used."
+    /// (`SingleMetricAnomalyDetector$AccountId`) — so a form that names this account's own id is
+    /// the same detector as one that names no account at all, which is what lets a described
+    /// model be fed straight back into a write.
     fn identity(&self) -> String {
         let mut document = Map::new();
         document.insert(
@@ -1626,7 +1852,10 @@ impl AnomalyDetectorForm {
         );
         match self {
             Self::SingleMetric(single) => {
-                insert_member(&mut document, "accountId", json_text(&single.account_id));
+                document.insert(
+                    "accountId".to_string(),
+                    Value::from(detector_account_id(single.account_id.as_deref())),
+                );
                 insert_member(&mut document, "namespace", json_text(&single.namespace));
                 insert_member(&mut document, "metricName", json_text(&single.metric_name));
                 document.insert(
@@ -1781,6 +2010,20 @@ pub fn one_detector_form_message(found: &[&str]) -> String {
     )
 }
 
+/// CloudWatch's wording for a request that names the model to DELETE more than one way: the
+/// four identifications one of which may be set — the identifier that names a model on its own
+/// among them — and then the ones the request was found carrying.
+///
+/// Worded here beside the three-form sentence, so the two sentences the service words for one
+/// clash cannot list the forms two ways ([`THE_ORDER_FORMS_ARE_LISTED_IN`]).
+pub fn one_detector_identification_message(found: &[&str]) -> String {
+    format!(
+        "Either {DETECTOR_ID_FORM}, {FLAT_METRIC_FORM}, {SINGLE_METRIC_FORM} or \
+         {METRIC_MATH_FORM} can be set, found {}.",
+        in_one_order(found).join(", ")
+    )
+}
+
 /// `forms` in the one order such a sentence lists them in, whichever order the request named
 /// them in and whichever operation refused it ([`THE_ORDER_FORMS_ARE_LISTED_IN`]).
 ///
@@ -1798,15 +2041,25 @@ pub fn in_one_order<'a>(forms: &[&'a str]) -> Vec<&'a str> {
     ordered
 }
 
-/// The order a refusal lists the forms a request was found carrying in: the identifier that
-/// names a model on its own, then the two structures — the metric-math one before the
-/// single-metric one, which is the order the recorded refusal of a request carrying both lists
-/// them in — and the deprecated flat spelling of the single-metric structure last.
+/// The order a refusal lists the forms a request was found carrying in: a property of the
+/// SERVICE rather than of the request, so a clash of the same forms reads the same sentence
+/// whichever operation refused it, whichever order the members arrived in and whichever order a
+/// handler tested them in.
+///
+/// MEASURED, from the two refusals this service's wording is known for: a request carrying the
+/// deprecated flat attributes beside the single-metric structure is told it was found carrying
+/// "single metric attributes, SingleMetricAnomalyDetector", and one carrying both structures
+/// "MetricMathAnomalyDetector, SingleMetricAnomalyDetector" — so the structure the deprecated
+/// attributes are superseded by (`@deprecated` "Use SingleMetricAnomalyDetector." on
+/// `Namespace`, `MetricName`, `Dimensions` and `Stat`) is listed LAST, after both of the other
+/// two. Their order relative to each other is the one this service has always worded, which
+/// neither refusal contradicts. The identifier that names a model on its own comes first, where
+/// the one operation accepting it lists it first.
 const THE_ORDER_FORMS_ARE_LISTED_IN: [&str; 4] = [
     DETECTOR_ID_FORM,
     METRIC_MATH_FORM,
-    SINGLE_METRIC_FORM,
     FLAT_METRIC_FORM,
+    SINGLE_METRIC_FORM,
 ];
 
 /// Why the detector `form` names cannot be identified, or `None` when it can.
@@ -1937,10 +2190,11 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// `PutManagedInsightRules` entry naming a resource kind neither half publishes a template
     /// of that name for is reported back among the rules that could not be enabled.
     pub managed_rule_templates: Vec<ManagedRuleTemplate>,
-    /// Anomaly detection models by their unique identifier
-    /// ([`AnomalyDetectorForm::detector_id`]), which is what identifies the metric and
-    /// statistic (or the queries) a model was created for, so a second write for the same
-    /// thing updates that model rather than adding a second one.
+    /// Anomaly detection models by the identity of what they watch
+    /// ([`AnomalyDetectorForm::detector_key`]) — the metric and statistic (or the queries) a
+    /// model was created for — so a second write for the same thing updates that model rather
+    /// than adding a second one. The identifier a read reports is the model's own, minted for it
+    /// by the write that created it ([`minted_anomaly_detector_id`]).
     pub anomaly_detectors: HashMap<String, StoredAnomalyDetector>,
     /// Dashboards by dashboard name.
     ///
@@ -1953,6 +2207,14 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// [`alarm_evaluation::MAX_PENDING_NOTIFICATIONS`]; drained by
     /// [`alarm_actions::settle_alarms`], which is what delivers them.
     pub pending_notifications: VecDeque<alarm_actions::AlarmNotification>,
+    /// The scaling-policy invocations the alarm actions this store has executed owe but the
+    /// service owning each policy has not taken yet, oldest first. Bounded by
+    /// [`alarm_actions::scaling_policy_actions::MAX_PENDING_SCALING_POLICY_INVOCATIONS`];
+    /// drained by
+    /// [`alarm_actions::scaling_policy_actions::take_invocations`], which is how the scaling
+    /// service that owns a policy receives the transition that fired it.
+    pub pending_scaling_policy_invocations:
+        VecDeque<alarm_actions::scaling_policy_actions::ScalingPolicyInvocation>,
     /// The configuration changes the alarm writes this store has made owe but nothing has
     /// published yet, oldest first. Bounded by
     /// [`alarm_configuration_events::MAX_PENDING_CONFIGURATION_CHANGES`]; drained by
@@ -1988,6 +2250,17 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// An absent entry is therefore not an absent dataset: it is a dataset encrypted with an
     /// Amazon Web Services owned key, which is why `GetDataset` then omits `KmsKeyArn`.
     pub dataset_kms_keys: HashMap<String, String>,
+    /// The resource metrics configurations this store holds, by the ARN of the resource each
+    /// one applies to.
+    ///
+    /// Keyed by that ARN because "Each Amazon Web Services resource can have only one resource
+    /// metrics configuration" (`smithy_query(query="shape",shape="ResourceMetricsConfiguration")`),
+    /// and the ARN carries the partition, Region and account the resource lives in — so no
+    /// second key is needed to tell two Regions' resources apart. Stored as the modelled
+    /// [`ResourceMetricsConfiguration`] shape itself, so every member a writer accepts
+    /// round-trips through `GetResourceMetricsConfiguration` without a field-by-field copy
+    /// ([`resource_metrics_configurations`]).
+    pub resource_metrics_configurations: HashMap<String, ResourceMetricsConfiguration>,
 }
 
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
@@ -2601,35 +2874,115 @@ pub fn requested_page(token: Option<&str>) -> Option<&str> {
     token.filter(|token| !token.is_empty())
 }
 
-/// The cursor a listing that TOLERATES an unusable `NextToken` resumes from: the key the token
-/// carries, or `None` — the first page — for a value that carries none.
+/// Where one page of a listing of this service starts, as the request's `NextToken` names it.
 ///
-/// Two conditions answer the same way here, and that is the whole point: a request that offered
-/// no token and a request whose token this service cannot read both name the first page of the
-/// enumeration. A listing whose recordings show it serving a page for a token it could not read
-/// resumes through this helper, where one that refuses such a token reads the cursor itself and
-/// words the refusal its own model declares ([`invalid_next_token_message`]).
-#[must_use]
-pub fn resumable_page(token: Option<&str>) -> Option<String> {
-    requested_page(token).and_then(decode_page_token)
+/// A token names a POSITION in the enumeration — "The token returned by a previous call to
+/// indicate that there is more data available." (`DescribeAlarmsInput$NextToken`), "The token
+/// returned from a previous call to indicate where to continue retrieving results."
+/// (`ListAlarmMuteRulesInput$NextToken`), "The token that marks the start of the next batch of
+/// returned results." (`DescribeAlarmsOutput$NextToken`) — so a request asks for the beginning
+/// of the enumeration, for the item a cursor names, or for the position PAST its last item,
+/// which is the page a walk that has already delivered everything asks for.
+///
+/// Shared by every listing of this service that SERVES a token it cannot read instead of
+/// refusing one, so one rule decides what such a token does: a token is the mark a previous
+/// page left of how far it got, and one this listing cannot locate in its own enumeration is
+/// the mark of a walk it cannot resume — the recorded answer is the EXHAUSTED page, no items
+/// and no token, rather than a restart that would deliver items a second time and never
+/// terminate. A listing that refuses such a token instead reads the cursor itself
+/// ([`decode_page_token`]) and words the refusal its own model declares
+/// ([`invalid_next_token_message`]).
+pub enum ResumedAt {
+    /// The beginning: what a request carrying no token at all asks for.
+    TheFirstItem,
+    /// The item the token's cursor names — the one the page that minted it stopped before, so
+    /// the continuation delivers that item and what follows it.
+    TheItemNamed(String),
+    /// The position past the last item: the page a walk this listing cannot resume asks for,
+    /// which holds no item and owes no token ([`ResumedAt::page_of`]).
+    TheEndOfTheListing,
 }
 
-/// How a listing of this service's ALARM HISTORY refuses a `NextToken` it cannot resume from:
-/// the fixed text of the class, then the value the request carried.
+impl ResumedAt {
+    /// Which of the three `token` asks for.
+    ///
+    /// An EMPTY `NextToken` is no token at all and asks for the first page, the one rule every
+    /// paginated read of this service shares ([`requested_page`]). A value this listing did not
+    /// mint carries no cursor of this enumeration ([`decode_page_token`]), so it cannot be
+    /// located in it: what it marks is a walk already carried past the items this listing
+    /// holds, which is its end.
+    #[must_use]
+    pub fn of(token: Option<&str>) -> Self {
+        match requested_page(token) {
+            None => Self::TheFirstItem,
+            Some(token) => match decode_page_token(token) {
+                Some(cursor) => Self::TheItemNamed(cursor),
+                None => Self::TheEndOfTheListing,
+            },
+        }
+    }
+
+    /// The page this position asks for, cut out of `selected` — the whole selection in the
+    /// listing's own order — at the size the request asked for, paired with the token the walk
+    /// owes after it. `key` is an item's cursor key, the value `selected` is ordered by.
+    ///
+    /// The cursor is the key of the item the NEXT page starts at, so a token is owed only while
+    /// an item is left over beyond the page just cut: the last page carrying items carries no
+    /// token, and the page asked for past the end of the selection carries neither items nor a
+    /// token. Every page a walk is served therefore holds only items it has not delivered yet.
+    #[must_use]
+    pub fn page_of<'a, T>(
+        &self,
+        selected: &'a [T],
+        page_size: usize,
+        key: impl Fn(&T) -> &str,
+    ) -> ListingPage<'a, T> {
+        // The listing's own order is the caller's — a key is both the paging order and the
+        // cursor — so the position is located in that order: the page starts at the first item
+        // whose key does not sort before the cursor.
+        let from = match self {
+            Self::TheFirstItem => 0,
+            Self::TheItemNamed(cursor) => {
+                selected.partition_point(|item| key(item) < cursor.as_str())
+            }
+            Self::TheEndOfTheListing => selected.len(),
+        };
+        let remainder = selected.get(from..).unwrap_or_default();
+        let items = remainder.get(..page_size).unwrap_or(remainder);
+        let next_token = remainder
+            .get(page_size)
+            .map(|item| encode_page_token(key(item)));
+        ListingPage { items, next_token }
+    }
+}
+
+/// One page of a listing of this service: the items it delivers and the token the walk owes
+/// after it ([`ResumedAt::page_of`]).
+pub struct ListingPage<'a, T> {
+    /// The items this page delivers, at most as many as the request asked for.
+    pub items: &'a [T],
+    /// The cursor the page after this one resumes from: "If this field is absent, there are no
+    /// more results to retrieve." (`ListAlarmMuteRulesOutput$NextToken`).
+    pub next_token: Option<String>,
+}
+
+/// How a listing of this service that quotes an unusable `NextToken` refuses one it cannot
+/// resume from: the fixed text of the class, then the value the request carried.
 ///
 /// The token is the one VARIABLE part of the sentence — it is the value at fault, and quoting it
 /// is what tells a caller which of the tokens it is holding was not accepted — so the sentence is
 /// built from the request rather than written out per operation.
 ///
-/// WHICH listings state it this way is a property of the operation, and three of this service's
-/// listings state the same class WITHOUT the token: the metric-stream listing, the alarm mute
-/// rule listing and the alarm contributor listing each carry the bare sentence their own
-/// recordings show (`crate::ops::list_metric_streams`,
-/// `crate::ops::list_alarm_mute_rules`, `crate::ops::describe_alarm_contributors`), the
-/// Contributor Insights listings their coded one
-/// ([`insight_rule_records::invalid_page_token_message`]), and the alarm listing none at all
-/// because it serves the first page instead ([`resumable_page`]). So this is the sentence of
-/// the listings recorded quoting the token, not a fourth wording of one class.
+/// WHICH listings state it this way is a property of the operation, and one of this service's
+/// listings states the same class WITHOUT the token: the metric-stream listing carries the bare
+/// sentence its own recordings show (`crate::ops::list_metric_streams`), the Contributor Insights
+/// listings their coded one ([`insight_rule_records::invalid_page_token_message`]), and two reads
+/// refuse such a token not at all because they serve a page instead: the alarm listing and the
+/// alarm mute rule listing both read it as the position past their last item and serve the
+/// exhausted page ([`ResumedAt`]). So this
+/// is the sentence of the reads recorded quoting
+/// the token — the alarm HISTORY listing and the alarm CONTRIBUTOR read
+/// (`crate::ops::describe_alarm_contributors`) — not a fourth wording of one class.
 #[must_use]
 pub fn invalid_next_token_message(token: &str) -> String {
     format!("{INVALID_NEXT_TOKEN}{token}")
@@ -3157,17 +3510,6 @@ pub const LOW_SAMPLE_COUNT_PERCENTILE_OPTIONS: [&str; 2] = ["evaluate", "ignore"
 /// are suppressed because the suppressor alarm is in `ALARM`" (`CompositeAlarm$ActionsSuppressedBy`).
 pub const ACTIONS_SUPPRESSED_BY_ALARM: &str = "Alarm";
 
-/// How long after a write a composite alarm's rule evaluation is owed.
-///
-/// `PutCompositeAlarm` creates an alarm in `INSUFFICIENT_DATA` and documents that "the alarm
-/// is then evaluated and its state is set appropriately", so the evaluated state is NOT due
-/// at the instant of the write: a caller reading straight after the write still sees the
-/// `INSUFFICIENT_DATA` the write left behind. CloudWatch publishes no duration for that
-/// gap, so this span is the emulator's own choice inside the framework's 250-750 ms window
-/// for a transition the clock owes, and it is never slept on \u2014 the due instant is stored and
-/// the evaluation is materialised by the first call that happens at or after it.
-pub const COMPOSITE_EVALUATION_DELAY_SECS: f64 = 0.5;
-
 /// The modelled maximum length of `StateReasonData`: `CompositeAlarm$StateReasonData` and
 /// `MetricAlarm$StateReasonData` both target `StateReasonData`, a string with
 /// `@length 0..4000`.
@@ -3324,15 +3666,57 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
         if !count.is_finite() || count <= 0.0 {
             return;
         }
-        let datum = StoredDatum {
-            timestamp_secs: now_secs,
-            sample_count: count,
-            sum: count,
-            minimum: 1.0,
-            maximum: 1.0,
-            unit: None,
-            storage_resolution: SELF_METERED_STORAGE_RESOLUTION,
-        };
+        self.store_self_metered(
+            key,
+            StoredDatum {
+                timestamp_secs: now_secs,
+                sample_count: count,
+                sum: count,
+                minimum: 1.0,
+                maximum: 1.0,
+                unit: None,
+                storage_resolution: SELF_METERED_STORAGE_RESOLUTION,
+            },
+            now_secs,
+        );
+    }
+
+    /// Store one RATIO this service publishes about itself into the series `key` names: ONE
+    /// observation of `ratio`, stamped `now_secs`.
+    ///
+    /// The counterpart of [`Self::append_self_metered_count`] for a series whose datapoints are
+    /// not tallies but shares of one measured event — the fraction of a batch of work that
+    /// failed, say — so a `Maximum` over a window is the worst share that window saw and an
+    /// `Average` is the mean share over the events it held. ZERO is a measurement like any
+    /// other here: an event that failed none of its work observed a share of nothing, which is
+    /// what tells a healthy publisher from one that has published nothing at all.
+    ///
+    /// Everything else is [`Self::append_self_metered_count`]'s: the reserved namespaces no
+    /// caller may publish into, the unit a bare number carries ([`UNIT_NONE`]), and the
+    /// evaluation of an alarm over the series becoming due because a datapoint arrived in it.
+    pub fn append_self_metered_ratio(&mut self, key: MetricKey, ratio: f64, now_secs: f64) {
+        if !ratio.is_finite() || ratio < 0.0 {
+            return;
+        }
+        self.store_self_metered(
+            key,
+            StoredDatum {
+                timestamp_secs: now_secs,
+                sample_count: 1.0,
+                sum: ratio,
+                minimum: ratio,
+                maximum: ratio,
+                unit: None,
+                storage_resolution: SELF_METERED_STORAGE_RESOLUTION,
+            },
+            now_secs,
+        );
+    }
+
+    /// Store one datapoint of the telemetry this service publishes about itself, and make the
+    /// alarms watching that series due — the one write both self-metering seams above make, so
+    /// a count and a ratio cannot be stored or watched differently.
+    fn store_self_metered(&mut self, key: MetricKey, datum: StoredDatum, now_secs: f64) {
         let watched = key.clone();
         if self.append_datapoints(key, vec![datum]).is_err() {
             return;
@@ -3441,7 +3825,15 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
                         })
                 })
             });
-            if grades {
+            // A Metrics Insights query names no series: it SELECTS them out of the store, so a
+            // datapoint of any series its query selects is a datapoint such an alarm would grade
+            // — and it names no unit, so every unit of that series counts.
+            let selects = || {
+                alarm_evaluation::watched_insights_query(&stored.alarm).is_some_and(|query| {
+                    written.iter().any(|series| query.selects(&series.key))
+                })
+            };
+            if grades || selects() {
                 stored.evaluation_due_secs = stored
                     .evaluation_due_secs
                     .min(due)
@@ -3453,19 +3845,16 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// Make every COMPOSITE alarm whose rule reads the alarm `name` DUE for evaluation at
     /// `now_secs`.
     ///
-    /// A composite alarm's state is its rule over the states of the alarms the rule names, so
-    /// its evaluation is owed from the moment one of those states changes — a span later
-    /// ([`COMPOSITE_EVALUATION_DELAY_SECS`], the same span its own write owes it), the same
-    /// principle as [`Self::make_alarms_due`] for the datapoints a metric alarm reads. The
-    /// clock the call that materialised the child's transition started is then what materialises
-    /// the parent's and delivers the actions the parent's transition fires, rather than
-    /// whatever call happens to read the parent next. A composite alarm no rule input touched
-    /// keeps the instant it carries.
+    /// A composite alarm's state is its rule over the states of the alarms the rule names — a
+    /// value DERIVED from them rather than a transition a clock owes — and it "is evaluated
+    /// continuously" from them, so its evaluation is owed from the moment one of those states
+    /// changes rather than a span after it: the call that materialised the child's transition
+    /// materialises the parent's too and delivers the actions it fires. A composite alarm no
+    /// rule input touched keeps the instant it carries.
     pub fn make_parents_due(&mut self, name: &str, now_secs: f64) {
-        let due = now_secs + COMPOSITE_EVALUATION_DELAY_SECS;
         for stored in self.composite_alarms.values_mut() {
             if stored.child_names.iter().any(|child| child == name) {
-                stored.evaluation_due_secs = stored.evaluation_due_secs.min(due);
+                stored.evaluation_due_secs = stored.evaluation_due_secs.min(now_secs);
             }
         }
     }
@@ -3487,104 +3876,6 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
         } else {
             None
         }
-    }
-
-    /// Turn the ACTIONS of every alarm `names` names on or off, whatever kind of alarm each
-    /// one is, reporting back the names this store holds no alarm for.
-    ///
-    /// "Indicates whether actions should be executed during any changes to the alarm state"
-    /// (`MetricAlarm$ActionsEnabled`) — the one member `EnableAlarmActions` ("Enables the
-    /// actions for the specified alarms.") and `DisableAlarmActions` ("Disables the actions
-    /// for the specified alarms. When an alarm's actions are disabled, the alarm actions do
-    /// not execute when the alarm state changes.") write, so both operations share this one
-    /// writer and neither can drift from the other. Every kind of alarm carries the member,
-    /// so a name of any kind is written.
-    ///
-    /// A write that CHANGES the member is a configuration update: it stamps
-    /// `AlarmConfigurationUpdatedTimestamp`, records the `ConfigurationUpdate` history item
-    /// every other configuration write records, and — like every other configuration write —
-    /// hands the alarm's state back to its own evaluation, which becomes due a span later ("the
-    /// alarm is then evaluated and its state is set appropriately", `PutMetricAlarm`; "It is
-    /// also reevaluated if you update its configuration", `SetAlarmState` on a composite
-    /// alarm). So a state a caller forced does not outlive a reconfiguration of the alarm it
-    /// was forced on. Asking for the setting an alarm already has changes nothing, so it
-    /// records nothing and re-evaluates nothing either.
-    pub fn set_actions_enabled(
-        &mut self,
-        names: &[String],
-        enabled: bool,
-        now_secs: f64,
-    ) -> Vec<String> {
-        // A name the request repeats names ONE alarm, so the deduplicated list is walked: the
-        // second mention would otherwise find the member already written and report the alarm
-        // as unchanged twice.
-        let mut named: Vec<&str> = names.iter().map(String::as_str).collect();
-        named.sort_unstable();
-        named.dedup();
-
-        let mut unknown: Vec<String> = Vec::new();
-        // When a configuration write re-evaluates the alarm it touched: the same span after the
-        // write as every other transition this store's clock owes, so a caller reading straight
-        // back still sees the state the write found.
-        let due = now_secs + alarm_evaluation::EVALUATION_DELAY_SECS;
-        // The history items the writes owe, recorded once the store is no longer borrowed by
-        // the alarm each one belongs to.
-        let mut records: Vec<(String, &'static str, String)> = Vec::new();
-        for name in named {
-            if let Some(stored) = self.alarms.get_mut(name) {
-                if stored.alarm.actions_enabled == Some(enabled) {
-                    continue;
-                }
-                let previous = stored.alarm.clone();
-                stored.alarm.actions_enabled = Some(enabled);
-                stored.alarm.alarm_configuration_updated_timestamp = Some(to_timestamp(now_secs));
-                stored.evaluation_due_secs = stored.evaluation_due_secs.min(due);
-                let data = configuration_update_history_data(Some(&previous), &stored.alarm);
-                records.push((name.to_string(), ALARM_TYPE_METRIC, data));
-            } else if let Some(stored) = self.composite_alarms.get_mut(name) {
-                if stored.alarm.actions_enabled == Some(enabled) {
-                    continue;
-                }
-                let previous = stored.alarm.clone();
-                stored.alarm.actions_enabled = Some(enabled);
-                stored.alarm.alarm_configuration_updated_timestamp = Some(to_timestamp(now_secs));
-                stored.evaluation_due_secs = stored.evaluation_due_secs.min(due);
-                // "It is also reevaluated if you update its configuration" (`SetAlarmState`) —
-                // so the rule, not the force, owns this alarm's state from that evaluation on.
-                stored.forced_child_states = None;
-                let data =
-                    composite_configuration_update_history_data(Some(&previous), &stored.alarm);
-                records.push((name.to_string(), ALARM_TYPE_COMPOSITE, data));
-            } else if let Some(stored) = self.log_alarms.get_mut(name) {
-                if stored.alarm.actions_enabled == Some(enabled) {
-                    continue;
-                }
-                let previous = stored.alarm.clone();
-                stored.alarm.actions_enabled = Some(enabled);
-                stored.alarm.alarm_configuration_updated_timestamp = Some(to_timestamp(now_secs));
-                let data = log_configuration_update_history_data(Some(&previous), &stored.alarm);
-                records.push((name.to_string(), ALARM_TYPE_LOG, data));
-            } else {
-                unknown.push(name.to_string());
-            }
-        }
-        for (name, kind, data) in records {
-            self.record_history(
-                &name,
-                now_secs,
-                AlarmHistoryItem {
-                    alarm_name: Some(name.clone()),
-                    alarm_contributor_id: None,
-                    alarm_type: Some(kind.to_string()),
-                    timestamp: Some(to_timestamp(now_secs)),
-                    history_item_type: Some("ConfigurationUpdate".to_string()),
-                    history_summary: Some(configuration_update_history_summary(&name, true)),
-                    history_data: Some(data),
-                    alarm_contributor_attributes: None,
-                },
-            );
-        }
-        unknown
     }
 
     /// How many alarms this store holds, counting every kind.
@@ -3800,215 +4091,6 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
             .is_some_and(|data| !data.is_empty())
     }
 
-    /// Materialise every composite-alarm rule evaluation the clock has already made due.
-    ///
-    /// A composite alarm's state is not a value a caller writes: it is "the rule that this
-    /// alarm uses to evaluate its alarm state" (`CompositeAlarm$AlarmRule`) applied to the
-    /// states of the alarms the rule references, so it is COMPUTED here from the alarms the
-    /// store holds. The write is one the clock owed: each evaluation becomes due
-    /// [`COMPOSITE_EVALUATION_DELAY_SECS`] after the call that configured the alarm, and
-    /// from then on the outcome depends only on the stored alarm states — so whichever call
-    /// materialises it, every later caller sees the same thing.
-    pub fn evaluate_composite_alarms(
-        &mut self,
-        now_secs: f64,
-        budget: &mut alarm_evaluation::EvaluationBudget,
-    ) {
-        // A composite alarm's rule can reference another composite alarm, so one alarm's new
-        // state can change its parent's outcome too; one pass settles one level of that
-        // chain. The number of passes is bounded by [`MAX_COMPOSITE_EVALUATION_PASSES`] as
-        // well as by the number of composite alarms, and the NODES one call may evaluate are
-        // bounded by [`MAX_COMPOSITE_EVALUATION_NODES`] — so the work ONE call can do is
-        // bounded whatever the store holds, rather than growing with the alarms times the size
-        // of their rules. An evaluation the budget stops is not answered wrongly, only
-        // settled later: it stays due, and the next call carries it (the evaluation is
-        // idempotent). The pass bound is also what stops a CYCLE of composite alarms: "the
-        // evaluation of composite alarms stops if CloudWatch detects a cycle in the
-        // evaluation path."
-        // The composite alarms are a PASS of their own, owed its first evaluation whatever the
-        // metric-alarm pass before it has already spent
-        // ([`alarm_evaluation::EvaluationBudget::start_pass`]), so a store whose metric alarms
-        // keep one request busy cannot leave its composite alarms in the state their last
-        // write left behind.
-        budget.start_pass();
-        let passes = self
-            .composite_alarms
-            .len()
-            .min(MAX_COMPOSITE_EVALUATION_PASSES);
-        let mut nodes = MAX_COMPOSITE_EVALUATION_NODES;
-        for _ in 0..passes {
-            if budget.spent()
-                || !self.evaluate_composite_alarms_once(now_secs, &mut nodes, budget)
-                || nodes == 0
-            {
-                break;
-            }
-        }
-    }
-
-    /// One evaluation pass over every composite alarm, reporting whether any alarm's state
-    /// value changed. Alarms are visited in the order their evaluations came due
-    /// ([`alarm_evaluation::due_order`]), and the pass stops as soon as `nodes` or the
-    /// request's own `budget` is spent.
-    ///
-    /// Only an alarm whose evaluation the clock has already made DUE is charged, so the one
-    /// evaluation a pass is owed is spent on an alarm that has one to settle rather than on
-    /// whichever name happens to come first.
-    fn evaluate_composite_alarms_once(
-        &mut self,
-        now_secs: f64,
-        nodes: &mut usize,
-        budget: &mut alarm_evaluation::EvaluationBudget,
-    ) -> bool {
-        let ordered = alarm_evaluation::due_order(
-            self.composite_alarms
-                .iter()
-                .map(|(name, stored)| (name.as_str(), stored.evaluation_due_secs)),
-        );
-        let mut changed = false;
-        for name in ordered {
-            if *nodes == 0 || budget.spent() {
-                break;
-            }
-            if !self.composite_alarm_evaluation_due(&name, now_secs) {
-                continue;
-            }
-            budget.charge_alarm();
-            changed |= self.evaluate_composite_alarm(&name, now_secs, nodes);
-            budget.settled_one();
-        }
-        changed
-    }
-
-    /// Whether the composite alarm `name` has an evaluation the clock has already made due.
-    fn composite_alarm_evaluation_due(&self, name: &str, now_secs: f64) -> bool {
-        self.composite_alarms
-            .get(name)
-            .is_some_and(|stored| now_secs >= stored.evaluation_due_secs)
-    }
-
-    /// Evaluate ONE composite alarm, reporting whether its state value changed.
-    ///
-    /// The alarm's rule nodes are charged to `budget`, and an alarm whose evaluation the
-    /// remaining budget cannot pay for is left for a later call.
-    fn evaluate_composite_alarm(
-        &mut self,
-        name: &str,
-        now_secs: f64,
-        budget: &mut usize,
-    ) -> bool {
-        // Everything this evaluation reads is read before anything is written.
-        let Some(stored) = self.composite_alarms.get(name) else {
-            return false;
-        };
-        if now_secs < stored.evaluation_due_secs {
-            return false;
-        }
-        // A rule carries at least one node, so every evaluation costs something and the
-        // budget always advances.
-        let cost = stored.rule_nodes.max(1);
-        if cost > *budget {
-            return false;
-        }
-        *budget -= cost;
-        let rule = &stored.rule;
-        let previous = AlarmStateSnapshot::of_composite_alarm(&stored.alarm);
-        let forced = stored.forced_child_states.clone();
-        let suppressor = stored.alarm.actions_suppressor.clone();
-        let child_states = self.child_alarm_states(&stored.child_names);
-        // The pairs the forced-state snapshot is compared against: a state a caller forced
-        // stands until a CHILD's state changes, which is what this comparison detects.
-        let children: Vec<(String, Option<String>)> = child_states
-            .iter()
-            .map(|child| (child.name.clone(), child.state_value.clone()))
-            .collect();
-        // "It returns to its actual state only once any of its children alarms change state."
-        // (`SetAlarmState`) — until then the state a caller forced stands.
-        let forced_stands = forced.is_some_and(|snapshot| snapshot == children);
-        let evaluated = rule.evaluate(&|reference| self.alarm_state_value(reference));
-        // "Actions will be suppressed if the suppressor alarm is in the ALARM state."
-        // (`CompositeAlarm$ActionsSuppressor`) — a reported fact about the suppressor's
-        // current state, so it is derived here rather than stored by the writer.
-        let suppressed = suppressor
-            .as_deref()
-            .filter(|suppressor| {
-                self.alarm_state_value(suppressor).as_deref() == Some(ALARM_STATE_ALARM)
-            })
-            .map(|suppressor| {
-                format!(
-                    "Actions suppressed by alarm {}",
-                    alarm_rule_reference_name(suppressor)
-                )
-            });
-
-        let state = if evaluated {
-            ALARM_STATE_ALARM
-        } else {
-            ALARM_STATE_OK
-        };
-        let summary = format!(
-            "Alarm updated from {} to {state}",
-            previous
-                .state_value
-                .as_deref()
-                .unwrap_or(ALARM_STATE_INSUFFICIENT_DATA)
-        );
-
-        let Some(stored) = self.composite_alarms.get_mut(name) else {
-            return false;
-        };
-        stored.alarm.actions_suppressed_by = suppressed
-            .as_ref()
-            .map(|_| ACTIONS_SUPPRESSED_BY_ALARM.to_string());
-        stored.alarm.actions_suppressed_reason = suppressed;
-        if forced_stands {
-            return false;
-        }
-        // The evaluated state has taken over from any state a caller forced.
-        stored.forced_child_states = None;
-        if stored.alarm.state_value.as_deref() == Some(state) {
-            return false;
-        }
-        stored.alarm.state_value = Some(state.to_string());
-        stored.alarm.state_reason = Some(composite_state_reason(
-            latest_child_transition(&child_states),
-            evaluated,
-            state,
-        ));
-        stored.alarm.state_reason_data = Some(composite_state_reason_data(&child_states));
-        stored.alarm.state_updated_timestamp = Some(to_timestamp(now_secs));
-        // "The timestamp of the last change to the alarm's StateValue."
-        // (`CompositeAlarm$StateTransitionedTimestamp`) — this call changed it.
-        stored.alarm.state_transitioned_timestamp = Some(to_timestamp(now_secs));
-        let updated = AlarmStateSnapshot::of_composite_alarm(&stored.alarm);
-        // The actions this transition fires, queued for the call that materialised it to
-        // deliver: "the actions to execute when this alarm transitions to the ALARM state"
-        // holds for a composite alarm exactly as it does for a metric alarm.
-        let notification = alarm_actions::AlarmNotification::of_composite_transition(
-            &stored.alarm,
-            &child_states,
-            &previous,
-            now_secs,
-        );
-        let item = AlarmHistoryItem {
-            alarm_name: Some(name.to_string()),
-            alarm_contributor_id: None,
-            alarm_type: Some(ALARM_TYPE_COMPOSITE.to_string()),
-            timestamp: Some(to_timestamp(now_secs)),
-            history_item_type: Some("StateUpdate".to_string()),
-            history_summary: Some(summary),
-            history_data: Some(state_transition_history_data(&previous, &updated)),
-            alarm_contributor_attributes: None,
-        };
-        self.record_history(name, now_secs, item);
-        // This alarm's new state is an input to every composite alarm whose rule reads it, so
-        // their evaluations are owed from this instant too.
-        self.make_parents_due(name, now_secs);
-        if let Some(notification) = notification {
-            self.enqueue_notification(notification, now_secs);
-        }
-        true
-    }
 }
 
 /// One child of a composite alarm's rule, as the parent's explanation of its own state and
@@ -4169,753 +4251,6 @@ fn newest_sequence(history: &[StoredHistoryItem]) -> u64 {
 /// modelled limit error.
 #[derive(Debug, Clone, Copy)]
 pub struct AtCapacity;
-
-// ---------------------------------------------------------------------------
-// Alarm history documents (`AlarmHistoryItem$HistoryData`)
-// ---------------------------------------------------------------------------
-//
-// Every history item an alarm writer records carries `HistoryData`: "Data about the alarm, in
-// JSON format." (`smithy_query(query="shape",shape="AlarmHistoryItem")`), a `HistoryData`
-// string with `@length 1..4095`. It is the JSON record of the change the item reports, so it
-// is built HERE, from the alarm as the store holds it before and after the write, and shared
-// by every writer — one definition, so two writers cannot record two different shapes of
-// document.
-
-/// The modelled maximum length of one history document: `AlarmHistoryItem$HistoryData` targets
-/// `HistoryData`, a string with `@length 1..4095`.
-pub const MAX_HISTORY_DATA_LEN: usize = 4095;
-
-/// The schema version every history document this service records declares, so a consumer can
-/// tell which layout it is reading.
-const HISTORY_DATA_VERSION: &str = "1.0";
-
-/// A history document's `type` for an alarm the call CREATED.
-const CONFIGURATION_CREATE: &str = "Create";
-
-/// A history document's `type` for an alarm the call OVERWROTE.
-const CONFIGURATION_UPDATE: &str = "Update";
-
-/// One alarm's state, as a history document records it.
-///
-/// The three state members EVERY kind of alarm carries, so one definition of a transition
-/// document serves the metric alarms `SetAlarmState` writes and the composite alarms whose
-/// state the rule evaluation writes, and the two cannot record two different shapes of
-/// document.
-#[derive(Debug, Clone, Default)]
-pub struct AlarmStateSnapshot {
-    /// The alarm's `StateValue`.
-    pub state_value: Option<String>,
-    /// The alarm's `StateReason`.
-    pub state_reason: Option<String>,
-    /// The alarm's `StateReasonData`.
-    pub state_reason_data: Option<String>,
-    /// WHEN the alarm last reported this state, as its `StateUpdatedTimestamp` stood — which is
-    /// the instant a state-change event names for the state a transition moved the alarm OUT of
-    /// ([`alarm_actions::state_change_events`]). Not part of the history document: a transition
-    /// record names the two states, and the item carries the instant of the transition itself.
-    pub state_updated_secs: Option<f64>,
-}
-
-impl AlarmStateSnapshot {
-    /// One metric alarm's state.
-    pub fn of_metric_alarm(alarm: &MetricAlarm) -> Self {
-        Self {
-            state_value: alarm.state_value.clone(),
-            state_reason: alarm.state_reason.clone(),
-            state_reason_data: alarm.state_reason_data.clone(),
-            state_updated_secs: alarm.state_updated_timestamp.as_ref().map(from_timestamp),
-        }
-    }
-
-    /// One composite alarm's state.
-    pub fn of_composite_alarm(alarm: &CompositeAlarm) -> Self {
-        Self {
-            state_value: alarm.state_value.clone(),
-            state_reason: alarm.state_reason.clone(),
-            state_reason_data: alarm.state_reason_data.clone(),
-            state_updated_secs: alarm.state_updated_timestamp.as_ref().map(from_timestamp),
-        }
-    }
-
-    /// One log alarm's state.
-    pub fn of_log_alarm(alarm: &LogAlarm) -> Self {
-        Self {
-            state_value: alarm.state_value.clone(),
-            state_reason: alarm.state_reason.clone(),
-            state_reason_data: alarm.state_reason_data.clone(),
-            state_updated_secs: alarm.state_updated_timestamp.as_ref().map(from_timestamp),
-        }
-    }
-}
-
-/// The JSON record of a state transition: the alarm's state before and after the write.
-///
-/// A consumer of alarm history reads the state a transition moved the alarm to out of this
-/// document (`HistoryData` → `newState` → `stateValue`), which is why both states are named
-/// rather than only the reason text the summary already carries.
-pub fn state_transition_history_data(
-    previous: &AlarmStateSnapshot,
-    updated: &AlarmStateSnapshot,
-) -> String {
-    // `StateReasonData` is itself up to 4000 characters, so two of them need not fit the
-    // modelled bound: the second candidate is the same document without them, which always
-    // does (a state value plus two reasons of at most 1023 each).
-    bounded_history_data(&[
-        transition_document(previous, updated, true),
-        transition_document(previous, updated, false),
-    ])
-}
-
-/// The JSON record of a metric alarm's state transition.
-pub fn state_update_history_data(previous: &MetricAlarm, updated: &MetricAlarm) -> String {
-    state_transition_history_data(
-        &AlarmStateSnapshot::of_metric_alarm(previous),
-        &AlarmStateSnapshot::of_metric_alarm(updated),
-    )
-}
-
-/// The JSON record of a configuration write: the alarm the call stored, and the configuration
-/// it replaced when the call overwrote an alarm that already existed.
-///
-/// Takes the configuration documents rather than an alarm, so the metric-alarm and
-/// composite-alarm writers share one record layout and one length bound.
-fn configuration_history_data(
-    previous: Option<Value>,
-    updated: Value,
-    alarm_name: Option<&str>,
-) -> String {
-    let (kind, stored_member) = match previous {
-        Some(_) => (CONFIGURATION_UPDATE, "updatedAlarm"),
-        None => (CONFIGURATION_CREATE, "createdAlarm"),
-    };
-    let heading = |document: Value| -> Value {
-        Value::Object(
-            [
-                ("version".to_string(), Value::from(HISTORY_DATA_VERSION)),
-                ("type".to_string(), Value::from(kind)),
-                (stored_member.to_string(), document),
-            ]
-            .into_iter()
-            .collect(),
-        )
-    };
-    // An alarm's configuration is itself unbounded in the modelled sense (up to 20 metric
-    // queries, each with an expression of up to 2048 characters, or a rule of up to 10240),
-    // so the candidates drop fidelity in order: both configurations, then only the stored
-    // one, then the name of the alarm the item already belongs to — which always fits.
-    let mut full = heading(updated.clone());
-    if let (Some(previous), Value::Object(members)) = (previous, &mut full) {
-        members.insert("originalAlarm".to_string(), previous);
-    }
-    bounded_history_data(&[
-        full,
-        heading(updated),
-        heading(Value::Object(
-            [(
-                "alarmName".to_string(),
-                alarm_name.map_or(Value::Null, Value::from),
-            )]
-            .into_iter()
-            .collect(),
-        )),
-    ])
-}
-
-/// The `HistorySummary` of a `ConfigurationUpdate` item: "A summary of the alarm history, in
-/// text format." (`AlarmHistoryItem$HistorySummary`).
-///
-/// A summary NAMES the alarm it is about, in double quotes, and says what the write did to it:
-/// a write that stored an alarm of a name the store held none of CREATED it, and one that
-/// replaced an alarm that already existed UPDATED it. The name is the variable part, so the one
-/// reading of that wording is shared by every writer that records such an item, whatever kind of
-/// alarm it writes — a page of history that mixes several alarms (`DescribeAlarmHistory` can be
-/// called with no `AlarmName`) attributes each item to its own alarm from the summary alone.
-///
-/// Bounded like every other summary this store writes: an alarm name is `@length 1..255`
-/// (`AlarmName`) while the summary holding it is `@length 1..255` too, so a name long enough to
-/// overrun the bound is cut at it rather than dropping the whole summary.
-pub fn configuration_update_history_summary(alarm_name: &str, is_update: bool) -> String {
-    let what_the_write_did = if is_update { "updated" } else { "created" };
-    alarm_actions::bounded(format!("Alarm \"{alarm_name}\" {what_the_write_did}"))
-}
-
-/// The JSON record of a METRIC alarm's configuration write.
-pub fn configuration_update_history_data(
-    previous: Option<&MetricAlarm>,
-    updated: &MetricAlarm,
-) -> String {
-    configuration_history_data(
-        previous.map(alarm_configuration_document),
-        alarm_configuration_document(updated),
-        updated.alarm_name.as_deref(),
-    )
-}
-
-/// The JSON record of a COMPOSITE alarm's configuration write.
-pub fn composite_configuration_update_history_data(
-    previous: Option<&CompositeAlarm>,
-    updated: &CompositeAlarm,
-) -> String {
-    configuration_history_data(
-        previous.map(composite_alarm_configuration_document),
-        composite_alarm_configuration_document(updated),
-        updated.alarm_name.as_deref(),
-    )
-}
-
-/// The JSON record of a LOG alarm's configuration write.
-pub fn log_configuration_update_history_data(
-    previous: Option<&LogAlarm>,
-    updated: &LogAlarm,
-) -> String {
-    configuration_history_data(
-        previous.map(log_alarm_configuration_document),
-        log_alarm_configuration_document(updated),
-        updated.alarm_name.as_deref(),
-    )
-}
-
-/// A log alarm's configuration as a history document records it: every configuration member
-/// the alarm carries, under the model's member name in lower camel case, and only those it
-/// carries. The state members are NOT part of it, for the same reason they are not part of a
-/// metric alarm's: "If you call this operation with the name of an existing log alarm, the
-/// operation replaces the previous configuration of that alarm." (`PutLogAlarm`), so a
-/// configuration write records configuration only.
-///
-/// `pub(crate)` for the reason [`alarm_configuration_document`] gives.
-pub(crate) fn log_alarm_configuration_document(alarm: &LogAlarm) -> Value {
-    let mut config = Map::new();
-    insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
-    insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));
-    insert_member(
-        &mut config,
-        "alarmDescription",
-        json_text(&alarm.alarm_description),
-    );
-    insert_member(
-        &mut config,
-        "actionsEnabled",
-        alarm.actions_enabled.map(Value::from),
-    );
-    insert_member(&mut config, "okActions", json_strings(&alarm.ok_actions));
-    insert_member(
-        &mut config,
-        "alarmActions",
-        json_strings(&alarm.alarm_actions),
-    );
-    insert_member(
-        &mut config,
-        "insufficientDataActions",
-        json_strings(&alarm.insufficient_data_actions),
-    );
-    insert_member(
-        &mut config,
-        "scheduledQueryConfiguration",
-        alarm
-            .scheduled_query_configuration
-            .as_ref()
-            .map(scheduled_query_configuration_document),
-    );
-    insert_member(
-        &mut config,
-        "queryResultsToEvaluate",
-        alarm.query_results_to_evaluate.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "queryResultsToAlarm",
-        alarm.query_results_to_alarm.map(Value::from),
-    );
-    insert_member(&mut config, "threshold", alarm.threshold.map(Value::from));
-    insert_member(
-        &mut config,
-        "comparisonOperator",
-        json_text(&alarm.comparison_operator),
-    );
-    insert_member(
-        &mut config,
-        "treatMissingData",
-        json_text(&alarm.treat_missing_data),
-    );
-    insert_member(
-        &mut config,
-        "actionLogLineCount",
-        alarm.action_log_line_count.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "actionLogLineRoleArn",
-        json_text(&alarm.action_log_line_role_arn),
-    );
-    insert_member(
-        &mut config,
-        "warmUpConfiguration",
-        alarm
-            .warm_up_configuration
-            .as_ref()
-            .map(warm_up_configuration_document),
-    );
-    insert_member(
-        &mut config,
-        "actionConfiguration",
-        alarm
-            .action_configuration
-            .as_ref()
-            .map(action_configuration_document),
-    );
-    Value::Object(config)
-}
-
-/// A log alarm's `ScheduledQueryConfiguration` as a history document records it.
-fn scheduled_query_configuration_document(configuration: &ScheduledQueryConfiguration) -> Value {
-    let mut document = Map::new();
-    document.insert(
-        "queryString".to_string(),
-        Value::from(configuration.query_string.clone()),
-    );
-    insert_member(
-        &mut document,
-        "logGroupIdentifiers",
-        json_strings(&configuration.log_group_identifiers),
-    );
-    insert_member(&mut document, "queryARN", json_text(&configuration.query_arn));
-    document.insert(
-        "scheduledQueryRoleARN".to_string(),
-        Value::from(configuration.scheduled_query_role_arn.clone()),
-    );
-    let schedule = &configuration.schedule_configuration;
-    let mut schedule_document = Map::new();
-    schedule_document.insert(
-        "scheduleExpression".to_string(),
-        Value::from(schedule.schedule_expression.clone()),
-    );
-    schedule_document.insert(
-        "startTimeOffset".to_string(),
-        Value::from(schedule.start_time_offset),
-    );
-    insert_member(
-        &mut schedule_document,
-        "endTimeOffset",
-        schedule.end_time_offset.map(Value::from),
-    );
-    document.insert(
-        "scheduleConfiguration".to_string(),
-        Value::Object(schedule_document),
-    );
-    document.insert(
-        "aggregationExpression".to_string(),
-        Value::from(configuration.aggregation_expression.clone()),
-    );
-    Value::Object(document)
-}
-
-/// A `WarmUpConfiguration` as a history document records it.
-fn warm_up_configuration_document(warm_up: &WarmUpConfiguration) -> Value {
-    let mut document = Map::new();
-    document.insert(
-        "warmUpPeriodDurationInMinutes".to_string(),
-        Value::from(warm_up.warm_up_period_duration_in_minutes),
-    );
-    insert_member(
-        &mut document,
-        "onlyStartEvaluatingAfterWarmUpPeriodEnds",
-        warm_up
-            .only_start_evaluating_after_warm_up_period_ends
-            .map(Value::from),
-    );
-    Value::Object(document)
-}
-
-/// A composite alarm's configuration as a history document records it: every configuration
-/// member the alarm carries, under the model's member name in lower camel case, and only
-/// those it carries. The state members are NOT part of it, for the same reason they are not
-/// part of a metric alarm's: "When you update an existing alarm, its state is left
-/// unchanged" (`PutCompositeAlarm`), so a configuration write records no state.
-///
-/// `pub(crate)` for the reason [`alarm_configuration_document`] gives.
-pub(crate) fn composite_alarm_configuration_document(alarm: &CompositeAlarm) -> Value {
-    let mut config = Map::new();
-    insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
-    insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));
-    insert_member(
-        &mut config,
-        "alarmDescription",
-        json_text(&alarm.alarm_description),
-    );
-    insert_member(&mut config, "alarmRule", json_text(&alarm.alarm_rule));
-    insert_member(
-        &mut config,
-        "actionsEnabled",
-        alarm.actions_enabled.map(Value::from),
-    );
-    insert_member(&mut config, "okActions", json_strings(&alarm.ok_actions));
-    insert_member(&mut config, "alarmActions", json_strings(&alarm.alarm_actions));
-    insert_member(
-        &mut config,
-        "insufficientDataActions",
-        json_strings(&alarm.insufficient_data_actions),
-    );
-    insert_member(
-        &mut config,
-        "actionsSuppressor",
-        json_text(&alarm.actions_suppressor),
-    );
-    insert_member(
-        &mut config,
-        "actionsSuppressorWaitPeriod",
-        alarm.actions_suppressor_wait_period.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "actionsSuppressorExtensionPeriod",
-        alarm.actions_suppressor_extension_period.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "actionConfiguration",
-        alarm
-            .action_configuration
-            .as_ref()
-            .map(action_configuration_document),
-    );
-    Value::Object(config)
-}
-
-/// One state-transition document, with or without the (potentially long) reason data.
-fn transition_document(
-    previous: &AlarmStateSnapshot,
-    updated: &AlarmStateSnapshot,
-    reason_data: bool,
-) -> Value {
-    Value::Object(
-        [
-            ("version".to_string(), Value::from(HISTORY_DATA_VERSION)),
-            (
-                "oldState".to_string(),
-                alarm_state_document(previous, reason_data),
-            ),
-            (
-                "newState".to_string(),
-                alarm_state_document(updated, reason_data),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    )
-}
-
-/// One alarm state as a transition document records it.
-///
-/// `stateReasonData` is itself JSON ("The reason that this alarm is set to this specific state,
-/// in JSON format." — `MetricAlarm$StateReasonData`), so it is embedded as JSON rather than as
-/// a quoted string whenever it parses as JSON.
-fn alarm_state_document(alarm: &AlarmStateSnapshot, reason_data: bool) -> Value {
-    let mut state = Map::new();
-    insert_member(&mut state, "stateValue", json_text(&alarm.state_value));
-    insert_member(&mut state, "stateReason", json_text(&alarm.state_reason));
-    if reason_data {
-        insert_member(
-            &mut state,
-            "stateReasonData",
-            alarm.state_reason_data.as_deref().map(embedded_json),
-        );
-    }
-    Value::Object(state)
-}
-
-/// An alarm's configuration as a history document records it: every configuration member the
-/// alarm carries, under the model's member name in lower camel case, and only those it carries
-/// — a member the alarm does not have is absent from the document, exactly as it is absent
-/// from the alarm. The state members are NOT part of it: "When you update an existing alarm,
-/// its state is left unchanged" (`PutMetricAlarm`), so a configuration write records no state.
-///
-/// `pub(crate)` because it is also what decides whether a write CHANGED an alarm's
-/// configuration at all ([`alarm_configuration_events`]): one record of a configuration serves
-/// both, so a write the history reports as an update cannot be one the event path reports as a
-/// no-op.
-pub(crate) fn alarm_configuration_document(alarm: &MetricAlarm) -> Value {
-    let mut config = Map::new();
-    insert_member(&mut config, "alarmName", json_text(&alarm.alarm_name));
-    insert_member(&mut config, "alarmArn", json_text(&alarm.alarm_arn));
-    insert_member(
-        &mut config,
-        "alarmDescription",
-        json_text(&alarm.alarm_description),
-    );
-    insert_member(
-        &mut config,
-        "actionsEnabled",
-        alarm.actions_enabled.map(Value::from),
-    );
-    insert_member(&mut config, "okActions", json_strings(&alarm.ok_actions));
-    insert_member(
-        &mut config,
-        "alarmActions",
-        json_strings(&alarm.alarm_actions),
-    );
-    insert_member(
-        &mut config,
-        "insufficientDataActions",
-        json_strings(&alarm.insufficient_data_actions),
-    );
-    insert_member(&mut config, "namespace", json_text(&alarm.namespace));
-    insert_member(&mut config, "metricName", json_text(&alarm.metric_name));
-    insert_member(&mut config, "statistic", json_text(&alarm.statistic));
-    insert_member(
-        &mut config,
-        "extendedStatistic",
-        json_text(&alarm.extended_statistic),
-    );
-    insert_member(
-        &mut config,
-        "dimensions",
-        alarm.dimensions.as_deref().map(dimensions_document),
-    );
-    insert_member(&mut config, "period", alarm.period.map(Value::from));
-    insert_member(&mut config, "unit", json_text(&alarm.unit));
-    insert_member(
-        &mut config,
-        "evaluationPeriods",
-        alarm.evaluation_periods.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "datapointsToAlarm",
-        alarm.datapoints_to_alarm.map(Value::from),
-    );
-    insert_member(&mut config, "threshold", alarm.threshold.map(Value::from));
-    insert_member(
-        &mut config,
-        "comparisonOperator",
-        json_text(&alarm.comparison_operator),
-    );
-    insert_member(
-        &mut config,
-        "treatMissingData",
-        json_text(&alarm.treat_missing_data),
-    );
-    insert_member(
-        &mut config,
-        "evaluateLowSampleCountPercentile",
-        json_text(&alarm.evaluate_low_sample_count_percentile),
-    );
-    insert_member(
-        &mut config,
-        "thresholdMetricId",
-        json_text(&alarm.threshold_metric_id),
-    );
-    insert_member(
-        &mut config,
-        "metrics",
-        alarm.metrics.as_deref().map(|queries| {
-            Value::Array(queries.iter().map(metric_query_document).collect())
-        }),
-    );
-    insert_member(
-        &mut config,
-        "evaluationInterval",
-        alarm.evaluation_interval.map(Value::from),
-    );
-    insert_member(
-        &mut config,
-        "evaluationWindow",
-        alarm.evaluation_window.as_ref().map(evaluation_window_document),
-    );
-    insert_member(
-        &mut config,
-        "warmUpConfiguration",
-        alarm
-            .warm_up_configuration
-            .as_ref()
-            .map(warm_up_configuration_document),
-    );
-    insert_member(
-        &mut config,
-        "evaluationCriteria",
-        alarm
-            .evaluation_criteria
-            .as_ref()
-            .map(evaluation_criteria_document),
-    );
-    insert_member(
-        &mut config,
-        "actionConfiguration",
-        alarm
-            .action_configuration
-            .as_ref()
-            .map(action_configuration_document),
-    );
-    Value::Object(config)
-}
-
-/// A dimension list as a history document records it.
-fn dimensions_document(dimensions: &[Dimension]) -> Value {
-    Value::Array(
-        dimensions
-            .iter()
-            .map(|dimension| {
-                Value::Object(
-                    [
-                        ("name".to_string(), Value::from(dimension.name.clone())),
-                        ("value".to_string(), Value::from(dimension.value.clone())),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )
-            })
-            .collect(),
-    )
-}
-
-/// One metric-math query of a `Metrics` alarm as a history document records it.
-fn metric_query_document(query: &MetricDataQuery) -> Value {
-    let mut document = Map::new();
-    document.insert("id".to_string(), Value::from(query.id.clone()));
-    insert_member(&mut document, "expression", json_text(&query.expression));
-    insert_member(&mut document, "label", json_text(&query.label));
-    insert_member(
-        &mut document,
-        "returnData",
-        query.return_data.map(Value::from),
-    );
-    insert_member(&mut document, "period", query.period.map(Value::from));
-    insert_member(&mut document, "accountId", json_text(&query.account_id));
-    insert_member(
-        &mut document,
-        "metricStat",
-        query.metric_stat.as_ref().map(|stat| {
-            let mut metric = Map::new();
-            insert_member(&mut metric, "namespace", json_text(&stat.metric.namespace));
-            insert_member(
-                &mut metric,
-                "metricName",
-                json_text(&stat.metric.metric_name),
-            );
-            insert_member(
-                &mut metric,
-                "dimensions",
-                stat.metric.dimensions.as_deref().map(dimensions_document),
-            );
-            let mut document = Map::new();
-            document.insert("metric".to_string(), Value::Object(metric));
-            document.insert("period".to_string(), Value::from(stat.period));
-            document.insert("stat".to_string(), Value::from(stat.stat.clone()));
-            insert_member(&mut document, "unit", json_text(&stat.unit));
-            Value::Object(document)
-        }),
-    );
-    Value::Object(document)
-}
-
-/// An `EvaluationWindow` union as a history document records it: the one member it carries.
-fn evaluation_window_document(window: &EvaluationWindow) -> Value {
-    let (member, document) = match window {
-        EvaluationWindow::WallClockWindow(wall_clock) => {
-            let mut inner = Map::new();
-            insert_member(&mut inner, "timezone", json_text(&wall_clock.timezone));
-            ("wallClockWindow", Value::Object(inner))
-        }
-        EvaluationWindow::SlidingWindow(_) => ("slidingWindow", Value::Object(Map::new())),
-    };
-    Value::Object([(member.to_string(), document)].into_iter().collect())
-}
-
-/// An `EvaluationCriteria` union as a history document records it.
-fn evaluation_criteria_document(criteria: &EvaluationCriteria) -> Value {
-    let EvaluationCriteria::PromQLCriteria(promql) = criteria;
-    let mut inner = Map::new();
-    inner.insert("query".to_string(), Value::from(promql.query.clone()));
-    insert_member(
-        &mut inner,
-        "pendingPeriod",
-        promql.pending_period.map(Value::from),
-    );
-    insert_member(
-        &mut inner,
-        "recoveryPeriod",
-        promql.recovery_period.map(Value::from),
-    );
-    Value::Object(
-        [("promQLCriteria".to_string(), Value::Object(inner))]
-            .into_iter()
-            .collect(),
-    )
-}
-
-/// An `ActionConfiguration` as a history document records it.
-fn action_configuration_document(configuration: &ActionConfiguration) -> Value {
-    let mut document = Map::new();
-    insert_member(
-        &mut document,
-        "alarmTagsPropagation",
-        configuration
-            .alarm_tags_propagation
-            .as_ref()
-            .map(|propagation| {
-                let mut inner = Map::new();
-                inner.insert("enabled".to_string(), Value::from(propagation.enabled));
-                insert_member(
-                    &mut inner,
-                    "includedTagKeys",
-                    json_strings(&propagation.included_tag_keys),
-                );
-                insert_member(
-                    &mut inner,
-                    "excludedTagKeys",
-                    json_strings(&propagation.excluded_tag_keys),
-                );
-                Value::Object(inner)
-            }),
-    );
-    Value::Object(document)
-}
-
-/// The first candidate whose rendering fits the modelled `HistoryData` length.
-///
-/// A document is JSON, so it can never be truncated to fit: a reader parses it. Dropping the
-/// longest part and re-rendering is what keeps it both parseable and inside
-/// [`MAX_HISTORY_DATA_LEN`]; the last candidate a caller passes is one that always fits, and
-/// the bare version object is the floor if even that one does not.
-fn bounded_history_data(candidates: &[Value]) -> String {
-    for candidate in candidates {
-        let rendered = candidate.to_string();
-        if (1..=MAX_HISTORY_DATA_LEN).contains(&rendered.len()) {
-            return rendered;
-        }
-    }
-    Value::Object(
-        [("version".to_string(), Value::from(HISTORY_DATA_VERSION))]
-            .into_iter()
-            .collect(),
-    )
-    .to_string()
-}
-
-/// Add `value` to a document under `member`, and nothing at all when there is no value.
-fn insert_member(document: &mut Map<String, Value>, member: &str, value: Option<Value>) {
-    if let Some(value) = value {
-        document.insert(member.to_string(), value);
-    }
-}
-
-/// An optional string member as a JSON string.
-fn json_text(value: &Option<String>) -> Option<Value> {
-    value.as_deref().map(Value::from)
-}
-
-/// An optional string list as a JSON array of strings.
-fn json_strings(values: &Option<Vec<String>>) -> Option<Value> {
-    values
-        .as_deref()
-        .map(|values| Value::Array(values.iter().map(|value| Value::from(value.as_str())).collect()))
-}
-
-/// A member whose stored value is itself JSON, embedded as JSON when it parses as JSON and as
-/// the string the writer stored when it does not — a caller may store anything in
-/// `StateReasonData`, and a history document has to stay parseable either way.
-fn embedded_json(raw: &str) -> Value {
-    ::serde_json::from_str(raw).unwrap_or_else(|_| Value::from(raw))
-}
 
 // ---------------------------------------------------------------------------
 // Composite alarm rules (`CompositeAlarm$AlarmRule`)

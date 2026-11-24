@@ -81,6 +81,25 @@ pub const DEFAULT_LIST_LIMIT: i32 = 50;
 /// `DescribeLogGroups` and `ListLogGroups` report a group as soon as it is created.
 pub const AGGREGATE_SUMMARY_VISIBILITY_DELAY_MS: i64 = 3_000;
 
+/// How often the service MEASURES the volume a log group stores, which is the figure
+/// `LogGroup$storedBytes` reports.
+///
+/// That member is "The number of bytes stored" — a figure the service meters for a log group
+/// on its own cycle rather than one counted off the events a request just wrote, which is why
+/// `PutRetentionPolicy` can state that events already marked for deletion "are also not
+/// included when you use an API to retrieve the storedBytes value": what the member reports is
+/// the last MEASUREMENT, not what the group holds at the instant of the read. So a group whose
+/// events arrived since the last pass reports the figure that pass measured — zero for a group
+/// that has never been metered — and the figure moves only when the next pass falls due.
+///
+/// The cycle's length is this emulator's own choice (the service publishes none). It is
+/// deliberately far longer than the spans this emulator owes a resource's STATUS: a status is a
+/// transition a caller waits on, while this is a measurement a caller must not see follow its
+/// own writes — a client that reads straight after ingesting has to be answered the figure the
+/// service would have answered then. The instant each pass falls due is stored on the group and
+/// never slept on ([`crate::state::LogGroupRecord::materialize_due_metering`]).
+pub const LOG_GROUP_METERING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+
 /// The shortest `logGroupNamePattern` the model admits: `LogGroupNameRegexPattern`
 /// carries `@length(min: 3, max: 129)`.
 pub const LOG_GROUP_NAME_PATTERN_MIN_LEN: usize = 3;
@@ -474,11 +493,20 @@ pub const RETENTION_IN_DAYS_VALUES: [i32; 22] = [
 pub const MAX_SUBSCRIPTION_FILTERS_PER_GROUP: usize = 5;
 
 /// The refusal CloudWatch Logs answers when a request would take the account, or one log
-/// group, past the resources it may hold at one time: the subscription filters one group can
-/// have attached ([`MAX_SUBSCRIPTION_FILTERS_PER_GROUP`]), or the single export task an
-/// account can have active ([`ExportTaskRecord::is_active`]). The text is FIXED for the error
-/// class — it names neither the limit that was reached, nor anything from the request, nor the
-/// resource holding the slot — so every refusal of that class reads identically.
+/// group, past the resources AWS DOCUMENTS it may hold at one time: the resource policies an
+/// account may hold without a `resourceArn` ([`MAX_ACCOUNT_RESOURCE_POLICIES`]), its log
+/// groups ([`MAX_LOG_GROUPS`]) and its single integration ([`MAX_INTEGRATIONS`]), the metric
+/// filters ([`MAX_METRIC_FILTERS_PER_GROUP`]) and subscription filters
+/// ([`MAX_SUBSCRIPTION_FILTERS_PER_GROUP`]) one group can have attached, and the single
+/// export task an account can have active ([`ExportTaskRecord::is_active`]). The text is
+/// FIXED for the error class — it names neither the limit that was reached, nor anything
+/// from the request, nor the resource holding the slot — so every refusal of that class
+/// reads identically.
+///
+/// A ceiling THIS EMULATOR sets on what it retains, which AWS has no quota for and therefore
+/// no sentence for ([`MAX_ANOMALY_DETECTORS`], [`MAX_QUERY_DEFINITIONS`],
+/// [`MAX_LOOKUP_TABLES`], [`MAX_LOOKUP_TABLE_BYTES_TOTAL`]), is refused with its own
+/// sentence naming that ceiling instead, so a caller can tell the two apart.
 pub const LIMIT_EXCEEDED_MESSAGE: &str = "Resource limit exceeded.";
 
 /// The destinations `PutSubscriptionFilter` documents as supported, as the service
@@ -647,6 +675,27 @@ pub const MAX_IMPORT_TASKS: usize = 1_000;
 pub const IMPORT_SOURCE_NOT_ACTIVE_MESSAGE: &str =
     "The specified source must be in an ACTIVE state.";
 
+/// The refusal `CreateImportTask` answers when the `importSourceArn` it is given is in no
+/// form a CloudTrail Lake event data store is named by: an ARN of another resource kind or
+/// another service, a value that is not an ARN at all, or an event data store ARN whose
+/// resource suffix is no identifier that service mints.
+///
+/// CloudWatch Logs reads that member as an event data store ARN and states what it could not
+/// make of the value handed to it, so the refusal is about the REQUEST's parameter: the text
+/// is fixed for the condition and the one value it interpolates is the caller's own
+/// `importSourceArn`, echoed verbatim, so an operator can see which ARN was rejected. A
+/// WELL-FORMED ARN no store answers to is a missing resource rather than a bad value, and is
+/// refused as one ([`EVENT_DATA_STORE_RESOURCE_KIND`]).
+pub fn invalid_event_data_store_arn_message(source_arn: &str) -> String {
+    format!("Invalid Event Data Store ARN: {source_arn}")
+}
+
+/// The resource kind `CreateImportTask` names in the missing-resource refusal it answers when
+/// the well-formed `importSourceArn` it is given resolves to no event data store the owning
+/// service holds ([`super::resource_not_found_message`]) — the resource the import would have
+/// read its events from, which is what the caller has to create for the import to start.
+pub const EVENT_DATA_STORE_RESOURCE_KIND: &str = "event data store";
+
 /// The refusal `CreateImportTask` answers when the `importFilter` it is given bounds the
 /// event time at both ends in the wrong order: the operation documents the constraint as a
 /// sentence of its own — "the startEventTime must be less than or equal to endEventTime" —
@@ -752,15 +801,11 @@ pub const DEFAULT_EXPORT_DESTINATION_PREFIX: &str = "exportedlogs";
 /// rather than growing without bound on request.
 pub const MAX_EXPORT_TASKS: usize = 1_000;
 
-/// The status a log anomaly detector is created in, from the model's
-/// `AnomalyDetectorStatus` enum: it has to initialize before it can train on a log group's
-/// events, so a create hands back a detector that is not analyzing anything yet.
-pub const ANOMALY_DETECTOR_STATUS_INITIALIZING: &str = "INITIALIZING";
-
-/// The status a log anomaly detector reaches once it is initialized and is learning the
-/// log group's patterns: `CreateLogAnomalyDetector` documents that the detector "uses the
-/// evaluationFrequency to compare current log events and patterns with trained baselines",
-/// so training precedes analysis.
+/// The status a log anomaly detector is CREATED in, from the model's
+/// `AnomalyDetectorStatus` enum: a detector starts out learning the log group's patterns —
+/// `CreateLogAnomalyDetector` documents that it "uses the evaluationFrequency to compare
+/// current log events and patterns with trained baselines", so training precedes analysis —
+/// and a create therefore hands back a detector that is not analyzing anything yet.
 pub const ANOMALY_DETECTOR_STATUS_TRAINING: &str = "TRAINING";
 
 /// The status a trained log anomaly detector settles in: it is scanning log events for
@@ -775,18 +820,29 @@ pub const ANOMALY_DETECTOR_STATUS_ANALYZING: &str = "ANALYZING";
 pub const ANOMALY_DETECTOR_STATUS_PAUSED: &str = "PAUSED";
 
 /// How long after it is created a log anomaly detector takes to leave
-/// [`ANOMALY_DETECTOR_STATUS_INITIALIZING`] for [`ANOMALY_DETECTOR_STATUS_TRAINING`].
+/// [`ANOMALY_DETECTOR_STATUS_TRAINING`] for [`ANOMALY_DETECTOR_STATUS_ANALYZING`].
 ///
 /// AWS documents no duration for this — the detector trains "using machine learning
 /// algorithms" over however long its log group needs — so this span is THE EMULATOR'S OWN
 /// CHOICE. It is deliberately not zero: a caller that reads the detector straight after
 /// creating it still observes the status the create handed back.
-pub const ANOMALY_DETECTOR_TRAINING_DELAY_MS: i64 = 500;
+pub const ANOMALY_DETECTOR_ANALYSIS_DELAY_MS: i64 = 3_000;
 
-/// How long after it starts training a log anomaly detector takes to reach
-/// [`ANOMALY_DETECTOR_STATUS_ANALYZING`]. The emulator's own choice, for the same reason as
-/// [`ANOMALY_DETECTOR_TRAINING_DELAY_MS`].
-pub const ANOMALY_DETECTOR_ANALYSIS_DELAY_MS: i64 = 500;
+/// The `evaluationFrequency` a log anomaly detector runs with when no call named one — "how
+/// often the anomaly detector is to run and look for anomalies"
+/// (`CreateLogAnomalyDetector$evaluationFrequency`), one value of the model's
+/// `EvaluationFrequency` enum. The member is optional on the create and the service runs the
+/// detector on a schedule regardless, so a detector created without one carries the default
+/// the service fills in rather than no value at all.
+pub const DEFAULT_EVALUATION_FREQUENCY: &str = "FIVE_MIN";
+
+/// The `anomalyVisibilityTime` a log anomaly detector runs with when no call named one, in
+/// days — "The number of days to have visibility on an anomaly"
+/// (`CreateLogAnomalyDetector$anomalyVisibilityTime`). The member is optional on the create
+/// and anomalies are baselined after some span regardless, so a detector created without one
+/// carries the default the service fills in; it is the low end of the member's modelled
+/// `@range(min: 7, max: 90)`.
+pub const DEFAULT_ANOMALY_VISIBILITY_TIME_DAYS: i64 = 7;
 
 /// `INFINITE`, one of the two values the model's `SuppressionType` enum carries: a
 /// suppression that does not run out — "If you specify INFINITE, any value for

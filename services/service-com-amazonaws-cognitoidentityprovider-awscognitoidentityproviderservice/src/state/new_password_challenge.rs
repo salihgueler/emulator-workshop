@@ -24,7 +24,9 @@ pub enum NewPasswordChallengeRefusal {
     /// The response map names no user, which every challenge response has to.
     UsernameMissing,
     /// The response does not belong to the challenge it presents: it names
-    /// another user than the session was started for.
+    /// another user than the session was started for, so the session half of
+    /// the response resolves no outstanding challenge of this request
+    /// ([`CHALLENGE_SESSION_MISMATCH_MESSAGE`]).
     SessionNotApplicable,
     /// The chosen password misses one of the pool's policy requirements, which
     /// the pool's own wording reports ([`UserPool::check_password`]).
@@ -32,6 +34,10 @@ pub enum NewPasswordChallengeRefusal {
     /// The response submits a value for an attribute the pool's schema does not
     /// declare.
     UnknownAttribute(String),
+    /// The response submits a value that misses a constraint the pool's schema
+    /// declares for its attribute, carrying the schema validation's own refusal
+    /// for it ([`schema_constraint_refusal`]).
+    AttributeOutsideDeclaredBound(String),
     /// A required attribute the challenge asked for is still without a value
     /// after the response's own entries are applied.
     RequiredAttributeUnset(String),
@@ -55,11 +61,12 @@ impl NewPasswordChallengeRefusal {
                 "Invalid attributes given, new password should be given with key {NEW_PASSWORD}"
             ),
             Self::UsernameMissing => format!("Missing required parameter {CHALLENGE_USERNAME}"),
-            Self::SessionNotApplicable => SESSION_NOT_FOR_THIS_REQUEST_MESSAGE.to_string(),
+            Self::SessionNotApplicable => CHALLENGE_SESSION_MISMATCH_MESSAGE.to_string(),
             Self::PasswordRejected(message) => message.clone(),
             Self::UnknownAttribute(name) => format!(
                 "Invalid attributes given, {name} is not a valid attribute of this user pool"
             ),
+            Self::AttributeOutsideDeclaredBound(report) => report.clone(),
             Self::RequiredAttributeUnset(name) => {
                 format!("Invalid attributes given, {name} is missing")
             }
@@ -134,6 +141,22 @@ pub fn answer_new_password_challenge(
     let requested_names: Vec<String> = requested.keys().cloned().collect();
     if let Some(unknown) = pool.unknown_attribute(&requested_names) {
         return Err(NewPasswordChallengeRefusal::UnknownAttribute(unknown));
+    }
+    // Every value written has to satisfy the constraints the pool's schema declares
+    // for its attribute, the same rule every other writer of a user attribute
+    // applies ([`schema_constraint_refusal`]) — this response writing the
+    // attributes of a user the pool already holds, so with the UPDATE stage's own
+    // wording.
+    if let Some(refusal) = schema_constraint_refusal(
+        pool,
+        SchemaValidationStage::Update,
+        requested
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    ) {
+        return Err(NewPasswordChallengeRefusal::AttributeOutsideDeclaredBound(
+            refusal,
+        ));
     }
 
     let stored = pool

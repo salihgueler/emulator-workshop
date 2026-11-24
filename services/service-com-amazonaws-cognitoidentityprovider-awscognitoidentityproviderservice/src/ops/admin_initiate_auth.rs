@@ -5,12 +5,22 @@
 //! the legacy `ADMIN_NO_SRP_AUTH`) verifies the password stored by
 //! `AdminSetUserPassword` / `AdminCreateUser` and issues the token triple;
 //! a user that still has to change its password gets the
-//! `NEW_PASSWORD_REQUIRED` challenge with a persisted `Session`. Every other
+//! `NEW_PASSWORD_REQUIRED` challenge with a persisted `Session`.
+//! `AuthFlow=REFRESH_TOKEN_AUTH` (and its `REFRESH_TOKEN` alias) exchanges a refresh
+//! token this pool issued for a fresh id and access token. Every other
 //! `AuthFlow` answers 501 until it is implemented.
+//!
+//! An app client that holds a client secret is a CONFIDENTIAL client, so the sign-in first
+//! requires the `SECRET_HASH` parameter that secret produces over the username it names
+//! ([`SECRET_HASH`]), and refuses the sign-in when the parameter is absent or is not a tag
+//! the stored secret produces.
 //!
 //! On a user pool that carries a `DeviceConfiguration`, a completed sign-in also
 //! records the device it came from and answers with that device's
-//! `NewDeviceMetadata` when the pool did not recognise it.
+//! `NewDeviceMetadata` when the pool did not recognise it. A pool that asks a remembered
+//! device to authenticate itself answers a sign-in presenting such a device's `DEVICE_KEY`
+//! with the `DEVICE_SRP_AUTH` challenge instead of the user's second factor
+//! ([`crate::state::device_auth`]): the key alone signs nobody in.
 //!
 //! Every attempt this call terminates — a completed sign-in, and every refusal of one — is
 //! also an OBSERVATION of the app client it ran against, published into the pool's
@@ -438,9 +448,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
         };
 
         // `AuthFlow` is an enumerated member, so the boundary validator has
-        // already refused any value outside `AuthFlowType`. Only the admin
-        // username-password flow is implemented so far; the rest say so rather
-        // than answering a sign-in nothing performed.
+        // already refused any value outside `AuthFlowType`.
+        //
+        // The refresh-token flow is served here as well as on the client-side
+        // sign-in: "REFRESH_TOKEN_AUTH and REFRESH_TOKEN — Receive new ID and
+        // access tokens when you pass a `REFRESH_TOKEN` parameter with a valid
+        // refresh token as the value" is one of the flows THIS operation's own
+        // `AuthFlow` documents (`AdminInitiateAuth.AuthFlow` in this service's
+        // model), and it checks no password, so it is decided before the
+        // password flows below.
+        if matches!(
+            input.auth_flow.as_str(),
+            REFRESH_TOKEN_AUTH | REFRESH_TOKEN
+        ) {
+            return refresh_sign_in(&state, ctx, &input).await;
+        }
+
+        // Only the admin username-password flows are implemented besides it; the
+        // rest say so rather than answering a sign-in nothing performed.
         if !matches!(
             input.auth_flow.as_str(),
             "ADMIN_USER_PASSWORD_AUTH" | "ADMIN_NO_SRP_AUTH"
@@ -478,6 +503,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                 &input.client_id,
                 &username,
                 &password,
+                auth_parameters.get(SECRET_HASH).map(String::as_str),
                 auth_parameters.get(DEVICE_KEY).map(String::as_str),
                 now,
                 true,
@@ -507,6 +533,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                     &input.client_id,
                     &username,
                     &password,
+                    auth_parameters.get(SECRET_HASH).map(String::as_str),
                     auth_parameters.get(DEVICE_KEY).map(String::as_str),
                     now,
                     false,
@@ -589,7 +616,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                 let (challenge_name, challenge_parameters, code) =
                     crate::state::second_factor_challenge(&username, &factor)
                         .ok_or_else(internal_error)?;
-                let delivered = code.as_ref().map(|code| code.code.clone());
+                let delivered = code
+                    .as_ref()
+                    .map(|code| (code.code.clone(), code.attribute.clone()));
                 let session = state.lock().start_session(
                     now,
                     crate::state::AuthSession {
@@ -608,19 +637,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                         issued_by: crate::state::SessionIssuer::SignIn,
                     },
                 );
-                // A pool that routes its email to a custom sender delivers an
-                // emailed one-time password by handing it to that function
-                // instead of mailing it, as the client-side sign-in does for the
-                // one-time password of its own email challenge.
-                if let Some(delivered) = delivered.filter(|_| {
-                    challenge_name == crate::state::EMAIL_OTP_CHALLENGE
-                }) {
-                    crate::state::lambda_triggers::custom_email::fire_custom_email_sender(
+                // A pool that routes a medium's messages to a custom sender
+                // delivers a one-time password it sent over that medium by
+                // handing it to the configured function instead of sending it,
+                // as the client-side sign-in does for the one-time password of
+                // its own challenge. Which sender receives it is decided by the
+                // attribute the challenge addressed its message to.
+                if let Some((delivered, attribute)) = delivered {
+                    crate::state::lambda_triggers::custom_sender::fire_over_attribute(
                         ctx,
                         &state,
                         &input.user_pool_id,
                         &username,
-                        crate::state::lambda_triggers::custom_email::CustomEmailSource::Authentication,
+                        &attribute,
+                        crate::state::lambda_triggers::custom_sender::Stage::Authentication,
                         caller,
                         client_metadata,
                         &delivered,
@@ -691,6 +721,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
 
     /// Decide this sign-in from the STORED state, before anything is written.
     ///
+    /// `presented_secret_hash` is the request's [`SECRET_HASH`] parameter, which a
+    /// confidential app client's caller proves it holds the client secret with.
+    ///
     /// `may_migrate` is whether a username the pool does not hold may still be migrated:
     /// the first pass of a pool that configures a migrate-user function asks for that
     /// migration, and the pass that follows it decides over the state the migration left.
@@ -705,6 +738,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
         client_id: &str,
         username: &str,
         password: &str,
+        presented_secret_hash: Option<&str>,
         presented_device_key: Option<&str>,
         now: ::std::time::SystemTime,
         may_migrate: bool,
@@ -730,6 +764,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
             return Err(invalid_parameter(
                 crate::state::ADMIN_AUTH_FLOW_NOT_ENABLED_MESSAGE.to_string(),
             ));
+        }
+        // A CONFIDENTIAL app client authenticates a caller acting as it by the
+        // secret it holds ([`SECRET_HASH`]), over the username this sign-in names
+        // plus the app client. Asked before the pool is searched for that username
+        // and before the password is checked, so the sign-in of an app client whose
+        // secret the request does not hold moves no stored state.
+        if let Some(defect) = client.secret_hash_defect(username, presented_secret_hash) {
+            return Err(not_authorized(&defect.message(client_id)));
         }
         let hides_user_existence = client.hides_user_existence();
         let session_validity = client.auth_session_validity();
@@ -811,6 +853,154 @@ enum Decided {
     MigrateUser,
 }
 
+/// `AuthFlow=REFRESH_TOKEN_AUTH` and its `REFRESH_TOKEN` alias on the ADMINISTRATIVE
+/// sign-in: "Receive new ID and access tokens when you pass a `REFRESH_TOKEN` parameter
+/// with a valid refresh token as the value" (`AdminInitiateAuth.AuthFlow` in this
+/// service's model), whose one required `AuthParameter` is `REFRESH_TOKEN`.
+///
+/// The same exchange the client-side sign-in serves, over the same store reading of what
+/// a refresh token authorizes
+/// ([`crate::state::ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::resolve_refresh_token`]),
+/// so one token is not refreshed on one surface and refused on the other — and, where it
+/// is refused, is refused with the same sentence. What this operation adds is its own
+/// `UserPoolId`: the app client the request names has to be an app client OF that pool,
+/// which is how every other administrative call resolves one.
+///
+/// A refresh mints tokens, so it reaches the pre-token-generation stage — "called when a
+/// user tries to refresh the identity and access tokens" is that generation's own
+/// documented trigger source — and the trigger there gates the tokens, with the state
+/// lock released for the invocation. A refresh is not a sign-in event, so no
+/// pre-authentication trigger fires for it.
+async fn refresh_sign_in(
+    store: &::engine::ServiceState<
+        crate::state::ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState,
+    >,
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    input: &AdminInitiateAuthInput,
+) -> Result<AdminInitiateAuthOutput, AdminInitiateAuthError> {
+    let now = ::std::time::SystemTime::now();
+    let auth_parameters = input.auth_parameters.clone().unwrap_or_default();
+    let refresh_token = auth_parameters
+        .get(REFRESH_TOKEN)
+        .ok_or_else(|| missing_auth_parameter(REFRESH_TOKEN, &input.auth_flow))?
+        .clone();
+    // An `Admin*` operation is authorized by IAM credentials rather than by an app
+    // client, so the event a trigger receives names no caller client id.
+    let caller = crate::state::lambda_triggers::Caller::of(ctx.parts(), None);
+    let client_metadata = input.client_metadata.as_ref();
+
+    // The stored state decides the refresh under ONE lock, which this block RELEASES
+    // before the pool's own Lambda trigger is invoked.
+    let username = {
+        let guard = &*store.lock();
+        let pool = guard
+            .pool(&input.user_pool_id)
+            .ok_or_else(|| user_pool_not_found(&input.user_pool_id))?;
+        let client = pool.clients.get(&input.client_id).ok_or_else(|| {
+            client_not_found(guard.app_client_lookup_refusal(
+                &input.user_pool_id,
+                &input.client_id,
+                &crate::state::app_client_not_found_message(&input.client_id),
+            ))
+        })?;
+        // An app client that ROTATES its refresh tokens renews a session through
+        // `GetTokensFromRefreshToken`, the operation that rotates one, while this flow
+        // leaves the submitted refresh token in force — which is not what a rotating
+        // client does with one. So the flow itself is withdrawn from such a client,
+        // however its `ExplicitAuthFlows` are configured, exactly as on the client-side
+        // sign-in.
+        if client.rotates_refresh_tokens() {
+            return Err(unsupported_operation(
+                crate::state::ROTATION_UNSUPPORTED_BY_FLOW_MESSAGE,
+            ));
+        }
+        if !client.allows_refresh_token_auth() {
+            return Err(invalid_parameter(
+                crate::state::auth_flow_not_enabled_message(&input.auth_flow),
+            ));
+        }
+        guard
+            .resolve_refresh_token(&input.user_pool_id, &input.client_id, &refresh_token, now)
+            .map_err(refresh_refused)
+            .and_then(|refreshed| {
+                // A CONFIDENTIAL app client authenticates a caller acting as it by the
+                // secret it holds ([`SECRET_HASH`]), over the username plus the app
+                // client. This flow names no username of its own — the user is the one
+                // the presented refresh token was issued to — so the gate is asked as
+                // soon as that username is known, before any token is minted for it,
+                // exactly as on the client-side sign-in.
+                match client.secret_hash_defect(
+                    &refreshed.username,
+                    auth_parameters.get(SECRET_HASH).map(String::as_str),
+                ) {
+                    Some(defect) => Err(not_authorized(&defect.message(&input.client_id))),
+                    None => Ok(refreshed.username),
+                }
+            })?
+    };
+
+    let overrides = crate::state::lambda_triggers::fire_pre_token_generation(
+        ctx,
+        store,
+        &input.user_pool_id,
+        &username,
+        crate::state::lambda_triggers::TokenGeneration::RefreshTokens,
+        caller,
+        client_metadata,
+    )
+    .await
+    .map_err(trigger_failed)?;
+
+    let authentication_result = store
+        .lock()
+        .refresh_tokens(
+            &input.user_pool_id,
+            &input.client_id,
+            &username,
+            now,
+            &refresh_token,
+            &overrides,
+        )
+        .ok_or_else(internal_error)?;
+    Ok(AdminInitiateAuthOutput {
+        challenge_name: None,
+        session: None,
+        // No challenge is outstanding, so the map is present and empty rather than
+        // absent.
+        challenge_parameters: Some(crate::state::completed_challenge_parameters()),
+        authentication_result: Some(authentication_result),
+        available_challenges: None,
+    })
+}
+
+/// The refusal a presented `REFRESH_TOKEN` earns, as the store's shared reading of a
+/// refresh decided it ([`crate::state::RefreshTokenRefusal`], which states the order and
+/// the sentence): the modelled error of THIS operation for each, carrying that sentence.
+///
+/// A user that may not sign in is refused by the error its own state names — the two this
+/// operation declares for it, the same two the password flows raise — and everything else
+/// about a refresh token is `NotAuthorizedException`.
+fn refresh_refused(refusal: crate::state::RefreshTokenRefusal) -> AdminInitiateAuthError {
+    match refusal {
+        crate::state::RefreshTokenRefusal::PasswordResetRequired => password_reset_required(),
+        crate::state::RefreshTokenRefusal::UserNotConfirmed => user_not_confirmed(),
+        other => not_authorized(other.message()),
+    }
+}
+
+/// This operation's `UnsupportedOperationException`, carrying `message`: the refusal for
+/// a flow the app client the request names is not configured to serve at all.
+fn unsupported_operation(message: &str) -> AdminInitiateAuthError {
+    AdminInitiateAuthErrorModeled::UnsupportedOperationException(UnsupportedOperationException {
+        message: Some(message.to_string()),
+    })
+    .into()
+}
+
+/// `AuthFlowType`'s refresh-token flow, and the alias the same enum carries for it.
+const REFRESH_TOKEN_AUTH: &str = "REFRESH_TOKEN_AUTH";
+const REFRESH_TOKEN: &str = "REFRESH_TOKEN";
+
 /// The challenge a user that must change its password is answered with
 /// (`ChallengeNameType` in this service's model).
 const NEW_PASSWORD_REQUIRED: &str = "NEW_PASSWORD_REQUIRED";
@@ -820,6 +1010,19 @@ const NEW_PASSWORD_REQUIRED: &str = "NEW_PASSWORD_REQUIRED";
 /// remembered device" (`AdminInitiateAuth.AuthParameters` in this service's
 /// model).
 const DEVICE_KEY: &str = "DEVICE_KEY";
+
+/// The `AuthParameters` entry a CONFIDENTIAL app client's caller proves it holds
+/// the client secret with: "add a `SECRET_HASH` parameter if your app client has a
+/// client secret" (`AdminInitiateAuth.AuthParameters` in this service's model),
+/// which the doc states for the parameter map as a whole rather than for one
+/// `AuthFlow`.
+///
+/// The hash is the tag the app client's secret produces over the username plus the
+/// client id, judged through the one definition of that check
+/// ([`crate::state::UserPoolClient::secret_hash_defect`]), so this sign-in and the
+/// client-side one cannot disagree about which hash an app client accepts. An app
+/// client that holds no secret has nothing to prove.
+const SECRET_HASH: &str = "SECRET_HASH";
 
 /// What the stored state decided this sign-in is, read under the state lock
 /// before anything is written.
@@ -895,6 +1098,17 @@ fn trigger_failed(
             AdminInitiateAuthErrorModeled::UnexpectedLambdaException(UnexpectedLambdaException {
                 message: Some(message),
             })
+            .into()
+        }
+        // A function that RETURNED output this service cannot read as the trigger's event
+        // answered nothing: Amazon Cognito "encounters an invalid Lambda response" (this
+        // service's model), so that is what this call answers.
+        crate::state::lambda_triggers::Failure::Unrecognized(message) => {
+            AdminInitiateAuthErrorModeled::InvalidLambdaResponseException(
+                InvalidLambdaResponseException {
+                    message: Some(message),
+                },
+            )
             .into()
         }
     }

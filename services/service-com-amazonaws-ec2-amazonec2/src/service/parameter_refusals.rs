@@ -155,6 +155,11 @@ fn nonexistent_instance_types(
 /// a launch, a Spot Instance request, a Spot Fleet pool and a launch template's own data are
 /// each refused an unpublished type identically.
 ///
+/// A network service outside the `TrafficMirrorNetworkService` catalog is the next: EC2 answers
+/// its own `InvalidParameterValue` naming the value it could not read
+/// ([`crate::state::traffic_mirror_network_service_refusal_message`]), which is the sentence the
+/// handler that resolves those members answers with, so the two cannot disagree.
+///
 /// A `MaxResults` below the smallest page the operation publishes is the other refusal this
 /// service states: EC2 answers its own code and sentence for it, naming the value and the
 /// bound ([`crate::state::max_results_refusal`]). It is keyed on the member the constraint
@@ -171,6 +176,14 @@ fn nonexistent_instance_types(
 /// ([`crate::state::max_results_above_maximum_message`]). The ceiling comes from the
 /// violation — the member's own `@range` — and only the two words EC2 was recorded varying
 /// per operation come from the input shape being read.
+///
+/// A value outside the `@range` a member publishes is the last refusal this service states,
+/// and the one that is keyed to the OPERATION rather than to the value: the surfaces recorded
+/// answering EC2's own `InvalidRequest` for it
+/// ([`crate::state::RANGE_REFUSED_AS_INVALID_REQUEST_INPUT_SHAPES`]) answer that code over
+/// AWS's own validation clause for the value, which the framework builds from the violation.
+/// Every other operation keeps the framework's own refusal whole, exactly as the page sizes
+/// keep theirs.
 ///
 /// An absent `@required` member is the one refusal here that is about no value at all: EC2
 /// answers its own `MissingParameter` in the sentence the validator of that operation's SURFACE
@@ -324,6 +337,44 @@ pub(super) fn ec2_value_refusal(violation: &aws_smithy_schema_server::Violation)
                 ),
             })
         }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_instance_bandwidth_weighting_catalog(allowed) =>
+        {
+            // A weighting outside the `InstanceBandwidthWeighting` catalog is EC2's own
+            // `InvalidParameterValue` rather than a validation clause, in the sentence this
+            // crate words an unpublished catalog value with
+            // ([`crate::state::instance_bandwidth_weighting_refusal_message`]) — which is the
+            // sentence the handlers that resolve the member answer, so a caller reads one
+            // wording whichever side of dispatch refused the value. Keyed on the catalog, so
+            // a launch's own network performance options and the modify of one instance's are
+            // refused identically. The value it names is already elided to the framework's
+            // `MAX_ECHOED_VALUE`, so echoing it cannot amplify a request into an arbitrarily
+            // long response.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER_VALUE.to_string(),
+                message: crate::state::instance_bandwidth_weighting_refusal_message(
+                    violation.value.as_deref().unwrap_or_default(),
+                ),
+            })
+        }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_traffic_mirror_network_service_catalog(allowed) =>
+        {
+            // A network service outside the `TrafficMirrorNetworkService` catalog is EC2's own
+            // `InvalidParameterValue` rather than a validation clause, in the sentence EC2
+            // words for that parameter type
+            // ([`crate::state::traffic_mirror_network_service_refusal_message`], which the
+            // handler that resolves those members answers with too, so a caller reads one
+            // wording whichever side of dispatch refused the value). The value it names is
+            // already elided to the framework's `MAX_ECHOED_VALUE`, so echoing it cannot
+            // amplify a request into an arbitrarily long response.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER_VALUE.to_string(),
+                message: crate::state::traffic_mirror_network_service_refusal_message(
+                    violation.value.as_deref().unwrap_or_default(),
+                ),
+            })
+        }
         ViolationKind::MinValue(minimum)
             if violation.path == crate::state::MAX_RESULTS_MEMBER_PATH =>
         {
@@ -368,6 +419,44 @@ pub(super) fn ec2_value_refusal(violation: &aws_smithy_schema_server::Violation)
                     maximum,
                     crate::state::PageSizeBound::Largest,
                 ),
+            })
+        }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_fleet_instance_match_criteria_catalog(allowed) =>
+        {
+            // "Currently, Capacity Reservation Fleets support `open` instance matching
+            // criteria only" (`CreateCapacityReservationFleetRequest$InstanceMatchCriteria`):
+            // a Fleet asked for any other criteria is a parameter carrying a value the service
+            // cannot use, which EC2 answers its own `InvalidParameterValue` for rather than as
+            // a validation clause, in the sentence it words for THAT member
+            // ([`crate::state::fleet_instance_match_criteria_refusal_message`]) — which is what
+            // the handler that resolves this member answers too, so a caller reads one wording
+            // whichever side of dispatch refused the value. The value it names is already
+            // elided to the framework's `MAX_ECHOED_VALUE`, so echoing it cannot amplify a
+            // request into an arbitrarily long response.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER_VALUE.to_string(),
+                message: crate::state::fleet_instance_match_criteria_refusal_message(
+                    violation.value.as_deref().unwrap_or_default(),
+                ),
+            })
+        }
+        ViolationKind::MinValue(_) | ViolationKind::MaxValue(_)
+            if crate::state::range_refused_as_invalid_request(input_being_read().as_deref()) =>
+        {
+            // The surfaces recorded answering EC2's own `InvalidRequest` for a value outside a
+            // member's published `@range`
+            // ([`crate::state::RANGE_REFUSED_AS_INVALID_REQUEST_INPUT_SHAPES`]) answer that
+            // code over AWS's OWN validation clause for the value — the sentence the framework
+            // builds from the violation (`aws_smithy_schema_server::envelope`), which names the
+            // member, the value the request sent and the bound the member's `@range`
+            // publishes. Only the CODE is this service's, so an operation with another bound is
+            // refused with its own and nothing of one run's request is written here. The clause
+            // is built from this violation alone, because EC2 reports one parameter at a time.
+            Some(Refused {
+                code: crate::state::INVALID_REQUEST.to_string(),
+                message: aws_smithy_schema_server::envelope(::std::slice::from_ref(violation))
+                    .unwrap_or_default(),
             })
         }
         _ => None,

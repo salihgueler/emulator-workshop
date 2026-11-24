@@ -34,6 +34,7 @@ use serde_json::Value;
 
 use aws_smithy_runtime_api::http::Request as RtRequest;
 use aws_smithy_schema_server::constraints::{EnumTrait, LengthTrait, Violation, ViolationKind};
+use smithy_server_runtime::{DeserializableStruct, ServerHttpProtocol};
 
 /// The operation whose elements must each state one of a set of members the model leaves
 /// all four optional, and the member list they arrive in.
@@ -45,6 +46,39 @@ const TRANSACT_ITEMS_MEMBER: &str = "TransactItems";
 /// The four members one element may state, as the model spells them
 /// (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#TransactWriteItem")`).
 const TRANSACT_ITEM_ACTIONS: [&str; 4] = ["ConditionCheck", "Put", "Delete", "Update"];
+
+/// The member a table NAME arrives in, as the model spells it on the wire.
+const TABLE_NAME_MEMBER: &str = "TableName";
+
+/// The clauses the `TableName` of a request that NAMES the table it creates earns, read off
+/// `req`'s body.
+///
+/// Empty for an operation that does not hold the member to the table-name form
+/// (`super::TABLE_NAME_FORM_OPERATIONS`), for a request that carries no name, and for a
+/// name that takes the form. The clauses are read HERE, off the body, because they answer
+/// for a refusal the validating WALK may have raised about ANY member: that walk reports
+/// the bound the model declares on a member that admits a table's ARN as well as its name,
+/// which is wider than the form a NAME takes, and the clauses a caller reads are this
+/// form's — so the whole refusal is stated from the name, and the handler's own check words
+/// the identical clauses for the request that reaches it
+/// (`crate::state::table_name_form_clauses`).
+pub fn table_name_form_clauses(operation: &str, req: &RtRequest) -> Vec<String> {
+    if !super::holds_table_name_to_its_form(operation) {
+        return Vec::new();
+    }
+    let Some(body) = req.body().bytes() else {
+        return Vec::new();
+    };
+    let Ok(document) = ::serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(name) = document.get(TABLE_NAME_MEMBER).and_then(Value::as_str) else {
+        // A member the request does not carry is the absent member this service's own
+        // parameter check states, which is a different refusal.
+        return Vec::new();
+    };
+    crate::state::table_name_form_clauses(crate::state::TABLE_NAME_MEMBER_PATH, name)
+}
 
 /// The clauses this service's own reading of `req` found for the operation it is being
 /// served as, in the order the input declares the members they are about — so they join
@@ -94,6 +128,144 @@ fn transact_items_clauses(document: &Value) -> Vec<String> {
         return vec![crate::state::transact_item_states_no_action_clause()];
     }
     Vec::new()
+}
+
+// =============================================================================
+// A CAPPED LIST PAST ITS MAXIMUM
+//
+// A list member carrying more elements than the model admits is a violation the validating
+// WALK reports — so the request is refused before the handler that has the decoded list in
+// hand runs — and AWS's recorded refusals of it state the REJECTED LIST:
+// `Value '[TransactGetItem(get=Get(key={pk=AttributeValue(s=…, n=null, …)}, …))]' at
+// 'transactItems' failed to satisfy constraint: …`, the same object rendering a refused
+// `BatchWriteItem` request map is quoted in, and
+// `Value '[ParameterizedStatement(statement=…, …)]' at 'transactStatements' …` for the
+// PartiQL transaction's own list. That walk hands
+// [`super::EmulatedService::override_refusal`] its own summary of the collection (`<n>
+// items`) rather than the collection, so there is nothing there to render from.
+//
+// The list is therefore read HERE, where the request still is: decoded by the framework's
+// OWN deserializer for the served operation's input — the same protocol, the same input
+// schema and the same generated reader the dispatch that follows uses, so this layer
+// cannot disagree with it — and rendered by the one renderer this crate states that form
+// with (`crate::state::rendered_transact_get_items`,
+// `crate::state::rendered_transact_write_items` and
+// `crate::state::rendered_parameterized_statements`). The BOUND is read off the same
+// generated input schema the walk reads it off, never off a second transcription of the
+// model.
+//
+// Only a list past the MAXIMUM is stated this way, which is the class the recorded
+// refusals carry. A list below the member's minimum is the empty list, whose recorded
+// refusal states the member and the bound alone, so it keeps the walk's own clause
+// (`tests/all/collection_cap_constraint_reports.rs` pins the two side by side).
+// =============================================================================
+
+/// The other operation whose `TransactItems` list is quoted back that way.
+const TRANSACT_GET_ITEMS: &str = "TransactGetItems";
+
+/// The PartiQL transaction, whose own statement list is quoted back the same way.
+const EXECUTE_TRANSACTION: &str = "ExecuteTransaction";
+
+/// The list member of `ExecuteTransaction`, as the model spells it on the wire.
+const TRANSACT_STATEMENTS_MEMBER: &str = "TransactStatements";
+
+/// The clause one capped list earns, beside the member path the walk reports that list
+/// under — so the refusal substitutes it for the walk's own clause about THAT member and
+/// leaves every other clause of the same refusal alone.
+#[derive(Debug, Clone)]
+pub struct CappedListClause {
+    /// The member path the validating walk reports the violated list under.
+    pub path: &'static str,
+    /// The clause this service words for it, with the rejected list rendered from the
+    /// request.
+    pub clause: String,
+}
+
+/// The clause the served operation's capped list earns for carrying more elements than the
+/// model admits, with the rejected list rendered from the request itself.
+///
+/// `None` for an operation that has no such list, for a body no input can be read from, and
+/// for a list inside its declared bound — including an empty one, which keeps the walk's
+/// clause.
+pub fn capped_list_clause(
+    operation: &str,
+    protocol: &dyn ServerHttpProtocol,
+    req: &RtRequest,
+) -> Option<CappedListClause> {
+    let (path, rendered, requirement) = match operation {
+        TRANSACT_GET_ITEMS => {
+            let schema = crate::ops::types::TRANSACT_GET_ITEMS_INPUT_SCHEMA;
+            let input: crate::ops::types::TransactGetItemsInput = decoded(protocol, req, schema)?;
+            let requirement =
+                past_declared_maximum(schema, TRANSACT_ITEMS_MEMBER, input.transact_items.len())?;
+            (
+                crate::state::TRANSACT_ITEMS_MEMBER_PATH,
+                crate::state::rendered_transact_get_items(&input.transact_items),
+                requirement,
+            )
+        }
+        TRANSACT_WRITE_ITEMS => {
+            let schema = crate::ops::types::TRANSACT_WRITE_ITEMS_INPUT_SCHEMA;
+            let input: crate::ops::types::TransactWriteItemsInput = decoded(protocol, req, schema)?;
+            let requirement =
+                past_declared_maximum(schema, TRANSACT_ITEMS_MEMBER, input.transact_items.len())?;
+            (
+                crate::state::TRANSACT_ITEMS_MEMBER_PATH,
+                crate::state::rendered_transact_write_items(&input.transact_items),
+                requirement,
+            )
+        }
+        EXECUTE_TRANSACTION => {
+            let schema = crate::ops::types::EXECUTE_TRANSACTION_INPUT_SCHEMA;
+            let input: crate::ops::types::ExecuteTransactionInput = decoded(protocol, req, schema)?;
+            let requirement = past_declared_maximum(
+                schema,
+                TRANSACT_STATEMENTS_MEMBER,
+                input.transact_statements.len(),
+            )?;
+            (
+                crate::state::TRANSACT_STATEMENTS_MEMBER_PATH,
+                crate::state::rendered_parameterized_statements(&input.transact_statements),
+                requirement,
+            )
+        }
+        _ => return None,
+    };
+    Some(CappedListClause {
+        path,
+        clause: crate::state::constraint_clause(path, Some(&rendered), &requirement),
+    })
+}
+
+/// `req`'s body read as the input `schema` declares, by the framework's own deserializer
+/// for it — `None` for a body no input can be read from, which is a refusal of its own
+/// (`super::request_layer`).
+fn decoded<I: DeserializableStruct>(
+    protocol: &dyn ServerHttpProtocol,
+    req: &RtRequest,
+    schema: &'static ::aws_smithy_schema::Schema,
+) -> Option<I> {
+    let mut deserializer = protocol.deserialize_input(req, schema).ok()?;
+    I::deserialize(&mut *deserializer).ok()
+}
+
+/// The requirement phrase for the `@length` MAXIMUM `member` of `input` declares, when
+/// `elements` is past it — read off the generated schema the validating walk reads it off.
+/// `None` when the member declares no maximum, and when the list is inside it.
+fn past_declared_maximum(
+    input: &'static ::aws_smithy_schema::Schema,
+    member: &str,
+    elements: usize,
+) -> Option<String> {
+    let declared_member = input
+        .members()
+        .iter()
+        .find(|declared| declared.member_name() == Some(member))?;
+    let declared =
+        declared_trait::<LengthTrait>(declared_member.traits()?, &LengthTrait::TRAIT_ID)?;
+    let max = declared.max?;
+    let length = i64::try_from(elements).unwrap_or(i64::MAX);
+    (length > max).then(|| crate::state::max_length_requirement(usize::try_from(max).unwrap_or(0)))
 }
 
 // =============================================================================
@@ -223,11 +395,9 @@ fn broken_bounds(member: &::aws_smithy_schema::Schema, document: &Value) -> Vec<
             ),
             kind,
             // Held to the same ceiling the walk holds its echoed values to, so a caller
-            // cannot amplify a request into an arbitrarily long response.
-            value: Some(
-                ::service_common::validation::quoted_echo_up_to(value, MAX_ECHOED_VALUE)
-                    .into_owned(),
-            ),
+            // cannot amplify a request into an arbitrarily long response
+            // ([`crate::state::MAX_ECHOED_CLAUSE_VALUE`]).
+            value: Some(crate::state::echoed_clause_value(value).into_owned()),
             sensitive: false,
         })
         .collect()
@@ -270,7 +440,4 @@ fn declared_trait<'t, T: 'static>(
     traits.get(id)?.as_any().downcast_ref::<T>()
 }
 
-/// The largest rejected value one clause quotes, which is the ceiling the framework's own
-/// walk elides an echoed value at: a caller controls the length of what it sent, and a
-/// clause interpolates it as it stands.
-const MAX_ECHOED_VALUE: usize = 256;
+

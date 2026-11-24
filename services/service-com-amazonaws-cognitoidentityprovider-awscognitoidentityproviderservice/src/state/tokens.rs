@@ -60,6 +60,19 @@ pub(super) fn random_token(len: usize) -> String {
     token
 }
 
+/// `len` random BYTES, drawn from the same randomness [`random_token`] draws
+/// on: each hex pair of that token is read as the byte it renders, so an opaque
+/// blob and an opaque hex string carry the same generator and this crate holds
+/// no second one.
+pub(super) fn random_bytes(len: usize) -> Vec<u8> {
+    random_token(len.saturating_mul(2))
+        .as_bytes()
+        .chunks(2)
+        .filter_map(|pair| ::std::str::from_utf8(pair).ok())
+        .filter_map(|pair| u8::from_str_radix(pair, 16).ok())
+        .collect()
+}
+
 /// `len` random characters of [`ALPHANUMERIC_ALPHABET`]
 /// ([`random_from_alphabet`]).
 pub(super) fn random_alphanumeric_token(len: usize) -> String {
@@ -279,6 +292,16 @@ impl PoolSigningKeys {
             SigningKeyUse::AccessToken => &self.access_token,
             SigningKeyUse::IdToken => &self.id_token,
         }
+    }
+
+    /// The key the pool's SAML 2.0 signing certificate is issued over: the pool
+    /// has ONE signing identity, so the certificate
+    /// `GetSigningCertificate` reports describes a key pair this same key set
+    /// publishes rather than a key pair of its own, and a verifier configured
+    /// from either source checks against the same key.
+    #[must_use]
+    pub fn saml_signing_key(&self) -> &::service_common::jws_signing::SigningKey {
+        &self.id_token
     }
 
     /// The PUBLIC half of every key this pool signs with, as the entries of its

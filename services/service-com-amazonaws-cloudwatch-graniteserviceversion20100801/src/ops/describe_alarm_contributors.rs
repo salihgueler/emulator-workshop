@@ -6,7 +6,8 @@
 //! names that are themselves in `ALARM`, derived from the alarm this store holds rather than
 //! recorded beside it. Only an alarm whose configuration evaluates a query over SEVERAL series
 //! has contributors at all; a name no alarm carries and an alarm of any other kind are two
-//! distinct refusals.
+//! distinct refusals. The entries are reported in the order the alarm's own query RANKED them
+//! (`crate::state::metrics_insights`), which is the ranking the caller asked the service to make.
 //!
 //!
 //! ## Shape of an operation
@@ -159,12 +160,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`DescribeAlarmContributorsInput$NextToken`) — an alarm's contributors are reported in
         // one page (see below), so no call of this operation issues a token: every token a
         // request can carry is one this service did not issue, which is the `InvalidNextToken` it
-        // models. Judged on EVERY path, so whether a token is refused never depends on which
-        // alarm the request named.
-        if input.next_token.is_some() {
+        // models. The sentence quotes the value the request carried
+        // ([`crate::state::invalid_next_token_message`]), which is what tells a caller holding
+        // several tokens which of them was not accepted. Judged on EVERY path, so whether a token
+        // is refused never depends on which alarm the request named.
+        if let Some(token) = input.next_token.as_deref() {
             return Err(DescribeAlarmContributorsErrorModeled::InvalidNextToken(
                 InvalidNextToken {
-                    message: Some(INVALID_NEXT_TOKEN_MESSAGE.to_string()),
+                    message: Some(crate::state::invalid_next_token_message(token)),
                 },
             )
             .into());
@@ -209,7 +212,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         Ok(DescribeAlarmContributorsOutput {
-            alarm_contributors: contributors_of(&stored.alarm),
+            alarm_contributors: contributors_of(stored),
             // Every contributor of the alarm is in this page, so there is no more data available
             // and no token is owed (`DescribeAlarmContributorsOutput$NextToken`).
             next_token: None,
@@ -222,15 +225,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 ///
 /// A contributor "Represents an individual contributor to a multi-timeseries alarm, containing
 /// information about a specific time series and its contribution to the alarm's state"
-/// (`AlarmContributor`), and the model says where such contributors come from in one place: the
-/// alarm's evaluation criteria carry a query whose "query must return a result of vector type.
-/// Each entry in the vector result represents an alarm contributor."
-/// (`AlarmPromQLCriteria$Query`). So an alarm configured with `EvaluationCriteria` has
-/// contributors, and an alarm graded on ONE series — the single metric its own members name, the
+/// (`AlarmContributor`), so the alarms that have contributors are exactly the ones whose
+/// evaluation grades a vector of series rather than one
+/// ([`crate::state::alarm_evaluation::grades_a_vector_of_series`], which is where that one rule
+/// lives): a query of vector type, or a Metrics Insights query that groups its result into one
+/// series per group. An alarm graded on ONE series — the single metric its own members name, the
 /// one query of its `Metrics` array the evaluation watches, a composite alarm's rule over other
 /// alarms, a log alarm's scheduled query — has none to report at all.
 fn multi_time_series(alarm: &MetricAlarm) -> bool {
-    alarm.evaluation_criteria.is_some()
+    crate::state::alarm_evaluation::grades_a_vector_of_series(alarm)
 }
 
 /// How CloudWatch states that the alarm a request named is not of that kind: one sentence
@@ -245,31 +248,56 @@ fn no_alarm_for_name(alarm_name: &str) -> String {
     format!("No alarm for name {alarm_name} was found")
 }
 
-/// How this operation words a refusal of a `NextToken`, the same fixed sentence the other
-/// paginating reads of this service answer with (`crate::ops::list_metric_streams`).
-const INVALID_NEXT_TOKEN_MESSAGE: &str = "Invalid NextToken";
-
 /// The contributors of one multi-time-series alarm: "the current alarm contributors that are in
 /// `ALARM` state" (`DescribeAlarmContributors`).
 ///
 /// Such an alarm's contributors are the entries of its query's result vector
 /// ([`multi_time_series`]), and a contributor is reported exactly while it is in `ALARM` — an
-/// alarm in `OK` or `INSUFFICIENT_DATA` has no contributor in `ALARM` state, which is what this
-/// read reports from. Nothing is recorded per contributor: every member below is read off the
-/// alarm this store holds.
-fn contributors_of(alarm: &MetricAlarm) -> Vec<AlarmContributor> {
+/// entry in `OK` or `INSUFFICIENT_DATA` is not a contributor to the alarm's state, which is what
+/// this read reports from. Nothing is recorded per contributor by a caller: every member below is
+/// what the evaluation that graded that entry left
+/// ([`crate::state::StoredAlarmContributor`]), reported in the order the query RANKED its
+/// entries — the ranking the query asked the service to make.
+///
+/// An alarm whose query returns a vector this engine resolves no entries of — the query language
+/// of its `EvaluationCriteria` is resolved by no engine of this emulator — still has the one
+/// contributor its own `ALARM` state accounts for, described by the identity this store can name
+/// for it, which is the alarm's own.
+fn contributors_of(stored: &crate::state::StoredAlarm) -> Vec<AlarmContributor> {
+    let alarm = &stored.alarm;
     if alarm.state_value.as_deref() != Some(crate::state::ALARM_STATE_ALARM) {
         return Vec::new();
     }
+    if !stored.contributors.is_empty() {
+        return stored
+            .contributors
+            .iter()
+            .filter(|contributor| {
+                contributor.state_value == crate::state::ALARM_STATE_ALARM
+            })
+            .map(|contributor| AlarmContributor {
+                contributor_id: contributor.contributor_id.clone(),
+                contributor_attributes: contributor
+                    .attributes
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+                state_reason: contributor.state_reason.clone(),
+                state_transitioned_timestamp: Some(crate::state::to_timestamp(
+                    contributor.state_transitioned_secs,
+                )),
+            })
+            .collect();
+    }
     // WHICH series the alarm evaluates is read from the same resolution the evaluation itself
     // reads it by, so a contributor describes the series the configuration identified, whichever
-    // form identified it. An alarm whose query names no series of this store — the query language
-    // of its `EvaluationCriteria` is resolved by no engine of this emulator — still has the one
-    // contributor its own `ALARM` state accounts for, described by the identity this store can
-    // name for it, which is the alarm's own.
+    // form identified it.
     let series = crate::state::alarm_evaluation::graded_series_key(alarm);
     vec![AlarmContributor {
-        contributor_id: contributor_id(alarm, series.as_ref()),
+        contributor_id: crate::state::alarm_evaluation::contributor_id(
+            alarm.alarm_name.as_deref().unwrap_or_default(),
+            series.as_ref(),
+        ),
         // "A map of attributes that describe the contributor, such as metric dimensions and other
         // identifying characteristics." (`AlarmContributor$ContributorAttributes`) — the
         // dimensions of that series, as the write that configured the alarm named them, and
@@ -292,43 +320,3 @@ fn contributors_of(alarm: &MetricAlarm) -> Vec<AlarmContributor> {
     }]
 }
 
-/// How many characters a contributor's identifier carries: the whole of `ContributorId`'s
-/// modelled 1..16 length.
-const CONTRIBUTOR_ID_LEN: usize = 16;
-
-/// The identifier of the contributor that is one alarm's watched series.
-///
-/// "Represents an individual contributor to a multi-timeseries alarm, containing information
-/// about a specific time series" (`AlarmContributor`) — so the identifier names a series OF an
-/// alarm: it is a digest of the alarm and the series identity (the metric, its namespace and its
-/// normalised dimension set), cut to the modelled length. Derived, so it is stable across reads
-/// and the same contributor keeps the same id for the life of the alarm, and distinct, so two
-/// series are two contributors.
-///
-/// Each part is digested under its own LENGTH rather than under a separator, because a dimension
-/// name or value may carry any character a separator could be: two series whose parts differ can
-/// never be digested from the same bytes.
-fn contributor_id(alarm: &MetricAlarm, series: Option<&crate::state::MetricKey>) -> String {
-    let mut identity = String::new();
-    let mut part = |text: &str| {
-        identity.push_str(&text.len().to_string());
-        identity.push(':');
-        identity.push_str(text);
-    };
-    part(alarm.alarm_name.as_deref().unwrap_or_default());
-    if let Some(series) = series {
-        part(&series.namespace);
-        part(&series.metric_name);
-        for (name, value) in &series.dimensions {
-            part(name);
-            part(value);
-        }
-    }
-    let digest = ::hex::encode(<::sha2::Sha256 as ::sha2::Digest>::digest(
-        identity.as_bytes(),
-    ));
-    digest
-        .get(..CONTRIBUTOR_ID_LEN)
-        .unwrap_or(digest.as_str())
-        .to_string()
-}

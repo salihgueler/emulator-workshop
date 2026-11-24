@@ -5,6 +5,9 @@
 
 use super::*;
 
+// The modelled shape the text a cell wrote is reported in, which only this file builds.
+use crate::ops::types::StatementOutputData;
+
 /// The `SessionStatus` a session is in the instant its create returns: the remote Spark
 /// environment is still being provisioned. One of the modelled `SessionStatus` values
 /// (`PROVISIONING`, `READY`, `FAILED`, `TIMEOUT`, `STOPPING`, `STOPPED`, from
@@ -24,6 +27,14 @@ pub const SESSION_STATUS_TIMEOUT: &str = "TIMEOUT";
 /// torn down. See [`SESSION_STATUS_PROVISIONING`].
 pub const SESSION_STATUS_STOPPING: &str = "STOPPING";
 
+/// The `SessionStatus` of a session whose environment a stop has taken all the way down: it
+/// runs nothing further. See [`SESSION_STATUS_PROVISIONING`].
+pub const SESSION_STATUS_STOPPED: &str = "STOPPED";
+
+/// The `SessionStatus` of a session whose environment never came up. See
+/// [`SESSION_STATUS_PROVISIONING`].
+pub const SESSION_STATUS_FAILED: &str = "FAILED";
+
 /// Whether a session in `status` is still being moved between statuses by the service
 /// itself, rather than resting in one only a caller can move it out of.
 ///
@@ -33,6 +44,23 @@ pub const SESSION_STATUS_STOPPING: &str = "STOPPING";
 /// four — `READY`, `FAILED`, `TIMEOUT` and `STOPPED` — are where a session rests.
 pub fn session_status_is_transitional(status: &str) -> bool {
     status == SESSION_STATUS_PROVISIONING || status == SESSION_STATUS_STOPPING
+}
+
+/// The `SessionStatus` values a session has ENDED in: of the modelled values quoted on
+/// [`SESSION_STATUS_PROVISIONING`], the three in which no remote Spark runtime environment
+/// exists any more and nothing brings one back — the environment never came up, the session's
+/// own timeout ended it, or a stop took it down.
+pub const ENDED_SESSION_STATUSES: [&str; 3] = [
+    SESSION_STATUS_FAILED,
+    SESSION_STATUS_TIMEOUT,
+    SESSION_STATUS_STOPPED,
+];
+
+/// Whether a session in `status` has ENDED, by [`ENDED_SESSION_STATUSES`] — so its `Id` names
+/// no runtime an operation could act on, where a session that is merely transitional
+/// ([`session_status_is_transitional`]) still has one on the way up or down.
+pub fn session_has_ended(status: &str) -> bool {
+    ENDED_SESSION_STATUSES.contains(&status)
 }
 
 /// How long a session stays in [`SESSION_STATUS_PROVISIONING`] before the clock owes it
@@ -121,9 +149,12 @@ pub struct SessionEntry {
     pub last_active_on: SystemTime,
     /// One of the modelled `SessionStatus` values: "The session status."
     pub status: String,
-    /// The instant the clock owes this session its next status; `None` once its
-    /// provisioning has settled.
+    /// The instant the clock owes this session its next status; `None` once it rests in a
+    /// status only a caller can move it out of.
     pub settles_at: Option<SystemTime>,
+    /// The `SessionStatus` the clock owes this session at [`Self::settles_at`]: the status
+    /// its environment is being brought up to, or taken down to.
+    pub settles_to: String,
     /// `Session$CompletedOn`: "The date and time that this session is completed", and
     /// `None` while it is still running.
     pub completed_on: Option<SystemTime>,
@@ -178,9 +209,9 @@ pub struct SessionEntry {
     /// carry.
     ///
     /// Kept because `ListSessions` takes "the tags" to narrow its answer by, so they decide
-    /// which sessions a filtered listing reports. NOT yet reachable through the tagging
-    /// operations, for the reason [`BlueprintEntry::tags`] gives: [`TaggedResourceKind`]
-    /// carries no session variant yet.
+    /// which sessions a filtered listing reports, and reachable through the tagging
+    /// operations for the reason [`BlueprintEntry::tags`] gives:
+    /// [`TaggedResourceKind::Session`] resolves a session's ARN to this record.
     pub tags: HashMap<String, String>,
     /// The statements run on this session, oldest first — which is submission order,
     /// because a statement is appended here by the run that recorded it.
@@ -222,6 +253,7 @@ impl SessionEntry {
             last_active_on: now,
             status: SESSION_STATUS_PROVISIONING.to_string(),
             settles_at: Some(now.checked_add(SESSION_SETTLES_AFTER).unwrap_or(now)),
+            settles_to: SESSION_STATUS_READY.to_string(),
             completed_on: None,
             description: input.description.clone(),
             role: input.role.clone(),
@@ -275,18 +307,20 @@ impl SessionEntry {
 
     /// Move this session into the status the clock owed it at `now`, if it owed one.
     ///
-    /// Two changes are due by the clock alone, so materialising them on a read reports the
+    /// Three changes are due by the clock alone, so materialising them on a read reports the
     /// status the clock had already reached and two reads of a settled session agree: the
-    /// provisioning that was due to finish at [`Self::settles_at`], and the timeout that
-    /// was due at [`Self::times_out_at`]. A session already in a status nothing but a
-    /// caller can leave is untouched.
+    /// provisioning that was due to finish at [`Self::settles_at`], the tear-down a stop
+    /// began that was due to finish at that same instant ([`Self::stop`]), and the timeout
+    /// that was due at [`Self::times_out_at`]. A session already resting in a status nothing
+    /// but a caller can move it out of is untouched.
     pub fn settle_if_due(&mut self, now: SystemTime) {
-        if self.status == SESSION_STATUS_PROVISIONING {
-            if self.settles_at.is_none_or(|due| due > now) {
-                return;
-            }
+        if let Some(due) = self.settles_at.filter(|due| *due <= now) {
             self.settles_at = None;
-            self.status = SESSION_STATUS_READY.to_string();
+            self.status = self.settles_to.clone();
+            if self.status == SESSION_STATUS_STOPPED {
+                // The session ended when its tear-down fell due, not when somebody read it.
+                self.completed_on = Some(due);
+            }
         }
         if self.status != SESSION_STATUS_READY {
             return;
@@ -295,6 +329,26 @@ impl SessionEntry {
             self.status = SESSION_STATUS_TIMEOUT.to_string();
             // The session ended when the timeout fell due, not when somebody read it.
             self.completed_on = Some(due);
+        }
+    }
+
+    /// Begin taking this session's environment down, as of `now`.
+    ///
+    /// The session enters [`SESSION_STATUS_STOPPING`] and the clock owes it
+    /// [`SESSION_STATUS_STOPPED`] [`SESSION_SETTLES_AFTER`] out, exactly as a create owes it
+    /// [`SESSION_STATUS_READY`]: the span is not zero, so a caller reading straight after the
+    /// stop still observes the environment being taken down and the refusals that go with a
+    /// session that is not ready.
+    ///
+    /// A runtime that is being taken down takes no further work, so every statement still in
+    /// flight on it is cancelled here ([`StatementEntry::cancel`]) rather than left to settle
+    /// on an environment that is no longer running it.
+    pub fn stop(&mut self, now: SystemTime) {
+        self.status = SESSION_STATUS_STOPPING.to_string();
+        self.settles_at = Some(now.checked_add(SESSION_SETTLES_AFTER).unwrap_or(now));
+        self.settles_to = SESSION_STATUS_STOPPED.to_string();
+        for statement in &mut self.statements {
+            statement.cancel(now);
         }
     }
 
@@ -353,8 +407,8 @@ impl SessionEntry {
         }
     }
 
-    /// Move every statement of this session into the terminal state the clock owed it at
-    /// `now`, if it owed one.
+    /// Move every statement of this session into the state the clock owed it at `now`, if it
+    /// owed one.
     ///
     /// This is the one write a reporting operation makes, for the reason
     /// [`Self::settle_if_due`] gives: a statement was due to leave the state its run put
@@ -373,16 +427,76 @@ impl SessionEntry {
         self.statements.iter().find(|statement| statement.id == id)
     }
 
-    /// Whether a statement of this session has not finished, which is what makes the
-    /// session busy: the remote runtime is "currently busy processing another request"
-    /// (`SessionBusyException`) until the statement it is running comes to rest.
-    ///
-    /// Call [`Self::settle_due_statements`] first, or a statement the clock has already
-    /// finished still counts as in flight.
-    pub fn has_statement_in_flight(&self) -> bool {
+    /// The statement of this session under `id`, to record what its own execution came to on
+    /// ([`StatementEntry::record_execution`]).
+    pub fn statement_mut(&mut self, id: i32) -> Option<&mut StatementEntry> {
         self.statements
+            .iter_mut()
+            .find(|statement| statement.id == id)
+    }
+
+    /// CLAIM the execution of the next statement of this session that is still awaiting one,
+    /// and answer its `Id`.
+    ///
+    /// A session runs the statements it has taken ONE AT A TIME — its runtime is "currently
+    /// busy processing another request" (`SessionBusyException`) while a cell's code is in
+    /// flight — so a statement is claimed only while no statement of this session is carrying
+    /// its runtime ([`StatementEntry::carries_runtime`]), and the one claimed is the OLDEST
+    /// still awaiting an execution, which is submission order
+    /// ([`Self::statements`]). Everything submitted in the meantime stays queued, and the next
+    /// call that finds it owed takes it up.
+    ///
+    /// Claiming is also what STARTS the statement: the session has taken its code up, so the
+    /// clock owes it [`STATEMENT_STATE_RUNNING`] [`STATEMENT_SETTLES_AFTER`] out from `now`,
+    /// where a statement still queued behind another is owed nothing yet and stays
+    /// [`STATEMENT_STATE_WAITING`].
+    ///
+    /// A statement whose code nothing has run yet is marked
+    /// ([`StatementEntry::awaiting_execution`]), so this is what the execution path asks for
+    /// to find the work it owes ([`super::statement_execution`]). The claim is taken under the
+    /// store's guard and cleared here, so two calls that find the same statement owed an
+    /// execution cannot both run it; a claim nothing performs is given back
+    /// ([`Self::release_statement_claim`]).
+    pub fn claim_statement_awaiting_execution(&mut self, now: SystemTime) -> Option<i32> {
+        if self
+            .statements
             .iter()
-            .any(|statement| !statement.is_terminal())
+            .any(|statement| statement.carries_runtime(now))
+        {
+            return None;
+        }
+        let statement = self
+            .statements
+            .iter_mut()
+            .find(|statement| statement.awaiting_execution)?;
+        statement.awaiting_execution = false;
+        statement.begin_execution(now);
+        Some(statement.id)
+    }
+
+    /// Give the claim on the execution of the statement `id` back, for an execution nothing
+    /// performed: it stays owed, so a later call hands it off.
+    pub fn release_statement_claim(&mut self, id: i32) {
+        if let Some(statement) = self.statement_mut(id) {
+            statement.executing_since = None;
+            if !statement.is_terminal() {
+                statement.awaiting_execution = true;
+                statement.unbegin_execution();
+            }
+        }
+    }
+
+    /// Whether `id` is inside the id space of this session: an `Id` this session has already
+    /// minted for a statement, or the one it would mint next ([`Self::next_statement_id`]).
+    ///
+    /// The ids a session mints count up from [`FIRST_STATEMENT_ID`], so an id inside this
+    /// range names a statement slot of this session's own runtime — including one whose record
+    /// this session's retention has since dropped ([`Self::run_statement`]), which the session
+    /// did mint — while one outside it names no statement of any session. That is what decides
+    /// HOW a read of an id the session does not hold is refused
+    /// ([`crate::ops::get_statement`]).
+    pub fn statement_id_in_live_space(&self, id: i32) -> bool {
+        (FIRST_STATEMENT_ID..=self.next_statement_id).contains(&id)
     }
 
     /// Record `code` as the next statement of this session, and answer the `Id` it was
@@ -390,16 +504,30 @@ impl SessionEntry {
     ///
     /// Running a statement is what a session is used for, so it is also the activity the
     /// IDLE leg of its timeout is measured from ([`Self::times_out_at`]). At most
-    /// [`MAX_STATEMENTS_PER_SESSION`] records are kept, the oldest dropped first, exactly
-    /// as a job keeps its runs; the id sequence is unaffected by that drop.
+    /// [`MAX_STATEMENTS_PER_SESSION`] records are kept — the HARD ceiling on what one session
+    /// holds, whatever a caller submits and whether the records are queued, running or
+    /// finished — and the OLDEST go first, exactly as a job keeps its runs; the id sequence is
+    /// unaffected by that drop, so a dropped id still reads as one of this session's own
+    /// ([`Self::statement_id_in_live_space`]).
+    ///
+    /// The one record kept whatever its age is the one CARRYING the session's runtime
+    /// ([`StatementEntry::carries_runtime`]): dropping that one would take the outcome of the
+    /// execution in flight with it. Only one statement of a session can carry its runtime, so
+    /// the count always comes back to the ceiling.
     pub fn run_statement(&mut self, code: &str, now: SystemTime) -> i32 {
         let id = self.next_statement_id;
         self.next_statement_id = id.saturating_add(1);
         self.last_active_on = now;
         self.statements.push(StatementEntry::run(id, code, now));
         if self.statements.len() > MAX_STATEMENTS_PER_SESSION {
-            let overflow = self.statements.len() - MAX_STATEMENTS_PER_SESSION;
-            self.statements.drain(..overflow);
+            let mut overflow = self.statements.len() - MAX_STATEMENTS_PER_SESSION;
+            self.statements.retain(|statement| {
+                let droppable = overflow > 0 && !statement.carries_runtime(now);
+                if droppable {
+                    overflow -= 1;
+                }
+                !droppable
+            });
         }
         id
     }
@@ -411,6 +539,10 @@ impl SessionEntry {
 /// [`crate::ops::types::STATEMENT_STATE_VALUES`] carries (`WAITING`, `RUNNING`,
 /// `AVAILABLE`, `CANCELLING`, `CANCELLED`, `ERROR`).
 pub const STATEMENT_STATE_WAITING: &str = "WAITING";
+
+/// The `StatementState` of a statement whose code is being run on the session's runtime.
+/// See [`STATEMENT_STATE_WAITING`].
+pub const STATEMENT_STATE_RUNNING: &str = "RUNNING";
 
 /// The `StatementState` of a statement whose code ran and whose output is readable. See
 /// [`STATEMENT_STATE_WAITING`].
@@ -443,21 +575,16 @@ pub const TERMINAL_STATEMENT_STATES: [&str; 3] = [
 /// stored on the record and materialised by whichever later call reads it; nothing sleeps.
 pub const STATEMENT_SETTLES_AFTER: Duration = SESSION_SETTLES_AFTER;
 
-/// `StatementOutput$ErrorValue` for the terminal state the clock owes every statement.
+/// How long a statement's claim on its session's runtime counts for
+/// ([`StatementEntry::carries_runtime`]), past which the session treats it as ABANDONED and
+/// takes the next statement up.
 ///
-/// This emulator is the Glue control plane: it records a statement faithfully, but it runs
-/// no Spark runtime, so a statement can never reach [`STATEMENT_STATE_AVAILABLE`] — it
-/// ends in the modelled error state carrying a reason that says exactly that, rather than
-/// reporting output nothing computed. A JOB RUN is not in that position: its script is
-/// really executed ([`super::job_script`]), so the state a run comes to rest in is the one
-/// its own execution came to.
-pub const STATEMENT_NOT_EXECUTED_MESSAGE: &str =
-    "This emulator records statements but runs no Spark runtime, so the statement ended \
-     without running.";
-
-/// `StatementOutput$ErrorName` for that state: the kind of the error above, which is that
-/// nothing was available to run the code on.
-pub const STATEMENT_NOT_EXECUTED_ERROR_NAME: &str = "RuntimeUnavailable";
+/// The span one handed-off execution can hold a statement for at all: the task performing it
+/// gives up on the thread the code runs on at [`STATEMENT_HOST_WAIT`] and records what the
+/// execution came to, which clears the claim. A claim still held past that span belongs to an
+/// execution nothing is waiting for any more — a task dropped as this process shuts down — so
+/// it is not allowed to stall the statements queued behind it.
+pub const STATEMENT_CLAIM_ABANDONED_AFTER: Duration = STATEMENT_HOST_WAIT;
 
 /// The `Id` the first statement of a session is given, which a session's ids then count
 /// up from.
@@ -472,11 +599,12 @@ pub const FIRST_STATEMENT_ID: i32 = 1;
 pub const MAX_STATEMENTS_PER_SESSION: usize = 100;
 
 /// One statement run on a session: "the statement or request for a particular action to
-/// occur in a session" (`Statement`), as the run that submitted it recorded it.
+/// occur in a session" (`Statement`), as the run that submitted it recorded it and as its
+/// own execution left it.
 ///
 /// Everything a caller can observe through the modelled `Statement` shape is held here —
 /// the id the session minted for it, the code it was submitted with, the state it has
-/// reached and the instants it moved between.
+/// reached, the instants it moved between and what its execution came to.
 #[derive(Debug, Clone)]
 pub struct StatementEntry {
     /// `Statement$Id`: "The ID of the statement", minted by
@@ -497,11 +625,40 @@ pub struct StatementEntry {
     pub settles_at: Option<SystemTime>,
     /// The `StatementState` the clock owes this statement at [`Self::settles_at`].
     pub settles_to: String,
+    /// Whether this statement's code still owes an EXECUTION: nothing has run it yet.
+    ///
+    /// Set by the run that recorded the statement, so a statement nothing has run is found
+    /// by [`SessionEntry::claim_statement_awaiting_execution`] and performed by whichever
+    /// call finds it owed ([`super::statement_execution`]).
+    pub awaiting_execution: bool,
+    /// The instant the session's runtime took THIS statement's code up, while its execution
+    /// has not answered yet; `None` whenever nothing is running it.
+    ///
+    /// A session runs the statements it has taken one at a time, so this is what makes the
+    /// session's runtime busy: while one statement carries it
+    /// ([`Self::carries_runtime`]), the next one queued is not claimed
+    /// ([`SessionEntry::claim_statement_awaiting_execution`]). It is the INSTANT rather than a
+    /// flag because a claim nothing ever answers for has to stop counting at some point, or
+    /// one lost execution would stall every statement queued behind it.
+    pub executing_since: Option<SystemTime>,
+    /// The instant the state this statement's own execution decided falls due, once that
+    /// execution has answered and the state the clock owed it first has not been reached yet
+    /// ([`Self::record_execution`]).
+    pub rests_at: Option<SystemTime>,
+    /// What this statement's own execution came to, which is what decides the state it comes
+    /// to REST in and the output it then reports; `None` while nothing has run it.
+    pub outcome: Option<StatementOutcome>,
 }
 
 impl StatementEntry {
     /// Record a statement submitted at `now` under `id`, in [`STATEMENT_STATE_WAITING`]
-    /// with its terminal state due [`STATEMENT_SETTLES_AFTER`] out.
+    /// with its code owing an execution and NO state owed by the clock yet.
+    ///
+    /// A session runs the statements it has taken one at a time, so a statement submitted
+    /// while the session's runtime carries another one is queued behind it: what moves this
+    /// statement on is the session TAKING ITS CODE UP ([`Self::begin_execution`]), which is
+    /// when [`STATEMENT_STATE_RUNNING`] becomes due for it, and not the instant it was
+    /// submitted.
     pub fn run(id: i32, code: &str, now: SystemTime) -> Self {
         Self {
             id,
@@ -509,10 +666,55 @@ impl StatementEntry {
             state: STATEMENT_STATE_WAITING.to_string(),
             started_on: now,
             completed_on: None,
-            settles_at: Some(now.checked_add(STATEMENT_SETTLES_AFTER).unwrap_or(now)),
-            // Nothing runs the code here, so the state the clock owes a statement nobody
-            // cancels is the modelled error state.
-            settles_to: STATEMENT_STATE_ERROR.to_string(),
+            settles_at: None,
+            // The session takes the statement and then actions it, so the state the clock
+            // owes it next is the one it is in while its code runs; what it comes to REST in
+            // is its own execution's answer and nothing else's.
+            settles_to: STATEMENT_STATE_RUNNING.to_string(),
+            awaiting_execution: true,
+            executing_since: None,
+            rests_at: None,
+            outcome: None,
+        }
+    }
+
+    /// Whether this statement is CARRYING its session's runtime as of `now`: the session took
+    /// its code up ([`Self::executing_since`]) and the execution that took it has not answered
+    /// yet, within the longest span one execution can hold a statement
+    /// ([`STATEMENT_CLAIM_ABANDONED_AFTER`]).
+    ///
+    /// Past that span the claim is treated as ABANDONED, so the session takes the next
+    /// statement up: an execution nothing answered for (a task dropped as this process shuts
+    /// down) costs the statement it was running and not every statement queued behind it.
+    pub fn carries_runtime(&self, now: SystemTime) -> bool {
+        self.executing_since.is_some_and(|since| {
+            !now.duration_since(since)
+                .is_ok_and(|held| held >= STATEMENT_CLAIM_ABANDONED_AFTER)
+        })
+    }
+
+    /// The session's runtime has TAKEN THIS STATEMENT UP as of `now`: its code is being run,
+    /// so the clock owes it [`STATEMENT_STATE_RUNNING`] [`STATEMENT_SETTLES_AFTER`] out —
+    /// deliberately not at once, so a caller reading straight after the hand-off still
+    /// observes the statement waiting.
+    ///
+    /// A statement that has already left `WAITING`, or that has come to rest, is not moved:
+    /// the state it reached stands.
+    pub(super) fn begin_execution(&mut self, now: SystemTime) {
+        self.executing_since = Some(now);
+        if self.state != STATEMENT_STATE_WAITING || self.settles_at.is_some() {
+            return;
+        }
+        self.settles_at = Some(now.checked_add(STATEMENT_SETTLES_AFTER).unwrap_or(now));
+        self.settles_to = STATEMENT_STATE_RUNNING.to_string();
+    }
+
+    /// Take that back for a statement the session did NOT take up after all — a claim
+    /// nothing performed ([`SessionEntry::release_statement_claim`]): the statement is queued
+    /// again, so the clock owes it nothing until something really runs its code.
+    pub(super) fn unbegin_execution(&mut self) {
+        if self.state == STATEMENT_STATE_WAITING && self.outcome.is_none() {
+            self.settles_at = None;
         }
     }
 
@@ -521,44 +723,152 @@ impl StatementEntry {
         TERMINAL_STATEMENT_STATES.contains(&self.state.as_str())
     }
 
+    /// Record what this statement's own EXECUTION came to, as of `now`.
+    ///
+    /// The statement does not go straight to the state that execution decided: it is
+    /// [`STATEMENT_STATE_WAITING`] until the span its run owes it passes,
+    /// [`STATEMENT_STATE_RUNNING`] from then until one further span after its code answered,
+    /// and only then the state that execution came to. So what is recorded here is the state
+    /// it comes to REST in and WHEN — one span after `RUNNING` begins, and never before one
+    /// span after the execution answered, so code that takes a while keeps its statement
+    /// running for as long as it takes — while the `RUNNING` transition the clock already
+    /// owed stands. A client polling the statement observes it running whether its code was
+    /// quick or slow.
+    ///
+    /// A statement that has already come to rest is not moved.
+    pub fn record_execution(&mut self, outcome: StatementOutcome, now: SystemTime) {
+        // Whatever happens below, this statement no longer owes its code an execution: it
+        // has had one, and the session's runtime is no longer carrying it, so the next
+        // statement queued behind it can be taken up.
+        self.awaiting_execution = false;
+        self.executing_since = None;
+        if self.is_terminal() {
+            return;
+        }
+        // When this statement is (or becomes) RUNNING: the instant the clock owes it that
+        // state, or the instant it entered it where that has already happened.
+        let running_from = self.settles_at.unwrap_or(self.started_on);
+        let rests_at = running_from
+            .max(now)
+            .checked_add(STATEMENT_SETTLES_AFTER)
+            .unwrap_or(now);
+        self.outcome = Some(outcome);
+        if self.settles_at.is_some() {
+            // The `RUNNING` transition is still owed, so the rest falls due after it.
+            self.rests_at = Some(rests_at);
+        } else {
+            // The statement is already running: the rest is the next state it is owed.
+            self.settles_at = Some(rests_at);
+            self.settles_to = self.rests_in().to_string();
+        }
+    }
+
+    /// End this statement [`STATEMENT_STATE_CANCELLED`] as of `now`: the session's runtime is
+    /// no longer running it, so nothing further is owed to it — the state the model names for
+    /// "a statement a cancel stopped before it ran".
+    ///
+    /// Its `Output` is then the one [`Self::output`] builds for a statement whose code nothing
+    /// ran: the state it ended in and its execution count, carrying no data and no error,
+    /// because there is none to report and none is invented.
+    ///
+    /// A statement that has already come to rest keeps the state it reached: its code ran, and
+    /// its own execution decided what it came to.
+    pub fn cancel(&mut self, now: SystemTime) {
+        if self.is_terminal() {
+            return;
+        }
+        // The code of a cancelled statement is not run: the execution it owed is owed no
+        // longer, so no later call picks it up.
+        self.awaiting_execution = false;
+        self.settles_at = None;
+        self.rests_at = None;
+        self.settles_to = STATEMENT_STATE_CANCELLED.to_string();
+        self.state = STATEMENT_STATE_CANCELLED.to_string();
+        self.completed_on = Some(now);
+    }
+
+    /// The `StatementState` this statement comes to REST in: the one its own execution
+    /// decided ([`StatementOutcome::statement_state`]).
+    ///
+    /// A statement whose execution answered nothing at all has none to report, and the
+    /// modelled error state is what the service rests such a statement in.
+    fn rests_in(&self) -> &'static str {
+        self.outcome
+            .as_ref()
+            .map_or(STATEMENT_STATE_ERROR, StatementOutcome::statement_state)
+    }
+
     /// Move this statement into the state the clock owed it at `now`, if it owed one.
     ///
-    /// The instants recorded are the DUE instant, not the instant somebody read it, so
-    /// two reads of a settled statement report the same record.
+    /// A statement can be owed MORE than one state at once: one whose code has been executed
+    /// owes [`STATEMENT_STATE_RUNNING`] and then the state that execution came to. Every
+    /// state already due is materialised, which is the state the clock itself had reached; a
+    /// state not yet due stops the walk, so a caller reading inside the span the statement
+    /// spends running still sees it running. The instants recorded are the DUE instant, not
+    /// the instant somebody read it, so two reads of a settled statement report the same
+    /// record.
     pub fn settle_if_due(&mut self, now: SystemTime) {
-        let Some(due) = self.settles_at.filter(|due| *due <= now) else {
-            return;
-        };
-        self.settles_at = None;
-        self.state = self.settles_to.clone();
-        if self.is_terminal() {
-            self.completed_on = Some(due);
+        while let Some(due) = self.settles_at {
+            if due > now {
+                return;
+            }
+            self.settles_at = None;
+            self.state = self.settles_to.clone();
+            if self.is_terminal() {
+                self.completed_on = Some(due);
+            }
+            // The state this statement's own execution decided follows the one it has just
+            // reached, at the instant that execution made it due.
+            if let Some(rests_at) = self.rests_at.take() {
+                self.settles_at = Some(rests_at);
+                self.settles_to = self.rests_in().to_string();
+            }
         }
     }
 
     /// `Statement$Output`: "The output in JSON", which a statement has once it has
-    /// finished — and which, for one nothing ran, is the modelled error output carrying
-    /// [`STATEMENT_NOT_EXECUTED_MESSAGE`] rather than data nothing computed.
+    /// finished — and which is what its own execution came to: the text the code wrote, or
+    /// the error it raised.
     pub(super) fn output(&self) -> Option<StatementOutput> {
         if !self.is_terminal() {
             return None;
         }
-        let errored = self.state == STATEMENT_STATE_ERROR;
+        let (data, error_name, error_value, traceback) = match self.outcome.as_ref() {
+            Some(StatementOutcome::Available(text)) => (
+                // "The code execution output in text format": what the code itself wrote.
+                (!text.is_empty()).then(|| StatementOutputData {
+                    text_plain: Some(text.clone()),
+                }),
+                None,
+                None,
+                None,
+            ),
+            Some(StatementOutcome::Errored {
+                name,
+                value,
+                traceback,
+            }) => (
+                None,
+                Some(name.clone()),
+                Some(value.clone()),
+                (!traceback.is_empty()).then(|| traceback.clone()),
+            ),
+            // A statement nothing ran reports no output of its own: there is none, and none
+            // is invented for it.
+            None => (None, None, None, None),
+        };
         Some(StatementOutput {
-            // "The code execution output": there is none, from a statement that ran no
-            // code.
-            data: None,
-            // "The execution count of the output": nothing executed, so this is the
-            // model's own default.
-            execution_count: 0,
+            data,
+            // "The execution count of the output": which execution of this session's
+            // runtime produced it, which is the position of this statement in the sequence
+            // the session mints ([`SessionEntry::next_statement_id`]).
+            execution_count: self.id,
             // "The status of the code execution output", which is the state the statement
             // came to rest in.
             status: Some(self.state.clone()),
-            error_name: errored.then(|| STATEMENT_NOT_EXECUTED_ERROR_NAME.to_string()),
-            error_value: errored.then(|| STATEMENT_NOT_EXECUTED_MESSAGE.to_string()),
-            // "The traceback of the output": a Python traceback, which only code that ran
-            // has.
-            traceback: None,
+            error_name,
+            error_value,
+            traceback,
         })
     }
 

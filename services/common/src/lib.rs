@@ -56,6 +56,10 @@
 //! * [`rpc_target`], the ONE reading of an `awsJson` `X-Amz-Target` — which service and
 //!   which operation it names — for every service whose published target prefix carries
 //!   dots of its own, which the framework's first-dot readers cannot route;
+//! * [`awsjson_fault_status`], the ONE classification of the HTTP status an `awsJson`
+//!   service answers a modelled error at — the error's FAULT rather than the exact code
+//!   its shape's `@httpError` trait names — for every service whose recorded wire shows
+//!   that front end;
 //!
 //! Beside them, ten SHARED STORES live here, each held once in the shared engine so
 //! the services on either side of a hand-off cannot hold two copies of one fact:
@@ -77,6 +81,10 @@
 //!   create, which reports the id and ARN of the job that applies the deployment) and
 //!   read by the IoT jobs plane, which is where a client then describes, deletes or
 //!   waits on that job and so must find the very job the other service reported;
+//! * [`iot_mqtt_broker`], the MQTT message broker an IoT device connects to — its
+//!   sessions, and the endpoint it answers at — because the IoT control plane PUBLISHES
+//!   that address and the IoT data plane REPORTS on the sessions, and the broker that
+//!   holds them is neither of the two;
 //! * [`db_data_sources`], the directory of which database service minted an immutable
 //!   DB resource id — written by the database control planes when they mint one, read
 //!   by the services that monitor those resources, which cannot tell an RDS id from a
@@ -265,6 +273,10 @@
 //! epoch-seconds number.
 
 pub mod rds_cluster_parameters;
+/// The ONE mapping from an IAM identity to the database user an Amazon Redshift warehouse
+/// runs that identity's work as, for the control plane that mints its credentials and the
+/// Data API that reports the user a statement ran as.
+pub mod redshift_database_users;
 /// The Amazon DocumentDB engine catalog the one `rds` front door publishes — its engine
 /// versions, their upgrade targets and the capabilities a version and an orderable option of
 /// it report — shared by the two views of that door which answer for this engine.
@@ -280,6 +292,15 @@ pub mod rds_event_categories;
 /// The event source types the one `rds` front door accepts, and the sentence it refuses a
 /// `SourceType` outside them with — one set for the three service views it serves.
 pub mod rds_event_source_types;
+/// The Route 53 hosted zone a Region's database endpoints live in, per Region and per the
+/// DNS domain the control plane that owns the engine publishes them under — one table of
+/// published ids, and one mint for a pair none is cited for, for both front doors that
+/// report the member.
+pub mod rds_family_hosted_zones;
+/// The RELEASE the graph engine runs for a published engine version — the version plus its
+/// published build — for the control plane that describes a version and the data plane that
+/// reports the engine serving one.
+pub mod neptune_engine_releases;
 
 /// The directory of which resources of the other services reference an ACM certificate,
 /// written by the service that owns the referencing resource and read by ACM.
@@ -307,12 +328,20 @@ pub mod agentic_rft_jobs;
 /// and read by the AgentCore DATA plane, which creates neither and so cannot tell a
 /// resource of this account from one that was never created.
 pub mod agentcore_resources;
+/// The ONE pre-dispatch read of the string a request names the resource it acts on by, and
+/// the gate that decides which request names none, for every service whose authorization of
+/// a caller-supplied resource comes before the modelled walk.
+pub mod addressed_resource;
 /// The registry of which resources are registered with Amazon Application Recovery
 /// Controller for zonal shift, written by the service that OWNS the resource — ARC models
 /// no operation that registers one — and read by ARC, which reports a managed resource it
 /// cannot otherwise see.
 pub mod arc_managed_resources;
 pub mod arn;
+/// The condition keys the session tags one mint ATTACHES publish about that mint — the
+/// `aws:RequestTag/<key>` family and `aws:TagKeys` — for every service that mints a tagged
+/// session.
+pub mod attached_session_tags;
 /// Who judges the `@connections` endpoint a request was addressed through — whether its
 /// invoke path names a stage an api of this emulator has DEPLOYED — installed by the
 /// service that owns apis and stages and called by the service that serves `@connections`,
@@ -325,6 +354,13 @@ pub mod audited_operation;
 /// unknown-credential failure and the signature failure, each in that service's own code,
 /// so neither is collapsed into the authorization denial `AccessDenied`.
 pub mod authentication_refusal;
+/// The ONE classification of the HTTP status an `awsJson` service answers a modelled error
+/// at: the error's FAULT, not the exact code its shape's `@httpError` trait names.
+pub mod awsjson_fault_status;
+/// The ONE reading of whether a request PRESENTS a SigV4 credential at all — in either of
+/// SigV4's two presentations — and AWS's fixed sentence for one that presents none, which is
+/// a different failure class from a credential that is presented and not accepted.
+pub mod sigv4_presentation;
 /// The ONE refusal of a request presenting a long-term access key the account holds and will
 /// not accept — one whose stored `Status` it has moved off `Active` — stated in each
 /// service's own unknown-credential vocabulary, before any operation runs.
@@ -362,11 +398,22 @@ pub mod chime_tags;
 /// such a type, and the one an API that acts through a provider's handlers has nothing to
 /// call for — so the registry and that API cannot disagree about one type.
 pub mod cfn_provisioning;
+/// The ONE answer to what the resource provider that owns a CloudFormation resource type
+/// reports for a resource it cannot find: the diagnostic Cloud Control API carries in its
+/// refusal and the one CloudFormation fails an IMPORT of a missing resource with, so the two
+/// APIs acting through the same handler cannot word one type's absence differently.
+pub mod cfn_resource_handlers;
 /// The ONE rendering and delivery of an API Gateway stage's ACCESS LOG — the `$context`
 /// format turned into a record, and the write of that record into the CloudWatch Logs
 /// destination the stage names — for both API Gateway planes, which configure and render it
 /// the same way, so a REST stage and an HTTP api's stage cannot write one format differently.
 pub mod api_gateway_access_logs;
+/// The ONE reading of the ROWS behind a DATA CATALOG table — the delimited-text objects at
+/// its location, decoded as its SerDe says they hold them — and of the LOAD of those rows
+/// into this workspace's in-process SQL engine, for every service whose data plane answers a
+/// query over such a table, so two of them cannot decode one table differently.
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: reads through `sql_wire_planes`; no service in the build uses it.
+pub mod catalog_table_rows;
 /// The ONE clock an emulated service's clock-owed transitions are decided against — the due
 /// instants a transient status is recorded with and the comparisons that materialise them —
 /// for every service that reports one, so a caller can hold a span open or cross it instead
@@ -376,13 +423,28 @@ pub mod clock;
 /// every service whose API takes one and then writes into the group it names — so two
 /// services asked whether CloudWatch Logs could hold a name cannot answer differently.
 pub mod cloudwatch_logs;
+/// The ONE form of the SIGNATURE a signed .zip code package carries — the entry it travels
+/// in, the envelope it states and the digest of the package's contents it covers — for the
+/// signing service that stamps one into an artifact and the deploying service that verifies
+/// one, so the two ends of that handoff cannot read a signature differently.
+pub mod code_signing_signature;
 /// The ONE gate on whether the account's Amazon Connect instance registry holds the
 /// instance id a request names — and the ONE distinction between an id the account does not
 /// hold (a request fault) and a registry that could not be read at all (a server fault) —
 /// for every service whose operations require a usable Connect instance, so two of them
 /// cannot disagree about a request they both refuse.
 pub mod connect_instance_registry;
+/// The DB SESSION ACTIVITY the engines this emulator runs have had — one sample per unit of
+/// work a session did, written by the database DATA plane as each statement finishes and read
+/// by the services that report on database load, which measure none of it themselves and
+/// cannot see a past window at all unless it was recorded as it happened.
+pub mod db_activity_samples;
 pub mod db_data_sources;
+/// What each GRAPH DB CLUSTER this emulator provisioned runs — its engine version and the
+/// feature configuration its create settled — written by the graph control plane that
+/// provisions a cluster and read by the graph DATA plane, which answers for a cluster it
+/// configures nothing about.
+pub mod graph_db_clusters;
 /// The ONE rendering of a DynamoDB STREAM RECORD as the envelope a consumer of that stream
 /// is handed one in, for every service that reads a table's stream and passes its records on
 /// — so two consumers of the same record are handed the same document.
@@ -397,12 +459,33 @@ pub mod data_plane_addressing;
 /// route an in-process client that was handed that address, which cannot read a service off
 /// an address the way it can off an endpoint host.
 pub mod published_data_planes;
+/// The `address:port` pairs a WORKLOAD this emulator runs is listening for HTTP at — recorded
+/// by the service that started the server and read by whatever has to serve a request addressed
+/// there, for the hand-offs where that service already reads the reader's own store and so
+/// cannot be read back by it.
+pub mod served_http_addresses;
+/// The STATIC WEB SERVERS a caller-supplied program can start — which server an invocation
+/// names, the port and directory its shipped configuration serves, and the directory and port
+/// an interpreter's own HTTP server module was invoked for — for every service that runs such a
+/// program and then has to answer an HTTP request at its machine's address, so two of them
+/// cannot read the same invocation differently.
+pub mod static_web_servers;
 /// The data planes an IN-PROCESS client may open a connection to and the `host:port` each
 /// answers at — recorded by the service that opened the resource's listener, and read by a
 /// client of this emulator that was handed one of those addresses, so the connection it opens
 /// is a pipe to that plane's own handler rather than a socket.
 #[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab yet.
 pub mod dialable_data_planes;
+/// What DNS FIREWALL decides about a query asked inside a VPC — recorded by the service that
+/// owns the rule groups, and read by whatever ANSWERS such a query, so the decision is made
+/// over that service's own live records rather than over a copy of them.
+pub mod vpc_dns_firewall;
+/// What the ROUTE 53 RESOLVER data plane of a VPC answers a query asked inside it — which
+/// addresses of the VPC answer DNS and whether the security groups on the addressed interface
+/// admit the query, and what the private hosted zones associated with the VPC hold for the name
+/// — recorded by the service that owns Resolver endpoints and read by whatever CARRIES such a
+/// query, so the answer comes off those services' own live records rather than a copy of them.
+pub mod vpc_private_dns;
 /// The ONE rendering of a `restJson1` timestamp whose model declares the `date-time` form,
 /// for every service of that class — which the generated member schemas drop, so without it
 /// such a member goes on the wire as the protocol's default epoch-seconds NUMBER.
@@ -421,6 +504,11 @@ pub mod email_address;
 /// service whose wire form reports that text under a different member name from the one its
 /// model declares — so a client reads one member whichever layer answered.
 pub mod error_detail_member;
+/// The ONE `restJson1` codec whose error document CARRIES the error shape's own MESSAGE
+/// member — the message the service supplied, or JSON `null` where it supplied none — for
+/// every service of that class, so a client reads "no message was supplied" the same way
+/// whichever of them answered.
+pub mod error_message_member;
 /// The TWO places a rendered JSON failure names its error SHAPE — the body's `__type` and
 /// the `x-amzn-errortype` header — and the ONE restatement of that shape, for a service
 /// whose wire names a different one there from the one the rendering layer wrote.
@@ -439,6 +527,15 @@ pub mod feature_store_groups;
 /// the one permission question the control plane that CONFIGURES an offline store and the
 /// data plane that WRITES it share.
 pub mod feature_store_offline_store;
+/// The ONE construction of the in-process Amazon Data Firehose client a service reaches a
+/// delivery stream through, and the ONE question of whether Firehose holds the stream a
+/// caller-supplied destination names — so that hop, and the reading of an absent stream, are
+/// stated once rather than per service.
+pub mod firehose_client;
+/// The in-flight record of a call one emulated service makes to another ON THE CALLER's
+/// BEHALF — which service the call is arriving through — written by the service making it and
+/// read by the service authorizing it, so the two cannot hold two accounts of one call.
+pub mod forward_access_sessions;
 pub mod front_door;
 /// The request-claim rule for the two emulated services whose SigV4 signing name is
 /// `greengrass` — the 2017-06-07 and 2020-11-30 API versions of one product, which AWS
@@ -499,10 +596,16 @@ pub mod iam_trust_policy;
 pub mod iot_commands;
 pub mod iot_job_executions;
 pub mod iot_jobs;
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab yet.
+pub mod iot_mqtt_broker;
 /// The ONE construction of the in-process Kinesis client a service DELIVERS a data record
 /// through, so that hop — and the fact that it opens no socket — is configured once rather
 /// than per service.
 pub mod kinesis_client;
+/// The ONE reading of a caller-supplied AWS KMS key identifier — whether this account and
+/// Region hold a key it resolves to — for every service that resolves such a value before it
+/// stores an encryption configuration.
+pub mod kms_key;
 /// The ONE reading of an ISO 8601 DURATION a service is handed as a caller-supplied
 /// string, for every service whose API takes a span that way — so two services asked how
 /// long a duration is cannot answer differently.
@@ -510,6 +613,11 @@ pub mod iso8601_span;
 /// The ONE minification of a JSON document a service takes as an opaque string member and
 /// reports back on every read, so no two services report one document's bytes differently.
 pub mod json_document;
+/// The ONE reading of WHERE a value a caller submitted as a REGULAR EXPRESSION stopped
+/// parsing — what is wrong with it, the index into the caller's own expression it was found
+/// at, and the caret under that index — for every service whose refusal relays the statement
+/// the engine behind its pattern language makes about such a value.
+pub mod pattern_syntax_fault;
 /// The ONE reading of WHERE a JSON document a caller submitted stopped parsing — the
 /// character or the unquoted word the parse stopped on, what was expected there, and the
 /// line and column — for every service whose refusal carries its JSON parser's own
@@ -558,6 +666,16 @@ pub mod posix_shell_arithmetic;
 /// ONE input (a digest, a count, a selection) — so what a pipeline of them comes to follows
 /// from the bytes that went in.
 pub mod posix_shell_text_filters;
+/// The INSTANCE METADATA SERVICE an emulated node publishes to the programs inside it, and the
+/// HTTP client those programs read it with — one statement of that wire for every service that
+/// holds such a node.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: mints tokens with aws-lc-rs; the small build has no C crypto.
+pub mod instance_metadata_service;
+/// The FILES a bounded shell session works over: the seam a session reaches them through, the
+/// utilities that read and change them (`cat`, `ls`, `mkdir`, `touch`, `rm`, `sync`), the
+/// `test` questions about a file, and the redirections of the three standard streams — written
+/// once for every session that performs caller-supplied shell text.
+pub mod posix_shell_files;
 /// The in-memory TREE that session reads and writes when the caller-supplied program is the
 /// program of a MACHINE the emulator holds — its files, its sealed values and its devices,
 /// all bounded, with no host path behind any of them.
@@ -583,9 +701,21 @@ pub mod on_behalf_of_calls;
 /// The ONE construction of the in-process Amazon S3 client a service writing an object
 /// drives, so no two services configure that hop differently.
 pub mod s3_client;
+/// The ONE reading of the AWS CLI's `aws s3` commands a caller-supplied command line asks
+/// for, and the ONE performance of the transfers they name over that hop, for every service
+/// that runs such a line.
+pub mod aws_s3_cli;
+/// The ONE reading of the AWS CLI's `aws sns publish` a caller-supplied command line asks for,
+/// and the ONE performance of the call it names over that hop, for every service that runs
+/// such a line.
+pub mod aws_sns_cli;
 /// The ONE construction of the in-process Amazon SNS client a service publishing a
 /// notification drives, so no two services configure that hop differently.
 pub mod sns_client;
+/// The ONE construction of the in-process Amazon SQS client a service delivering a message
+/// drives, so no two services configure that hop differently — and the ONE reading of the
+/// ARN of the queue a URL addresses.
+pub mod sqs_client;
 /// The ONE construction of the in-process AWS Organizations client a service acting on an
 /// organization drives, so no two services configure that hop differently.
 pub mod organizations_client;
@@ -596,10 +726,18 @@ pub mod ssm_client;
 /// The ONE read of an Amazon S3 object a service was pointed at, and the ONE reading of
 /// what the object store's answer about it established, over that same hop.
 pub mod s3_object_read;
+/// The ONE reading of whether the permissions in force allow an Amazon S3 call a service makes
+/// UNDER a caller-supplied role: the destination bucket's own policy and the role's
+/// identity-based policies, weighed the way IAM weighs the two within one account.
+pub mod s3_object_authorization;
 /// The ONE delivery of a recorded management call into the bucket of each trail that logs
 /// it — the gzipped log file an audit pipeline reads — so the layout and the framing are
 /// stated once rather than per service.
 pub mod trail_log_files;
+/// The ONE write a vended-log delivery makes into a destination that is not a log group: the
+/// gzipped object a bucket receives and the put record a delivery stream takes, stated once
+/// for every service that delivers its vended logs.
+pub mod vended_logs;
 /// The ONE reading of the JSON Schema document a gateway model carries, and the two
 /// documents a gateway control plane generates from it: the sample payload one answers a
 /// template request with, and the mapping skeleton the other does.
@@ -608,12 +746,21 @@ pub mod model_mapping_template;
 /// defined over — read once for the two services whose API takes a template written in it.
 pub mod velocity_template;
 pub mod network;
+/// The JavaScript a Node.js GUEST reaches that is the same for every service running one:
+/// the PURE core modules of Node's standard library, and the module registry that resolves
+/// and loads a package's own files by Node's documented rule — held once here rather than
+/// per service, so two services cannot answer a guest differently about the same behaviour.
+pub mod node_guest_modules;
 /// The framing of a response that carries no content: a success whose modelled output has
 /// no member answers 204 with no body, not the empty JSON object a serializer renders.
 pub mod no_content_responses;
 /// The ONE way a service tells a continuation token it ISSUED from one a caller built,
 /// for every paginated read whose `NextToken` carries the position inside it.
 pub mod page_tokens;
+/// The PUBLIC names a DNS standard reserves for documentation, and the reserved addresses they
+/// are answered with — the one reading every resolver this emulator serves answers such a name
+/// from.
+pub mod public_dns_standard;
 /// The ONE reading of whether a resource-based policy document grants PUBLIC access — a
 /// grant to a principal nobody named — for every service that refuses such a document or
 /// reports a policy's reach.
@@ -626,12 +773,24 @@ pub mod query_decimal_floats;
 /// the framework's own form reader takes two literals and reports its own parser diagnostic.
 pub mod query_boolean_values;
 pub mod query_error_envelope;
+/// The ONE reading of the wire form every AWS Query API request arrives in, and of the
+/// claim a service makes on one that names no service at all — an unsigned call, a
+/// Signature Version 2 one, or a client pointed at this emulator's own address.
+pub mod query_wire_form;
 /// A refusal whose clause QUOTES the value the request carried, where the framework's own
 /// walk elides a long one into a prefix AWS never emits.
 pub mod quoted_refusals;
 /// An `@httpQuery`-bound timestamp read in every form the wire names an instant in, which
 /// the generated schema narrows to one and the framework therefore refuses.
 pub mod query_timestamps;
+/// The ONE refusal every AWS Query front door answers an `Action`/`Version` pair it cannot
+/// resolve with: `400` `InvalidAction`, naming the action it could not find and the API
+/// version it looked for it in.
+pub mod query_unresolved_action;
+/// The IMAGE a service serves at an address it published for a record whose own image bytes
+/// it does not hold, derived from that record's identifier — one renderer for every service
+/// that publishes such an address.
+pub mod record_identicon;
 /// The ONE rendering of the envelope a service states around a refusal ANOTHER service
 /// answered it with: the called service, the status it answered, that call's request id and
 /// how many attempts it took.
@@ -642,6 +801,9 @@ pub mod response_media_type;
 /// The ONE plumbing for a service that answers a framework-rendered refusal in an envelope
 /// only the request and the whole rendered response can decide.
 pub mod restated_refusal;
+/// The ONE `restJson1` codec whose failures carry the error shape's own modelled members and
+/// nothing else, for every service whose protocol names the shape in `x-amzn-errortype`.
+pub mod rest_json_error_body;
 pub mod rfc3339;
 pub mod rpc_target;
 /// The ONE reading of what an Amazon S3 BUCKET NAME has to be, for every service that
@@ -676,7 +838,15 @@ pub mod sensitive_members;
 /// is in flight, read by the service that has to authorize that call and cannot read the
 /// caller's store.
 pub mod service_principal_calls;
+/// The secrets whose ROTATION another Amazon Web Services service manages — recorded by the
+/// service that created and owns the secret, read by Secrets Manager, which cannot see that
+/// service's resources and so can only ask it for the rotation of a credential it manages.
+pub mod managed_secret_rotations;
 pub mod shared_path;
+/// The ONE reading of the payload hash a SigV4-signed request declares, and of whether that
+/// hash covers the body that arrived — for every data plane whose own front end is handed a
+/// streamed push and has to judge what the signature it carries covers.
+pub mod signed_payload_hash;
 /// How AWS Signer states a refusal of an input member a request supplied nothing for, for
 /// the two service crates that are two views of that one endpoint.
 pub mod signer_input_refusals;
@@ -687,15 +857,45 @@ pub mod spark_runtime;
 /// the COLLECTION a clause about a collection member is about — served as the
 /// per-operation wrapper that is the only layer with the request it has to be read from.
 pub mod submitted_collections;
+/// The ONE rewrite of a rendered SUCCESS body, for every service whose wire carries a
+/// member its checked-in Smithy model does not declare — the success-body sibling of
+/// [`error_detail_member::with_error_body_members`].
+pub mod success_body_members;
 /// The ONE list of SQL functions caller SQL may call, for every data plane that runs it on
 /// the in-process SQLite engine.
 pub mod sqlite_confinement;
+/// The ONE backing database each database of a DB cluster is held in, for every surface of
+/// that cluster — the engine endpoints its clients dial and the HTTP front door its Data API
+/// calls arrive at, which address one cluster and therefore one database.
+pub mod cluster_sql_volumes;
+/// The ROW LOCKS the transactions open on one database hold, for every surface that opens one
+/// on it.
+pub mod sql_row_locks;
+/// The ONE home for a service whose DATA plane is a SQL-wire database endpoint: the
+/// listener a client dials, the server half of the MySQL or PostgreSQL protocol, and the
+/// confined in-process SQL engine its statements run against.
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab yet.
+pub mod sql_wire_planes;
 /// The ONE home for the two refusals the resource-tagging layer in front of a service
 /// answers with, for every service whose recordings show that layer's own error classes.
 pub mod tagging_refusal;
+/// The CLASS of a temporary credential — what `aws:PrincipalType` answers for a request it
+/// signs, and whether a credential of that class may call IAM at all — written by the
+/// service that MINTS such a credential and read by the services that decide a request
+/// signed with one.
+pub mod temporary_credential_classes;
 /// The ONE token bucket an emulated service meters a caller-driven request rate with, for
 /// every service whose model publishes a rate-and-burst pair.
 pub mod token_bucket;
+/// What a request left UNSTATED about the shapes its operation's input is read into — every
+/// `@required` member it omits and every union member it does not set exactly one variant
+/// of — for a service whose pre-handler refusal states one clause per violation rather than
+/// only the first one the read reached.
+pub mod unstated_members;
+/// The ONE home for the modelled `@pattern`s the framework's boundary declares but cannot
+/// apply — the ones carrying look-around, which its engine treats as satisfied — applied,
+/// for every service whose model declares one.
+pub mod unapplied_patterns;
 pub mod validation;
 pub mod validation_message;
 /// The web identity tokens this emulator itself issued: the registry a redeemer of one
@@ -756,6 +956,32 @@ pub fn stable_hex_id(parts: &[&str]) -> String {
     digest.finalize()[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `width` characters of an id drawn from the digits-and-uppercase alphabet AWS's
+/// server-assigned ids are written in, derived from the SHA-256 digest of `seed`.
+///
+/// For an id a service MINTS and then puts on the wire in that alphabet — a hosted zone id,
+/// an EC2-style resource suffix. Deterministic in the seed and in nothing else, so the id a
+/// seed mints is the same on every read, in every build and in every service that mints from
+/// the same seed; truncated like that it is an OPAQUE id, not an unguessable one, so nothing
+/// may authenticate on it. `width` is bounded by the digest's 32 bytes.
+///
+/// Here, once, because two services minting one value from one seed have to agree on the
+/// alphabet and the digest: a second copy of the mapping drifts into minting a different id
+/// for the same seed. The digest is the maintained `sha2` crate's, as [`stable_hex_id`]'s is.
+#[must_use]
+pub fn minted_base36(seed: &str, width: usize) -> String {
+    use sha2::{Digest, Sha256};
+
+    /// The digits and uppercase letters AWS writes a server-assigned id in.
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    Sha256::digest(seed.as_bytes())
+        .iter()
+        .take(width)
+        .map(|byte| char::from(DIGITS[usize::from(*byte) % DIGITS.len()]))
         .collect()
 }
 

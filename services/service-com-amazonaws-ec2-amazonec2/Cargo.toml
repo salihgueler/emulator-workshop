@@ -35,6 +35,10 @@ font8x8 = "0.3"
 # `GetConsoleScreenshotResult$ImageData` carries the image as base64 text, and the body of
 # the armoured public key file an import may carry is base64 too.
 base64 = "0.22"
+# The zlib stream a UEFI variable store travels in: "a base64 encoded and zlib compressed
+# binary value" is what `GetInstanceUefiData` reports a store as, so the bytes have to be a
+# real zlib stream. Pure Rust, like the other codecs here.
+flate2 = "1"
 # The 2048-bit RSA key pair `CreateKeyPair` generates: the operation hands the caller the
 # private half, so the key has to be a real key.
 aws-lc-rs = "1"
@@ -114,6 +118,12 @@ aws-sdk-eventbridge = { version = "1", default-features = false }
 # `GetMetricStatistics` and alarm evaluation read — so both append their datapoints through that
 # service's own state accessor rather than keeping a second copy of the series beside it.
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
+# `state::capacity_reservation_resource_groups`: the Resource Groups client the groups a Capacity
+# Reservation has been added to are read from, over the in-process callback into this same
+# emulator — a resource group and the membership in it are that service's resources, so
+# `GetGroupsForCapacityReservation` asks it rather than keeping a second copy. No network client
+# feature is enabled: the transport is the emulator's own.
+aws-sdk-resourcegroups = { version = "1", default-features = false }
 # `state::flow_log_s3_delivery`: the Amazon S3 client a flow log's destination bucket policy is
 # amended through, over the in-process callback into this same emulator — the permissions the log
 # delivery service needs to write a flow log's records are Amazon S3's own resource. No network

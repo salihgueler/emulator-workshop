@@ -1020,8 +1020,9 @@ pub struct Device {
     /// The device's attributes keyed by name, ordered so a read is stable.
     pub attributes: BTreeMap<String, String>,
     /// The SRP verifier `ConfirmDevice` registered for this device, when it
-    /// carried one. Stored because it is what the device's own authentication
-    /// would check; no operation implemented here reads it yet.
+    /// carried one. It is what the device's own authentication checks: the
+    /// proof of possession a remembered device owes runs over it
+    /// ([`crate::state::device_auth`]).
     pub secret_verifier: Option<DeviceSecretVerifierConfigType>,
     /// Whether `ConfirmDevice` has confirmed this device, which is what makes it
     /// a device the user pool reports.
@@ -1095,6 +1096,11 @@ pub const DEVICE_REMEMBERED_STATUS: &str = "remembered";
 pub enum TokenRejection {
     /// Not a token this emulator issued, or not an ACCESS token.
     NotAnAccessToken,
+    /// A compact JWS naming a pool of this service as its issuer whose SIGNATURE does
+    /// not check out against the key set that pool publishes — a token rewritten after
+    /// it was signed, or one signed by a key the pool does not publish
+    /// ([`ACCESS_TOKEN_SIGNATURE_UNVERIFIED_MESSAGE`]).
+    SignatureNotVerified,
     /// An access token this emulator issued and has since revoked, which
     /// authorizes nothing ([`ACCESS_TOKEN_REVOKED_MESSAGE`]).
     Revoked,
@@ -1178,7 +1184,9 @@ pub struct ResourceServer {
     pub identifier: String,
     pub name: String,
     /// The custom scopes of this resource server, in the order they were
-    /// submitted. A resource server created with no `Scopes` holds none.
+    /// submitted: an ordinary list member, which every read of the resource
+    /// server renders as the request that declared it sequenced it. A resource
+    /// server created with no `Scopes` holds none.
     pub scopes: Vec<ResourceServerScopeType>,
 }
 

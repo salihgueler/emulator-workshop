@@ -267,6 +267,21 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
     },
+    // The policy AWS documents for the pull half of an Amazon ECR registry ("Amazon
+    // ECR managed policies", Amazon ECR User Guide): the grants a container runtime
+    // needs to log in to the registry and fetch a manifest and its layers, which is
+    // why the node role of an Amazon EKS node group carries it and why a node whose
+    // role does not cannot pull a private image at all.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonEC2ContainerRegistryReadOnly",
+        policy_id: "ANPAJ4ZMKQWT7VPNHLRDB",
+        default_version_id: "v3",
+        published: "2015-12-21T17:06:46Z",
+        revised: "2019-12-10T20:51:32Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr:GetAuthorizationToken","ecr:BatchCheckLayerAvailability","ecr:GetDownloadUrlForLayer","ecr:GetRepositoryPolicy","ecr:DescribeRepositories","ecr:ListImages","ecr:DescribeImages","ecr:BatchGetImage","ecr:GetLifecyclePolicy","ecr:GetLifecyclePolicyPreview","ecr:ListTagsForResource","ecr:DescribeImageScanFindings"],"Resource":"*"}]}"#,
+    },
     AwsManagedPolicy {
         path: "/",
         policy_name: "AmazonEC2ReadOnlyAccess",
@@ -289,6 +304,22 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2023-02-16T20:20:03Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:DescribeAutoScalingGroups","autoscaling:UpdateAutoScalingGroup","ec2:AttachVolume","ec2:AuthorizeSecurityGroupIngress","ec2:CreateRoute","ec2:CreateSecurityGroup","ec2:CreateTags","ec2:CreateVolume","ec2:DeleteRoute","ec2:DeleteSecurityGroup","ec2:DeleteVolume","ec2:Describe*","ec2:DetachVolume","ec2:ModifyInstanceAttribute","ec2:ModifyVolume","ec2:RevokeSecurityGroupIngress","elasticloadbalancing:Add*","elasticloadbalancing:Apply*","elasticloadbalancing:Attach*","elasticloadbalancing:Configure*","elasticloadbalancing:Create*","elasticloadbalancing:Delete*","elasticloadbalancing:Deregister*","elasticloadbalancing:Describe*","elasticloadbalancing:Detach*","elasticloadbalancing:Modify*","elasticloadbalancing:Register*","elasticloadbalancing:Set*","kms:DescribeKey"],"Resource":"*"},{"Effect":"Allow","Action":"iam:CreateServiceLinkedRole","Resource":"*","Condition":{"StringEquals":{"iam:AWSServiceName":"elasticloadbalancing.amazonaws.com"}}}]}"#,
+    },
+    // The policy AWS documents for the NODE role of an Amazon EKS node group ("Amazon
+    // EKS node IAM role", Amazon EKS User Guide): the Amazon EC2 describes the
+    // in-cluster AWS cloud provider makes, the cluster read a joining node makes, and
+    // the pod identity exchange a pod of that node makes. It carries no Amazon ECR
+    // grant — "your nodes need permissions to pull images from Amazon ECR", which is
+    // the separate policy a node role is given beside this one.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonEKSWorkerNodePolicy",
+        policy_id: "ANPAVKZ4TJWQM7PNHLRBD",
+        default_version_id: "v3",
+        published: "2018-05-27T21:09:01Z",
+        revised: "2023-11-27T21:40:31Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:DescribeInstanceTypes","ec2:DescribeRouteTables","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVolumes","ec2:DescribeVolumesModifications","ec2:DescribeVpcs","eks:DescribeCluster","eks-auth:AssumeRoleForPodIdentity"],"Resource":"*"}]}"#,
     },
     // Recommended by the EKS add-on catalog for the `vpc-cni` add-on's `aws-node`
     // service account.
@@ -1274,6 +1305,32 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kinesis:DescribeStream","kinesis:DescribeStreamSummary","kinesis:GetRecords","kinesis:GetShardIterator","kinesis:ListShards","kinesis:ListStreams","kinesis:SubscribeToShard","logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
     },
+    // The same, for an Amazon MSK cluster: the cluster reads Lambda makes to find the
+    // brokers it consumes through, the interface calls it makes to reach them inside the
+    // cluster's VPC, and the log writes every execution role carries.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLambdaMSKExecutionRole",
+        policy_id: "ANPAWKPTVSZGKJDPVNHLA",
+        default_version_id: "v3",
+        published: "2020-08-11T20:05:31Z",
+        revised: "2022-03-15T18:31:06Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kafka:DescribeCluster","kafka:DescribeClusterV2","kafka:GetBootstrapBrokers","kafka:ListScramSecrets","ec2:CreateNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeVpcs","ec2:DeleteNetworkInterface","ec2:DescribeSubnets","ec2:DescribeSecurityGroups","logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
+    // The same, for an Amazon SQS queue: the three calls Lambda makes to consume a queue on
+    // the function's behalf — receive a batch, delete the batch it processed, read the
+    // queue's own attributes — beside those log writes.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLambdaSQSQueueExecutionRole",
+        policy_id: "ANPAJHQBV6TNDQGZXUQ7G",
+        default_version_id: "v1",
+        published: "2018-06-14T22:44:49Z",
+        revised: "2018-06-14T22:44:49Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes","logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
     // The same, for a function configured to run inside a VPC: the interface calls Lambda
     // makes on the function's behalf to attach it to each subnet and to clean up after it.
     AwsManagedPolicy {
@@ -1693,8 +1750,9 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
 /// The ARN is read through the one grammar this crate holds
 /// ([`parse_policy_arn`]), so a value that is not a managed-policy ARN at all names
 /// nothing here either; the account segment is what says the ARN is in AWS's
-/// namespace rather than an account's, and the entry answers only when its own ARN
-/// is exactly the one asked for — the same identity test
+/// namespace rather than an account's, and the entry answers only when the ARN asked
+/// for names IT ([`same_policy_arn`]: the path as published, the name whatever case it
+/// is spelled in) — the same identity test
 /// [`ComAmazonawsIamAwsidentitymanagementv20100508State::policy_by_arn`] applies to
 /// the account's policies.
 pub fn aws_managed_policy(arn: &str) -> Option<&'static AwsManagedPolicy> {
@@ -1704,8 +1762,11 @@ pub fn aws_managed_policy(arn: &str) -> Option<&'static AwsManagedPolicy> {
     }
     AWS_MANAGED_POLICIES
         .iter()
-        .find(|entry| entry.path == parsed.path && entry.policy_name == parsed.policy_name)
-        .filter(|entry| entry.arn() == arn)
+        .find(|entry| {
+            entry.path == parsed.path
+                && entry.policy_name.eq_ignore_ascii_case(&parsed.policy_name)
+        })
+        .filter(|entry| same_policy_arn(&entry.arn(), arn))
 }
 
 /// Whether `arn` is an ARN in AWS's own managed-policy namespace — well formed and
@@ -1719,6 +1780,16 @@ pub fn aws_managed_policy(arn: &str) -> Option<&'static AwsManagedPolicy> {
 pub fn is_aws_managed_policy_arn(arn: &str) -> bool {
     parse_policy_arn(arn).is_some_and(|parsed| parsed.account == AWS_MANAGED_POLICY_ACCOUNT)
 }
+
+/// What IAM answers a TAG call addressed to a policy outside the account's own policy
+/// domain with — an ARN in AWS's own managed-policy namespace
+/// ([`is_aws_managed_policy_arn`]).
+///
+/// Entirely fixed text: the sentence states that the DOMAIN the addressed policy lives in
+/// does not support tags at all, so it names neither the policy nor the tags the request
+/// carried, and it is the same sentence whether the request was adding tags or removing
+/// them — what it reports is a fact about the domain, not about the call.
+pub const POLICY_TAGS_UNSUPPORTED_DOMAIN: &str = "Tags not supported for policies in this domain";
 
 /// The catalog entry published under the friendly name `policy_name`, whatever path
 /// AWS files it under, or `None` when the catalog carries no policy of that name.
@@ -1761,7 +1832,7 @@ pub fn is_published_aws_managed_policy_arn(arn: &str) -> bool {
         return false;
     }
     match aws_managed_policy_named(&parsed.policy_name) {
-        Some(entry) => entry.arn() == arn,
+        Some(entry) => same_policy_arn(&entry.arn(), arn),
         None => true,
     }
 }

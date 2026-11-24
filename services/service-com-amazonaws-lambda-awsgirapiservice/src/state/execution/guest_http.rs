@@ -114,6 +114,11 @@ pub struct Sending<'a> {
     /// where this emulator vends no such records, and then only the two addressings that
     /// name a service in the URL itself resolve.
     pub published: Option<&'a ::service_common::published_data_planes::PublishedPlanes>,
+    /// The state of the EXECUTION ENVIRONMENT the request was made from, for a URL that
+    /// addresses the runtime API ([`super::runtime_api`]): the registrations of the
+    /// invocation whose sandbox the handler is running in. `None` for a run that was given
+    /// no sandbox, where that interface has no environment to answer from.
+    pub sandbox: Option<&'a super::runtime_api::Sandbox>,
 }
 
 /// Make ONE request, as `sending` states it.
@@ -131,8 +136,23 @@ pub async fn sent(sending: &Sending<'_>) -> Result<Answered, Refusal> {
     // `AWS_LAMBDA_RUNTIME_API` names: it is not a service of this emulator and no signature
     // is put on it, so it is answered before an address is read as one
     // ([`super::runtime_api`]).
-    if let Some(answered) = super::runtime_api::answered(&method, sending.url) {
-        return Ok(answered);
+    match super::runtime_api::answered(&super::runtime_api::Requested {
+        method: &method,
+        url: sending.url,
+        headers: sending.headers,
+        body: sending.body,
+        sandbox: sending.sandbox,
+    }) {
+        super::runtime_api::Reached::Answered(answered) => return Ok(answered),
+        // A request that interface never answers is a request that does not complete: it is
+        // held for as long as the caller gave it — which is what the run has left of its own
+        // deadline — and then reported as one that ran out of time, exactly as the long poll
+        // it is does inside an AWS sandbox.
+        super::runtime_api::Reached::NeverAnswered => {
+            ::tokio::time::sleep(sending.within).await;
+            return Err(Refusal::TimedOut);
+        }
+        super::runtime_api::Reached::Elsewhere => {}
     }
     let addressed = addressed(sending.url, sending.default_region)
         .or_else(|| {
@@ -475,7 +495,8 @@ fn refusal_document(refused: &Refusal) -> String {
 /// conversions a program reads off `socket` are the first's, the sockets themselves are the
 /// second's, and the connections a stream socket carries bytes on are the third's — so there
 /// is ONE `socket` a handler can import, whose reachable destinations are the in-process
-/// X-Ray daemon and the data-plane listeners this emulator has opened.
+/// X-Ray daemon, the data-plane listeners this emulator has opened and the addresses of the
+/// VPC the function is attached to.
 #[must_use]
 pub fn runtime_stdlib_modules() -> Vec<PackageModule> {
     [
@@ -503,14 +524,16 @@ pub fn runtime_stdlib_modules() -> Vec<PackageModule> {
 /// appended to this source ([`super::xray_daemon::DATAGRAM_SOURCE`],
 /// [`super::guest_socket::STREAM_SOURCE`]).
 ///
-/// A Lambda function in this emulator has no HOST network: there is no name service to resolve
-/// a name against and no host interface to bind or listen on, so every call that would do one
-/// of those raises the error a Python program handles for it. What a function CAN reach is
-/// this emulator's own: the in-process X-Ray daemon a datagram goes to, and the data-plane
-/// listeners this emulator has opened, which a stream socket connects to. The NAMES are all
-/// here — the address families, the socket types, the option levels, the errors and the
-/// default timeout — so a module that imports `socket` to name one of them imports cleanly,
-/// which is what the standard library's own HTTP, email and URL modules do.
+/// A Lambda function in this emulator has no HOST network: there is no host interface to bind
+/// or listen on, so every call that would do one of those raises the error a Python program
+/// handles for it. What a function CAN reach is this emulator's own: the in-process X-Ray
+/// daemon a datagram goes to, and the data-plane listeners this emulator has opened, which a
+/// stream socket connects to. A NAME is resolved by the resolver of the execution environment
+/// ([`super::guest_resolver`], reached through the host seam), which answers out of the zones
+/// this emulator can name an address in. The NAMES are all here — the address families, the
+/// socket types, the option levels, the errors and the default timeout — so a module that
+/// imports `socket` to name one of them imports cleanly, which is what the standard library's
+/// own HTTP, email and URL modules do.
 const SOCKET_SOURCE: &str = r#"
 """The socket interface of this runtime: a connection reaches this emulator's own listeners."""
 
@@ -715,11 +738,12 @@ def getaddrinfo(host, port, family=AF_UNSPEC, type=0, proto=0, flags=0):
     """The addresses `host`:`port` names.
 
     An ADDRESS is a pure conversion: the address itself is the answer, resolved against
-    nothing. The loopback NAME is this machine, which is where the planes this emulator opens
-    are served, so it answers the loopback address. Any other name has no resolver to answer
-    it — a function has no host name service — so it raises what a resolver raises for a name
-    it holds nothing for, and an address of a family the caller did not ask for raises what a
-    resolver raises for that.
+    nothing. A NAME is resolved by the resolver of this execution environment
+    ([`_resolved`]): this machine's own names — which is where the planes this emulator opens
+    are served — the private zone of the VPC the function is attached to, and the public names
+    the DNS standards themselves fix. A name that resolver holds no address under raises what a
+    resolver raises for a name that does not exist, and an address of a family the caller did
+    not ask for raises what a resolver raises for that.
     """
     if isinstance(host, (bytes, bytearray)):
         host = bytes(host).decode("utf-8", "replace")
@@ -738,7 +762,39 @@ def getaddrinfo(host, port, family=AF_UNSPEC, type=0, proto=0, flags=0):
         if family not in (AF_UNSPEC, AF_INET6):
             raise gaierror(-6, "Address family for hostname not supported")
         return [(AF_INET6, kind, protocol, "", (address, number, 0, 0))]
-    raise gaierror(-2, "Name or service not known")
+    resolved = _resolved(address)
+    if not resolved:
+        raise gaierror(EAI_NONAME, "Name or service not known")
+    answered = []
+    for entry in resolved:
+        held = entry.get("address") or ""
+        if entry.get("family") == "inet6":
+            if family in (AF_UNSPEC, AF_INET6):
+                answered.append((AF_INET6, kind, protocol, "", (held, number, 0, 0)))
+        elif family in (AF_UNSPEC, AF_INET):
+            answered.append((AF_INET, kind, protocol, "", (held, number)))
+    if not answered:
+        # The name resolves, but to no address of the family the caller asked about.
+        raise gaierror(EAI_ADDRFAMILY, "Address family for hostname not supported")
+    return answered
+
+
+def _resolved(host):
+    """The addresses this environment's own resolver answers `host` with, as one entry per
+    address naming its family — and none for a name it holds no address under.
+
+    The resolver is the host's: a name is looked up in the zones this emulator can name an
+    address in, and an answer it cannot be asked for at all is a name that resolved to
+    nothing, which is what the caller reports.
+    """
+    try:
+        answered = _net_asked("resolve", {"host": host})
+    except gaierror:
+        return []
+    except OSError:
+        return []
+    held = answered.get("addresses")
+    return held if isinstance(held, list) else []
 
 
 def getnameinfo(*_arguments, **_keywords):
@@ -746,13 +802,18 @@ def getnameinfo(*_arguments, **_keywords):
 
 
 def gethostbyname(name):
-    """The address a name stands for: the loopback address for this machine's own name, and
-    nothing for any other — this runtime has no host name service."""
-    if str(name).lower() in _LOOPBACK_NAMES:
+    """The address a name stands for: the first IPv4 address this environment's own resolver
+    holds for it ([`_resolved`]), and what a resolver raises for a name that does not exist
+    when it holds none."""
+    named = str(name)
+    if named.lower() in _LOOPBACK_NAMES:
         return _LOOPBACK_ADDRESS
-    if _is_ipv4_address(str(name)):
-        return str(name)
-    raise gaierror(-2, "Name or service not known")
+    if _is_ipv4_address(named):
+        return named
+    for entry in _resolved(named):
+        if entry.get("family") != "inet6":
+            return entry.get("address") or ""
+    raise gaierror(EAI_NONAME, "Name or service not known")
 
 
 def gethostbyname_ex(name):
@@ -897,6 +958,42 @@ class HTTPMessage(email.message.Message):
     def getallmatchingheaders(self, name):
         name = name.lower() + ":"
         return [line for line in self.keys() if line.lower().startswith(name)]
+
+
+# How long one header line may be, and how many of them one message may carry, as the
+# standard library's own reader bounds them.
+_MAXLINE = 65536
+_MAXHEADERS = 100
+
+
+def _read_headers(fp):
+    """The header lines of one message, read off `fp` up to the blank line that ends them."""
+    headers = []
+    while True:
+        line = fp.readline(_MAXLINE + 1)
+        if len(line) > _MAXLINE:
+            raise LineTooLong("header line")
+        headers.append(line)
+        if len(headers) > _MAXHEADERS:
+            raise HTTPException("got more than %d headers" % _MAXHEADERS)
+        if line in (b"\r\n", b"\n", b""):
+            break
+    return headers
+
+
+def parse_headers(fp, _class=HTTPMessage):
+    """The headers of one message, parsed off `fp`.
+
+    What the standard library's own HTTP SERVER reads a request's headers through, and what
+    its client reads a response's through: the lines up to the blank one, parsed by the email
+    parser as the message they are. That parser is imported HERE rather than with this
+    module, so importing the HTTP client costs only what the client itself needs.
+    """
+    import email.parser
+
+    headers = _read_headers(fp)
+    text = b"".join(headers).decode("iso-8859-1")
+    return email.parser.Parser(_class=_class).parsestr(text)
 
 
 class HTTPResponse(io.BytesIO):

@@ -125,7 +125,8 @@ pub const STORAGE_CLASS_NOT_ALLOWED: &str = " is not allowed.";
 ///   and `OUTPOSTS` against a general purpose bucket, and everything but a directory bucket's
 ///   two against one of those — would store the object under a class the bucket cannot host,
 ///   which every later read, lifecycle transition and restore of it would then report. That
-///   value is not valid for the request, which is what `InvalidStorageClass` reports.
+///   value is not valid for the request, which is what `InvalidStorageClass` reports
+///   ([`invalid_storage_class`], the one envelope that class is answered with).
 pub fn storage_class_refusal<E>(
     bucket: &Bucket,
     storage_class: Option<&str>,
@@ -138,16 +139,54 @@ pub fn storage_class_refusal<E>(
             format!("{named}{STORAGE_CLASS_NOT_ALLOWED}"),
         ));
     }
-    (!hosted_storage_classes(bucket).contains(&named)).then(|| {
-        crate::scaffolded::Scaffolded::unmodeled(
-            INVALID_STORAGE_CLASS_CODE,
-            INVALID_STORAGE_CLASS_STATUS,
-            INVALID_STORAGE_CLASS_MESSAGE,
-        )
-    })
+    (!hosted_storage_classes(bucket).contains(&named)).then(|| invalid_storage_class(named))
 }
 
-/// Why the object key `key` is refused, as `(code, message)`, or `None` for a key S3 stores.
+/// The refusal S3 answers a write whose `x-amz-storage-class` names a class the request cannot
+/// be served under with: [`INVALID_STORAGE_CLASS_CODE`] at [`INVALID_STORAGE_CLASS_STATUS`]
+/// with that code's fixed sentence, plus `<StorageClassRequested>` echoing the class the
+/// request asked for.
+///
+/// The member is the only place this class of refusal says WHICH class was rejected, since the
+/// sentence names none (recorded response), so it travels with every such refusal: a value
+/// outside the set the model publishes for the member ([`rejected_storage_class`] reads it
+/// straight from the request's header, because such a value never reaches a deserialized
+/// input) and a published value the addressed bucket cannot host are the same answer to the
+/// caller — the class it named is not one this request can be served under.
+///
+/// The ONE place that envelope is built, so every write that names a class refuses it
+/// identically.
+pub fn invalid_storage_class<E>(requested: &str) -> crate::scaffolded::Scaffolded<E> {
+    crate::scaffolded::Scaffolded::unmodeled(
+        INVALID_STORAGE_CLASS_CODE,
+        INVALID_STORAGE_CLASS_STATUS,
+        INVALID_STORAGE_CLASS_MESSAGE,
+    )
+    .naming(crate::scaffolded::ErrorDetail::StorageClassRequested(
+        requested.to_string(),
+    ))
+}
+
+/// The refusal a write whose `x-amz-storage-class` is outside the set the model publishes for
+/// the member it binds earns, or `None` for a request carrying a published value or no such
+/// header at all.
+///
+/// The judgement the BOUNDARY would otherwise make, made where the refusal can carry S3's own
+/// envelope: the boundary's refusal words the constraint the validating walk checked, naming
+/// the Smithy member path and the model's value list, where S3 answers its own
+/// `InvalidStorageClass` ([`invalid_storage_class`]) naming the class the request asked for —
+/// so the value is withheld from the codec and read here from the request's own headers,
+/// exactly as the two canned-ACL-shaped headers judged that way are
+/// (`crate::service::wire::rejected_canned_acl`). The set comes from the OPERATION's own
+/// member, so nothing outside it is ever stored.
+pub fn rejected_storage_class<E>(
+    parts: &::http::request::Parts,
+    input_schema: &::aws_smithy_schema::Schema,
+) -> Option<crate::scaffolded::Scaffolded<E>> {
+    crate::service::wire::rejected_storage_class(parts, input_schema).map(invalid_storage_class)
+}
+
+/// Why the object key `key` is refused, or `None` for a key S3 stores.
 ///
 /// Two published rules about the NAME, both of them about the bytes it is made of:
 ///
@@ -160,12 +199,81 @@ pub fn storage_class_refusal<E>(
 ///
 /// Judged before anything is stored, so a refused write leaves whatever the key held exactly
 /// as it was.
-pub fn key_refusal(key: &str) -> Option<(&'static str, String)> {
+pub fn key_refusal(key: &str) -> Option<KeyRefusal> {
     if key.contains('\0') {
-        return Some((ERRORLESS_REFUSAL_CODE, String::new()));
+        return Some(KeyRefusal::Unconveyable);
     }
-    (key.len() > state::MAX_OBJECT_KEY_BYTES)
-        .then(|| (KEY_TOO_LONG_CODE, KEY_TOO_LONG_MESSAGE.to_string()))
+    (key.len() > state::MAX_OBJECT_KEY_BYTES).then_some(KeyRefusal::TooLong { bytes: key.len() })
+}
+
+/// Why a key is refused — and therefore the whole envelope S3 answers it with, since what the
+/// document carries differs by the class the refusal belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRefusal {
+    /// A key no request URI can convey, which is refused before the API layer and so carries
+    /// no error document at all ([`ERRORLESS_REFUSAL_CODE`]).
+    Unconveyable,
+    /// A key past the published ceiling: [`KEY_TOO_LONG_CODE`], whose document also states the
+    /// two numbers its sentence does not — see [`KeyRefusal::detail`].
+    TooLong {
+        /// How many bytes the key the request named is made of.
+        bytes: usize,
+    },
+}
+
+impl KeyRefusal {
+    /// The wire `<Code>` this refusal carries.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unconveyable => ERRORLESS_REFUSAL_CODE,
+            Self::TooLong { .. } => KEY_TOO_LONG_CODE,
+        }
+    }
+
+    /// Its `<Message>`.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unconveyable => "",
+            Self::TooLong { .. } => KEY_TOO_LONG_MESSAGE,
+        }
+    }
+
+    /// The members this class's error document carries BESIDE the sentence, or `None` for a
+    /// class whose document carries none.
+    ///
+    /// A key past the ceiling is refused on its SIZE, and S3's document for that class carries
+    /// the `<Size>` / `<MaxSizeAllowed>` pair — the key's own byte count and the ceiling it was
+    /// judged against — because the sentence names neither, so the pair is the only place the
+    /// refusal says by how much the caller has to shorten the name (recorded response; the same
+    /// pair every size-refused value of this service carries,
+    /// [`crate::scaffolded::ErrorDetail::Size`]).
+    pub fn detail(self) -> Option<crate::scaffolded::ErrorDetail> {
+        match self {
+            Self::Unconveyable => None,
+            Self::TooLong { bytes } => Some(crate::scaffolded::ErrorDetail::Size {
+                size: i64::try_from(bytes).unwrap_or(i64::MAX),
+                max_size_allowed: i64::try_from(state::MAX_OBJECT_KEY_BYTES).unwrap_or(i64::MAX),
+            }),
+        }
+    }
+
+    /// This refusal on the error channel every object write answers on, whole: the code, the
+    /// status and the sentence, plus the members its document carries.
+    ///
+    /// The ONE place that envelope is built, so every write that names a key — the put, the
+    /// copy, the upload initiation and completion, the rename and the browser form — refuses an
+    /// unstorable name identically.
+    pub fn scaffolded<E>(self) -> crate::scaffolded::Scaffolded<E> {
+        let refusal = crate::scaffolded::Scaffolded::unmodeled(
+            self.code(),
+            KEY_REFUSAL_STATUS,
+            self.message(),
+        );
+        match self.detail() {
+            Some(detail) => refusal.naming(detail),
+            None => refusal,
+        }
+    }
 }
 
 /// The sentence S3 answers a key past the published ceiling with: fixed text, naming neither
@@ -182,12 +290,37 @@ pub const RENAME_OBJECT_PARAMETER: &str = "renameObject";
 ///
 /// `RenameObject` "renames an existing object in a directory bucket that uses the S3 Express
 /// One Zone storage class" (its own documentation) and is addressed by the one parameter
-/// above, so a general purpose bucket's endpoint implements no functionality for it: the
-/// PARAMETER, not the value in it, is what cannot be served there — which is the 501
-/// `NotImplemented` S3 answers a query parameter it cannot honour with
+/// above, so a general purpose bucket's endpoint implements no functionality for it: where the
+/// parameter is all the request carries to ask for the rename, the PARAMETER, not the value in
+/// it, is what cannot be served there — which is the 501 `NotImplemented` S3 answers a query
+/// parameter it cannot honour with
 /// ([`crate::scaffolded::Scaffolded::not_implemented_query_parameter`]), the query-parameter
-/// sibling of the refusal a directory-bucket-only conditional HEADER earns.
+/// sibling of the refusal a directory-bucket-only HEADER earns
+/// ([`DIRECTORY_BUCKET_ONLY_HEADERS`], which is what a request carrying one is refused by
+/// instead).
 pub const DIRECTORY_BUCKET_ONLY_QUERY_PARAMETERS: [&str; 1] = [RENAME_OBJECT_PARAMETER];
+
+/// The header a rename names its SOURCE in: `x-amz-rename-source`, as the model binds the one
+/// member a request has to carry to ask for a rename at all
+/// (`smithy_query(query="operation",operation="RenameObject")` reports
+/// `RenameSource: {httpHeader: "x-amz-rename-source", required: true}`).
+pub const RENAME_SOURCE_HEADER: &str = "x-amz-rename-source";
+
+/// The headers of an object WRITE that S3 serves for DIRECTORY buckets alone.
+///
+/// A rename is asked for by `x-amz-rename-source`: the `@required` member above is the only
+/// one a request cannot leave out and still name a rename, and S3 renames "an existing object
+/// in a directory bucket that uses the S3 Express One Zone storage class" (`RenameObject`'s own
+/// documentation) — so a general purpose bucket's endpoint implements nothing for that header,
+/// whatever else the request carries.
+pub const DIRECTORY_BUCKET_ONLY_HEADERS: [&str; 1] = [RENAME_SOURCE_HEADER];
+
+/// The directory-bucket-only header `headers` carries, or `None` when it carries none.
+pub fn directory_bucket_only_header(headers: &::http::HeaderMap) -> Option<&'static str> {
+    DIRECTORY_BUCKET_ONLY_HEADERS
+        .into_iter()
+        .find(|header| headers.contains_key(*header))
+}
 
 /// The directory-bucket-only query parameter `query` carries, or `None` when it carries none
 /// — the one rule every object write addressed to a general purpose bucket is judged by,
@@ -203,6 +336,37 @@ pub fn directory_bucket_only_query_parameter(query: &str) -> Option<&'static str
     DIRECTORY_BUCKET_ONLY_QUERY_PARAMETERS
         .into_iter()
         .find(|parameter| crate::service::query_carries(query, parameter))
+}
+
+/// The refusal an object write addressed to a GENERAL PURPOSE bucket earns for asking, through
+/// a member S3 serves for directory buckets alone, for functionality that bucket's endpoint
+/// does not implement — or `None` for a request that asks for none of it.
+///
+/// Either way the answer is the 501 `NotImplemented` S3 publishes for functionality it does not
+/// implement for the resource addressed; what differs is the element the document names,
+/// because the sentence names only the CLASS of request element and the element is the only
+/// part of the refusal that says which one the caller must drop. So the refusal names what
+/// ASKED:
+///
+/// * the HEADER, when the request carries one S3 serves for directory buckets alone
+///   ([`DIRECTORY_BUCKET_ONLY_HEADERS`]) — a header is a member of the request, so it is what
+///   the caller has to stop sending, and it is what S3's own answer to a rename addressed to a
+///   general purpose bucket names even though the `?renameObject` parameter travels beside it;
+/// * otherwise the QUERY PARAMETER ([`DIRECTORY_BUCKET_ONLY_QUERY_PARAMETERS`]), which is then
+///   all that asks.
+///
+/// The ONE place that refusal is built for an object write, so a request carrying the same
+/// member is refused identically whichever operation its shape routes it to, and before
+/// anything is stored.
+pub fn directory_bucket_only_refusal<E>(
+    headers: &::http::HeaderMap,
+    query: &str,
+) -> Option<crate::scaffolded::Scaffolded<E>> {
+    if let Some(header) = directory_bucket_only_header(headers) {
+        return Some(crate::scaffolded::Scaffolded::not_implemented_header(header));
+    }
+    directory_bucket_only_query_parameter(query)
+        .map(crate::scaffolded::Scaffolded::not_implemented_query_parameter)
 }
 
 /// The server-side encryption settings a Zonal endpoint write into the directory bucket
@@ -235,6 +399,84 @@ pub fn committed_encryption(
         return None;
     }
     (!scope.encryption.names_no_member()).then(|| scope.encryption.clone())
+}
+
+/// The sentence S3 refuses a write that asks the DIRECTORY bucket `bucket` to store an object
+/// under a CUSTOMER-PROVIDED key with, or `None` for a write that names no such key or one into
+/// a general purpose bucket, which serves them.
+///
+/// "This functionality is not supported for directory buckets"
+/// (`PutObjectRequest$SSECustomerAlgorithm`), and "not supported when the destination bucket is
+/// a directory bucket" (`CopyObjectRequest$SSECustomerAlgorithm`) — a directory bucket serves
+/// SSE-S3 and SSE-KMS and no customer-provided key at all, so what refused the write is that
+/// kind of bucket's own restriction, which is the sentence a directory bucket names a feature it
+/// does not have in (`crate::service::directory_bucket::unsupported_message`) rather than a
+/// member this emulator has not written.
+///
+/// Read off the three members that carry such a key, as every call of this service reads them
+/// ([`state::requested_customer_key`] takes the same three): any of them names one, and it is
+/// the ASK that is refused rather than whether the key is usable.
+///
+/// The ONE place that refusal is built, so a write carrying the same member is refused
+/// identically whichever operation stores the object — and before anything is stored.
+pub fn directory_bucket_customer_key_refusal(
+    bucket: &Bucket,
+    algorithm: Option<&str>,
+    key: Option<&str>,
+    key_md5: Option<&str>,
+) -> Option<String> {
+    let names_a_key = [algorithm, key, key_md5]
+        .into_iter()
+        .any(|member| member.is_some_and(|value| !value.is_empty()));
+    (bucket.is_directory() && names_a_key).then(|| {
+        crate::service::directory_bucket::unsupported_message(
+            crate::service::directory_bucket::SSE_CUSTOMER_KEY,
+        )
+    })
+}
+
+/// The sentence S3 refuses a write that asks `bucket` to store the object `key` under the
+/// CUSTOMER-PROVIDED key `presented` with when that bucket BLOCKS that encryption type, or
+/// `None` for a write presenting no such key or into a bucket that serves it.
+///
+/// `BlockedEncryptionTypes` "prevent[s] the upload of new objects encrypted with the specified
+/// server-side encryption type" (`ServerSideEncryptionRule$BlockedEncryptionTypes`), so what
+/// refuses the write is the bucket's own setting rather than a missing grant: S3 answers the
+/// authorization refusal (`AccessDenied`, HTTP 403) naming the principal, the write action, the
+/// object it addressed and that setting as the reason
+/// ([`state::SSE_C_BLOCKED_REASON`]). Whether the bucket blocks it is read off the rules in
+/// force ([`Bucket::blocks_customer_key_encryption`]), the same ones `GetBucketEncryption`
+/// reports.
+///
+/// Judged on the key the request's three SSE-C members really name, so a write whose members do
+/// not name one usable key is refused for the member that does not hold
+/// ([`state::requested_customer_key`]) and only a write that asks for this encryption type
+/// reaches the setting at all.
+///
+/// The ONE place that refusal is built, so every write that reaches it is refused identically,
+/// and before anything is stored: `PutObject` and `CreateMultipartUpload`, the two writes that
+/// can ask for this encryption type today. `CopyObject` does not reach it — the DESTINATION's own
+/// SSE-C members are still refused 501 for the member itself in that handler, so no bucket
+/// setting can decide a copy that names one — and the calls of an upload already initiated
+/// (`UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`) do not ask for the type at all:
+/// they present the key the INITIATION recorded, and an initiation into a bucket that blocks it
+/// is refused here, so no part of such an upload can exist.
+pub fn blocked_customer_key_denial(
+    bucket: &Bucket,
+    principal: &str,
+    action: &str,
+    bucket_name: &str,
+    key: &str,
+    presented: Option<&state::CustomerKey>,
+) -> Option<String> {
+    (presented.is_some() && bucket.blocks_customer_key_encryption()).then(|| {
+        state::authorization_denial(
+            principal,
+            action,
+            &state::object_arn(bucket_name, key),
+            state::SSE_C_BLOCKED_REASON,
+        )
+    })
 }
 
 /// The sentence S3 refuses a Zonal endpoint write naming `requested` under a session
@@ -327,7 +569,7 @@ mod tests {
     }
 
     /// The key rules, at the ceiling and one byte past it, and over a key carrying the one
-    /// byte no URI conveys.
+    /// byte no URI conveys — with the members each class's error document carries.
     #[test]
     fn a_key_is_refused_for_its_bytes_alone() {
         let rows: [(&str, String, Option<&'static str>); 6] = [
@@ -357,9 +599,29 @@ mod tests {
         for (case, key, expected) in rows {
             let refusal = key_refusal(&key);
             assert_eq!(
-                refusal.as_ref().map(|(code, _)| *code),
+                refusal.map(KeyRefusal::code),
                 expected,
                 "case {case:?}: expected {expected:?}, got {refusal:?}"
+            );
+            // A key refused for its LENGTH states the two numbers its sentence does not: its
+            // own byte count and the published ceiling. Nothing else carries them.
+            let stated = refusal.and_then(KeyRefusal::detail).map(|detail| match detail {
+                crate::scaffolded::ErrorDetail::Size {
+                    size,
+                    max_size_allowed,
+                } => (size, max_size_allowed),
+                other => panic!("case {case:?}: a key refusal states a size, got {other:?}"),
+            });
+            let owed = (expected == Some(KEY_TOO_LONG_CODE)).then(|| {
+                (
+                    i64::try_from(key.len()).expect("a test key fits an i64"),
+                    i64::try_from(state::MAX_OBJECT_KEY_BYTES).expect("the ceiling fits an i64"),
+                )
+            });
+            assert_eq!(
+                stated, owed,
+                "case {case:?}: expected the <Size>/<MaxSizeAllowed> pair {owed:?}, got \
+                 {stated:?}"
             );
         }
     }

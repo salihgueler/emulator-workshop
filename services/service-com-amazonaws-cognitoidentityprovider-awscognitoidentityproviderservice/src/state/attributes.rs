@@ -16,20 +16,39 @@ use super::*;
 /// * An attribute the pool's schema does not declare cannot hold a value, and
 ///   one it declares immutable cannot change (`SchemaAttributeType.Mutable`),
 ///   so neither is an update to make — nor is blanking an attribute the schema
-///   marks required, which has to keep a value.
+///   marks required, which has to keep a value, each reported as the schema
+///   finding it is ([`schema_validation_report`]). A verified flag is immutable to
+///   the user it vouches for, whatever the schema says
+///   ([`VerifiedFlagAuthority::NotTheirs`]).
 /// * One value per attribute: `AttributeType` is "the name and value of a user
 ///   attribute", so a list naming the same attribute twice asks for two values
 ///   of one attribute, and a list naming more attributes than the schema
 ///   declares asks for more than any user of the pool can hold.
+/// * A value longer than an attribute value's own maximum
+///   ([`MAX_ATTRIBUTE_VALUE_LENGTH`]) is no value an attribute can hold, so it is
+///   refused ahead of every bound the pool's schema declares, with that ceiling
+///   stated per attribute ([`attribute_value_too_long_message`]).
 /// * "To delete an attribute from your user, submit the attribute in your API
 ///   request with a blank value", so a blank value REMOVES the stored
 ///   attribute rather than storing an empty one.
 /// * A value whose attribute has a FORM of its own has to have that form
 ///   ([`attribute_value_defect`]), so a `phone_number` that is not a phone
-///   number in E.164 form is refused rather than stored.
+///   number in E.164 form and an `email` that is not an email address are
+///   refused rather than stored — and a `preferred_username`, being a NAME its
+///   holder answers to, has to lie outside the namespace of every attribute the
+///   pool aliases ([`UserPool::alias_format_username_defect`]).
+/// * A value has to satisfy the constraints the pool's schema declares for its
+///   attribute ([`schema_constraint_refusal`]), so a number outside the declared
+///   `MinValue`/`MaxValue`, a string outside the declared
+///   `MinLength`/`MaxLength` and a value of a `Number` attribute that is not a
+///   number at all are refused rather than stored — this operation being an
+///   UPDATE of a stored user, with that stage's wording.
 /// * A new `email` or `phone_number` is no longer the value its verified flag
 ///   vouched for ([`verified_flag`]), so the flag goes unconfirmed unless the
-///   request sets it itself, and a deleted one takes its flag with it.
+///   request sets it itself, and a deleted one takes its flag with it — and a
+///   flag set for an attribute that would hold no value at all vouches for
+///   nothing, so it is refused
+///   ([`verified_flag_needs_a_value_message`]).
 /// * A pool that verifies the attribute itself (`AutoVerifiedAttributes`) or
 ///   requires verification before the update
 ///   (`AttributesRequireVerificationBeforeUpdate`) sends a verification
@@ -60,6 +79,26 @@ pub fn plan_attribute_update(
             "Invalid attributes given, at most {} attributes of this user pool can be updated in one request",
             pool.schema.len()
         )));
+    }
+    // Every value this request submits has to be one an attribute value may
+    // hold at all ([`MAX_ATTRIBUTE_VALUE_LENGTH`]), whatever attribute carries
+    // it and whatever the pool's schema declares for that attribute: the
+    // ceiling is the model's own, so it is judged ahead of every bound the
+    // pool's operator declared, and this stage states it in its own
+    // per-attribute sentence. Asked of the submitted list in the order it
+    // arrived, so the attribute reported is the first value past the ceiling.
+    if let Some(too_long) = requested.iter().find(|attribute| {
+        attribute
+            .value
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            > MAX_ATTRIBUTE_VALUE_LENGTH
+    }) {
+        return Err(AttributeUpdateRefusal::Invalid(
+            attribute_value_too_long_message(&too_long.name, MAX_ATTRIBUTE_VALUE_LENGTH),
+        ));
     }
     // Every attribute written has to be one the pool's schema declares. Asked
     // of the submitted list as it arrived, so an undeclared attribute is
@@ -99,6 +138,22 @@ pub fn plan_attribute_update(
     let mut updates = Vec::new();
     let mut verifications = Vec::new();
     let mut demotions: Vec<(String, &'static str)> = Vec::new();
+    // A verified flag records THIS SERVICE's confirmation of the value beside
+    // it, so it is not an attribute its own holder may write
+    // ([`VerifiedFlagAuthority::NotTheirs`]): a caller with no authority over
+    // the flag cannot modify it whatever the pool's schema says about it, and
+    // Amazon Cognito reports that as the non-mutable attribute it is. Reported
+    // for the first flag the request names, in request order.
+    if authority == VerifiedFlagAuthority::NotTheirs {
+        if let Some(flag) = requested
+            .iter()
+            .find(|attribute| verified_attribute_of(&attribute.name).is_some())
+        {
+            return Err(AttributeUpdateRefusal::Invalid(
+                non_mutable_attribute_message(&flag.name),
+            ));
+        }
+    }
     // `SchemaAttributeType.Mutable` is what says a stored value may change, so an
     // attribute the schema freezes cannot be updated at all — and EVERY one the
     // request names is reported, a line each, exactly as the undeclared ones above
@@ -117,6 +172,76 @@ pub fn plan_attribute_update(
                 .map(|name| (name, SchemaValidationFinding::NotUpdatable)),
         )));
     }
+    // An attribute the pool's schema marks required has to keep a value, so a
+    // blank value is not one it may be given — "to delete an attribute from
+    // your user, submit the attribute in your API request with a blank value"
+    // (this service's model), and a required attribute is not one to delete.
+    // That is a finding of the same schema validation as the two above, so it
+    // is reported the same way: a line per attribute the request would blank,
+    // in request order.
+    let undeletable: Vec<&str> = requested
+        .iter()
+        .filter(|attribute| attribute.value.as_deref().unwrap_or_default().is_empty())
+        .map(|attribute| attribute.name.as_str())
+        .filter(|name| pool.attribute_required(name))
+        .collect();
+    if !undeletable.is_empty() {
+        return Err(AttributeUpdateRefusal::Invalid(schema_validation_report(
+            undeletable
+                .into_iter()
+                .map(|name| (name, SchemaValidationFinding::RequiredNotDeletable)),
+        )));
+    }
+    // Every value written has to satisfy the constraints the pool's schema
+    // declares for its attribute ([`schema_constraint_refusal`]). Judged in the
+    // order the request submitted the attributes, and decided before any attribute
+    // is planned, so a request carrying such a value writes nothing.
+    if let Some(refusal) = schema_constraint_refusal(
+        pool,
+        SchemaValidationStage::Update,
+        requested.iter().map(|attribute| {
+            (
+                attribute.name.as_str(),
+                attribute.value.as_deref().unwrap_or_default(),
+            )
+        }),
+    ) {
+        return Err(AttributeUpdateRefusal::Invalid(refusal));
+    }
+    // A submitted NAME has to lie in a namespace this pool admits, whichever
+    // operation submits it ([`submitted_name_defect`]).
+    if let Some(defect) = submitted_name_defect(
+        pool,
+        submitted.iter().map(|(name, value)| (*name, *value)),
+    ) {
+        return Err(AttributeUpdateRefusal::Invalid(defect));
+    }
+    // A verified flag vouches for the VALUE of its own attribute
+    // ([`verified_flag`]), so there has to be one for it to vouch for: the
+    // value this request stores for that attribute, or the one the user already
+    // holds where the request says nothing about it. A flag set for an
+    // attribute that would hold nothing — because the user holds nothing and
+    // the request stores nothing, or because the request DELETES it — vouches
+    // for no value at all. Judged in request order, over the two attributes
+    // this API verifies, so the work is bounded by the flags the request names.
+    for attribute in requested {
+        let Some(described) = verified_attribute_of(&attribute.name) else {
+            continue;
+        };
+        let vouched_for = match submitted.get(described) {
+            Some(submitted_value) => *submitted_value,
+            None => user
+                .attributes
+                .get(described)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        };
+        if vouched_for.is_empty() {
+            if let Some(message) = verified_flag_needs_a_value_message(described) {
+                return Err(AttributeUpdateRefusal::Invalid(message));
+            }
+        }
+    }
     for (name, value) in &submitted {
         let name = (*name).to_string();
         // A verified flag whose attribute this same request DELETES has
@@ -132,13 +257,6 @@ pub fn plan_attribute_update(
             return Err(AttributeUpdateRefusal::Invalid(defect.to_string()));
         }
         if value.is_empty() {
-            // An attribute the schema marks required must hold a value, so it
-            // is not one a blank value may delete.
-            if pool.attribute_required(&name) {
-                return Err(AttributeUpdateRefusal::Invalid(format!(
-                    "Attribute {name} cannot be deleted: this user pool's schema declares it required"
-                )));
-            }
             // A deleted email address or phone number leaves its verified flag
             // vouching for a value the user no longer holds, so the flag goes
             // with it.
@@ -269,7 +387,9 @@ pub struct AttributeDeletionPlan {
 ///   is not one a user can be asked to give up.
 /// * An attribute the schema declares immutable (`SchemaAttributeType.Mutable`)
 ///   cannot change, and taking its value away changes it; one the schema marks
-///   required has to keep a value, so neither is one this operation may remove.
+///   required has to keep a value, so neither is one this operation may remove —
+///   the required one reported as the schema finding a blank value submitted for
+///   it earns ([`schema_validation_report`]).
 /// * A deleted `email` or `phone_number` leaves its verified flag
 ///   ([`verified_flag`]) vouching for a value the user no longer holds, so the
 ///   flag goes with it.
@@ -307,9 +427,13 @@ pub fn plan_attribute_deletion(
             return Err(non_mutable_attribute_message(&name));
         }
         if pool.attribute_required(&name) {
-            return Err(format!(
-                "Attribute {name} cannot be deleted: this user pool's schema declares it required"
-            ));
+            // An attribute the schema marks required keeps a value, and taking it
+            // away is the same finding a blank value submitted for it earns, so
+            // it is reported the same way ([`SchemaValidationFinding::RequiredNotDeletable`]).
+            return Err(schema_validation_report([(
+                name.as_str(),
+                SchemaValidationFinding::RequiredNotDeletable,
+            )]));
         }
         // Exactly as a blank value submitted to an attribute update takes it.
         if let Some(flag) = verified_flag(&name) {
@@ -330,14 +454,94 @@ pub fn plan_attribute_deletion(
 /// names neither the attribute nor the value the request submitted.
 pub const INVALID_PHONE_NUMBER_MESSAGE: &str = "Invalid phone number format.";
 
+/// The message `InvalidParameterException` carries for an `email` value that is
+/// not an email address: the fixed sentence Amazon Cognito answers, worded about
+/// the form the value does not have and naming neither the attribute nor the
+/// value the request submitted — the counterpart of
+/// [`INVALID_PHONE_NUMBER_MESSAGE`] for the other addressing attribute.
+pub const INVALID_EMAIL_MESSAGE: &str = "Invalid email address format.";
+
 /// The ATTRIBUTE whose value is a phone number, and so has a form of its own to
 /// satisfy ([`attribute_value_defect`]).
 const PHONE_NUMBER_ATTRIBUTE: &str = "phone_number";
+
+/// The ATTRIBUTE whose value is an email address, and so has a form of its own
+/// to satisfy ([`attribute_value_defect`]).
+const EMAIL_ATTRIBUTE: &str = "email";
 
 /// The most digits a phone number in E.164 form carries, country calling code
 /// included (the form `AdminCreateUser.UserAttributes` requires: "a phone number
 /// must be in E.164 format", this service's model).
 const E164_MAX_DIGITS: usize = 15;
+
+/// The most characters one user attribute's value may carry, whichever attribute
+/// holds it: `AttributeType.Value` targets `AttributeValueType`, which is
+/// `@length(max: 2048)`
+/// (`smithy_query(query="shape",shape="AttributeType,AttributeValueType")`).
+///
+/// A MODEL constant rather than a pool's own bound: the constraints a pool's
+/// schema declares for an attribute ([`schema_constraint_refusal`]) sit inside
+/// this one, and an attribute whose schema entry declares no maximum is bounded
+/// by this alone.
+pub const MAX_ATTRIBUTE_VALUE_LENGTH: usize = 2048;
+
+/// The message an UPDATE of a stored user's attributes is refused with when the
+/// value submitted for `name` is longer than `maximum` characters.
+///
+/// Amazon Cognito states that ceiling per ATTRIBUTE: the sentence's variable
+/// parts are the attribute the request named and the maximum its value may have
+/// ([`MAX_ATTRIBUTE_VALUE_LENGTH`]), and the rejected value is not quoted back —
+/// a value past a maximum is longer than the maximum, so quoting it would answer
+/// a request with the request.
+pub fn attribute_value_too_long_message(name: &str, maximum: usize) -> String {
+    format!(
+        "The value of the attribute {name} must have a length less than or equal to {maximum} \
+         characters"
+    )
+}
+
+/// Why one of the `submitted` `(attribute, value)` pairs stores a NAME no user of
+/// `pool` may answer to, or `None` when every one of them does.
+///
+/// `preferred_username` is "the user's preferred name" and an alias attribute of
+/// its own ([`PREFERRED_USERNAME_ATTRIBUTE`]), so a value submitted for it is a
+/// NAME its holder answers to rather than an address — and is held to the same
+/// namespace rule as a username: a value of the format of an attribute the pool
+/// ALIASES belongs to that alias's namespace
+/// ([`UserPool::alias_format_username_defect`]). The ONE statement of that rule
+/// for every writer of a user attribute — the two attribute updates and the two
+/// registrations — so a name one of them refuses is not stored by another.
+///
+/// Bounded by the submitted list, with no allocation for a list that names no
+/// such attribute.
+pub fn submitted_name_defect<'submitted>(
+    pool: &UserPool,
+    submitted: impl IntoIterator<Item = (&'submitted str, &'submitted str)>,
+) -> Option<String> {
+    submitted
+        .into_iter()
+        .filter(|(name, _)| *name == PREFERRED_USERNAME_ATTRIBUTE)
+        .find_map(|(_, value)| pool.alias_format_username_defect(value))
+}
+
+/// The message `InvalidParameterException` carries for a verified flag a request
+/// sets where the attribute it vouches for would hold no value, or `None` for an
+/// attribute that carries no such flag.
+///
+/// A verified flag records whether the value of its own attribute was confirmed
+/// ([`verified_flag`]), so confirming or unconfirming one needs that value to
+/// exist. Amazon Cognito states it as the value the flag needs and what the flag
+/// does, naming the attribute and nothing the request carried.
+fn verified_flag_needs_a_value_message(attribute: &str) -> Option<String> {
+    let (needed, vouched_for) = match attribute {
+        EMAIL_ATTRIBUTE => ("Email", "an email"),
+        PHONE_NUMBER_ATTRIBUTE => ("Phone number", "a phone number"),
+        _ => return None,
+    };
+    Some(format!(
+        "{needed} is required to verify/un-verify {vouched_for}"
+    ))
+}
 
 /// Why `value` is not a value the attribute `name` can hold, or `None` when the
 /// value has the form that attribute's values take.
@@ -345,19 +549,35 @@ const E164_MAX_DIGITS: usize = 15;
 /// A user attribute whose values have a FORM is checked against that form before
 /// it is stored, whichever operation submitted it: "a phone number must be in
 /// E.164 format" (`AdminCreateUser.UserAttributes` in this service's model),
-/// which is a `+` followed by the number's digits, so a `phone_number` that is
-/// not one is a bad parameter rather than a value a user may hold. Every other
-/// attribute's values are judged by the pool's schema alone, so none is refused
-/// here.
+/// which is a `+` followed by the number's digits, and an `email` holds an email
+/// ADDRESS — the value a verification message to that attribute is addressed to
+/// (`VerifiedAttributeType`, `DeliveryMediumType.EMAIL`) — so a value of either
+/// attribute that is not one is a bad parameter rather than a value a user may
+/// hold. Every other attribute's values are judged by the pool's schema alone, so
+/// none is refused here.
+///
+/// Whether a value is an address at all is the workspace's one reading of that
+/// form ([`is_email_address`]), so no two services disagree about it.
 ///
 /// A BLANK value is no value at all — "to delete an attribute from your user,
 /// submit the attribute in your API request with a blank value" (this service's
 /// model) — so it is not refused for the form it does not have.
 pub fn attribute_value_defect(name: &str, value: &str) -> Option<&'static str> {
-    if name != PHONE_NUMBER_ATTRIBUTE || value.is_empty() || is_e164(value) {
+    if value.is_empty() {
         return None;
     }
-    Some(INVALID_PHONE_NUMBER_MESSAGE)
+    match name {
+        PHONE_NUMBER_ATTRIBUTE if !is_e164(value) => Some(INVALID_PHONE_NUMBER_MESSAGE),
+        EMAIL_ATTRIBUTE if !is_email_address(value) => Some(INVALID_EMAIL_MESSAGE),
+        _ => None,
+    }
+}
+
+/// Whether `value` is an email address: the workspace's one reading of that form
+/// (`service_common::email_address`), so this service cannot disagree with another
+/// about what an address is.
+fn is_email_address(value: &str) -> bool {
+    ::service_common::email_address::is_email_address(value)
 }
 
 /// Whether `value` is a phone number in E.164 form: a `+`, then between one and
@@ -372,6 +592,414 @@ fn is_e164(value: &str) -> bool {
     !digits.is_empty()
         && digits.len() <= E164_MAX_DIGITS
         && digits.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+/// WHICH of Amazon Cognito's two schema validations of a user's submitted
+/// attributes judged them, which is what words the refusal.
+///
+/// The pool's schema is one boundary, but the stage that applies it is not: a
+/// REGISTRATION of a new account and an UPDATE of a stored user's attributes are
+/// validated at different stages of this service, and each states its finding in
+/// its own sentence. Both wordings are the service's own, and neither is derived
+/// from the other: a caller picks the stage its operation is, and the message
+/// follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaValidationStage {
+    /// A registration of a new account (`SignUp`, `AdminCreateUser`): the refusal
+    /// opens with [`SCHEMA_VALIDATION_PREFIX`] and names the attribute by its
+    /// SCHEMA PATH ([`schema_path`]) and the validation its value did not satisfy.
+    Registration,
+    /// An update of the attributes of a user the pool already holds: the refusal
+    /// is the per-attribute report ([`schema_validation_report`]), a line per
+    /// offending attribute naming it under the `user.` prefix and the bound it
+    /// missed as the schema declares it.
+    Update,
+}
+
+impl SchemaValidationStage {
+    /// How this stage states that the value submitted for the attribute `name`
+    /// misses `bound`.
+    fn bound_message(self, name: &str, bound: DeclaredBound<'_>) -> String {
+        match self {
+            Self::Registration => format!(
+                "{SCHEMA_VALIDATION_PREFIX}{}: This attribute does not satisfy the {} validation \
+                 defined in the schema.",
+                schema_path(name),
+                bound.validation()
+            ),
+            Self::Update => schema_validation_report([(
+                name,
+                SchemaValidationFinding::OutsideDeclaredBound(bound.sentence()),
+            )]),
+        }
+    }
+
+    /// How this stage states that the value submitted for the attribute `name` is
+    /// not of the FORM its data type's values take.
+    ///
+    /// The form is a constraint on the value itself rather than a bound the pool's
+    /// operator declared, so both stages report it in the envelope this service
+    /// states a member's pattern constraint in, naming the value's position by the
+    /// attribute's schema path; the registration stage states its own prefix ahead
+    /// of it, as it does for every finding of its schema validation.
+    ///
+    /// An attribute whose values are POINTS IN TIME is reported in its own
+    /// sentence instead ([`timestamp_form_message`]), which both stages state the
+    /// same way: what refused the value is the attribute's own meaning rather than
+    /// the schema the pool's operator declared.
+    fn number_form_message(self, name: &str) -> String {
+        if let Some(message) = timestamp_form_message(name) {
+            return message;
+        }
+        let envelope = format!(
+            "1 validation error detected: Value at '{}' failed to satisfy constraint: Member must \
+             satisfy regular expression pattern: {NUMBER_VALUE_PATTERN}",
+            schema_path(name)
+        );
+        match self {
+            Self::Registration => format!("{SCHEMA_VALIDATION_PREFIX}{envelope}"),
+            Self::Update => envelope,
+        }
+    }
+
+    /// How this stage states that the value submitted for the `Boolean` attribute
+    /// `name` is not a boolean.
+    ///
+    /// A `Boolean` attribute's values are the two a boolean has, so a value that is
+    /// neither is not a value of that attribute at all — reported as the schema
+    /// finding it is: the update stage states its own report line, and the
+    /// registration stage the same sentence under its envelope, naming the
+    /// attribute by its schema path as every finding of that stage does.
+    fn boolean_form_message(self, name: &str) -> String {
+        match self {
+            Self::Registration => format!(
+                "{SCHEMA_VALIDATION_PREFIX}{}: {}",
+                schema_path(name),
+                SchemaValidationFinding::NotABoolean.sentence()
+            ),
+            Self::Update => {
+                schema_validation_report([(name, SchemaValidationFinding::NotABoolean)])
+            }
+        }
+    }
+}
+
+/// The standard attributes whose values are POINTS IN TIME rather than plain
+/// numbers: `updated_at` is the OpenID Connect standard claim for the "time the
+/// user's information was last updated", counted in seconds since the epoch,
+/// which the standard schema declares as a `Number` (this service's own standard
+/// schema entry for it). A value of such an
+/// attribute is a unix timestamp, so one that is no number at all is reported for
+/// the timestamp it is not rather than as a bad number.
+const TIMESTAMP_ATTRIBUTES: [&str; 1] = ["updated_at"];
+
+/// The message a value submitted for a TIMESTAMP attribute that is no timestamp
+/// is refused with, or `None` for an attribute whose values are not points in
+/// time ([`TIMESTAMP_ATTRIBUTES`]).
+///
+/// Amazon Cognito names the attribute the request submitted and the form its
+/// values take, and quotes the rejected value nowhere.
+fn timestamp_form_message(name: &str) -> Option<String> {
+    TIMESTAMP_ATTRIBUTES.contains(&name).then(|| {
+        format!("Invalid {name} timestamp format. It should be a unix timestamp.")
+    })
+}
+
+/// The sentence every refusal of the REGISTRATION stage's schema validation opens
+/// with: the submitted attributes were judged against the pool's schema, and one
+/// of them did not pass it.
+pub const SCHEMA_VALIDATION_PREFIX: &str = "Attributes did not conform to the schema: ";
+
+/// The prefix the SCHEMA PATH of a custom attribute carries, under which a pool's
+/// schema holds the attributes its operator declared for its users.
+///
+/// A registration-stage finding names the attribute by that path rather than by
+/// the name the request wrote: "when you add an attribute with a `Name` value of
+/// `MyAttribute`, Amazon Cognito creates the custom attribute
+/// `custom:MyAttribute`. When `DeveloperOnlyAttribute` is `true`, Amazon Cognito
+/// creates your attribute as `dev:MyAttribute`" (`SchemaAttributeType.Name`, this
+/// service's model) — so the wire name is the declared name under one of those
+/// prefixes, and the path is the declared name under this one.
+const CUSTOM_SCHEMA_PATH: &str = "Custom.User.";
+
+/// The wire prefixes that name a CUSTOM attribute of a pool, each of which
+/// [`CUSTOM_SCHEMA_PATH`] replaces in a schema path.
+const CUSTOM_ATTRIBUTE_PREFIXES: [&str; 2] = ["custom:", "dev:"];
+
+/// The FORM the values of a `Number` attribute take, as the constraint a value
+/// that is not of that form is refused against states it: an optionally signed
+/// decimal number, written with digits of any script, carrying an optional
+/// fraction and an optional exponent — or nothing at all, a blank value being no
+/// value to store.
+const NUMBER_VALUE_PATTERN: &str =
+    r"$|^[+-]?((\p{Nd}+(\.\p{Nd}*)?)|(\.\p{Nd}+))([eE][+-]?\p{Nd}+)?";
+
+/// [`NUMBER_VALUE_PATTERN`] as a matcher of a WHOLE submitted value: the pattern
+/// is a constraint on the value, so what has to satisfy it is the value entire
+/// rather than some run inside it.
+static NUMBER_VALUE: ::std::sync::LazyLock<::regex::Regex> = ::std::sync::LazyLock::new(|| {
+    ::regex::Regex::new(&format!("^(?:{NUMBER_VALUE_PATTERN})$"))
+        .expect("the number attribute's own value pattern compiles")
+});
+
+/// The bound a submitted value missed, as the pool's schema declares it.
+///
+/// A schema attribute carries the constraints of its OWN data type —
+/// "specifies the constraints for an attribute of the number type"
+/// (`SchemaAttributeType.NumberAttributeConstraints`, whose `MinValue` is "the
+/// minimum length of a number attribute value" and `MaxValue` the maximum) and
+/// "... of the string type" (`StringAttributeConstraints`, with `MinLength` and
+/// `MaxLength`), this service's model — so a value stored for that attribute has
+/// to be within them. Which bound was missed is what a refusal states, as the
+/// VALIDATION that bound is checked by ([`DeclaredBound::validation`]) or as the
+/// bound the schema declares ([`DeclaredBound::sentence`]), one wording per
+/// validation stage ([`SchemaValidationStage`]); the submitted value itself is
+/// never quoted back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclaredBound<'schema> {
+    /// The value is a number above the declared `MaxValue`.
+    NumberAbove(&'schema str),
+    /// The value is a number below the declared `MinValue`.
+    NumberBelow(&'schema str),
+    /// The value is longer than the declared `MaxLength`.
+    StringLonger(&'schema str),
+    /// The value is shorter than the declared `MinLength`.
+    StringShorter(&'schema str),
+}
+
+impl DeclaredBound<'_> {
+    /// The sentence this violation is reported with where the bound itself is
+    /// stated: the bound that was missed, in the units its data type is bounded in
+    /// — a number against the value it may not pass, a string against the number
+    /// of characters it may not pass.
+    fn sentence(self) -> String {
+        match self {
+            Self::NumberAbove(max_value) => format!("Number must be less than {max_value}"),
+            Self::NumberBelow(min_value) => format!("Number must be greater than {min_value}"),
+            Self::StringLonger(max_length) => {
+                format!("String must be no longer than {max_length} characters")
+            }
+            Self::StringShorter(min_length) => {
+                format!("String must be no shorter than {min_length} characters")
+            }
+        }
+    }
+
+    /// The VALIDATION this bound is checked by, which is what a refusal that names
+    /// the validation rather than the bound states: the constraint member that
+    /// refused the value, as this service's schema validation names it.
+    fn validation(self) -> &'static str {
+        match self {
+            Self::NumberAbove(_) => "MAX_VALUE_VALIDATION",
+            Self::NumberBelow(_) => "MIN_VALUE_VALIDATION",
+            Self::StringLonger(_) => "MAX_LENGTH_VALIDATION",
+            Self::StringShorter(_) => "MIN_LENGTH_VALIDATION",
+        }
+    }
+}
+
+/// The constraint of its schema attribute that a submitted value does not satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaConstraint<'schema> {
+    /// A BOUND the schema declares for the attribute.
+    Bound(DeclaredBound<'schema>),
+    /// The form a `Number` attribute's values take
+    /// ([`NUMBER_VALUE_PATTERN`]), which a value that is not a number at all
+    /// does not have.
+    NumberForm,
+    /// The form a `Boolean` attribute's values take ([`BOOLEAN_VALUES`]), which a
+    /// value that is not a boolean does not have.
+    BooleanForm,
+}
+
+/// The values a `Boolean` schema attribute can hold, carried as the strings every
+/// attribute value is carried as: the two a boolean has, which are the two this
+/// service itself stores for a verified flag ([`FLAG_CONFIRMED`],
+/// [`FLAG_UNCONFIRMED`]).
+const BOOLEAN_VALUES: [&str; 2] = [FLAG_CONFIRMED, FLAG_UNCONFIRMED];
+
+/// The `AttributeDataType` whose values are booleans
+/// ([`crate::ops::types::ATTRIBUTE_DATA_TYPE_VALUES`]).
+const BOOLEAN_ATTRIBUTE_DATA_TYPE: &str = "Boolean";
+
+/// The path `pool`'s schema holds the attribute `name` under: a custom attribute
+/// under [`CUSTOM_SCHEMA_PATH`], carrying the name it was declared with rather
+/// than the prefixed name a request writes it by, and a standard attribute under
+/// its own name, which is the name its schema entry is declared with.
+fn schema_path(name: &str) -> String {
+    match CUSTOM_ATTRIBUTE_PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+    {
+        Some(declared) => format!("{CUSTOM_SCHEMA_PATH}{declared}"),
+        None => name.to_string(),
+    }
+}
+
+/// The refusal `stage` answers the `submitted` `(attribute, value)` pairs whose
+/// values do not satisfy a constraint `pool`'s schema declares for their
+/// attribute, or `None` when every submitted value satisfies the constraints of
+/// its attribute.
+///
+/// The pool's schema is the boundary every write of a user attribute is judged
+/// against, whichever operation submitted it: the entry for an attribute declares
+/// the constraints its values take ([`SchemaConstraint`]), so a value that misses
+/// one is a value no user of the pool can hold and the write is refused. WHICH
+/// sentence states that is the stage's ([`SchemaValidationStage`]), and so is how
+/// many findings it carries: the registration stage's message names one attribute
+/// and one validation, so the finding reported is the first the submitted
+/// attributes produce; the update stage's report states a line per offending
+/// attribute, in the order they were submitted.
+///
+/// A value that is not of the FORM its data type's values take is judged ahead of
+/// every declared bound, whatever attribute carries it: such a value is outside no
+/// bound, there being nothing to compare.
+///
+/// A BLANK value is no value at all — "to delete an attribute from your user,
+/// submit the attribute in your API request with a blank value" (this service's
+/// model) — so no constraint applies to it.
+///
+/// Bounded by the submitted list, with one lookup of the pool's schema per entry
+/// and nothing allocated for a value its attribute admits.
+pub fn schema_constraint_refusal<'submitted>(
+    pool: &UserPool,
+    stage: SchemaValidationStage,
+    submitted: impl IntoIterator<Item = (&'submitted str, &'submitted str)>,
+) -> Option<String> {
+    let findings: Vec<(&'submitted str, SchemaConstraint<'_>)> = submitted
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(name, value)| {
+            schema_constraint_missed(pool, name, value).map(|missed| (name, missed))
+        })
+        .collect();
+    if let Some((name, _)) = findings
+        .iter()
+        .find(|(_, missed)| matches!(missed, SchemaConstraint::NumberForm))
+    {
+        return Some(stage.number_form_message(name));
+    }
+    if let Some((name, _)) = findings
+        .iter()
+        .find(|(_, missed)| matches!(missed, SchemaConstraint::BooleanForm))
+    {
+        return Some(stage.boolean_form_message(name));
+    }
+    let mut bounds = findings.iter().filter_map(|(name, missed)| match missed {
+        SchemaConstraint::Bound(bound) => Some((*name, *bound)),
+        SchemaConstraint::NumberForm | SchemaConstraint::BooleanForm => None,
+    });
+    match stage {
+        SchemaValidationStage::Registration => bounds
+            .next()
+            .map(|(name, bound)| stage.bound_message(name, bound)),
+        SchemaValidationStage::Update => {
+            let report = schema_validation_report(bounds.map(|(name, bound)| {
+                (
+                    name,
+                    SchemaValidationFinding::OutsideDeclaredBound(bound.sentence()),
+                )
+            }));
+            (!report.is_empty()).then_some(report)
+        }
+    }
+}
+
+/// Whether `value` satisfies every constraint `pool`'s schema declares for the
+/// attribute `name`. [`schema_constraint_refusal`] states the refusal a caller
+/// answers with; this answers the question alone, for a caller that reports no
+/// message and so needs none built.
+pub fn satisfies_schema_constraints(pool: &UserPool, name: &str, value: &str) -> bool {
+    value.is_empty() || schema_constraint_missed(pool, name, value).is_none()
+}
+
+/// The constraint `pool`'s schema declares for the attribute `name` that `value`
+/// does not satisfy, or `None` when the value satisfies every one of them.
+///
+/// Which constraints apply is the attribute's `AttributeDataType` — a `Number`
+/// attribute's values have the form of a number and are bounded by value, a
+/// `String` attribute's are bounded by length, a `Boolean` attribute's are the two
+/// values a boolean has ([`BOOLEAN_VALUES`]), and an attribute of any other type
+/// carries no structure, so nothing constrains its values. An
+/// entry naming no data type is a `String` one, the type an attribute defaults to
+/// ([`DEFAULT_ATTRIBUTE_DATA_TYPE`]). An attribute the schema does not declare has
+/// no entry to read and is refused as undeclared instead
+/// ([`plan_attribute_update`]).
+///
+/// A value's FORM is judged before the bounds of its own type: a value that is not
+/// a number is outside no numeric bound, there being nothing to compare.
+fn schema_constraint_missed<'pool>(
+    pool: &'pool UserPool,
+    name: &str,
+    value: &str,
+) -> Option<SchemaConstraint<'pool>> {
+    let entry = pool.schema_attribute(name)?;
+    match entry
+        .attribute_data_type
+        .as_deref()
+        .unwrap_or(DEFAULT_ATTRIBUTE_DATA_TYPE)
+    {
+        NUMBER_ATTRIBUTE_DATA_TYPE => {
+            if !NUMBER_VALUE.is_match(value) {
+                return Some(SchemaConstraint::NumberForm);
+            }
+            let submitted: f64 = value.parse().ok()?;
+            let constraints = entry.number_attribute_constraints.as_ref()?;
+            if let Some((declared, max_value)) = declared_number(constraints.max_value.as_deref()) {
+                if submitted > max_value {
+                    return Some(SchemaConstraint::Bound(DeclaredBound::NumberAbove(declared)));
+                }
+            }
+            if let Some((declared, min_value)) = declared_number(constraints.min_value.as_deref()) {
+                if submitted < min_value {
+                    return Some(SchemaConstraint::Bound(DeclaredBound::NumberBelow(declared)));
+                }
+            }
+            None
+        }
+        BOOLEAN_ATTRIBUTE_DATA_TYPE => {
+            (!BOOLEAN_VALUES.contains(&value)).then_some(SchemaConstraint::BooleanForm)
+        }
+        STRING_ATTRIBUTE_DATA_TYPE => {
+            let constraints = entry.string_attribute_constraints.as_ref()?;
+            // A length is counted in CHARACTERS, which is what the constraint
+            // bounds: a value the caller wrote in a non-ASCII script is as long
+            // as the characters it has.
+            let submitted = value.chars().count();
+            if let Some((declared, max_length)) = declared_length(constraints.max_length.as_deref())
+            {
+                if submitted > max_length {
+                    return Some(SchemaConstraint::Bound(DeclaredBound::StringLonger(declared)));
+                }
+            }
+            if let Some((declared, min_length)) = declared_length(constraints.min_length.as_deref())
+            {
+                if submitted < min_length {
+                    return Some(SchemaConstraint::Bound(DeclaredBound::StringShorter(
+                        declared,
+                    )));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A declared numeric bound as `(the text the schema declares it with, the number
+/// that text names)`, or `None` where the schema declares no such bound or
+/// declares one that names no number — a bound nothing can be compared against
+/// bounds nothing.
+fn declared_number(bound: Option<&str>) -> Option<(&str, f64)> {
+    let declared = bound.map(str::trim).filter(|text| !text.is_empty())?;
+    Some((declared, declared.parse().ok()?))
+}
+
+/// A declared length bound as `(the text the schema declares it with, the length
+/// that text names)`, by the same rule as [`declared_number`].
+fn declared_length(bound: Option<&str>) -> Option<(&str, usize)> {
+    let declared = bound.map(str::trim).filter(|text| !text.is_empty())?;
+    Some((declared, declared.parse().ok()?))
 }
 
 /// The attribute whose confirmation `flag` records, or `None` when `flag` is
@@ -537,24 +1165,20 @@ impl MfaPreferenceRejection {
     /// be set as preferred" (`SetUserMFAPreference` in this service's model), so
     /// what is refused is the pair of preferences rather than either factor.
     ///
-    /// An activation the user cannot receive reports what the user is missing:
-    /// the software token is received through an authenticator the user has to
-    /// REGISTER first — "users must register a TOTP authenticator before they
-    /// set this as their preferred MFA method"
-    /// (`SetUserMFAPreference.SoftwareTokenMfaSettings` in this service's
-    /// model) — so its refusal reports that registration, while a message
-    /// factor's reports the delivery configuration its message would be sent
-    /// with, naming the factor it asked for. A preference over a factor the
-    /// request leaves off reports that alone and names NO factor, a factor that
-    /// is off not being one a user prefers, so the refusal is about the
-    /// preference rather than about any one factor. Nothing stored is disclosed
-    /// by any of them.
+    /// An activation the user cannot receive reports the delivery configuration
+    /// the factor would reach the user through, naming the factor the request
+    /// asked for — the same sentence for EVERY factor, the recorded refusal of a
+    /// `SOFTWARE_TOKEN_MFA` activation included: what the user is missing is the
+    /// configuration that factor is turned on with, whether that is a message
+    /// medium or a registered authenticator, and the only part taken from the
+    /// request is the `UserMFASettingList` setting it named. A preference over a
+    /// factor the request leaves off reports that alone and names NO factor, a
+    /// factor that is off not being one a user prefers, so the refusal is about
+    /// the preference rather than about any one factor. Nothing stored is
+    /// disclosed by any of them.
     pub fn message(&self) -> String {
         match self {
             Self::TwoPreferred => TWO_PREFERRED_MFA_TYPES_MESSAGE.to_string(),
-            Self::NoDeliveryConfig(setting) if setting == SOFTWARE_TOKEN_MFA_SETTING => {
-                "User has not verified software token mfa".to_string()
-            }
             Self::NoDeliveryConfig(setting) => {
                 format!("User does not have delivery config set to turn on {setting}")
             }

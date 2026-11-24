@@ -166,6 +166,11 @@ pub struct ExportRequest {
     /// "The ID of the KMS managed key used to encrypt the S3 bucket where export data
     /// will be stored" (`$S3SseKmsKeyId`).
     pub s3_sse_kms_key_id: Option<String>,
+    /// "Optional object containing the parameters specific to an incremental export"
+    /// (`$IncrementalExportSpecification`), as the request stated it
+    /// ([`RequestedIncrementalExport`]) — so two calls that state the same period ask for
+    /// the same export, and one that states a different period asks for another.
+    pub incremental_export_specification: Option<RequestedIncrementalExport>,
 }
 
 /// Why an export task did not write its data: "Status code for the result of the failed
@@ -233,12 +238,19 @@ pub struct Export {
     /// objects did not land reports `FAILED` and this reason once its span has elapsed,
     /// rather than a completion it did not achieve.
     pub failure: Option<ExportFailure>,
+    /// The period an INCREMENTAL export was taken over, as the request RESOLVED to
+    /// ([`IncrementalExportWindow`]), and `None` for a full export — which is taken at one
+    /// point in time instead. It is what the export readers report as this export's
+    /// `IncrementalExportSpecification`, and what its data was read between.
+    pub incremental: Option<IncrementalExportWindow>,
 }
 
 impl Export {
     /// The export an `ExportTableToPointInTime` at `now` starts from `table`, over
-    /// `exported` — the items that table held AT `export_time`
-    /// ([`PointInTimeRecovery::items_at`]), which are the items this export writes.
+    /// `exported` — the data the task writes: the items that table held AT `export_time`
+    /// ([`PointInTimeRecovery::items_at`]) for a full export, and what changed over the
+    /// period `incremental` names ([`PointInTimeRecovery::changes_between`]) for an
+    /// incremental one.
     ///
     /// Everything the record reports of the TABLE is read off it here, at the instant of
     /// the request — its own id, the items and item data of the point in time it is taken
@@ -246,8 +258,9 @@ impl Export {
     /// once the table moves on.
     pub fn started(
         table: &Table,
-        exported: &BTreeMap<ItemKey, Item>,
+        exported: &ExportedData,
         request: ExportRequest,
+        incremental: Option<IncrementalExportWindow>,
         export_time: SystemTime,
         client_token: Option<String>,
         now: SystemTime,
@@ -266,11 +279,12 @@ impl Export {
             export_time,
             started_at,
             completes_at: started_at + STATUS_TRANSITION,
-            item_count: i64::try_from(exported.len()).unwrap_or(i64::MAX),
+            item_count: i64::try_from(exported.item_count()).unwrap_or(i64::MAX),
             billed_size_bytes: table.reported_counters.size_bytes,
             // Nothing has been written yet, so nothing has failed yet: the caller records
             // the reason here if the write does not land.
             failure: None,
+            incremental,
         }
     }
 
@@ -405,10 +419,13 @@ impl Export {
             // Reported by the catalogue's readers only ([`Self::described`]).
             destination_type: None,
             export_type: Some(self.request.export_type.clone()),
-            // An incremental export is the only kind that carries one, and no stored
-            // record is of that kind yet (the operation refuses it as unimplemented), so
-            // there is none to report; the same holds for an export's filter criteria.
-            incremental_export_specification: None,
+            // The period an incremental export was taken over, which is the only kind of
+            // export that carries one ([`IncrementalExportWindow`]); an export's filter
+            // criteria are not written yet, so no record carries any.
+            incremental_export_specification: self
+                .incremental
+                .as_ref()
+                .map(IncrementalExportWindow::describe),
             filter_specification: None,
         }
     }
@@ -439,8 +456,85 @@ impl Export {
 /// The `ExportNotFoundException` message an export-addressed operation answers an ARN it
 /// holds no export for with: built from the request — the ARN the caller addressed — and
 /// nothing about what the catalogue does hold.
+///
+/// The sentence states the miss TWICE over the ARN
+/// ([`EXPORT_NOT_FOUND_PREFIX`]), which is how DynamoDB words this refusal: the
+/// exception carries its own leading sentence over the one the lookup states, and the
+/// whole text is what a client matching the refusal reads. Only the ARN varies.
 pub fn export_not_found(export_arn: &str) -> RequestError {
-    RequestError::NotFound(format!("Export not found: {export_arn}"))
+    RequestError::NotFound(format!(
+        "{EXPORT_NOT_FOUND_PREFIX}{EXPORT_NOT_FOUND_PREFIX}{export_arn}"
+    ))
+}
+
+/// The leading sentence of the `ExportNotFoundException` message, which that refusal
+/// carries once for the lookup that could not resolve the ARN and once for the exception
+/// that reports it ([`export_not_found`]).
+pub const EXPORT_NOT_FOUND_PREFIX: &str = "Export not found: ";
+
+/// The fewest characters an `S3Prefix` an export is taken with may have.
+///
+/// The published `S3Prefix` shape carries only `@length min 0 max 1024`, and the service
+/// holds a prefix it is GIVEN to a floor of three characters on top of that — the same
+/// floor a resource name of this service carries — so a shorter prefix is refused as a
+/// length violation of that member rather than accepted at coordinates the service would
+/// never write to.
+pub const MIN_EXPORT_S3_PREFIX_LENGTH: usize = 3;
+
+/// How a refusal names the `S3Prefix` member: the path the request validator reports a
+/// violation of it against, as the model spells the member on the wire (lowerCamel).
+pub const EXPORT_S3_PREFIX_MEMBER_PATH: &str = "s3Prefix";
+
+/// How the same refusal names the member an export's idempotency token arrives in, in that
+/// same spelling.
+pub const EXPORT_CLIENT_TOKEN_MEMBER_PATH: &str = "clientToken";
+
+/// Hold the members an export is ASKED FOR to the rules this surface keeps for them, over
+/// the request as it stated them.
+///
+/// Two rules, both about the request alone and neither declared by the published model, so
+/// both are settled here before any export is recorded:
+///
+/// * the export's idempotency TOKEN must be stated. "Providing a ClientToken makes the call
+///   to ExportTableToPointInTimeInput idempotent" (`$ClientToken`) is what the token is
+///   FOR, and this surface requires it: the token is what tells one attempt from a retry of
+///   it, so an export asked for without one cannot be placed against the attempts that came
+///   before it at all. A request that states no value for the member — and one that states
+///   it as an explicit `null`, which is the same absence — earns the clause the validating
+///   walk states for a member that must carry a value ([`absent_member_clause`]);
+/// * the `S3Prefix` it is written under, where the request states one, must have at least
+///   [`MIN_EXPORT_S3_PREFIX_LENGTH`] characters, which is the length clause over the value
+///   the request sent. A request stating NO prefix asks for none, which is no violation:
+///   such an export is written under the destination's root ([`export_object_prefix`]).
+///
+/// Several violated members are ONE refusal, in the order the input declares the two
+/// members (`smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#ExportTableToPointInTimeInput")` declares `ClientToken`
+/// before `S3Prefix`), inside the envelope that counts them and under the sentence this
+/// surface states its own request refusals with ([`INVALID_REQUEST_PREFIX`]).
+pub fn check_export_request_members(
+    client_token: Option<&str>,
+    s3_prefix: Option<&str>,
+) -> Result<(), RequestError> {
+    let mut clauses: Vec<String> = Vec::new();
+    if client_token.is_none() {
+        clauses.push(absent_member_clause(EXPORT_CLIENT_TOKEN_MEMBER_PATH));
+    }
+    if let Some(prefix) = s3_prefix {
+        if prefix.chars().count() < MIN_EXPORT_S3_PREFIX_LENGTH {
+            clauses.push(constraint_clause(
+                EXPORT_S3_PREFIX_MEMBER_PATH,
+                Some(&echoed_clause_value(prefix)),
+                &min_length_requirement(MIN_EXPORT_S3_PREFIX_LENGTH),
+            ));
+        }
+    }
+    match validation_message(clauses) {
+        Some(envelope) => Err(RequestError::Validation(format!(
+            "{INVALID_REQUEST_PREFIX}{envelope}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Hold an ARN-addressed EXPORT operation's `ExportArn` to the form such an ARN takes in

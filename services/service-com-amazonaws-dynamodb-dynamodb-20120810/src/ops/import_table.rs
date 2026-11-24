@@ -18,7 +18,10 @@
 //! has finished.
 //!
 //! What the TASK runs into is reported on the record rather than answered to the caller:
-//! a source bucket the object store holds none of, a target name that is already a
+//! a source bucket the object store holds none of, a source the policies in force do not let
+//! the CALLER read — an import reads its source with the permissions of the principal that
+//! asked for it ([`crate::state::import_listing_denial`],
+//! [`crate::state::import_read_denial`]) — a target name that is already a
 //! table's, and a source carrying an item the table could not hold, each leave the import
 //! `FAILED` with the reason — the last of them after the items that DID pass validation
 //! were written, which is what `ErrorCount` counts. The one conflict answered to
@@ -248,6 +251,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 parameters.provisioned_throughput.as_ref(),
             )
             .map_err(bad_request)?;
+        // And the per-table throughput quota the capacity this declaration asks for is held
+        // to, exactly as a create is: an import creates a table
+        // ([`crate::state::check_table_capacity_quota`]).
+        if let Some(refusal) = crate::state::check_table_capacity_quota(
+            &region,
+            parameters.provisioned_throughput.iter().chain(
+                declared
+                    .global_secondary_indexes
+                    .iter()
+                    .filter_map(|index| index.provisioned_throughput.as_ref()),
+            ),
+        ) {
+            return Err(limit_exceeded(refusal));
+        }
         // An on-demand capacity ceiling cannot hold on a table created in the
         // PROVISIONED capacity mode, whichever resource it was named for, and each
         // ceiling is held to the values the member takes — the same two checks a create
@@ -335,6 +352,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // recorded makes no log group either.
         let log_group = || crate::state::import_log_group(&*self.engine, &region, now);
 
+        // WHO this request speaks for, and whether the policies in force let it import a
+        // table of this name: the target table does not exist yet, so no resource-based
+        // policy is in force and the decision rests on the caller's own documents, against
+        // the ARN the imported table would carry ([`crate::state::authorization`]). Taken
+        // before the store is locked, so a refused import records nothing and makes no log
+        // group.
+        let caller = crate::state::request_caller(&*self.engine, ctx);
+        if let Some(denial) = crate::state::authorization::identity_only_denial(
+            &caller,
+            "dynamodb:ImportTable",
+            &crate::state::table_arn(&region, &name),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::access_denied(denial));
+        }
+
         // Everything this call decides about the catalogue and the target name is decided
         // under the store's own guard, and the guard is released at the end of this
         // block: reading the source below must run with no lock held.
@@ -393,6 +425,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // engine: a bucket that store holds none of is a source nothing can be read from,
         // which FAILS the task — the import is accepted, so the reason is reported on the
         // record rather than answered here.
+        let source_bucket = input.s3_bucket_source.s3_bucket.clone();
         let objects = match crate::state::read_import_source(&*self.engine, &input.s3_bucket_source)
         {
             Ok(objects) => Ok(objects),
@@ -409,6 +442,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 })
             }
         };
+        // The source read is the CALLER's: an import reads its source with the permissions
+        // of the principal that asked for it, so the listing that selects the objects and
+        // the read of each one are authorized exactly as those calls by that principal are —
+        // against the policies in force on it and the source bucket's own policy
+        // ([`crate::state::import_listing_denial`],
+        // [`crate::state::import_read_denial`]). A call the policies refuse is a call the
+        // task does not make, so NO source data reaches the new table and the task fails
+        // with the refusal.
+        let objects = objects.and_then(|objects| {
+            if let Some(denied) =
+                crate::state::import_listing_denial(&*self.engine, &caller, &source_bucket)
+            {
+                return Err(denied);
+            }
+            match crate::state::import_read_denial(&*self.engine, &caller, &source_bucket, &objects)
+            {
+                Some(denied) => Err(denied),
+                None => Ok(objects),
+            }
+        });
         // The attribute types the declaration DECLARES, which is what a CSV column's
         // value is read as.
         let declared_types: ::std::collections::BTreeMap<String, String> = parameters

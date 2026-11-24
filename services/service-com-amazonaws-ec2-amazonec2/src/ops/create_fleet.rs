@@ -704,7 +704,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // describe reports rather than about one this handler merely built — its launch
         // errors included, which are derived from what each pool was asked for and what the
         // instance store holds for it.
-        fleet_created(&store, &fleet_id, &zones)
+        let answer = fleet_created(&store, &fleet_id, &zones);
+
+        // The moves the instances this fleet PLACED make, published for whatever watches
+        // instances: the `pending` each is in now and the `running` the clock owes it, each
+        // when that move falls due ([`crate::state::InstanceStateNotification`]) — an
+        // instance a fleet launched moves exactly as one a caller launched does, so it is
+        // announced the same way. Rendered from the STORED instances and handed on with the
+        // guard already given back: a lock of this store is never held while another service
+        // is called.
+        let launched: Vec<String> = placed
+            .iter()
+            .map(|instance| instance.instance_id.clone())
+            .collect();
+        let moves =
+            store.instance_state_change_notifications(&launched, ::std::time::Instant::now());
+        drop(store);
+        for notification in moves {
+            notification.publish_when_due(state.clone(), ctx.callback().clone());
+        }
+
+        answer
     }
 }
 
@@ -989,6 +1009,19 @@ fn resolve_pools(
                     image_id: Some(&image_id),
                 },
             );
+            // The type this pool's instances are PLACED as has to be one the catalog holds.
+            // An override names it on this request, where the model's own value set holds it
+            // to the catalog, but a type the pool took from the template VERSION reached here
+            // without passing it: a template stores launch PARAMETERS, so such a type is a
+            // finding on the write that stored it and a refusal on every placement that tries
+            // to use it — through the one writer of that refusal, which the launch and the
+            // Spot Fleet pools answer from as well, so no fleet reports an instance of a type
+            // that does not exist.
+            if let Some(refusal) =
+                crate::state::unplaceable_instance_type(launch.instance_type.as_deref())
+            {
+                return Err(refusal);
+            }
             // A configuration that gave no overrides reports none: the pool IS the template
             // version, so there is nothing an override replaced in it.
             let reported_override = over.is_some().then(|| override_view.clone());

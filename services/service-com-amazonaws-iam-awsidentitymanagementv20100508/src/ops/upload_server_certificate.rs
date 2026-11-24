@@ -285,23 +285,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::state::invalid_entity_path());
         }
 
-        // AWS reserves the `aws:` tag-key prefix, so a request naming one supplied an
-        // "invalid … value … for an input parameter" — and "if any one of the tags is
-        // invalid or if you exceed the allowed maximum number of tags, then the entire
-        // request fails and the resource is not created" (`$Tags`), which is why this is
-        // checked before anything is written.
+        // "If any one of the tags is invalid or if you exceed the allowed maximum number of
+        // tags, then the entire request fails and the resource is not created" (`$Tags`), so
+        // the whole supplied list is judged before anything is written, through the one
+        // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
+        // every `Tag*` and `Create*` call shares.
         let supplied_tags = input.tags.unwrap_or_default();
-        if crate::state::has_reserved_tag_key(supplied_tags.iter().map(|tag| tag.key.as_str())) {
+        if let Some(refusal) =
+            crate::state::supplied_tag_refusal(supplied_tags.iter().map(|tag| tag.key.as_str()))
+        {
             return Err(UploadServerCertificateErrorModeled::InvalidInputException(
                 InvalidInputException {
-                    message: Some(crate::state::RESERVED_TAG_KEY_MESSAGE.to_string()),
+                    message: Some(refusal.to_string()),
                 },
             )
             .into());
         }
-        // A key repeated inside one request settles on its LAST value, the rule every tag
-        // call in this service follows, and the certificate's tags are held sorted by key
-        // because "the returned list of tags is sorted by tag key" (`$Tags`).
+        // The certificate's tags are held sorted by key, because "the returned list of tags
+        // is sorted by tag key" (`$Tags`).
         let Some(mut tags) = crate::state::merge_tags(None, supplied_tags) else {
             return Err(UploadServerCertificateErrorModeled::LimitExceededException(
                 LimitExceededException {
@@ -322,15 +323,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // before the certificate is stored, and before the store is consulted for a name
         // collision — so a caller that may not upload a certificate learns that it may
         // not, never which names the account already holds. The decision is made on the
-        // ARN the certificate WOULD carry, with the tags the request attaches handed to
+        // ARN the certificate WOULD carry — which the refusal names too, because the
+        // certificate does not exist yet — with the tags the request attaches handed to
         // the gate, because they are part of the request a statement may be conditioned on
         // (`aws:RequestTag/<key>`, `aws:TagKeys`). Nothing is stored when it refuses.
+        let created_arn =
+            crate::state::server_certificate_arn(&path, &input.server_certificate_name);
         crate::state::authorization::authorize_written(
             &store,
             ctx,
             crate::state::authorization::UPLOAD_SERVER_CERTIFICATE,
-            &crate::state::server_certificate_arn(&path, &input.server_certificate_name),
-            &format!("server certificate {}", input.server_certificate_name),
+            &created_arn,
+            &created_arn,
             crate::state::authorization::WrittenTags::Pairs(
                 tags.as_deref().unwrap_or_default(),
             ),
