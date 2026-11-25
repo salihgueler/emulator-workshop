@@ -1,0 +1,114 @@
+name: Build and test
+
+# Builds both emulator modules, the AWS CLI bundle and the static site, then runs
+# the smoke test and every workshop end to end. Publishing stays a manual step
+# (web/scripts/publish.sh), so this workflow needs no AWS credentials.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WASI_SDK_VERSION: "34"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space for two release builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # rustc builds several large AWS SDK crates at once (aws-sdk-ec2 among them),
+      # which runs the runner out of memory. Add swap and limit the parallel jobs.
+      - name: Add swap
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Rust 1.99.1 with the WebAssembly targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-wasip1,wasm32-wasip1-threads
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: target/full
+
+      - name: Install wasi-sdk
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install site dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build the small emulator module
+        working-directory: web
+        run: npm run wasm
+
+      - name: Build the full emulator module
+        working-directory: web
+        run: npm run wasm:full
+
+      - name: Bundle Pyodide and the AWS CLI
+        working-directory: web
+        run: npm run cli
+
+      - name: Build the static site
+        working-directory: web
+        run: npm run build
+
+      - name: Lint
+        working-directory: web
+        run: npm run lint
+
+      - name: Smoke test
+        working-directory: web
+        run: npm run smoke
+
+      - name: Run every workshop end to end
+        working-directory: web
+        run: npm run workshop:e2e
+
+      - name: Full build services
+        working-directory: web
+        env:
+          MODULE: src/generated/emulator_wasm_full.wasm.gz
+        run: node --no-warnings scripts/full-services.mjs
+
+      - name: Upload the site
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: web/dist
+          retention-days: 7
