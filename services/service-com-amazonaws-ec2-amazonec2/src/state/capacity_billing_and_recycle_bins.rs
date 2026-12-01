@@ -77,6 +77,88 @@ pub const CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_PENDING: &str = "pending";
 /// ([`crate::ops::types::CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_VALUES`]).
 pub const CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_ACCEPTED: &str = "accepted";
 
+/// `CapacityReservationBillingRequestStatus`'s `rejected` member: the consumer account the
+/// request was sent to turned the assignment down, which is what
+/// `RejectCapacityReservationBillingOwnership` makes of a `pending` request. From the same
+/// catalog as [`CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_PENDING`]
+/// ([`crate::ops::types::CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_VALUES`]).
+pub const CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_REJECTED: &str = "rejected";
+
+/// `CapacityReservationBillingRequestStatus`'s `cancelled` member: the Capacity Reservation
+/// owner took a request back before it was answered — "cancels a pending request to assign
+/// billing of the unused capacity of a Capacity Reservation to a consumer account"
+/// (`DisassociateCapacityReservationBillingOwner`). From the same catalog as
+/// [`CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_PENDING`].
+pub const CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_CANCELLED: &str = "cancelled";
+
+/// `CapacityReservationBillingRequestStatus`'s `revoked` member: the owner withdrew an
+/// assignment the consumer account had already taken on — "or revokes a request that has
+/// already been accepted" (`DisassociateCapacityReservationBillingOwner`). From the same
+/// catalog as [`CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_PENDING`].
+pub const CAPACITY_RESERVATION_BILLING_REQUEST_STATUS_REVOKED: &str = "revoked";
+
+/// Refuse a request to assign the billing of a Capacity Reservation whose own state does not
+/// admit the assignment: HTTP 400 `InvalidState`, naming the state the reservation IS in.
+///
+/// A reservation only has unused capacity to assign the billing of while it HOLDS capacity, so
+/// one outside [`CAPACITY_RESERVATION_STATE_ACTIVE`] — cancelled, expired, failed, or still
+/// being assessed or scheduled — is refused for that state, and told which state to wait for.
+/// That is a different answer from "no such reservation": the reservation resolved, and the
+/// caller can act on the difference, which is why this is worded here rather than reported as
+/// an id that does not exist.
+///
+/// EC2's own sentence for the condition, with the reservation's CURRENT state — read off the
+/// stored reservation rather than taken from the request — substituted into it.
+pub fn capacity_reservation_billing_invalid_state<E>(state: &str) -> crate::scaffolded::Scaffolded<E> {
+    crate::scaffolded::Scaffolded::service_error(
+        CAPACITY_RESERVATION_BILLING_INVALID_STATE,
+        400,
+        format!(
+            "You can't assign billing of a Capacity Reservation that is in the {state} state. \
+             Wait for the Capacity Reservation to reach the {active} state and then try again.",
+            active = CAPACITY_RESERVATION_STATE_ACTIVE,
+        ),
+    )
+}
+
+/// The code EC2 answers for a resource whose own state does not admit the request, in the
+/// `InvalidState` spelling the Capacity Reservation billing surface answers
+/// ([`capacity_reservation_billing_invalid_state`]).
+pub const CAPACITY_RESERVATION_BILLING_INVALID_STATE: &str = "InvalidState";
+
+/// Hold a billing assignment of the Capacity Reservation `capacity_reservation_id` names to
+/// the state that reservation is in AS OF `now`, for the operations that answer such an
+/// assignment.
+///
+/// A reservation this store holds decides the answer before the assignment request does: only
+/// one in [`CAPACITY_RESERVATION_STATE_ACTIVE`] still holds the capacity whose billing is
+/// being assigned, so one the clock or a cancel has moved elsewhere is refused
+/// ([`capacity_reservation_billing_invalid_state`]) rather than reported as an id nothing was
+/// ever reserved under — a cancelled reservation and one that never existed are not the same
+/// answer to a caller deciding whether to wait.
+///
+/// `Ok(())` for an id this store holds NO reservation under: the reservation of a shared
+/// assignment belongs to the OWNER account, which this emulator's single account need not be,
+/// so there is no state to hold the assignment to and the stored request alone decides.
+///
+/// A READ: the state is taken through the reservation record's own
+/// [`CapacityReservationRecord::state_at`], so it is the state
+/// `DescribeCapacityReservations` reports at the same instant.
+pub fn require_capacity_reservation_admits_billing_assignment<E>(
+    store: &ComAmazonawsEc2Amazonec2State,
+    capacity_reservation_id: &str,
+    now: SystemTime,
+) -> Result<(), crate::scaffolded::Scaffolded<E>> {
+    let Some(record) = store.capacity_reservations.get(capacity_reservation_id) else {
+        return Ok(());
+    };
+    let held = record.state_at(now);
+    if held == CAPACITY_RESERVATION_STATE_ACTIVE {
+        return Ok(());
+    }
+    Err(capacity_reservation_billing_invalid_state(held))
+}
+
 /// How many Capacity Reservation billing requests this emulator stores before a writer must
 /// refuse.
 ///
@@ -500,6 +582,48 @@ pub const IMAGE_TAGGABLE_RESOURCES: [&str; 2] = [
     super::SNAPSHOT_TAGGABLE_RESOURCE,
 ];
 
+/// The tags `specifications` ask an operation that creates BOTH an AMI and its backing
+/// snapshots to put on the resource kind `resource_type`.
+///
+/// "You can tag the AMI, the snapshots, or both. To tag the AMI, the value for `ResourceType`
+/// must be `image`. To tag the new snapshots, the value for `ResourceType` must be
+/// `snapshot`. If you specify other values for `ResourceType`, the request fails" — the
+/// wording `CreateImage`, `CopyImage` and `CreateRestoreImageTask` share for the two kinds
+/// [`IMAGE_TAGGABLE_RESOURCES`] lists. So a specification naming anything else is refused
+/// whichever kind is being read, and the refusal does not depend on which of the two reads
+/// happens first; the specifications of the kind asked for are then handed to the crate's one
+/// reader of a create's tag specifications
+/// ([`tags_from_specifications`]), which is what holds that kind's payload to the documented
+/// bounds. `operation` is the action the refusal names.
+pub fn tags_for_image_or_snapshot<E>(
+    specifications: Option<&[TagSpecification]>,
+    resource_type: &str,
+    operation: &str,
+) -> Result<Vec<Tag>, crate::scaffolded::Scaffolded<E>> {
+    for specification in specifications.unwrap_or_default() {
+        match specification.resource_type.as_deref() {
+            Some(named) if IMAGE_TAGGABLE_RESOURCES.contains(&named) => {}
+            Some(other) => {
+                return Err(crate::scaffolded::Scaffolded::invalid_parameter_value(
+                    format!("'{other}' is not a valid resource type for tagging on {operation}"),
+                ));
+            }
+            None => {
+                return Err(crate::scaffolded::Scaffolded::missing_parameter(
+                    "Tag specification resource type must have a value",
+                ));
+            }
+        }
+    }
+    let of_this_kind: Vec<TagSpecification> = specifications
+        .unwrap_or_default()
+        .iter()
+        .filter(|specification| specification.resource_type.as_deref() == Some(resource_type))
+        .cloned()
+        .collect();
+    tags_from_specifications(Some(&of_this_kind), resource_type, operation)
+}
+
 /// The id prefix of the global identifier of an Amazon FPGA Image: `agfi-`
 /// ("The global FPGA image identifier (AGFI ID)", `CreateFpgaImageResult$FpgaImageGlobalId`).
 pub const FPGA_IMAGE_GLOBAL_ID_PREFIX: &str = "agfi";
@@ -549,6 +673,46 @@ pub fn resource_limit_exceeded<E>(message: impl Into<String>) -> Scaffolded<E> {
 pub fn fpga_image_id_is_well_formed(id: &str) -> bool {
     prefixed_id_is_well_formed(FPGA_IMAGE_ID_PREFIX, id)
         && id_is_not_the_null_id(FPGA_IMAGE_ID_PREFIX, id)
+}
+
+/// Whether `id` carries EC2's SHORT id form for an Amazon FPGA Image: the `afi-` prefix and
+/// exactly [`SHORT_RESOURCE_ID_DIGITS`] lowercase hexadecimal digits, of which not every digit
+/// is `0` ([`fpga_image_id_is_well_formed`] reads the published forms and the placeholder).
+///
+/// Those digits ARE the identifier in that form, so there is nothing for the service to decode
+/// in such a value: an operation that decodes an AFI id before any lookup still reads this one
+/// ([`fpga_image_id_is_readable`]). The ONE spelling of that question, so the reader and the
+/// suites that drive it cannot drift.
+pub fn fpga_image_id_is_short_form(id: &str) -> bool {
+    fpga_image_id_is_well_formed(id)
+        && id
+            .strip_prefix(FPGA_IMAGE_ID_PREFIX)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| suffix.len() == SHORT_RESOURCE_ID_DIGITS)
+}
+
+/// Whether `id` is an AFI id an operation that ACTS on one named AFI can DECODE, which is
+/// what such an operation asks before it looks anything up.
+///
+/// EC2's LONG id form is an obfuscated identifier the service decodes ahead of the lookup, so
+/// a long-form value no issue of this kind ever produced cannot be decoded at all and is
+/// refused `InvalidFpgaImageID.Malformed`: the ids this service has issued are the long-form
+/// values its own mint has counted ([`ComAmazonawsEc2Amazonec2State::id_was_issued`]), and a
+/// hand-written long id sits astronomically above that counter. The SHORT form carries no
+/// such obfuscation ([`fpga_image_id_is_short_form`]), so a short-form id of the published
+/// shape is readable whether or not anything is stored under it, and reaches the lookup that
+/// reports [`INVALID_FPGA_IMAGE_ID_NOT_FOUND`].
+///
+/// Both halves are what the recorded refusals of `DeleteFpgaImage` carry: a long-form AFI id
+/// written out by hand is `InvalidFpgaImageID.Malformed`, while an unassigned SHORT-form one
+/// is `InvalidFpgaImageID.NotFound`. Which reading an operation applies is a fact of that
+/// OPERATION, recorded by its caller, exactly as it is for an AFI id read by SHAPE alone
+/// ([`require_fpga_image_by_id_shape`]).
+pub fn fpga_image_id_is_readable(store: &ComAmazonawsEc2Amazonec2State, id: &str) -> bool {
+    if fpga_image_id_is_short_form(id) {
+        return true;
+    }
+    store.id_was_issued(FPGA_IMAGE_ID_PREFIX, id)
 }
 
 /// Refuse a request that named an AFI id the account holds no FPGA image for: HTTP 400

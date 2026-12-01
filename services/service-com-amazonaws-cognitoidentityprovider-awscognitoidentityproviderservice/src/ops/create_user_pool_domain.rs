@@ -221,14 +221,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The pool the domain attaches to is resolved FIRST: a request naming a
         // pool that does not exist names no resource to configure, whatever else
-        // it carries. Its Region is what the domain's static files are served
-        // from.
-        let Some(region) = guard
-            .pool(&input.user_pool_id)
-            .map(|pool| pool.region.clone())
-        else {
+        // it carries.
+        if guard.pool(&input.user_pool_id).is_none() {
             return Err(user_pool_not_found(&input.user_pool_id));
-        };
+        }
 
         // "A value of `1` indicates hosted UI (classic) and a version of `2`
         // indicates managed login" (`ManagedLoginVersion`): those are the only
@@ -261,6 +257,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "Routing is supported only for a custom domain, so CustomDomainConfig is required with it."
                     .to_string(),
             ));
+        }
+
+        // The NAME the request asks the pool to take, judged against the form of the kind
+        // of domain it asks for: a prefix is one label, while a custom domain is "the
+        // fully-qualified domain name, such as auth.example.com"
+        // (`CreateUserPoolDomain.Domain`), which the prefix form admits nowhere. The model's
+        // pattern states the prefix form alone, so the framework's constraint walk does not
+        // decide this member for this operation (`crate::service`'s `served_despite`) and the
+        // name is judged here, where the request's `CustomDomainConfig` says which kind it is
+        // ([`crate::state::domain_name_form_defect`]).
+        if let Some(defect) = crate::state::domain_name_form_defect(
+            &input.domain,
+            input.custom_domain_config.is_some(),
+        ) {
+            return Err(invalid_parameter(defect));
         }
 
         // An Amazon Cognito PREFIX domain is a label in a namespace Amazon Web
@@ -297,17 +308,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // The record to store, built before the pool is borrowed mutably; it is
+        // The record to store, built from the POOL it attaches to — its Region
+        // and the distribution that fronts its hosted UI assets are where the
+        // domain is served from — and before the pool is borrowed mutably; it is
         // also what says which of the pool's two domain slots this create fills.
-        let record = crate::state::UserPoolDomain::new(
-            input.domain.clone(),
-            input.user_pool_id.clone(),
-            &region,
-            input.custom_domain_config.clone(),
-            managed_login_version,
-            input.routing.clone(),
-            now,
-        );
+        let Some(record) = guard.pool(&input.user_pool_id).map(|pool| {
+            crate::state::UserPoolDomain::new(
+                input.domain.clone(),
+                pool,
+                input.custom_domain_config.clone(),
+                managed_login_version,
+                input.routing.clone(),
+                now,
+            )
+        }) else {
+            return Err(user_pool_not_found(&input.user_pool_id));
+        };
         let custom = record.is_custom();
         let Some(pool) = guard.pool_mut(&input.user_pool_id) else {
             return Err(user_pool_not_found(&input.user_pool_id));

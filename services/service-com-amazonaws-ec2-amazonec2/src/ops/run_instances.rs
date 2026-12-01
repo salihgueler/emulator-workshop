@@ -37,10 +37,12 @@
 //! and [`crate::state::ComAmazonawsEc2Amazonec2State::withdraw_launch_under_unusable_volume_key`]
 //! is what the refusal leaves behind).
 //! Hibernation is admitted against THAT volume: "set to true to enable your instance for
-//! hibernation" is valid "only if the instance meets the hibernation prerequisites", of which
-//! an encrypted root volume is one, so a launch asking for it over a root device that would
-//! not be encrypted is refused `UnsupportedHibernationConfiguration` before anything is
-//! created. An entry for any OTHER device neither moves the root device nor creates a volume
+//! hibernation" is valid "only if the instance meets the hibernation prerequisites", which
+//! are read in one place ([`crate::state::hibernation_prerequisite_refusal`]) — the instance
+//! type has to be one hibernation is offered on, the root device has to be encrypted and that
+//! volume has to be large enough to hold the instance's memory — so a launch meeting none of
+//! them is refused `UnsupportedHibernationConfiguration` before anything is created. An entry
+//! for any OTHER device neither moves the root device nor creates a volume
 //! of its own here.
 //!
 //! The MOVES every instance of a launch then makes are published as they fall due: an
@@ -51,13 +53,14 @@
 //!
 //! An `ImageId` may name a Systems Manager parameter instead of an AMI — "alternatively, you
 //! can specify a Systems Manager parameter […] The Systems Manager parameter will resolve to
-//! an AMI ID on launch", written `resolve:ssm:<parameter>` — so such a value is resolved
-//! against the image catalogue ([`crate::state::ssm_image_alias_parameter`] and
-//! [`crate::state::ComAmazonawsEc2Amazonec2State::public_ssm_parameter_image_ids`], the one
-//! place this emulator records which AMI a parameter names) and the launch runs from the AMI
-//! it names, which is also the id the instance reports. Only a value that names an AMI
-//! DIRECTLY is held to the issued-id form; a parameter the account can see no image under is
-//! `InvalidAMIID.NotFound`.
+//! an AMI ID on launch", written `resolve:ssm:<reference>` — so such a value is read through
+//! the one reading of that form this crate has ([`crate::state::ssm_image_alias_parameter`])
+//! and resolved by the service that OWNS parameters
+//! ([`crate::state::resolved_image_alias`]): the launch runs from the AMI the parameter's
+//! value names, which is also the id the instance reports. A reference that store produces no
+//! value for names no AMI at all and is refused as the invalid ALIAS it is
+//! (`SsmInvalidParameter`); a value it resolves is held to the issued-id form exactly as a
+//! value naming an AMI directly is.
 //!
 //! An `InstanceType` outside the catalog the model publishes as that member's enum is refused
 //! at the BOUNDARY, before this handler runs, with the code and sentence EC2 words for the
@@ -383,11 +386,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::scaffolded::Scaffolded;
         use crate::state::{
-            architecture_for, availability_zones_in_region, echoed_resource_id,
+            architecture_for, availability_zones_in_region,
             iam_instance_profile_association_payload_bytes, invalid_ami_id_malformed_expecting_ami,
-            invalid_ami_id_not_found, issued_image_id_is_well_formed,
+            invalid_ssm_image_aliases, issued_image_id_is_well_formed,
             maximum_instance_count_below_minimum, private_dns_name,
             request_region, require_service_state, resolve_iam_instance_profile,
+            resolved_image_alias, AliasResolution,
             ssm_image_alias_parameter, validate_kernel_or_ramdisk_id,
             validate_tag_size,
             IamInstanceProfileAssociationSpec, InstanceDetail, InstanceDetailSpec, InstanceRecord,
@@ -398,7 +402,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             DEFAULT_SOURCE_DEST_CHECK, MAX_BLOCK_DEVICE_MAPPINGS,
             MAX_IAM_INSTANCE_PROFILE_ASSOCIATIONS,
             MAX_INSTANCES_PER_RUN,
-            MAX_SECURITY_GROUPS_PER_INSTANCE, MAX_STORED_BYTES, MAX_STORED_INSTANCES,
+            MAX_SECURITY_GROUPS_PER_INSTANCE, MAX_STORED_INSTANCES,
             MAX_NETWORK_INTERFACES, MAX_USER_DATA_BYTES, RUN_INSTANCES_TAGGABLE_RESOURCES,
             PRIMARY_NETWORK_INTERFACE_DEVICE_INDEX,
             STORED_RECORD_OVERHEAD_BYTES,
@@ -490,6 +494,39 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 launch_overlaid_with_template(input, &data)?
             }
         };
+        // An OPTIONAL member carrying the EMPTY STRING names no value: it is read as the
+        // member being absent, so what the launch runs under is that member's documented
+        // default rather than the empty text resolved as a zone or an address. That is how
+        // this launch already reads its key pair name, its placement group name and its host
+        // id, and how every other operation of this service reads a zone a request leaves
+        // empty, so the two members below are read the same way — on the RESOLVED launch, so
+        // a member a launch template left empty is read as absent too.
+        //
+        // "The Availability Zone of the instance. On input, you can specify
+        // `AvailabilityZone` or `AvailabilityZoneId`, but not both. If you specify neither
+        // one, Amazon EC2 automatically selects an Availability Zone for you"
+        // (`Placement$AvailabilityZone`): a launch that leaves it empty names no zone,
+        // so the zone is chosen below exactly as for a launch that omitted the member.
+        if let Some(placement) = input.placement.as_mut() {
+            if placement
+                .availability_zone
+                .as_deref()
+                .is_some_and(str::is_empty)
+            {
+                placement.availability_zone = None;
+            }
+        }
+        // "The primary IPv4 address. You must specify a value from the IPv4 address range of
+        // the subnet" (`RunInstancesRequest$PrivateIpAddress`) — a launch that leaves it empty
+        // names no address, so the subnet picks one as it does for a launch that omitted the
+        // member, rather than the empty text being refused as an address it is not.
+        if input
+            .private_ip_address
+            .as_deref()
+            .is_some_and(str::is_empty)
+        {
+            input.private_ip_address = None;
+        }
         // Whether this launch is a PROBE: `DryRun` "checks whether you have the required
         // permissions for the action, WITHOUT ACTUALLY MAKING THE REQUEST, and provides an
         // error response. If you have the required permissions, the error response is
@@ -571,7 +608,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // parameter will resolve to an AMI ID on launch" (`ImageId`): a value carrying the
         // `resolve:ssm:` prefix names a PARAMETER, not an AMI, so it is read through the one
         // reading of that form this crate has ([`crate::state::ssm_image_alias_parameter`])
-        // and resolved against the image catalogue below, once the store is open.
+        // and resolved below, by the service that OWNS parameters, before the store is opened.
         let image_alias = ssm_image_alias_parameter(&image_id).map(str::to_string);
         // "An AMI ID is required to launch an instance" (`RunInstancesRequest$ImageId`), and
         // the id's FORM is read before anything is looked up under it: a value EC2 could not
@@ -819,18 +856,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // those moves, so the image this launch resolves is the image a describe would report
         // at this instant either way.
         //
-        // The parameter an `ImageId` of the `resolve:ssm:` form names is resolved in the same
-        // read: "the Systems Manager parameter will resolve to an AMI ID on launch". The
-        // mapping is the image catalogue's own
-        // ([`crate::state::ComAmazonawsEc2Amazonec2State::public_ssm_parameter_image_ids`]),
-        // the one place this emulator records which AMI a parameter names, so the launch runs
-        // from the image `DescribeImages` reports under that parameter and the instance
-        // reports THAT id — not the parameter it was asked for. A parameter the account can
-        // see no image under names no AMI, which is the launch's `InvalidAMIID.NotFound`: the
-        // value is well formed and there is simply no image behind it — and the value that
-        // refusal names the caller back is cut to the same bound every echoed id of this crate
-        // is ([`crate::state::echoed_resource_id`]), a parameter name carrying no modelled
-        // length of its own.
+        // The parameter an `ImageId` of the `resolve:ssm:` form names is resolved BEFORE that
+        // guard is taken, by the service that OWNS Systems Manager parameters — "the Systems
+        // Manager parameter will resolve to an AMI ID on launch" — so no lock of this store is
+        // held while that service answers ([`crate::state::resolved_image_alias`]). The launch
+        // runs from the AMI the parameter's value names and the instance reports THAT id, not
+        // the parameter it was asked for; a reference that store produces no value for names no
+        // AMI at all, which is the invalid-ALIAS refusal
+        // ([`crate::state::invalid_ssm_image_aliases`], the sentence naming the reference the
+        // request wrote), and a value it resolves that is no AMI id is read as the id it is not
+        // ([`issued_image_id_is_well_formed`], the same screen a launch naming an AMI directly
+        // goes through). An emulator with no Systems Manager to ask resolves the published
+        // image catalog this service itself projects into that store, so a published parameter
+        // resolves either way.
+        let resolved_alias = match image_alias.as_deref() {
+            Some(reference) => Some(resolved_image_alias(ctx, &region, reference).await),
+            None => None,
+        };
+
+        // The AMI this launch runs from and the ROOT BLOCK DEVICE every instance of it would
+        // be created with, read under a guard of this store that is taken, read and GIVEN
+        // BACK here — because the keys that device names are asked of the service that owns
+        // them straight after, and no lock of this store is ever held while another service
+        // is called.
+        //
+        // These two reads therefore happen under their own guard, which materialises the
+        // transitions the clock owes before reading exactly as the main guard below does — a
+        // recycled AMI past its retention period and a `pending` AMI a copy produced are among
+        // those moves, so the image this launch resolves is the image a describe would report
+        // at this instant either way.
         //
         // "The block device mapping, which defines the EBS volumes and instance store volumes
         // to attach to the instance at launch" (`RunInstancesRequest$BlockDeviceMappings`):
@@ -842,19 +896,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let state = require_service_state(&*self.engine)?;
             let mut store = state.lock();
             store.materialize_due_transitions();
-            let image_id = match image_alias {
-                Some(parameter) => {
-                    match store
-                        .public_ssm_parameter_image_ids(::engine::emulator_account_id())
-                        .remove(&parameter)
-                    {
-                        Some(resolved) => resolved,
-                        None => {
-                            return Err(invalid_ami_id_not_found(&echoed_resource_id(&image_id)));
+            let image_id = match (image_alias.as_deref(), resolved_alias) {
+                (Some(reference), Some(resolution)) => {
+                    let resolved = match resolution {
+                        AliasResolution::Value(value) => value,
+                        AliasResolution::Unresolved => {
+                            return Err(invalid_ssm_image_aliases([reference]));
                         }
+                        AliasResolution::Unknown => store
+                            .public_ssm_parameter_image_ids(::engine::emulator_account_id())
+                            .remove(reference)
+                            .ok_or_else(|| invalid_ssm_image_aliases([reference]))?,
+                    };
+                    if !issued_image_id_is_well_formed(&resolved) {
+                        return Err(invalid_ami_id_malformed_expecting_ami(&resolved));
                     }
+                    resolved
                 }
-                None => image_id,
+                _ => image_id,
             };
             let root_block_device = store
                 .launch_root_block_device(
@@ -912,6 +971,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // ([`crate::state::ComAmazonawsEc2Amazonec2State::ensure_default_network`]).
         store.ensure_default_network(&region);
 
+        // "The ID of the subnet to launch the instance into" (`RunInstancesRequest$SubnetId`):
+        // the subnet is where every part of the instance's network identity comes from — its
+        // VPC, its Availability Zone, its primary private address and the groups applied to
+        // its interface — so an id the account holds no subnet under names a network no
+        // instance could be placed in. Refused with the subnet's own not-found class
+        // ([`crate::state::invalid_subnet_id_not_found`], the same refusal an interface
+        // specification naming an unknown subnet is already given, so one launch cannot read
+        // the member two ways) rather than served as an instance with no network at all.
+        // Asked HERE, before the first write and before the DryRun arm, with the rest of the
+        // resources the request NAMES.
+        if let Some(subnet_id) = input
+            .subnet_id
+            .as_deref()
+            .filter(|subnet_id| !subnet_id.is_empty())
+        {
+            if !store.subnets.contains_key(subnet_id) {
+                return Err(crate::state::invalid_subnet_id_not_found(subnet_id));
+            }
+        }
+
         // The interfaces the launch named, resolved against the account: the subnet each one
         // sits in and, for an entry that names an interface by id, the interface of the
         // account it attaches. Resolved HERE, before the launch reads its own subnet,
@@ -935,9 +1014,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        // The parameter an `ImageId` of the `resolve:ssm:` form names was resolved above, with
-        // the root block device this launch creates, under the guard that was given back
-        // before the volumes' keys were asked about.
+        // The parameter an `ImageId` of the `resolve:ssm:` form names was resolved above, by
+        // the service that owns parameters, before any guard of this store was taken.
 
         // "The ID of the subnet to launch the instance into" (`RunInstancesRequest$SubnetId`)
         // — and a subnet belongs to ONE Availability Zone, so a launch that named a subnet
@@ -985,11 +1063,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // instance holding an interface it could not reach.
         refuse_interfaces_outside_zone(&planned_interfaces, &availability_zone)?;
 
-        // Idempotency: one ClientToken names the one reservation it minted. Looked up
+        // Idempotency: one ClientToken names the one launch it was spent on. Looked up
         // here, answered below the DryRun check, because a replay stores nothing and
-        // so passes the ceilings a fresh launch has to clear.
+        // so passes the ceilings a fresh launch has to clear — and a token spent on ANOTHER
+        // launch is refused here and now ([`crate::state::launch_idempotency`]): the request
+        // is not the one that token named, so there is no reservation to answer it with and
+        // no second launch to make either.
+        let launch_digest = crate::state::launch_parameters_digest(&input);
         let replayed = match input.client_token.as_deref() {
-            Some(token) => store.client_tokens.get(token).cloned(),
+            Some(token) => match store.client_tokens.get(token) {
+                Some(claim) if claim.parameters != launch_digest => {
+                    return Err(crate::state::launch_idempotent_parameter_mismatch());
+                }
+                claim => claim.map(|claim| claim.reservation_id.clone()),
+            },
             None => None,
         };
 
@@ -1020,6 +1107,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &instance_type,
                 &availability_zone,
             ));
+        }
+        // An instance runs the machine code its AMI holds, so an AMI built for a processor
+        // architecture the instance type does not have could never boot on it: "specify an
+        // instance type and an AMI that have matching architectures". Weighed through the ONE
+        // place a launch's AMI and its instance type are weighed against each other
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::launch_architecture_mismatch`]),
+        // which the launches another service makes into this account already go through — so
+        // no launch path can accept what another refuses — and asked BEFORE the first write,
+        // so a refused launch creates no instance at all.
+        if let Some(message) = store.launch_architecture_mismatch(&image_id, &instance_type) {
+            return Err(Scaffolded::invalid_parameter_value(message));
         }
         // How many interfaces an instance may hold is a fact of its instance type, so a
         // launch that names more than its type can hold is refused before anything is
@@ -1111,22 +1209,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         };
         // "Set to true to enable your instance for hibernation"
-        // (`HibernationOptionsRequest$Configured`) — and hibernation has prerequisites: the
-        // instance writes its memory to its root volume, so "the root volume must be an
-        // encrypted Amazon EBS volume" (the EC2 User Guide's "Hibernate your Amazon EC2
-        // instance"). A launch that asks for hibernation over a root device that would not be
-        // encrypted is refused HERE, before the first write, so it creates neither an
-        // instance nor a volume.
+        // (`HibernationOptionsRequest$Configured`) is valid "only if the instance meets the
+        // hibernation prerequisites", which are read in the ONE place this crate reads them
+        // ([`crate::state::hibernation_prerequisite_refusal`]): the instance type has to be
+        // one hibernation is offered on, the root device has to be an encrypted Amazon EBS
+        // volume and that volume has to be large enough to hold the memory the instance runs
+        // with. A launch that meets none of them is refused HERE, before the first write, so
+        // it creates neither an instance nor a volume.
         if input
             .hibernation_options
             .as_ref()
             .and_then(|options| options.configured)
             .unwrap_or(false)
-            && root_block_device
-                .as_ref()
-                .is_none_or(|ebs| ebs.encrypted != Some(true))
         {
-            return Err(Scaffolded::hibernation_requires_encrypted_root_volume());
+            if let Some(refusal) = crate::state::hibernation_prerequisite_refusal(
+                &instance_type,
+                root_block_device.as_ref(),
+            ) {
+                return Err(refusal);
+            }
         }
         let monitoring_state = if input
             .monitoring
@@ -1251,6 +1352,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // not a burstable performance type.
         let cpu_credits = store.launched_cpu_credits(&region, &instance_type, requested_cpu_credits);
         let image_imds_support = store.image_imds_support(Some(&image_id));
+        // The account's own IMDS defaults, read ONCE: they stand in for what the request left
+        // out below, and the enforcement setting among them decides whether this launch may
+        // happen at all.
+        let account_metadata_defaults = store.instance_metadata_defaults();
         let detail: InstanceDetail = InstanceDetail::launched(InstanceDetailSpec {
             metadata_options: input.metadata_options.as_ref(),
             enclave_options: input.enclave_options.as_ref(),
@@ -1275,9 +1380,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             placement_group_name: placement_group_name.as_deref(),
             partition_number: placement_partition_number,
             host_id: placement_host_id.as_deref(),
-            account_metadata_defaults: store.instance_metadata_defaults(),
+            account_metadata_defaults: account_metadata_defaults.clone(),
             image_imds_support: image_imds_support.as_deref(),
         })?;
+        // "Specifies whether to enforce the requirement of IMDSv2 on an instance at the time
+        // of launch. When enforcement is enabled, the instance can't launch unless IMDSv2
+        // (`HttpTokens`) is set to `required`"
+        // (`ModifyInstanceMetadataDefaultsRequest$HttpTokensEnforced`): an account that
+        // enforces IMDSv2 launches no instance that would leave IMDSv1 usable, so the question
+        // is asked of the `HttpTokens` the instance would REALLY run with — resolved just
+        // above out of the request's own metadata options, the account's defaults and the
+        // AMI's `ImdsSupport` — rather than of the member the request spelled: a launch that
+        // asks for `optional` and one that inherits it are the same launch to this setting,
+        // and one that inherits `required` is admitted. Refused here, before the first write
+        // and before the `DryRun` arm below, because the launch is one this service will not
+        // perform at all.
+        if account_metadata_defaults.enforces_imdsv2_at_launch()
+            && detail.http_tokens != crate::state::HTTP_TOKENS_REQUIRED
+        {
+            return Err(crate::state::imdsv2_enforced_launch_not_supported());
+        }
         // "The IDs of the security groups. You can create a security group using
         // CreateSecurityGroup" (`RunInstancesRequest$SecurityGroupIds`) and "[Default VPC] The
         // names of the security groups" (`$SecurityGroups`): which groups this launch applies
@@ -1452,11 +1574,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )));
             }
             if store.would_exceed_stored_bytes(batch_bytes) {
-                return Err(Scaffolded::instance_limit_exceeded(format!(
-                    "This emulator holds {} of at most {MAX_STORED_BYTES} bytes of \
-                     caller-supplied instance data, so it cannot store {batch_bytes} more",
-                    store.stored_bytes()
-                )));
+                return Err(Scaffolded::instance_limit_exceeded(
+                    crate::state::stored_bytes_exhausted_message(store.stored_bytes(), batch_bytes),
+                ));
             }
             // An explicit primary private address must be free: EC2 refuses a second
             // launch onto an address another instance already holds.
@@ -1688,6 +1808,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // And it is running nothing: what it runs is what that program installs and
                 // starts ([`crate::state::guest_services`]).
                 guest_runtime: crate::state::GuestRuntime::default(),
+                // And no key has been pushed at it: a pushed key lands on the machine through
+                // EC2 Instance Connect's own push, which nothing of a launch performs.
+                managed_ssh_keys: Vec::new(),
                 boot_due: Some(launch_time + TRANSITION_DELAY),
                 launch_time,
                 ami_launch_index: i32::try_from(launch_index).unwrap_or(i32::MAX),
@@ -1720,6 +1843,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .as_ref()
                     .and_then(|options| options.configured)
                     .unwrap_or(false),
+                // A launch writes no memory image: the instance comes up with its RAM empty,
+                // and only a stop asked to hibernate leaves one on the root volume
+                // ([`crate::state::instance_hibernation`]).
+                hibernated: false,
                 // The root device every instance of this launch is created with, resolved
                 // once above against the AMI's own mapping and this Region's encryption
                 // default.
@@ -1786,7 +1913,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         if let Some(token) = input.client_token.clone() {
-            store.client_tokens.insert(token, reservation_id.clone());
+            store.client_tokens.insert(
+                token,
+                crate::state::LaunchClaim {
+                    reservation_id: reservation_id.clone(),
+                    parameters: launch_digest,
+                },
+            );
         }
 
         // The hosts this launch put instances on now report them: a Dedicated Host's
@@ -2166,11 +2299,11 @@ fn refuse_incompatible_security_groups(
         return Ok(());
     };
     for (group_id, group_name) in named {
-        let held = match (group_id.as_deref(), group_name.as_deref()) {
+        let resolved_group_id = match (group_id.as_deref(), group_name.as_deref()) {
             (Some(group_id), _) => store
                 .security_groups
                 .get(group_id)
-                .map(|group| (group_id.to_string(), group.vpc_id.clone()))
+                .map(|_| group_id.to_string())
                 .ok_or_else(|| crate::state::invalid_group_not_found(group_id))?,
             (None, Some(group_name)) => store
                 .security_groups
@@ -2179,12 +2312,7 @@ fn refuse_incompatible_security_groups(
                     group.group_name.as_deref() == Some(group_name)
                         && group.vpc_id.as_deref() == Some(vpc_id.as_str())
                 })
-                .map(|group| {
-                    (
-                        group.group_id.clone().unwrap_or_default(),
-                        group.vpc_id.clone(),
-                    )
-                })
+                .map(|group| group.group_id.clone().unwrap_or_default())
                 .ok_or_else(|| {
                     // The name was resolved IN the launch subnet's VPC, so the sentence names
                     // the network the lookup was scoped to: a name is only a name INSIDE one
@@ -2203,14 +2331,24 @@ fn refuse_incompatible_security_groups(
                 })?,
             (None, None) => continue,
         };
-        let (resolved_group_id, group_vpc_id) = held;
-        if group_vpc_id.as_deref() != Some(vpc_id.as_str()) {
+        // A security group is applied to the instance's primary network interface, which
+        // sits in the subnet's VPC: a group that VPC cannot use could never be applied to
+        // this instance. "Usable" is the crate's one reading of that question
+        // ([`crate::state::ComAmazonawsEc2Amazonec2State::security_group_usable_in_vpc`]) —
+        // the group was created in that VPC, or `AssociateSecurityGroupVpc` has associated
+        // it with that VPC — and EC2 refuses a launch that names any other group
+        // `InvalidParameter`, naming the group and the subnet that do not meet.
+        if !store.security_group_usable_in_vpc(
+            &resolved_group_id,
+            vpc_id.as_str(),
+            ::std::time::Instant::now(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::service_error(
                 crate::state::INVALID_PARAMETER,
                 400,
-                format!(
-                    "Security group {resolved_group_id} and subnet {subnet_id} belong to \
-                     different networks."
+                crate::state::launch_security_group_vpc_mismatch_message(
+                    &resolved_group_id,
+                    &subnet_id,
                 ),
             ));
         }

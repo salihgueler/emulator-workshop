@@ -59,6 +59,24 @@ pub const FIRST_PREFIX_LIST_VERSION: i64 = 1;
 /// characters in length" (`CreateManagedPrefixListRequest$PrefixListName`).
 pub const MAX_PREFIX_LIST_NAME_CHARS: usize = 255;
 
+/// The sentence EC2 refuses a `PrefixListName` longer than [`MAX_PREFIX_LIST_NAME_CHARS`]
+/// with, under its own [`INVALID_PARAMETER_VALUE`] code.
+///
+/// Fixed text but for the one variable part — the documented ceiling, rendered in parentheses
+/// — so a bound the model and the docs state differently is reported as whatever this crate
+/// holds names to. Nothing of the request is echoed: the fault is the LENGTH, which the
+/// sentence states in full.
+///
+/// The ONE place that sentence is built, so the create of a prefix list and the modify that
+/// renames one refuse an over-long name in the same words — the name's bound being a fact of
+/// a prefix list name rather than of the operation that writes one.
+pub fn prefix_list_name_too_long_message() -> String {
+    format!(
+        "The prefix list name is too long. A prefix list name can be up to \
+         ({MAX_PREFIX_LIST_NAME_CHARS}) characters in length."
+    )
+}
+
 /// The name prefix a caller's own prefix list may not take: "The name cannot start with
 /// com.amazonaws" (`CreateManagedPrefixListRequest$PrefixListName`) — that is the namespace
 /// the Amazon Web Services SERVICE prefix lists of a Region are named in
@@ -235,19 +253,23 @@ pub fn region_publishes_prefix_list(region: &str, prefix_list_id: &str) -> bool 
         .any(|published| published.prefix_list_id == prefix_list_id)
 }
 
-/// Refuse a change to a prefix list the REGION publishes: HTTP 400 `UnsupportedOperation`,
-/// naming the list and the change it cannot take (`modified`, `deleted`).
+/// Refuse an action on a prefix list the REGION publishes: HTTP 400 `UnsupportedOperation`
+/// with [`PUBLISHED_PREFIX_LIST_UNSUPPORTED_MESSAGE`].
 ///
 /// "The ID of the owner of the prefix list" (`ManagedPrefixList$OwnerId`) is Amazon Web Services
 /// itself for such a list, so this is a refusal about the RESOURCE rather than about the id —
 /// which is why it is not the not-found an unresolvable id earns. The ONE wording of it, so the
-/// operations that refuse it cannot word the same refusal differently.
-pub fn published_prefix_list_unsupported<E>(prefix_list_id: &str, change: &str) -> Scaffolded<E> {
-    unsupported_operation(format!(
-        "The prefix list '{prefix_list_id}' is an Amazon Web Services-managed prefix list, \
-         which cannot be {change}"
-    ))
+/// operations that refuse it cannot word the same refusal differently, and the sentence names
+/// neither the list nor the action: it is fixed text with no variable part.
+pub fn published_prefix_list_unsupported<E>() -> Scaffolded<E> {
+    unsupported_operation(PUBLISHED_PREFIX_LIST_UNSUPPORTED_MESSAGE)
 }
+
+/// EC2's sentence for an action asked of an Amazon Web Services-managed prefix list: the
+/// account does not own the list, so no action of its own reaches it, whichever action was
+/// asked and whichever list it named.
+pub const PUBLISHED_PREFIX_LIST_UNSUPPORTED_MESSAGE: &str =
+    "The action is not supported for an AWS-managed prefix list.";
 
 /// What one managed prefix list is created with, beyond everything the service itself derives
 /// ([`ComAmazonawsEc2Amazonec2State::insert_managed_prefix_list`] mints the id, builds the
@@ -837,16 +859,42 @@ pub fn service_prefix_lists_in_region(region: &str) -> Vec<ServicePrefixList> {
         .collect()
 }
 
+/// The ids AWS publishes for the prefix lists it manages, by the list's own name.
+///
+/// A published prefix list's id is a fact of the list, not something a caller or a run
+/// produces: AWS keeps one id per published list for the life of the list and names it in the
+/// gateway endpoint documentation of each Region, which is what lets a route table or a
+/// security group rule be written against `pl-…` directly. So the ids AWS publishes are held
+/// here, one row per list, keyed by the name [`aws_managed_prefix_list_name`] builds — the
+/// gateway service lists of the Regions whose published ids are recorded so far.
+///
+/// A list no row names keeps the DERIVED id below, which gives the same two properties a
+/// published id has — stable across reads, distinct per list — without claiming a value AWS
+/// publishes.
+static PUBLISHED_PREFIX_LIST_IDS: &[(&str, &str)] = &[
+    ("com.amazonaws.us-east-1.dynamodb", "pl-02cd2c6b"),
+    ("com.amazonaws.us-east-1.s3", "pl-63a5400a"),
+    ("com.amazonaws.us-west-2.dynamodb", "pl-00a54069"),
+    ("com.amazonaws.us-west-2.s3", "pl-68a54001"),
+];
+
 /// The id of the service prefix list named `prefix_list_name`.
 ///
-/// AWS mints an opaque id of the form `pl-` followed by hexadecimal digits for every prefix
-/// list and keeps it for the life of the list, so the id here is DERIVED from the list's name
+/// The id AWS publishes for the list where [`PUBLISHED_PREFIX_LIST_IDS`] holds its row. For
+/// every other list, AWS mints an opaque id of the form `pl-` followed by hexadecimal digits
+/// and keeps it for the life of the list, so the id here is DERIVED from the list's name
 /// — a pure function of it through [`stable_derived_id_hash`] — which gives the same two
 /// properties without storing anything: every read of one Region's prefix list reports the
-/// same id, and two lists with different names get different ids. It carries 8 digits where
-/// [`ComAmazonawsEc2Amazonec2State::next_id`] mints 17, so a derived id can never collide with
+/// same id, and two lists with different names get different ids. Either form carries 8 digits
+/// where [`ComAmazonawsEc2Amazonec2State::next_id`] mints 17, so neither can collide with
 /// the id of a managed prefix list a caller created.
 pub(super) fn service_prefix_list_id(prefix_list_name: &str) -> String {
+    if let Some((_, published)) = PUBLISHED_PREFIX_LIST_IDS
+        .iter()
+        .find(|(name, _)| *name == prefix_list_name)
+    {
+        return (*published).to_string();
+    }
     format!(
         "{PREFIX_LIST_ID_PREFIX}-{:08x}",
         stable_derived_id_hash(prefix_list_name) & 0xffff_ffff
@@ -1306,8 +1354,30 @@ pub const INVALID_HOST_ID_MALFORMED: &str = "InvalidHostID.Malformed";
 /// (`ReleaseHosts`), and a host that still runs them is reported in `Unsuccessful` under this
 /// code — the recorded code for that one cause, which is NOT the general
 /// [`INCORRECT_STATE`] the rest of this service answers a state that does not admit a request
-/// with.
+/// with. The `Client.` prefix is the one [`client_faulted_item_code`] writes on every other
+/// per-item code of these batches.
 pub const HOST_OCCUPIED: &str = "Client.InvalidHost.Occupied";
+
+/// The prefix EC2 writes on a FAULTED error code — the class of the fault, the caller's here —
+/// as `Client.InvalidHostID.Malformed` and [`HOST_OCCUPIED`] carry it.
+const CLIENT_FAULT_PREFIX: &str = "Client.";
+
+/// `code` as a batch operation's per-item error reports it: the client-faulted form of the
+/// code, the caller's request being what the item failed on.
+///
+/// An EC2 batch operation answers 200 and reports what it could not act on per item
+/// (`UnsuccessfulItemError$Code`), and that embedded code carries the class of the fault —
+/// `Client.` for a cause the caller's request carried — while the same cause reported as the
+/// CALL's own refusal carries the bare code in `Errors/Error/Code`. So the one code this
+/// service answers a cause with ([`INVALID_HOST_ID_MALFORMED`] and the rest) is read through
+/// this wherever it is written into an item, and a code that already states its fault class
+/// (the recorded [`HOST_OCCUPIED`]) is left as it is rather than prefixed twice.
+pub fn client_faulted_item_code(code: &str) -> String {
+    if code.starts_with(CLIENT_FAULT_PREFIX) {
+        return code.to_string();
+    }
+    format!("{CLIENT_FAULT_PREFIX}{code}")
+}
 
 /// `InvalidHostReservationOfferingId.Malformed` (HTTP 400): the request named something that
 /// is not a Dedicated Host reservation OFFERING id at all, so there is nothing to look up —
@@ -1628,16 +1698,19 @@ pub fn mac_host_view(host: &Host) -> Option<MacHost> {
     })
 }
 
-/// The caller-chosen bytes one stored Dedicated Host holds: its tags and the `ClientToken`
-/// the token map keeps for it. Everything else on the record — the id, the zone, the
-/// family, the states, the account — is derived by this module or bounded by the model, so
-/// it is fixed-size.
+/// The caller-chosen bytes one stored Dedicated Host holds: its tags, the `ClientToken`
+/// the token map keeps for it, the Outpost it was allocated on and the Outpost hardware
+/// asset it sits on. Everything else on the record — the id, the zone, the family, the
+/// states, the account — is derived by this module or bounded by the model, so it is
+/// fixed-size.
 ///
 /// The ONE definition of that charge: `AllocateHosts` asks it before the write and charges
 /// exactly it, and a removal path must give back the same number.
 pub fn host_payload_bytes(host: &Host) -> usize {
     tag_list_bytes(host.tags.as_deref().unwrap_or_default())
         .saturating_add(host.client_token.as_deref().map_or(0, str::len))
+        .saturating_add(host.outpost_arn.as_deref().map_or(0, str::len))
+        .saturating_add(host.asset_id.as_deref().map_or(0, str::len))
 }
 
 /// Whether `id` is a well-formed Dedicated Host id.
@@ -2648,7 +2721,8 @@ pub fn private_dns_conflicting_domain<E>(private_dns_name: &str, vpc_id: &str) -
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointServiceName {
     /// "The Region where the service is hosted" (`VpcEndpoint$ServiceRegion`), as the name
-    /// itself carries it.
+    /// itself carries it — or [`GLOBAL_ENDPOINT_SERVICE_SCOPE`] for a name whose service is
+    /// one global estate rather than a Region's.
     pub region: String,
     /// The service's label under that Region — `logs` in `com.amazonaws.us-west-2.logs`.
     /// This is the label the endpoint-specific and private DNS names are built on.
@@ -2680,7 +2754,9 @@ pub fn parse_endpoint_service_name(service_name: &str) -> Option<EndpointService
             .or_else(|| service_name.strip_prefix(API_AWS_ENDPOINT_SERVICE_PREFIX))?,
     };
     let (region, service) = within_region.split_once('.')?;
-    if !region_name_is_well_formed(region) {
+    // The scope component is a Region's name, or the literal a service answering from one
+    // global estate carries instead ([`GLOBAL_ENDPOINT_SERVICE_SCOPE`]).
+    if region != GLOBAL_ENDPOINT_SERVICE_SCOPE && !region_name_is_well_formed(region) {
         return None;
     }
     if service.is_empty()
@@ -3023,6 +3099,29 @@ pub(super) const AWS_ENDPOINT_SERVICES: &[AwsEndpointService] = &[
 pub(super) const AWS_API_ENDPOINT_SERVICES: &[AwsEndpointService] =
     &[AwsEndpointService { label: "emr-service-cell01", types: INTERFACE_ONLY }];
 
+/// The scope an endpoint service name carries for a service Amazon Web Services answers from
+/// ONE global estate rather than per Region: `aws.api.global.<label>`.
+///
+/// A service name's second component says what the service belongs to
+/// ([`parse_endpoint_service_name`]): a Region's name for a service each Region offers of its
+/// own, and this literal for a service that is one estate for all of them — the same split a
+/// published prefix list's name carries ([`GLOBAL_PREFIX_LIST_SCOPE`]). Such a service is
+/// reported, and reachable, from EVERY Region's endpoint under that one name.
+pub const GLOBAL_ENDPOINT_SERVICE_SCOPE: &str = "global";
+
+/// The endpoint services Amazon Web Services offers under the `aws.api` label
+/// ([`AWS_API_ENDPOINT_SERVICE_PREFIX`]) with [`GLOBAL_ENDPOINT_SERVICE_SCOPE`] in place of a
+/// Region: one estate, one name, reported from every Region's endpoint.
+///
+/// Amazon CodeCatalyst is one: it is a global service, and the PrivateLink guide publishes it
+/// as `aws.api.global.codecatalyst` — the name a space's clients reach it through from a VPC
+/// in any Region. Read and reported exactly like the per-Region families, so the zones, the
+/// base endpoint DNS names and the address families a reported entry carries are the asking
+/// Region's; only the name's scope differs. A label nothing publishes is not guessed at, the
+/// way the other catalogues keep theirs.
+pub(super) const AWS_API_GLOBAL_ENDPOINT_SERVICES: &[AwsEndpointService] =
+    &[AwsEndpointService { label: "codecatalyst", types: INTERFACE_ONLY }];
+
 /// The endpoint services Amazon Web Services offers in every Region under the `api.aws`
 /// label ([`API_AWS_ENDPOINT_SERVICE_PREFIX`]).
 ///
@@ -3134,13 +3233,18 @@ impl EndpointServiceRecord {
             base_endpoint_dns_names: Some(self.base_endpoint_dns_names.clone()),
             private_dns_name: self.private_dns_name.clone(),
             // "The private DNS names assigned to the VPC endpoint service"
-            // (`ServiceDetail$PrivateDnsNames`): the same name the member above carries, so a
-            // service with none reports neither rather than an empty list beside an absent
-            // name.
-            private_dns_names: self.private_dns_name.as_ref().map(|private_dns_name| {
-                vec![PrivateDnsDetails {
-                    private_dns_name: Some(private_dns_name.clone()),
-                }]
+            // (`ServiceDetail$PrivateDnsNames`): every name the service publishes for the one
+            // default public DNS name above ([`published_private_dns_names`]) — a service
+            // under `<host>.<region>.amazonaws.com` answers the same API on its dual-stack
+            // `<host>.<region>.api.aws` name — so a service with none reports neither rather
+            // than an empty list beside an absent name.
+            private_dns_names: self.private_dns_name.as_deref().map(|private_dns_name| {
+                published_private_dns_names(private_dns_name)
+                    .into_iter()
+                    .map(|private_dns_name| PrivateDnsDetails {
+                        private_dns_name: Some(private_dns_name),
+                    })
+                    .collect()
             }),
             vpc_endpoint_policy_supported: Some(self.vpc_endpoint_policy_supported),
             acceptance_required: Some(self.acceptance_required),
@@ -3179,10 +3283,15 @@ impl EndpointServiceRecord {
 pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
     let zones = availability_zones_in_region(region);
     let record_of = |prefix: &str,
+                     scope: &str,
                      service: &AwsEndpointService,
                      service_type: &str|
      -> EndpointServiceRecord {
-        let service_name = format!("{prefix}{region}.{}", service.label);
+        // `scope` is the second component of the name: the Region for a service each Region
+        // offers of its own, and [`GLOBAL_ENDPOINT_SERVICE_SCOPE`] for one Amazon Web Services
+        // answers from a single global estate. Everything else a reported entry carries is the
+        // asking Region's, a consumer reaching the service from a VPC of this Region.
+        let service_name = format!("{prefix}{scope}.{}", service.label);
         // The DOMAIN this service's default public DNS name sits under follows the family
         // its name belongs to ([`public_dns_suffix`]): `com.amazonaws.<region>.<label>`
         // answers on `<host>.<region>.amazonaws.com`, and the two families named under the
@@ -3233,7 +3342,13 @@ pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
             // caller creates is the caller's.
             acceptance_required: false,
             manages_vpc_endpoints: false,
-            payer_responsibility: Some(PAYER_RESPONSIBILITY_SERVICE_OWNER.to_string()),
+            // "The payer responsibility" (`ServiceDetail$PayerResponsibility`) says which side
+            // of a connection was made to pay for the data it carries, which is something the
+            // OWNER of an endpoint service configured. A service Amazon Web Services offers in
+            // the Region has no such configuration to report — the consumer's endpoint is the
+            // consumer's — so the member is left out rather than answered with an enum value
+            // nothing decided.
+            payer_responsibility: None,
             // There is a name to verify only where the service publishes one, so this follows
             // the member above rather than the endpoint type on its own.
             private_dns_name_verification_state: (interface && offering.private_dns)
@@ -3259,16 +3374,21 @@ pub fn endpoint_services_in_region(region: &str) -> Vec<EndpointServiceRecord> {
         }
     };
     let mut records: Vec<EndpointServiceRecord> = Vec::new();
-    for (prefix, catalogue) in [
-        (AWS_ENDPOINT_SERVICE_PREFIX, AWS_ENDPOINT_SERVICES),
-        (AWS_API_ENDPOINT_SERVICE_PREFIX, AWS_API_ENDPOINT_SERVICES),
-        (API_AWS_ENDPOINT_SERVICE_PREFIX, API_AWS_ENDPOINT_SERVICES),
+    for (prefix, scope, catalogue) in [
+        (AWS_ENDPOINT_SERVICE_PREFIX, region, AWS_ENDPOINT_SERVICES),
+        (AWS_API_ENDPOINT_SERVICE_PREFIX, region, AWS_API_ENDPOINT_SERVICES),
+        (
+            AWS_API_ENDPOINT_SERVICE_PREFIX,
+            GLOBAL_ENDPOINT_SERVICE_SCOPE,
+            AWS_API_GLOBAL_ENDPOINT_SERVICES,
+        ),
+        (API_AWS_ENDPOINT_SERVICE_PREFIX, region, API_AWS_ENDPOINT_SERVICES),
     ] {
         for service in catalogue {
             // One record per endpoint type the label is reachable through: each is an
             // endpoint service of its own.
             for service_type in service.types {
-                records.push(record_of(prefix, service, service_type));
+                records.push(record_of(prefix, scope, service, service_type));
             }
         }
     }
@@ -3436,8 +3556,11 @@ pub fn endpoint_service_name_is_offered(
         return true;
     }
     // A name whose own Region label is not the Region hosting the service names nothing: the
-    // catalogue of a Region holds the names of that Region.
-    if parsed.region != region {
+    // catalogue of a Region holds the names of that Region. A GLOBALLY scoped name carries no
+    // Region at all ([`GLOBAL_ENDPOINT_SERVICE_SCOPE`]) and names one service every Region's
+    // endpoint offers, so it is held to no Region here and resolved against the catalogue
+    // below like any other published name.
+    if parsed.region != GLOBAL_ENDPOINT_SERVICE_SCOPE && parsed.region != region {
         return false;
     }
     if service_name.starts_with(AWS_ENDPOINT_SERVICE_PREFIX)
@@ -3596,10 +3719,25 @@ pub fn endpoint_service_private_dns_names(
     let Some(private_dns_name) = endpoint_service_private_dns_name(store, service_name) else {
         return Vec::new();
     };
+    published_private_dns_names(&private_dns_name)
+}
+
+/// Every name private DNS resolves for a service whose default public DNS name is
+/// `private_dns_name`, in the order an endpoint to it and the service catalog both report
+/// them.
+///
+/// A service Amazon Web Services publishes under `<host>.<region>.amazonaws.com` answers the
+/// same API on its dual-stack name `<host>.<region>.api.aws`
+/// ([`API_SERVICE_DNS_SUFFIX`]), so BOTH names are the service's own: the catalog reports
+/// them under `ServiceDetail$PrivateDnsNames` and an endpoint with private DNS on intercepts
+/// each. A name already under that domain, or one an OWNER published for a service of its
+/// own, is the one name there is. The ONE derivation of that set, so the service catalog and
+/// the endpoint cannot disagree about which names a service publishes.
+pub fn published_private_dns_names(private_dns_name: &str) -> Vec<String> {
     let dual_stack = private_dns_name
         .strip_suffix(SERVICE_DNS_SUFFIX)
         .map(|host| format!("{host}{API_SERVICE_DNS_SUFFIX}"));
-    ::std::iter::once(private_dns_name)
+    ::std::iter::once(private_dns_name.to_string())
         .chain(dual_stack)
         .collect()
 }

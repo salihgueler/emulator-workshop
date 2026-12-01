@@ -802,8 +802,10 @@ mod tests {
             log: String::new(),
             log_events: Vec::new(),
             duration: Duration::from_millis(1),
+            unwaited: Duration::ZERO,
             chunks: Vec::new(),
             stream_failure: None,
+            stopped: None,
         }
     }
 
@@ -829,12 +831,15 @@ mod tests {
             payload: br#"{"fail":true,"seq":0}"#.to_vec(),
             client_context: None,
             tenant_id: None,
+            cognito_identity: None,
             request_id: "11111111-2222-3333-4444-555555555555".to_string(),
             trace: None,
             initialization_type: super::super::execution_slot::INITIALIZATION_TYPE_ON_DEMAND,
             aws: None,
             logs: None,
+            file_systems: Ok(Vec::new()),
             metrics: None,
+            restored_from_a_snapshot: false,
             streamed: false,
         }
     }

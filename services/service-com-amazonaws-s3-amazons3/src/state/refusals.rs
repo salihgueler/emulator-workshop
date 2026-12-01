@@ -88,20 +88,40 @@ pub(super) const VERSION_ID_ZERO_DIGIT: char = 'A';
 /// rather than one number because the token is opaque: this store mints ids of its own
 /// width, and an id another S3 issued is just as much a version id.
 ///
-/// An opaque token's text IS the identity it names, and one identity is not nameable: the
-/// ZERO value, which a token writes as nothing but [`VERSION_ID_ZERO_DIGIT`]. No issuer
-/// mints it — an issued id carries the moment and the sequence the version was recorded at
-/// — so a caller that sends it has invented a token rather than named a version, which is
-/// what S3 reports by refusing the ARGUMENT instead of the version.
+/// An opaque token's text IS the identity it names, and two values name no version for that
+/// reason. The ZERO value is one: a token writes it as nothing but [`VERSION_ID_ZERO_DIGIT`],
+/// and no issuer mints it — an issued id carries the moment and the sequence the version was
+/// recorded at — so a caller that sends it has invented a token rather than named a version.
+/// The other is a value written in a DIFFERENT published form: an object's ENTITY TAG, which S3
+/// renders as a hexadecimal digest ([`is_entity_tag_shaped`] reads that form) and a version
+/// id is never written in. A tag identifies the object's DATA, so a request carrying one
+/// where a version id belongs has named no version of any object — which is what S3 reports
+/// by refusing the ARGUMENT instead of the version.
 ///
-/// Anything outside that is not a version id of any object in any bucket either, so both are
-/// a malformed ARGUMENT rather than an absent version: S3 answers the former
+/// And a token written in the form THIS service's own issuer mints an id in
+/// (`super::version_id_is_in_minted_form`) is read as one of ITS ids: an issued id carries
+/// the check the mint wrote over it (`super::version_id_carries_its_mint_check`), so one of
+/// that form without it has been ALTERED — a character of an issued id changed, or one of the
+/// form invented — and names no version of anything, however much it looks like one. That is
+/// what keeps a mutated id apart from an issued one whose version is gone: the first is a bad
+/// argument, the second the absent version. A token of any OTHER issuer's form is not this
+/// service's to read, so nothing of the sort is asked of it.
+///
+/// Anything outside that is not a version id of any object in any bucket either, so all of
+/// them are a malformed ARGUMENT rather than an absent version: S3 answers the former
 /// [`INVALID_ARGUMENT_CODE`] with HTTP 400 and reserves [`NO_SUCH_VERSION_CODE`] with HTTP
-/// 404 for a well-formed id that names no stored version — which is why an id of the
-/// published shape that this store never minted is a 404 and not a 400. Checked by every
-/// operation that takes one `versionId` as an argument, so one id is well-formed or
+/// 404 for a well-formed id that names no stored version — which is why an id of ANOTHER
+/// issuer's published shape that this store never minted is a 404 and not a 400. Checked by
+/// every operation that takes one `versionId` as an argument, so one id is well-formed or
 /// malformed everywhere; the batch delete reports per identifier what it could not do with
 /// that pair instead (`ops/delete_objects.rs`).
+///
+/// Each excluded FORM is a trade: a token another S3 issued that happens to be written in one
+/// of them — a digest of exactly [`super::ENTITY_TAG_DIGEST_CHARS`] hexadecimal digits, say —
+/// is answered the 400 rather than the 404 it would get there. That is the right way round for
+/// this service, because every id it issues is outside those forms by construction
+/// ([`super::mint_version_id`]) while a caller that sends one has sent a token of another kind;
+/// a form added here has to be weighed the same way.
 pub fn version_id_is_well_formed(version_id: &str) -> bool {
     if version_id == NULL_VERSION_ID {
         return true;
@@ -114,6 +134,9 @@ pub fn version_id_is_well_formed(version_id: &str) -> bool {
         && version_id
             .chars()
             .any(|character| character != VERSION_ID_ZERO_DIGIT)
+        && !super::is_entity_tag_shaped(version_id)
+        && (!super::version_id_is_in_minted_form(version_id)
+            || super::version_id_carries_its_mint_check(version_id))
 }
 
 /// The request field a malformed `versionId` is reported against — the `versionId` query
@@ -679,6 +702,15 @@ pub const COPY_SOURCE_IF_UNMODIFIED_SINCE_CONDITION: &str =
 /// See [`IF_MATCH_CONDITION`] — the header the annotation operations bind their own
 /// conditional member from (`PutObjectAnnotationRequest$ObjectIfMatch`).
 pub const OBJECT_IF_MATCH_CONDITION: &str = "x-amz-object-if-match";
+/// The `<Message>` S3 refuses an annotation operation's `x-amz-object-if-match` with when the
+/// value it carries is not one this API accepts
+/// ([`crate::state::object_if_match_is_unacceptable`] decides it).
+///
+/// Recorded behaviour: the whole sentence is this refusal's FIXED text, interpolating nothing
+/// from the request — the header the caller has to change travels in the `<ArgumentName>`
+/// beside it ([`OBJECT_IF_MATCH_CONDITION`], the name the model binds the member from).
+pub const OBJECT_IF_MATCH_NOT_ACCEPTED_MESSAGE: &str =
+    "We don't accept the provided value of Object-If-Match header for this API";
 /// See [`IF_MATCH_CONDITION`] — the four headers `RenameObject` binds its SOURCE conditions
 /// from (`smithy_query(query="operation",operation="RenameObject")` reports `SourceIfMatch:
 /// {httpHeader: "x-amz-rename-source-if-match"}` and the three beside it), which is the name
@@ -1195,6 +1227,53 @@ pub fn withholds_part_number(value: &str) -> bool {
 pub const RANGE_AND_PART_NUMBER_MESSAGE: &str =
     "Cannot specify both Range header and partNumber query parameter";
 
+/// The request field a `Range` header refused on a COPY is reported against — the header as
+/// HTTP spells it, which is how S3's `InvalidArgument` document names it: no member of a copy
+/// binds it (`smithy_query(query="operation",operation="CopyObject")` binds no `Range`), so
+/// the header's own name is the whole of what the caller has to drop.
+pub const RANGE_ARGUMENT: &str = "Range";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a COPY that carries a `Range`
+/// header.
+///
+/// A whole-object copy has no ranged form at all — the only byte range a copy takes is the
+/// `x-amz-copy-source-range` of a PART copy, "the range of bytes to copy from the source
+/// object" (`UploadPartCopyRequest$CopySourceRange`) — so the header asks for something the
+/// operation does not do, and the copy is refused rather than performed whole under a
+/// destination the caller believes holds a slice. Fixed text, exclamation included; the header
+/// and the value it carried travel in the `<ArgumentName>` / `<ArgumentValue>` pair of the
+/// same document.
+pub const RANGE_IN_COPY_MESSAGE: &str = "RANGE is not supported in Copy!";
+
+/// The request field a refused `x-amz-copy-source-range` is reported against — the header a
+/// PART copy binds its range from
+/// (`smithy_query(query="operation",operation="UploadPartCopy")` reports
+/// `CopySourceRange: {httpHeader: "x-amz-copy-source-range"}`), which is how S3's
+/// `InvalidArgument` document names it when another copy carries it.
+pub const COPY_SOURCE_RANGE_ARGUMENT: &str = "x-amz-copy-source-range";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a copy carrying a COPY HEADER
+/// that operation does not take — the part copy's own `x-amz-copy-source-range` on a
+/// whole-object copy.
+///
+/// Fixed text naming no header: the header and the value it carried travel in the
+/// `<ArgumentName>` / `<ArgumentValue>` pair of the same document. It is the OTHER half of
+/// [`RANGE_IN_COPY_MESSAGE`]: a copy states a byte range either way, and S3 words the standard
+/// HTTP header's refusal for the range and its own copy header's refusal for the header.
+pub const ILLEGAL_COPY_HEADER_MESSAGE: &str = "Illegal copy header";
+
+/// The `<Message>` S3 sends with [`INVALID_ARGUMENT_CODE`] for a request stating `partNumber`
+/// to an operation that takes no part selector at all.
+///
+/// A part number "effectively performs a 'ranged' GET request for the part specified"
+/// (`GetObjectRequest$PartNumber`) on the reads that bind it; an operation whose input binds
+/// no such member — `GetObjectAttributes`, which reports the whole object's attributes and
+/// pages its parts through `x-amz-max-parts` / `x-amz-part-number-marker`
+/// (`smithy_query(query="operation",operation="GetObjectAttributes")`) — cannot scope its
+/// answer to one part, so the parameter is refused rather than ignored and answered with the
+/// whole object's numbers. Fixed text naming the parameter.
+pub const PART_NUMBER_NOT_ACCEPTED_MESSAGE: &str = "This operation does not accept partNumber";
+
 /// The prefix the query parameters that OVERRIDE a response header are published under:
 /// every such member of an object read binds a `response-`-prefixed parameter
 /// (`smithy_query(query="operation",operation="GetObject")` reports `response-cache-control`,
@@ -1423,6 +1502,16 @@ pub const UNSATISFIED_ARN_CONSTRAINT_MESSAGE: &str =
 /// code for a value that is wrong for the PARAMETER carrying it.
 pub const INVALID_REQUEST_CODE: &str = "InvalidRequest";
 
+/// The `<Message>` S3 sends with [`INVALID_REQUEST_CODE`] for a `MetadataConfiguration`
+/// member whose VALUE is outside the set its own shape publishes.
+///
+/// Recorded behaviour: the whole of it is this refusal's FIXED text, interpolating nothing
+/// from the request — a terse statement that the request, as given, is not one the service can
+/// carry out. It belongs to the value, not to the document's shape: the document validates as
+/// a document, so what is refused is the state it asks for rather than its schema
+/// ([`MALFORMED_XML_CODE`], which is what a document that does not validate is refused with).
+pub const METADATA_CONFIGURATION_INVALID_REQUEST_MESSAGE: &str = "Request invalid";
+
 /// The code S3 answers a request whose HEADERS ask for functionality the service does not
 /// implement for the resource addressed: "NotImplemented — A header you provided implies
 /// functionality that is not implemented", HTTP 501 (Amazon S3 "Error responses", list of
@@ -1492,6 +1581,25 @@ pub const INTERNAL_ERROR_MESSAGE: &str = "We encountered an internal error. Plea
 /// The HTTP status [`INTERNAL_ERROR_CODE`] is rendered with: 500, from the same list.
 pub const INTERNAL_ERROR_STATUS: u16 = 500;
 
+/// The code S3 answers a request it is unable to handle with: "ServiceUnavailable — Service
+/// is unable to handle request" (same published list of error codes), at HTTP 503.
+///
+/// What this emulator answers a write it cannot HOLD with: reaching
+/// [`MAX_STORED_VERSIONS_TOTAL`] or [`MAX_RETAINED_BYTES_TOTAL`] is this process running out
+/// of the memory its object store lives in, which is a condition of the server rather than
+/// anything wrong with the request — so the answer is the code S3 publishes for a request it
+/// cannot serve right now, and a retry is the SDK's documented response to it. No quota is
+/// announced, because S3 publishes none: a bucket holds any number of objects, a key any
+/// number of versions, and a payload up to 5 GiB.
+pub const SERVICE_UNAVAILABLE_CODE: &str = "ServiceUnavailable";
+
+/// See [`SERVICE_UNAVAILABLE_CODE`] — the fixed text S3 sends with it, from that same list,
+/// nothing of which comes from the request.
+pub const SERVICE_UNAVAILABLE_MESSAGE: &str = "Service is unable to handle request.";
+
+/// The HTTP status [`SERVICE_UNAVAILABLE_CODE`] is rendered with: 503, from the same list.
+pub const SERVICE_UNAVAILABLE_STATUS: u16 = 503;
+
 /// How many default-encryption rules this emulator records for one bucket.
 ///
 /// NOT a fidelity claim, for the same reason as [`MAX_OWNERSHIP_CONTROLS_RULES`]:
@@ -1512,9 +1620,9 @@ pub const MAX_REPLICATION_RULES: usize = 1_000;
 /// How many destinations ONE write replicates to, and how many bytes of replicas it copies.
 ///
 /// This emulator's own ceilings, not AWS quotas: a stored configuration may name up to
-/// [`MAX_REPLICATION_RULES`] destinations and an object may be as large as
-/// [`MAX_OBJECT_BYTES_PER_BUCKET`], and the work ONE write would do is the PRODUCT of the
-/// two — both of them a caller's to choose. So the fan-out one call performs is bounded
+/// [`MAX_REPLICATION_RULES`] destinations and an object may be as large as the store's whole
+/// byte budget allows, and the work ONE write would do is the PRODUCT of the two — both of
+/// them a caller's to choose. So the fan-out one call performs is bounded
 /// here, in the place that performs it ([`ComAmazonawsS3Amazons3State::replicate_write`]),
 /// rather than by each factor separately: at most this many copies, carrying at most
 /// [`MAX_REPLICATION_BYTES_PER_WRITE`] bytes between them. Past either, the copies are not
@@ -1524,8 +1632,9 @@ pub const MAX_REPLICATION_DESTINATIONS_PER_WRITE: usize = 10;
 
 /// See [`MAX_REPLICATION_DESTINATIONS_PER_WRITE`] — the bytes half of the same bound, so a
 /// write of a large object fans out to fewer destinations rather than copying the product of
-/// the two ceilings.
-pub const MAX_REPLICATION_BYTES_PER_WRITE: usize = 4 * MAX_OBJECT_BYTES_PER_BUCKET;
+/// the two ceilings. Sized well above the bytes one request can carry, so the replication an
+/// ordinary write owes is always performed in full.
+pub const MAX_REPLICATION_BYTES_PER_WRITE: usize = 256 * 1024 * 1024;
 
 /// How many S3 Intelligent-Tiering configurations one bucket may carry.
 ///
@@ -2287,6 +2396,17 @@ pub const NO_SUCH_TAG_SET_MESSAGE: &str = "The TagSet does not exist";
 /// request is invalid", HTTP 400 (Amazon S3 "Error responses", list of error codes).
 pub const ILLEGAL_VERSIONING_CONFIGURATION_CODE: &str = "IllegalVersioningConfigurationException";
 
+/// The `<Message>` S3 sends beside the 400 [`INVALID_REQUEST_CODE`] of a request that has to
+/// be authenticated with the bucket owner's MFA device and carries no `x-amz-mfa` header:
+/// "Mfa Authentication must be used for this request".
+///
+/// Fixed text naming the authentication the request is missing, which is the condition
+/// itself: nothing of the request — no member path, no bucket name, no device serial — is
+/// interpolated into it. What asks for that authentication is MFA Delete: turning it on, or
+/// changing the versioning state of a bucket it is already in force on.
+pub const MFA_AUTHENTICATION_REQUIRED_MESSAGE: &str =
+    "Mfa Authentication must be used for this request";
+
 /// "The policy must be a valid JSON policy document."
 pub const MALFORMED_POLICY_CODE: &str = "MalformedPolicy";
 /// See [`MALFORMED_POLICY_CODE`].
@@ -2618,18 +2738,21 @@ const VALUE_SPACE_PREFIXES: [(&str, &str); 7] = [
 /// is exactly what the anonymous caller is: only a statement whose principal element reaches
 /// EVERY principal is about its request, and one naming an account or a role is not.
 ///
-/// The request's own NETWORK is answered beside it ([`source_ip_conditions`], the keys this
-/// decision publishes): a grant to every principal conditioned on `aws:SourceIp` is the
-/// documented way to publish content to a set of addresses and to nobody else — the shape a
-/// bucket admitting a service's published checker blocks carries — so such a clause is
-/// DECIDED against the address the request was made from rather than left undecided, which
-/// would grant nothing to anybody.
+/// The request's own NETWORK and the site it states it was REFERRED from are answered beside
+/// it ([`source_ip_conditions`] and [`crate::state::stated_referer`], the keys this decision
+/// publishes): a grant to every principal conditioned on `aws:SourceIp` is the documented way
+/// to publish content to a set of addresses and to nobody else — the shape a bucket admitting
+/// a service's published checker blocks carries — and one conditioned on `aws:Referer` is the
+/// documented way to publish it to one front door, which is what a published site fronted by a
+/// distribution carries. Such a clause is therefore DECIDED against what the request states
+/// rather than left undecided, which would grant nothing to anybody.
 pub fn policy_decision_for_anonymous(
     policy: &str,
     action: &str,
     resource: &str,
 ) -> ::service_common::iam_authorization::Decision {
-    let context = source_ip_conditions();
+    let mut context = source_ip_conditions();
+    context.extend(crate::state::stated_referer::conditions());
     ::service_common::iam_authorization::resource_decision(
         policy,
         &::service_common::iam_authorization::Request::new(action, resource, &[])
@@ -2639,13 +2762,15 @@ pub fn policy_decision_for_anonymous(
 }
 
 /// The condition keys the ANONYMOUS decision ([`policy_decision_for_anonymous`]) ANSWERS, and
-/// so declares this service models for it: the address the request was made from.
+/// so declares this service models for it: the address the request was made from, and the site
+/// it states it was referred from.
 ///
 /// Absence of a published key from the context means "the request carries no value", which IAM
 /// reads under a negated operator, an `IfExists` spelling and a `Null` clause; every other key
 /// leaves its statement undecided. This decision names no principal at all, so it publishes
 /// none of the keys that describe one.
-const ANONYMOUS_PUBLISHED_CONDITION_KEYS: &[&str] = &[SOURCE_IP_KEY];
+const ANONYMOUS_PUBLISHED_CONDITION_KEYS: &[&str] =
+    &[SOURCE_IP_KEY, crate::state::stated_referer::CONDITION_KEY];
 
 /// The IAM action an object READ is authorized under: "To use `GetObject`, you must have
 /// the `READ` access to the object (or version)" (`GetObject`'s own documentation), which
@@ -2679,7 +2804,35 @@ pub(super) const SECURE_TRANSPORT_VALUE: &str = "true";
 /// The condition keys a request judged here carries a value for, and so DECLARES it models
 /// — the keys whose absence from a policy's clause is decided rather than unknown. Every
 /// other key keeps the fail-closed reading ([`Bucket::caller_is_denied`]).
-pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[SECURE_TRANSPORT_KEY, SOURCE_IP_KEY];
+///
+/// The `Referer` key is answered from the header the request stated
+/// ([`crate::state::stated_referer`]), which is the whole of what AWS answers it from, and it
+/// is published for the same reason the other two are: a request stating no `Referer` carries
+/// no value for it, and a clause written over the key decides on that absence rather than
+/// being left unknown.
+pub(super) const REQUEST_CONDITION_KEYS: &[&str] = &[
+    SECURE_TRANSPORT_KEY,
+    SOURCE_IP_KEY,
+    crate::state::stated_referer::CONDITION_KEY,
+];
+
+/// The condition context EVERY request this store judges a policy for carries: the secure
+/// transport this emulator serves every endpoint over, the address the request was made from
+/// ([`source_ip_conditions`]), and the `Referer` the request stated where it stated one
+/// ([`crate::state::stated_referer`]).
+///
+/// ONE reading, so a decision taken for a CREDENTIALED caller
+/// ([`Bucket::caller_is_denied`]) answers the same keys with the same values for the same
+/// request wherever it is taken.
+pub(super) fn request_conditions() -> Vec<(String, String)> {
+    let mut context = vec![(
+        SECURE_TRANSPORT_KEY.to_string(),
+        SECURE_TRANSPORT_VALUE.to_string(),
+    )];
+    context.extend(source_ip_conditions());
+    context.extend(crate::state::stated_referer::conditions());
+    context
+}
 
 /// The condition-key FAMILY the TAGS of the bucket a request addressed are named in, each
 /// member after the tag key it carries: `aws:ResourceTag/Team` holds the value of the bucket
@@ -2853,4 +3006,122 @@ pub fn service_state<Eng: Send + Sync + 'static>(
     (engine as &dyn ::std::any::Any)
         .downcast_ref::<::engine::InMemoryEngine>()
         .map(::engine::InMemoryEngine::state::<ComAmazonawsS3Amazons3State>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::service_common::iam_authorization::Decision;
+
+    /// The object a row's decision is taken about.
+    const BUCKET: &str = "published-site";
+    const OBJECT: &str = "arn:aws:s3:::published-site/index.html";
+
+    /// A public-read statement over every object of [`BUCKET`], carrying the condition
+    /// `condition` states (none for the empty one).
+    fn public_read(condition: &str) -> String {
+        format!(
+            "{{\"Version\":\"2012-10-17\",\"Statement\":[\
+             {{\"Sid\":\"PublicRead\",\"Effect\":\"Allow\",\"Principal\":\"*\",\
+             \"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::{BUCKET}/*\"{condition}}}]}}"
+        )
+    }
+
+    /// RULE: a bucket policy's statement about an ANONYMOUS read is decided in the REQUEST's
+    /// own condition context — the keys that decision answers, the `Referer` the request stated
+    /// among them ([`ANONYMOUS_PUBLISHED_CONDITION_KEYS`]) — so a grant written over one of
+    /// those keys admits exactly the requests that satisfy it, a refusal written over one
+    /// refuses exactly the rest, and a clause over a key this service answers for nothing at
+    /// all leaves its statement undecided and grants nothing.
+    ///
+    /// The rows differ along what the rule generalises over: the OPERATOR the clause is written
+    /// with (`StringEquals`, `StringLike`, `StringNotEquals`), the EFFECT it is written on
+    /// (`Allow`, `Deny`), the KEY it names (the referer the request states, a key this service
+    /// answers for none), and what the request states for that header (the value the clause
+    /// names, another value, nothing).
+    #[test]
+    fn an_anonymous_read_is_decided_in_the_requests_own_condition_context() {
+        const SECRET: &str = "the-front-door";
+        // (case, the policy, the Referer the request states, the decision)
+        type Row = (&'static str, String, Option<&'static str>, Decision);
+        let deny_unless_referred = format!(
+            "{{\"Version\":\"2012-10-17\",\"Statement\":[\
+             {{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\
+             \"Resource\":\"arn:aws:s3:::{BUCKET}/*\"}},\
+             {{\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\
+             \"Resource\":\"arn:aws:s3:::{BUCKET}/*\",\
+             \"Condition\":{{\"StringNotEquals\":{{\"aws:Referer\":\"{SECRET}\"}}}}}}]}}"
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "an unconditioned public grant",
+                public_read(""),
+                None,
+                Decision::Allowed,
+            ),
+            (
+                "a referer-conditioned grant, the request stating the value it names",
+                public_read(&format!(
+                    ",\"Condition\":{{\"StringEquals\":{{\"aws:Referer\":\"{SECRET}\"}}}}"
+                )),
+                Some(SECRET),
+                Decision::Allowed,
+            ),
+            (
+                "the same grant, the request stating another value",
+                public_read(&format!(
+                    ",\"Condition\":{{\"StringEquals\":{{\"aws:Referer\":\"{SECRET}\"}}}}"
+                )),
+                Some("somewhere-else"),
+                Decision::NotStated,
+            ),
+            (
+                "the same grant, the request stating no referer at all",
+                public_read(&format!(
+                    ",\"Condition\":{{\"StringEquals\":{{\"aws:Referer\":\"{SECRET}\"}}}}"
+                )),
+                None,
+                Decision::NotStated,
+            ),
+            (
+                "a grant written with a pattern the stated value matches",
+                public_read(
+                    ",\"Condition\":{\"StringLike\":{\"aws:Referer\":\"the-front-*\"}}",
+                ),
+                Some(SECRET),
+                Decision::Allowed,
+            ),
+            (
+                "a refusal of every request not stating the value, by a request stating it",
+                deny_unless_referred.clone(),
+                Some(SECRET),
+                Decision::Allowed,
+            ),
+            (
+                "the same refusal, by a request stating nothing",
+                deny_unless_referred.clone(),
+                None,
+                Decision::Denied,
+            ),
+            (
+                "a grant conditioned on a key this service answers for nothing",
+                public_read(
+                    ",\"Condition\":{\"StringEquals\":{\"aws:SourceVpc\":\"vpc-0123456789abcdef0\"}}",
+                ),
+                None,
+                Decision::NotStated,
+            ),
+        ];
+        for (case, policy, stated, expected) in rows {
+            crate::state::stated_referer::remember(stated);
+            let actual = policy_decision_for_anonymous(&policy, GET_OBJECT_ACTION, OBJECT);
+            assert_eq!(
+                actual, expected,
+                "case {case:?} (referer {stated:?}): expected {expected:?}, got {actual:?}"
+            );
+        }
+        // The note belongs to the request that recorded it: nothing is left for the next
+        // decision on this thread.
+        crate::state::stated_referer::remember(None);
+    }
 }

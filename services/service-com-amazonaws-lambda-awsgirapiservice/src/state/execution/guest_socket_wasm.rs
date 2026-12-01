@@ -1,34 +1,87 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! WASM SPIKE: the browser build opens no data plane and has no socket, so every stream
-//! socket a handler opens is refused, as a host with nothing listening refuses it. The
-//! public surface matches `guest_socket.rs`, and `STREAM_SOURCE` is copied from it.
+//! socket a handler opens is refused, as a host with nothing listening refuses it, and a
+//! datagram reaches nothing. A NAME still resolves the way `guest_socket.rs` resolves it
+//! (`super::guest_resolver`). The public surface matches `guest_socket.rs`, and
+//! `STREAM_SOURCE` is copied from it.
 
 use ::std::time::Duration;
 
-use ::serde_json::json;
+use ::serde_json::{json, Value};
+use ::service_common::authoritative_dns::AuthoritativeDnsPlane;
 use ::tokio::runtime::Handle;
 
 use super::aws_api::DialablePlanes;
+use super::vpc_network::VpcAttachment;
 
 /// See `guest_socket.rs`.
 const ECONNREFUSED: i32 = 111;
+/// See `guest_socket.rs`.
+const EAI_NONAME: i32 = -2;
+
+/// See `guest_socket.rs`. The same fields; only `inside` and `served` are read here.
+#[derive(Clone, Copy, Default)]
+pub struct Reachable<'a> {
+    /// See `guest_socket.rs`. Always `None` in the browser build.
+    pub dialing: Option<&'a DialablePlanes>,
+    /// See `guest_socket.rs`.
+    pub served: Option<&'a AuthoritativeDnsPlane>,
+    /// See `guest_socket.rs`.
+    pub inside: Option<&'a VpcAttachment>,
+    /// See `guest_socket.rs`. Never dialled here.
+    pub api: Option<&'a super::guest_service_endpoint::ApiEndpoint>,
+}
 
 /// See `guest_socket.rs`. Holds nothing here.
 #[derive(Debug, Default)]
 pub struct Sockets;
 
 impl Sockets {
-    /// Every call is refused: there is no connection to make.
+    /// A name is resolved as `guest_socket.rs` resolves it; every other call is refused, since
+    /// there is no connection to make.
     pub fn answered(
         &self,
-        _dialing: Option<&DialablePlanes>,
-        _inside: Option<&super::vpc_network::VpcAttachment>,
+        reach: Reachable<'_>,
         _runtime: &Handle,
-        _verb: &str,
-        _document: &str,
+        verb: &str,
+        document: &str,
         _within: Duration,
     ) -> String {
+        if verb == "resolve" {
+            let host = ::serde_json::from_str::<Value>(document)
+                .ok()
+                .and_then(|asked| asked.get("host").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            let resolved =
+                super::guest_resolver::resolution_of(reach.inside, reach.served, host.trim());
+            if resolved.addresses.is_empty() {
+                return json!({
+                    "error": {
+                        "kind": "name",
+                        "errno": EAI_NONAME,
+                        "message": "Name or service not known",
+                    }
+                })
+                .to_string();
+            }
+            let answered: Vec<Value> = resolved
+                .addresses
+                .iter()
+                .map(|address| {
+                    json!({
+                        "address": address.to_string(),
+                        "family": if address.is_ipv4() { "inet" } else { "inet6" },
+                    })
+                })
+                .collect();
+            return json!({
+                "addresses": answered,
+                "canonical": resolved.canonical,
+                "aliases": resolved.aliases,
+            })
+            .to_string();
+        }
         json!({
             "error": {
                 "kind": "refused",
@@ -63,8 +116,11 @@ pub const STREAM_SOURCE: &str = r#"
 import base64 as _base64
 import io as _io
 
+import _lambda_pipes as _pipes
+
 # The numbers a host answers these failures with, which a program reads off `errno`.
 _EBADF = 9
+_EAGAIN = 11
 _EPIPE = 32
 _ECONNRESET = 104
 _EISCONN = 106
@@ -105,6 +161,8 @@ def _stream_failure(failed):
         return ConnectionRefusedError(number, message)
     if kind == "reset":
         return ConnectionResetError(number, message)
+    if kind == "wouldblock":
+        return BlockingIOError(number or _EAGAIN, message)
     if kind == "tls":
         return _TlsFailed(message)
     if number is not None:
@@ -212,6 +270,17 @@ def _stream_send(sock, data):
     return int(answered.get("sent") or 0)
 
 
+def _stream_blocking(sock):
+    """Whether a call on this socket WAITS for its answer.
+
+    A socket a program put in NON-BLOCKING mode (`setblocking(False)`, or a timeout of zero)
+    does not wait: a call on it is answered with what the socket has, or with the error a
+    non-blocking call that has nothing to answer raises. Every other socket waits — as long as
+    its own timeout allows, and the runtime bounds that by what is left of the invocation.
+    """
+    return sock._timeout != 0.0
+
+
 def _stream_recv(sock, size):
     """Read what has arrived, up to `size` bytes. An empty answer is the peer's end of file."""
     handle = _stream_handle(sock)
@@ -225,9 +294,116 @@ def _stream_recv(sock, size):
         return b""
     answered = _stream_asked(
         "recv",
-        {"handle": handle, "size": size, "timeout": _stream_seconds(sock._timeout)},
+        {
+            "handle": handle,
+            "size": size,
+            "timeout": _stream_seconds(sock._timeout),
+            "blocking": _stream_blocking(sock),
+        },
     )
     return _base64.b64decode(answered.get("data") or "")
+
+
+def _stream_ready(handles, seconds, waiting):
+    """Which of `handles` have something for a read: the bytes their plane wrote standing on
+    them, the end of file it closed its end with, or the failure a gone connection raises.
+
+    `waiting` asks the host to WAIT for the first of them, no longer than `seconds`. Such a
+    wait can really end: the plane at the other end of these connections is served beside this
+    invocation, so it writes while the guest waits.
+    """
+    answered = _stream_asked(
+        "ready",
+        {"handles": list(handles), "timeout": seconds, "wait": bool(waiting)},
+    )
+    return list(answered.get("ready") or ())
+
+
+class _Descriptor(object):
+    """The DESCRIPTOR one socket of this invocation is watched by.
+
+    A program that multiplexes its connections registers each socket with the waiting
+    interface, which reads the socket's descriptor off `fileno()` and asks this environment's
+    own descriptor table what that descriptor has (`_lambda_pipes`, where the connected pairs
+    a run opens in process are held too). So a socket of this runtime holds one of those
+    descriptors, and the readings the waiting interface takes off it are these.
+
+    Nothing here invents readiness: a stream socket is readable when the bytes its plane wrote
+    are standing on its connection or the plane has closed it, and a datagram socket when a
+    reply it has not read yet has arrived.
+    """
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._fd = _pipes.attach(self)
+
+    def fileno(self):
+        """The descriptor this socket is watched by, and -1 once it has given it up."""
+        return -1 if self._fd is None else self._fd
+
+    def release(self):
+        """Give this descriptor back to the table, and answer what it was."""
+        held = self.fileno()
+        if self._fd is not None:
+            _pipes.detach(self._fd)
+            self._fd = None
+        return held
+
+    def stale(self):
+        """Whether the socket this descriptor was handed to is closed, which is what lets the
+        table reclaim a descriptor a program never gave back."""
+        return bool(self._sock._closed)
+
+    def handle(self):
+        """The connection this descriptor's socket holds, which is what a wait names; `None`
+        for a socket holding none and for a datagram socket, which holds no connection."""
+        sock = self._sock
+        if sock._closed or not sock._is_stream():
+            return None
+        return sock._handle
+
+    def readable(self):
+        sock = self._sock
+        if sock._closed:
+            return False
+        if not sock._is_stream():
+            return bool(sock._arrived)
+        if sock._handle is None:
+            return False
+        return bool(_stream_ready([sock._handle], 0.0, False))
+
+    def writable(self):
+        """Whether a write on this socket would not wait.
+
+        A connection of this runtime is carried by the host as the call is made, and a write on
+        a socket holding none is answered where it is made rather than waiting — so an open
+        socket takes a write, and one a program closed takes none.
+        """
+        return not self._sock._closed
+
+
+def _stream_wait(fds, seconds):
+    """Wait until one of the STREAM SOCKETS among `fds` has something for a read.
+
+    This is what the waiting interface calls for the descriptors it is watching
+    (`_lambda_pipes.wait`): the sockets among them are waited on together, so a wait ends as
+    soon as the first of them has something. `False` where none of them is a socket holding a
+    connection, which leaves the wait to whatever else is watching.
+    """
+    handles = []
+    for fd in fds:
+        holder = _pipes.held(fd)
+        if isinstance(holder, _Descriptor):
+            handle = holder.handle()
+            if handle is not None and handle not in handles:
+                handles.append(handle)
+    if not handles:
+        return False
+    _stream_ready(handles, seconds, True)
+    return True
+
+
+_pipes.register_waiter(_stream_wait)
 
 
 def _stream_recv_into(sock, buffer, nbytes=None):

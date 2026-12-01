@@ -356,6 +356,64 @@ impl Table {
         self.key_value(attribute, value)
     }
 
+    /// Whether a CAPACITY MOVE this table's unsettled update started is still running at
+    /// `now`.
+    ///
+    /// What a refusal of a second change names is the work in flight: AWS states a table
+    /// whose provisioned capacity is being moved as its IOPS being updated, and a table
+    /// whose update is anything else as the table being updated. The call that accepted
+    /// the move recorded when the clock owes its end ([`Table::capacity_moving_until`]),
+    /// so this is read off the clock like every other transient fact of a table.
+    pub fn throughput_update_in_flight(&self, now: SystemTime) -> bool {
+        self.capacity_moving_until.is_some_and(|due| now < due)
+    }
+
+    /// The tag set an ARN-ADDRESSED tagging call addressed on this table: the table's own
+    /// tags, or its stream's.
+    ///
+    /// A stream is addressed by the ARN of the stream the table publishes to, so an ARN
+    /// naming any OTHER stream label — a stream this table never had, or one it has
+    /// replaced — names a resource that is not there, which the tagging surface reports
+    /// against the member it was addressed by ([`resource_arn_not_found`]).
+    pub fn tag_set(&self, resource: &TaggedResource) -> Result<&ResourceTags, RequestError> {
+        match resource.target {
+            PolicyTarget::Table => Ok(&self.tags),
+            PolicyTarget::Stream => {
+                self.check_addresses_tagged_stream(resource)?;
+                Ok(&self.stream_tags)
+            }
+        }
+    }
+
+    /// That same set, for a call that WRITES it.
+    pub fn tag_set_mut(
+        &mut self,
+        resource: &TaggedResource,
+    ) -> Result<&mut ResourceTags, RequestError> {
+        match resource.target {
+            PolicyTarget::Table => Ok(&mut self.tags),
+            PolicyTarget::Stream => {
+                self.check_addresses_tagged_stream(resource)?;
+                Ok(&mut self.stream_tags)
+            }
+        }
+    }
+
+    /// Whether the ARN of that tagging call names the stream THIS table publishes to.
+    fn check_addresses_tagged_stream(
+        &self,
+        resource: &TaggedResource,
+    ) -> Result<(), RequestError> {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.arn == resource.arn)
+        {
+            return Ok(());
+        }
+        Err(resource_arn_not_found(&resource.arn))
+    }
+
     /// The policy slot a `*ResourcePolicy` call addressed on this table: the table's own
     /// policy, or its stream's.
     ///
@@ -509,6 +567,11 @@ impl Table {
     /// declares ([`START_KEY_INVALID_MESSAGE`]), with nothing appended to it in any of
     /// those cases.
     ///
+    /// A cursor read through a secondary INDEX tells that last case further, on the read that
+    /// details it ([`Self::index_key_of_start_key`]): the element is a key of the order that
+    /// index holds its entries in, and the sentence names that index. The table's own order
+    /// has no index to name, so a cursor of it keeps the one sentence.
+    ///
     /// A clause about a VALUE the token carried is stated BARE, out of the
     /// `<N> validation error(s) detected: ` envelope: a resume token is a member only a
     /// paged READ carries, and a read states a clause about a value it was handed as the
@@ -563,22 +626,20 @@ impl Table {
     /// the schema declares.
     ///
     /// WHICH side decided a refusal follows what had to be read to decide it
-    /// ([`KeyRefusal`]): a map carrying NO attribute at all states no key for any schema
-    /// to be read against, which is the request's own defect, while a NON-EMPTY map that
-    /// names an attribute this table's key schema declares no key for, or leaves one it
-    /// declares out, is held to THAT schema — so inside a transaction it cancels the
-    /// element that carried it rather than refusing the call.
+    /// ([`KeyRefusal`]): every way a map differs from the key schema it is read against —
+    /// an attribute that schema declares no key for, a key element it declares and the map
+    /// leaves out, a map that leaves every one of them out by carrying no attribute at all
+    /// — is held to THAT schema, so inside a transaction it cancels the element that
+    /// carried it rather than refusing the call.
     fn key_of_map(
         &self,
         key: &Item,
         source: KeySource,
         empty_element: EmptyStartKeyElement<'_>,
     ) -> Result<ItemKey, KeyRefusal> {
-        // A map carrying NOTHING names no key element of this schema to be held to it, so
-        // it is not shaped like a key at all rather than a key stated wrongly.
-        if key.is_empty() {
-            return Err(KeyRefusal::Request(source.mismatch()));
-        }
+        // A map carrying NOTHING gives no value for any key attribute the schema
+        // declares, which is that schema's to decide, so it falls through to the walk
+        // below like every other map that is not this table's key.
         for value in key.values() {
             check_collection_rules(value).map_err(KeyRefusal::Request)?;
         }
@@ -961,11 +1022,16 @@ impl Table {
     /// "This index can be any local secondary index or global secondary index"
     /// (`Scan$IndexName`), so both lists answer; an index name is unique across the two
     /// of them, because a create refuses a name either list already holds.
+    ///
+    /// A global index whose delete has been ACCEPTED is not one of them: the table carries
+    /// it only until the removal falls due, and from the instant the delete was accepted it
+    /// is no longer addressable, so a read naming it is answered as a name no index of the
+    /// table has ([`GlobalSecondaryIndex::being_deleted`]).
     pub fn secondary_index(&self, name: &str) -> Option<SecondaryIndex<'_>> {
         let global = self
             .global_secondary_indexes
             .iter()
-            .find(|index| index.name == name)
+            .find(|index| index.name == name && !index.being_deleted())
             .map(|index| SecondaryIndex {
                 name: index.name.as_str(),
                 key_schema: &index.key_schema,
@@ -982,6 +1048,23 @@ impl Table {
                     projection: &index.projection,
                     global: false,
                 })
+        })
+    }
+
+    /// Whether the GLOBAL secondary index `name` is still being BUILT at `now` — created
+    /// or changed and not yet `ACTIVE`.
+    ///
+    /// "CREATING - The index is being created" and "UPDATING - The index is being updated"
+    /// (`GlobalSecondaryIndexDescription$IndexStatus`): until the build has finished the
+    /// index holds no complete copy of the items it projects, so it is no source a read can
+    /// be served from ([`super::resolve_index`]), while every description of the table
+    /// still reports it in the status it is in. A LOCAL secondary index has no such span —
+    /// it is built with the table and the model declares no status for it — and an index on
+    /// its way OUT is not addressable at all ([`GlobalSecondaryIndex::being_deleted`]), so
+    /// neither is one of these.
+    pub fn global_index_is_building(&self, name: &str, now: SystemTime) -> bool {
+        self.global_secondary_indexes.iter().any(|index| {
+            index.name == name && !index.being_deleted() && index.status(now) != IndexStatus::Active
         })
     }
 
@@ -1041,11 +1124,17 @@ impl Table {
     /// The place in `index`'s order an `ExclusiveStartKey` resumes a read from.
     ///
     /// A resume token is read back through the two schemas the read reported it from, so
-    /// a map that names an attribute neither declares, leaves one of them out, or states
-    /// one of them in a type other than the table declared is the INVALID RESUME TOKEN it
-    /// is ([`START_KEY_INVALID_MESSAGE`]) — as a base-table token is
-    /// ([`Self::key_of_start_key`]). An index cursor carries both schemas' key
+    /// a map that names an attribute neither declares, or leaves one of them out, is the
+    /// INVALID RESUME TOKEN it is ([`START_KEY_INVALID_MESSAGE`]) — as a base-table token
+    /// is ([`Self::key_of_start_key`]). An index cursor carries both schemas' key
     /// attributes, so one it does not carry in full is not that cursor at all.
+    ///
+    /// A token that names one of the INDEX's own key attributes in another type than the
+    /// table declares for it is a different defect, and it is decided BEFORE the shape above:
+    /// that element is the index key it names, stated in a type the index cannot hold,
+    /// whatever else the token carries ([`Self::mistyped_index_key_element`], which states
+    /// which cursors and which READS word it as the mismatch they found and which state the
+    /// invalid-TOKEN sentence for it).
     ///
     /// Those sentences are about the token's SHAPE. Each element it does carry is then
     /// held to the rules every key attribute's value is held to — the documented numeric
@@ -1064,8 +1153,9 @@ impl Table {
         index: &SecondaryIndex<'_>,
         key: &Item,
         empty_element: EmptyStartKeyElement<'_>,
+        mistyped: MistypedStartKeyElement,
     ) -> Result<IndexItemKey, RequestError> {
-        self.index_cursor(index, key, empty_element)
+        self.index_cursor(index, key, empty_element, mistyped)
             .map_err(unenveloped)
     }
 
@@ -1076,7 +1166,17 @@ impl Table {
         index: &SecondaryIndex<'_>,
         key: &Item,
         empty_element: EmptyStartKeyElement<'_>,
+        mistyped: MistypedStartKeyElement,
     ) -> Result<IndexItemKey, RequestError> {
+        // The TYPE of each element the token carries is read before the token is held to the
+        // shape of the schema being paged: a value stated in a type the order being paged
+        // cannot hold is that invalid parameter value whether or not the rest of the token
+        // addresses an entry, so the element and the types are what the caller is told about
+        // ([`Self::mistyped_index_key_element`]) rather than the token being no cursor of
+        // this index.
+        if let Some(refusal) = self.mistyped_index_key_element(index, key, mistyped) {
+            return Err(refusal);
+        }
         let named: BTreeSet<&str> = Self::index_key_elements(index.key_schema)
             .chain(self.key_schema.iter())
             .map(|element| element.attribute_name.as_str())
@@ -1095,12 +1195,6 @@ impl Table {
         for element in Self::index_key_elements(index.key_schema) {
             let name = element.attribute_name.as_str();
             let value = key.get(name).ok_or_else(|| KeySource::StartKey.mismatch())?;
-            if self
-                .declared_type(name)
-                .is_some_and(|declared| declared != attribute_value_type(value))
-            {
-                return Err(KeySource::StartKey.mismatch());
-            }
             values.push(self.key_value_worded(name, value, empty_element)?);
         }
         // The table's own half of the token is read through the one walk every
@@ -1110,6 +1204,81 @@ impl Table {
             index: values,
             table,
         })
+    }
+
+    /// How a cursor of `index` that carries an attribute in another type than this table's
+    /// `AttributeDefinitions` declare for it is refused — or `None` when every element of the
+    /// token carries its declared type.
+    ///
+    /// Such an element is a key attribute stated in a type the order being paged cannot hold,
+    /// so it is refused as the invalid parameter value it is: the attribute, the declared
+    /// type, the type the token supplied and the INDEX this read was pointed at
+    /// ([`index_key_type_mismatch`]) — the one wording this service states that mismatch in
+    /// wherever a request carries a secondary index key value. Every KEY attribute of the
+    /// token is held to its declared type that way, the index's own and the table's that the
+    /// cursor carries beside them alike, because the cursor is a key of the index's order as a
+    /// whole and the refusal names the index the request addressed.
+    ///
+    /// WHICH of the two sentences a mistyped element earns follows the READ the token was
+    /// handed to ([`MistypedStartKeyElement`]): the table walk details it, and a QUERY states
+    /// the invalid-token sentence for every token it cannot place. A base-table cursor states
+    /// that sentence too, whichever read carries it, since there is no index for such a
+    /// sentence to name ([`Self::key_of_start_key`]).
+    ///
+    /// The elements are read in the order the index orders its entries by, then the table's
+    /// own key, so a token with two mistyped elements earns one sentence rather than one that
+    /// depends on the order a map happened to be walked in. An attribute no `AttributeDefinition`
+    /// declares has no declared type to differ from, and an element whose value breaks one of
+    /// the documented rules for the SETS it holds is left to that rule, which is stated for a
+    /// value this service accepts nowhere whatever schema it was stated against
+    /// ([`check_collection_rules`], run over the whole token by the caller).
+    fn mistyped_index_key_element(
+        &self,
+        index: &SecondaryIndex<'_>,
+        key: &Item,
+        mistyped: MistypedStartKeyElement,
+    ) -> Option<RequestError> {
+        for name in self.cursor_elements_in_order(index) {
+            let Some(value) = key.get(name) else {
+                continue;
+            };
+            if check_collection_rules(value).is_err() {
+                continue;
+            }
+            let actual = attribute_value_type(value);
+            let Some(declared) = self
+                .declared_type(name)
+                .filter(|declared| *declared != actual)
+            else {
+                continue;
+            };
+            if mistyped == MistypedStartKeyElement::InvalidToken {
+                return Some(KeySource::StartKey.mismatch());
+            }
+            return Some(index_key_type_mismatch(name, declared, actual, index.name));
+        }
+        None
+    }
+
+    /// The attributes of an index cursor in the ONE order its elements are read in: the
+    /// index's own key schema, then this table's. Each attribute once, however many of those
+    /// schemas declare it.
+    ///
+    /// Only those: an attribute NEITHER schema declares as a key is no key of the order being
+    /// paged — the token carrying one is the shape its caller holds the token to
+    /// ([`Self::index_cursor`]) — so the type a cursor states it in is not this sentence's
+    /// business.
+    fn cursor_elements_in_order<'k>(&'k self, index: &SecondaryIndex<'k>) -> Vec<&'k str> {
+        let mut ordered: Vec<&str> = Vec::new();
+        for name in Self::index_key_elements(index.key_schema)
+            .chain(self.key_schema.iter())
+            .map(|element| element.attribute_name.as_str())
+        {
+            if !ordered.contains(&name) {
+                ordered.push(name);
+            }
+        }
+        ordered
     }
 
     /// The number of items stored right now.
@@ -1160,6 +1329,24 @@ impl Table {
             return;
         }
         self.meter_counters(now);
+    }
+
+    /// Drop every index of this table whose REMOVAL the clock has already made due.
+    ///
+    /// Deleting an index is asynchronous work: the call that accepts it leaves the index
+    /// in place, reported `DELETING` ([`GlobalSecondaryIndex::begin_deletion`],
+    /// [`VectorIndex::begin_deletion`]), and the removal
+    /// that call owed falls due at the instant the table's own update settles — owed then
+    /// whether or not anybody called, so a reporting operation may finish it. From that
+    /// instant the table carries no such index at all, which is what tells a caller
+    /// polling the index that the delete is finished rather than requested.
+    ///
+    /// One sweep for both kinds of index, because the removal belongs to the index
+    /// lifecycle and not to the kind of index being removed.
+    pub fn apply_due_index_removals(&mut self, now: SystemTime) {
+        self.vector_indexes.retain(|index| !index.removal_due(now));
+        self.global_secondary_indexes
+            .retain(|index| !index.removal_due(now));
     }
 
     /// Remove every item of this table whose TTL deletion the clock has already made
@@ -1542,12 +1729,19 @@ impl Table {
             }),
             item_count: Some(index.reported_counters.item_count),
             index_size_bytes: Some(index.reported_counters.size_bytes),
+            // The on-demand maximum in force for this index, decided by the rule the
+            // table's own setting follows ([`Table::reported_on_demand_throughput`]): an
+            // index's capacity mode is the table's, so an index of a PROVISIONED table
+            // reports its `ProvisionedThroughput` and no ceiling here, and an index of an
+            // on-demand table that nobody capped has no such setting to report.
+            on_demand_throughput: (self.billing_mode == "PAY_PER_REQUEST")
+                .then(|| index.on_demand_throughput.describe())
+                .flatten(),
             warm_throughput: Some(GlobalSecondaryIndexWarmThroughputDescription {
                 read_units_per_second: Some(warm_read_units),
                 write_units_per_second: Some(warm_write_units),
                 status: Some(IndexStatus::Active.as_str().to_string()),
             }),
-            ..GlobalSecondaryIndexDescription::default()
         }
     }
 
@@ -1660,15 +1854,16 @@ impl Table {
     }
 
     /// Admit a write that consumes `units` write capacity units, reporting whether the
-    /// capacity this table is provisioned for covered it.
+    /// capacity this table is provisioned for admitted it.
     ///
     /// "Provisioned throughput is the maximum amount of capacity that an application can
     /// consume from a table or index" per second (DynamoDB Developer Guide, "Read/write
-    /// capacity mode"), so a PROVISIONED table admits its provisioned write units each
-    /// second plus whatever of them went unused inside [`BURST_CAPACITY_WINDOW`], and a
-    /// write past that is throttled rather than applied. A table on-demand
-    /// (`PAY_PER_REQUEST`) is provisioned for no capacity to exceed, so every write of
-    /// one is admitted.
+    /// capacity mode"), so what a PROVISIONED table admits is a sustained RATE: a write
+    /// arriving while the table still has capacity — its provisioned units each second plus
+    /// whatever of them went unused inside [`BURST_CAPACITY_WINDOW`] — is served and charged
+    /// what it consumed, and a write arriving with nothing left is throttled rather than
+    /// applied ([`CapacityBudget::take_if_any`]). A table on-demand (`PAY_PER_REQUEST`) is
+    /// provisioned for no capacity to exceed, so every write of one is admitted.
     ///
     /// Only writes are admitted from a budget: a read in this emulator leaves nothing
     /// behind it, so what a later caller is told never depends on how much has been
@@ -1681,7 +1876,9 @@ impl Table {
                 .charge(Consumed::Write, units, now);
             return true;
         };
-        let admitted = self.write_budget.take(provisioned, units, now);
+        let admitted =
+            self.write_budget
+                .take_if_any(provisioned, BURST_CAPACITY_WINDOW, units, now);
         if admitted {
             // What a request consumed is what the service publishes as the table's own
             // throughput metric: counted here, where the capacity is taken, so every write
@@ -1710,7 +1907,9 @@ impl Table {
     /// `ConsumedCapacity.ReadCapacityUnits` — which is why a read is held to it at all.
     ///
     /// A read the budget cannot cover takes nothing from it, so a throttled read is not
-    /// charged for work it was refused.
+    /// charged for work it was refused. What the budget is asked is whether it still has
+    /// capacity at this instant rather than whether it covers the whole draw, exactly as a
+    /// write's admission asks ([`Self::admit_item_write`]).
     pub fn admit_read(&mut self, units: f64, now: SystemTime) -> Result<(), ReadThrottle> {
         self.admit_read_from(None, units, now)
     }
@@ -1736,7 +1935,10 @@ impl Table {
             self.charge_read(global_index, units, now);
             return Ok(());
         };
-        if self.read_budget.take(provisioned, units, now) {
+        if self
+            .read_budget
+            .take_if_any(provisioned, BURST_CAPACITY_WINDOW, units, now)
+        {
             // See [`Self::admit_write`]: the units a served read consumed are the table's own
             // throughput metric, counted where the capacity is taken.
             self.charge_read(global_index, units, now);
@@ -1756,20 +1958,22 @@ impl Table {
         }
     }
 
-    /// Whether the read capacity this table is provisioned for would cover `units` at
-    /// `now`, WITHOUT taking them.
+    /// Whether the read capacity this table is provisioned for admits a read at `now`,
+    /// WITHOUT taking any of it.
     ///
     /// What lets a read that spans SEVERAL tables be admitted all-or-nothing — a
     /// transactional get is one read, and "the entire transaction is rejected" when any
     /// part of it cannot be served, so no table is debited unless every one of them has
-    /// the capacity ([`Self::admit_read`] is what takes it once they all do).
-    pub fn read_admits(&self, units: f64, now: SystemTime) -> Result<(), ReadThrottle> {
+    /// capacity ([`Self::admit_read`] is what takes it once they all do). What is asked is
+    /// whether the table HAS capacity, not whether it covers the whole draw, exactly as a
+    /// single read's admission asks ([`Self::admit_read`]).
+    pub fn read_admits(&self, now: SystemTime) -> Result<(), ReadThrottle> {
         let Some(provisioned) = self.provisioned_read_rate() else {
             return Ok(());
         };
         if self
             .read_budget
-            .covers_within(provisioned, BURST_CAPACITY_WINDOW, units, now)
+            .has_capacity(provisioned, BURST_CAPACITY_WINDOW, now)
         {
             Ok(())
         } else {
@@ -1803,9 +2007,38 @@ impl Table {
     /// first, so a table that is out of capacity reports its own provisioning rather
     /// than blaming the key.
     ///
-    /// Neither budget is debited unless BOTH cover the write: a throttled write does no
-    /// work, so it consumes no capacity anywhere.
+    /// Neither budget is debited unless BOTH admit the write: a throttled write does no
+    /// work, so it consumes no capacity anywhere. What the TABLE's own ceiling asks is
+    /// whether it still has capacity at this instant, not whether it covers the whole draw
+    /// ([`CapacityBudget::has_capacity`]): the capacity a table is provisioned for is a
+    /// sustained rate, so one request is served while there is capacity and charged what it
+    /// consumed, which can leave the budget in deficit and throttle what comes after it
+    /// until the refill clears it.
     pub fn admit_item_write(
+        &mut self,
+        partition: &AttributeValueKey,
+        capacity: &WriteCapacity,
+        now: SystemTime,
+    ) -> Result<(), WriteThrottle> {
+        self.admit_item_write_counted_elsewhere(partition, capacity, now)?;
+        // What a request consumed is what this service publishes as the table's throughput
+        // metrics ([`crate::state::consumed_capacity_metrics`]): counted here, where the
+        // capacity is taken, so every item write this store admits is in the series whichever
+        // operation made it — the table's own units in the table's series and each global
+        // secondary index's in that index's, exactly as this write itemises them.
+        self.pending_consumed.charge_write(capacity, now);
+        Ok(())
+    }
+
+    /// [`Self::admit_item_write`] for a surface that counts the units it consumed ITSELF.
+    ///
+    /// The two ceilings are taken in exactly the same way; what this leaves out is the
+    /// COUNTING into the table's consumption series. The statement surface's write verbs and
+    /// the transactional ledgers read their figure back out of the stored table after the
+    /// write has landed and count it from there
+    /// (`crate::state::charge_reported_capacity`, which says why), so counting it here too
+    /// would put one request's units into the series twice.
+    pub fn admit_item_write_counted_elsewhere(
         &mut self,
         partition: &AttributeValueKey,
         capacity: &WriteCapacity,
@@ -1816,7 +2049,7 @@ impl Table {
         if let Some(provisioned) = provisioned {
             if !self
                 .write_budget
-                .covers_within(provisioned, BURST_CAPACITY_WINDOW, total, now)
+                .has_capacity(provisioned, BURST_CAPACITY_WINDOW, now)
             {
                 return Err(WriteThrottle::TableProvisioned);
             }
@@ -1828,16 +2061,11 @@ impl Table {
             return Err(WriteThrottle::KeyRange);
         }
         if let Some(provisioned) = provisioned {
-            self.write_budget.take(provisioned, total, now);
+            self.write_budget
+                .take_borrowing(provisioned, BURST_CAPACITY_WINDOW, total, now);
         }
         self.key_write_budgets
             .take(partition, capacity.table, now);
-        // What a request consumed is what this service publishes as the table's throughput
-        // metrics ([`crate::state::consumed_capacity_metrics`]): counted here, where the
-        // capacity is taken, so every item write this store admits is in the series whichever
-        // operation made it — the table's own units in the table's series and each global
-        // secondary index's in that index's, exactly as this write itemises them.
-        self.pending_consumed.charge_write(capacity, now);
         Ok(())
     }
 
@@ -1925,10 +2153,10 @@ impl Table {
     /// caller asked for and is billed at, so only the request that makes the call make
     /// progress at all is served ahead of it, and only by one partition-second of it
     /// ([`progress_borrowing_allowance`]). The per-partition-key ceiling is the storage
-    /// layer's own, and it lends every request of a call what ONE call can ask of a
-    /// partition ([`batch_partition_borrowing_allowance`]), so a batch of writes aimed at
-    /// one partition key lands whole and hands nothing back, as it does on the real
-    /// service.
+    /// layer's own, and every request of a call may be served from that same one
+    /// partition-second of credit — so a batch inside the rate that ceiling sustains lands
+    /// whole and hands nothing back, while a stream of writes aimed at ONE partition key
+    /// runs the allowance out and is held to the ceiling's own rate from then on.
     ///
     /// The units borrowed are charged in full and repay at the rate in force, so the
     /// SUSTAINED rate either ceiling admits is exactly the rate it is provisioned for;
@@ -1979,7 +2207,7 @@ impl Table {
             partition,
             capacity.table,
             now,
-            batch_partition_borrowing_allowance(),
+            progress_borrowing_allowance(),
         ) {
             return Err(WriteThrottle::KeyRange);
         }
@@ -1993,6 +2221,47 @@ impl Table {
         // just the same.
         self.pending_consumed.charge_write(capacity, now);
         Ok(())
+    }
+
+    /// Whether the write capacity this table is provisioned for admits a write at `now`,
+    /// WITHOUT taking any of it.
+    ///
+    /// The write side of [`Self::read_admits`], and what lets a write spanning SEVERAL
+    /// tables be admitted all-or-nothing: a transaction is one write, and "the entire
+    /// transaction is rejected" when any part of it cannot be served, so no table is debited
+    /// unless every one of them has capacity ([`Self::charge_write_capacity`] is what takes
+    /// it once they all do). What is asked is whether the table has capacity at this
+    /// instant, exactly as a single item write's admission asks
+    /// ([`Self::admit_item_write`]).
+    pub fn write_admits(&self, now: SystemTime) -> Result<(), WriteThrottle> {
+        let Some(provisioned) = self.provisioned_write_rate() else {
+            return Ok(());
+        };
+        if self
+            .write_budget
+            .has_capacity(provisioned, BURST_CAPACITY_WINDOW, now)
+        {
+            Ok(())
+        } else {
+            Err(WriteThrottle::TableProvisioned)
+        }
+    }
+
+    /// Charge `units` of write capacity against the budget this table's provisioned
+    /// throughput refills, which may leave it in deficit.
+    ///
+    /// For the surfaces whose figure is settled only AFTER the writes have landed — a
+    /// transactional ledger is read back out of the stored tables and then scaled — so the
+    /// capacity cannot be taken at admission. The draw is charged in full and repays at the
+    /// rate in force ([`CapacityBudget::take_borrowing`]), so the sustained rate this table
+    /// admits is exactly the rate it is provisioned for. Nothing is counted into the
+    /// consumption series here: the surface that settles the figure counts it
+    /// (`crate::state::charge_reported_ledger`).
+    pub fn charge_write_capacity(&mut self, units: f64, now: SystemTime) {
+        if let Some(provisioned) = self.provisioned_write_rate() {
+            self.write_budget
+                .take_borrowing(provisioned, BURST_CAPACITY_WINDOW, units, now);
+        }
     }
 
     /// The write units per second this table is PROVISIONED for, or `None` for a table
@@ -2216,6 +2485,13 @@ impl Table {
             // what a standalone regional table is not ([`Table::described_replicas`]).
             replicas: self.described_replicas(now),
             global_table_version: self.global_table_version(),
+            // The multi-Region consistency configuration of the replication group this
+            // table belongs to: the mode the group was configured for, and the witness
+            // Regions it spans beside its replicas — each reported only for a group that HAS
+            // one, so a table nobody configured carries neither member
+            // ([`Table::described_witnesses`]).
+            multi_region_consistency: self.multi_region_consistency.clone(),
+            global_table_witnesses: self.described_witnesses(now),
             // "The description of the server-side encryption status on the specified
             // table": reported only for a table encrypted with a KMS key, which is what
             // the Amazon Web Services OWNED key a table is encrypted with by default is
@@ -2277,6 +2553,11 @@ impl Table {
             global_secondary_indexes: self
                 .global_secondary_indexes
                 .iter()
+                // An index whose delete has been accepted is on its way out
+                // ([`GlobalSecondaryIndex::being_deleted`]), so the backup records the
+                // index set the table is left with rather than one it no longer keeps —
+                // the same rule the vector indexes below are recorded by.
+                .filter(|index| !index.being_deleted())
                 .map(|index| GlobalSecondaryIndexInfo {
                     index_name: Some(index.name.clone()),
                     key_schema: Some(index.key_schema.clone()),
@@ -2295,10 +2576,14 @@ impl Table {
                 })
                 .collect(),
             // The vector indexes the table carried, recorded with the backup so a restore
-            // from it rebuilds them and `DescribeBackup` reports them.
+            // from it rebuilds them and `DescribeBackup` reports them. An index whose
+            // delete has been accepted is on its way out
+            // ([`VectorIndex::being_deleted`]), so the backup records the index set the
+            // table is left with rather than one it no longer keeps.
             vector_indexes: self
                 .vector_indexes
                 .iter()
+                .filter(|index| !index.being_deleted())
                 .map(|index| VectorIndexInfo {
                     index_name: Some(index.name.clone()),
                     vector_attribute: Some(index.vector_attribute.clone()),

@@ -111,11 +111,16 @@
 //! * `ResourceNotFoundException` (HTTP 400) — The specified resource does not exist.
 //! * `ServiceUnavailableException` (HTTP 500) — The service cannot complete the request.
 //! * `AccessDeniedException` (HTTP 400) — widened in through `extra_errors` (see below): the
-//!   code recorded CloudWatch Logs answers a create whose destination bucket's own policy does
-//!   not let this service make the calls the export makes on that bucket
-//!   (`crate::state::export_destination`). It is the PERMISSION class rather than the
-//!   incorrectly-stated-parameter class an absent bucket takes: the bucket is named correctly
-//!   and what is missing is a grant in its policy.
+//!   SERVICE models it ("You don't have sufficient permissions to perform this action") and
+//!   CloudWatch Logs answers it when the destination bucket's own policy withholds one of the
+//!   calls the export makes on that bucket, naming that call
+//!   (`crate::state::export_destination`).
+//!
+//! A destination bucket whose own policy does not let this service make the calls the export
+//! makes on it is a PERMISSION refusal rather than a malformed `destination`: it travels under
+//! `AccessDeniedException` (HTTP 400), the code a caller branches on to tell "go and grant the
+//! bucket policy" from "the request is wrong". A `destination` naming a bucket that is not
+//! there stays the incorrectly-stated parameter it is (`InvalidParameterException`).
 
 #[allow(unused_imports)]
 use super::types::*;
@@ -144,10 +149,9 @@ pub enum CreateExportTaskErrorModeled {
     ResourceNotFoundException(ResourceNotFoundException),
     ServiceUnavailableException(ServiceUnavailableException),
     // Widened in through `extra_errors`: the SERVICE models `AccessDeniedException` ("You
-    // don't have sufficient permissions to perform this action"), which is the code RECORDED
-    // CloudWatch Logs answers a destination whose own policy does not let this service make
-    // the calls an export makes on it — a permission refusal rather than a malformed
-    // parameter, and one this operation's own `errors` list omits. See
+    // don't have sufficient permissions to perform this action"), which is the class a
+    // refusal caused by a PERMISSION the destination's own policy withholds belongs to, even
+    // though this operation's own `errors` list omits it. See
     // `crate::state::export_destination`.
     AccessDeniedException(AccessDeniedException),
 }
@@ -224,9 +228,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // The permission refusal: the request is well formed and names a bucket that is there,
-        // and the account has not granted the export what it needs on that bucket. Recorded
-        // CloudWatch Logs answers that class under the permission code rather than the
-        // parameter one, which is why this channel exists beside `invalid` above.
+        // and the account has not granted the export what it needs on that bucket. That is a
+        // refusal of the CALLER's permissions rather than of a value the request stated, so it
+        // travels under the permission class — `AccessDeniedException` — and a caller branching
+        // on the refusal reads "grant the destination's policy" from it rather than "the
+        // request is malformed".
         let access_denied = |message: String| {
             CreateExportTaskError::from(CreateExportTaskErrorModeled::AccessDeniedException(
                 AccessDeniedException {
@@ -289,11 +295,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     crate::state::EXPORT_DESTINATION_BUCKET_MISSING_MESSAGE.to_string(),
                 ));
             }
-            // A destination whose policy withholds one of those calls is a PERMISSION refusal,
-            // which is the class `AccessDeniedException` carries, rather than a parameter
-            // stated incorrectly: the bucket is named correctly and the account has not granted
-            // the export what it needs on it. The sentence names the call that was withheld,
-            // because that is the grant a client has to go and write.
+            // A destination whose policy withholds one of those calls is refused under the
+            // permission class, naming the call that was withheld — that is the grant a client
+            // has to go and write. The bucket EXISTS and the request is well formed; what is
+            // missing is a permission, which is what `AccessDeniedException` reports.
             crate::state::export_destination::DestinationResolution::AclReadWithheld => {
                 return Err(access_denied(
                     crate::state::EXPORT_DESTINATION_ACL_READ_WITHHELD_MESSAGE.to_string(),

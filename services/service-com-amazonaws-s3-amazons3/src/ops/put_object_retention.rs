@@ -210,11 +210,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // denied)" — `PutObjectRetentionRequest$ExpectedBucketOwner`, judged the way every
         // other handler here judges it: this emulator serves one account, so the owner of
         // every bucket it holds is that account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 ACCESS_DENIED_CODE,
                 ACCESS_DENIED_STATUS,
@@ -329,6 +328,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         };
 
+        // The role the bucket replicates under, resolved BEFORE the store is locked (the
+        // resolution reaches IAM, so it cannot be made under this service's guard): an Object
+        // Lock retention is part of what replication keeps a replica in step with, and every
+        // copy it makes is made under that role.
+        let replication_role =
+            crate::state::replication::role_access(&*self.engine, ctx, &input.bucket).await;
         let mut store = state.lock();
         let version_id = input.version_id.as_deref();
 
@@ -471,29 +476,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             Some(crate::state::ObjectRetentionWrite::NoSuchObject) => {
                 return Err(no_such_object(version_id))
             }
-            // The emulator's own ceilings, not AWS limits (S3 bounds neither the number of
-            // objects nor their total size), so no AWS error code describes them: they go
-            // out through the framework's 400 refusal channel, the same channel
-            // `PutObjectTagging` uses for the same two budgets.
-            Some(crate::state::ObjectRetentionWrite::ByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "the retention on {:?} would leave the bucket {:?} holding {would_hold} \
-                     bytes of objects, past the {} bytes this emulator keeps per bucket",
-                    input.key,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            Some(crate::state::ObjectRetentionWrite::TotalByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "the retention on {:?} would leave this emulator holding {would_hold} \
-                     bytes of objects across every bucket, past the {} bytes it keeps in \
-                     total",
-                    input.key,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: S3 bounds neither
+            // what a bucket holds nor what an account holds, so the answer is the code it
+            // publishes for a request it cannot handle, worded where every write of this
+            // service words it ([`crate::service::object_write::store_full`]).
+            Some(crate::state::ObjectRetentionWrite::TotalByteBudgetReached { .. }) => {
+                return Err(crate::service::object_write::store_full());
             }
         }
+
+        // The retention a replicated version now carries reaches the replicas of that
+        // version: replication keeps a replica in step with its source, so the change is
+        // replicated like the version itself
+        // ([`crate::state::ComAmazonawsS3Amazons3State::replicate_metadata`]) — to a
+        // destination that locks objects, which is the only bucket that could report one.
+        let _ = store.replicate_metadata(&input.bucket, &input.key, version_id, &replication_role);
 
         // Placing a retention is an object event of its own (`s3:ObjectRetention:Put`),
         // published to whatever destinations the bucket's notification configuration names

@@ -193,6 +193,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // holds no store guard, and a later caller sees exactly what it saw before.
         let _ = (ctx, &self.engine);
 
+        // The two members the model bounds by `@length` are checked FIRST, in the order
+        // the request shape declares them, because these are the request-form checks the
+        // boundary would have taken ahead of the handler — and they are taken HERE, with
+        // the framework's own constraint report, because this operation's recordings show
+        // that report for them where the operations that STORE a definition answer the
+        // service's own sentence for the very same shape
+        // (`crate::state::stated_constraints`). The report travels under this operation's
+        // own modelled `BadRequestException`, the one client error it declares.
+        if let Some(message) = crate::state::evaluated_code_refusal(&input.code) {
+            return Err(bad_request(message));
+        }
+        if let Some(message) = crate::state::evaluated_context_refusal(&input.context) {
+            return Err(bad_request(message));
+        }
+
         // "Currently, only the APPSYNC_JS runtime is supported" and its only version is
         // 1.0.0, so a request naming another version names a runtime nothing can run.
         if input.runtime.runtime_version != APPSYNC_JS_RUNTIME_VERSION {
@@ -214,9 +229,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // invocation": a context that is not a map carries no member the code could read,
         // so it is refused before anything runs.
         let context = match ::serde_json::from_str::<::serde_json::Value>(&input.context) {
-            Ok(context) if context.is_object() => resolver_context(context),
+            Ok(context) if context.is_object() => context,
             _ => return Err(invalid_member("context")),
         };
+
+        // A map that IS one but is not shaped like a resolver context is a SERVED answer about
+        // the mock the caller wrote — the properties of it AppSync could not take — and
+        // nothing is evaluated over it. One check for both halves of this sandbox
+        // (`crate::state::mock_context`, which the VELOCITY half reads the same way), because
+        // both take the same `context` member of the same resolver context.
+        if let Some(failed) = crate::state::mock_context::failed_validation(&context) {
+            return Ok(EvaluateCodeOutput {
+                error: Some(EvaluateCodeErrorDetail {
+                    message: Some(crate::state::mock_context::failed_validation_message(&failed)),
+                    code_errors: None,
+                }),
+                ..Default::default()
+            });
+        }
+        let context = resolver_context(context);
 
         // The code is READ before it is run, by the compiler and the APPSYNC_JS rule set this
         // service reads every definition's code with (`crate::state::evaluable_code`): a
@@ -295,9 +326,11 @@ fn resolver_context(mut context: ::serde_json::Value) -> ::serde_json::Value {
 ///
 /// * a run that RETURNED answers with its `evaluationResult`, the `logs` it wrote and the
 ///   `stash` and `outErrors` it left;
-/// * a run that raised, that ended its step through `runtime.earlyReturn`, or that a bound
-///   stopped, answers with what it ended on and the stash and out-errors it left, and with no
-///   log list: the lines a run reports are the lines of a run that RETURNED;
+/// * a run that raised answers with the located, classified diagnostic the runtime renders an
+///   uncaught exception as ([`appsync_js::raised_diagnostic`]), and a run that ended its step
+///   through `runtime.earlyReturn` or that a bound stopped with what it ended on; each of them
+///   reports the stash and out-errors it left, and no log list: the lines a run reports are the
+///   lines of a run that RETURNED;
 /// * code that defines no mapping at all — code the engine could not read, or a module that
 ///   does not export both of the functions a mapping is defined by — answers with the
 ///   `error` payload carrying one `CodeError` per fault ([`diagnostics_error`]) and nothing
@@ -333,7 +366,33 @@ fn answer(evaluation: Evaluation, code: &str) -> Result<EvaluateCodeOutput, Eval
             output.evaluation_result = Some(result);
             report_run(&mut output, stash, out_errors);
         }
-        Outcome::Raised { message, .. } | Outcome::Stopped(message) => {
+        // An exception that escaped the evaluated function is reported as the located,
+        // classified diagnostic the runtime renders an uncaught one as
+        // ([`appsync_js::raised_diagnostic`]): the only place a runtime throw is reported at
+        // all is this one member, so what it carries has to say WHERE in the submitted code
+        // the run stopped and WHICH kind of failure stopped it. A BOUND that stopped the run
+        // is not an exception of the code — it is this host's own account of why the run
+        // ended — so its text is reported as it stands.
+        Outcome::Raised {
+            message,
+            error_class,
+            thrown_at,
+            reported_by_the_code,
+            ..
+        } => {
+            output.error = Some(EvaluateCodeErrorDetail {
+                message: Some(appsync_js::raised_diagnostic(
+                    &message,
+                    error_class.as_deref(),
+                    thrown_at.as_deref(),
+                    reported_by_the_code,
+                    code,
+                )),
+                code_errors: None,
+            });
+            report_run(&mut output, stash, out_errors);
+        }
+        Outcome::Stopped(message) => {
             output.error = Some(EvaluateCodeErrorDetail {
                 message: Some(message),
                 code_errors: None,

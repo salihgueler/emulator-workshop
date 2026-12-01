@@ -267,6 +267,30 @@ pub trait AuditedService: Send + Sync + 'static {
     /// it everywhere else.
     fn region(&self, ctx: &OperationContext<'_>) -> String;
 
+    /// The Region the call was served in, for a service that reads it off the RESOURCE the
+    /// call addressed as well as off the request.
+    ///
+    /// The default is [`Self::region`], the reading every service takes off the request
+    /// itself. A service overrides it when the request ALONE cannot name the Region: an
+    /// operation the model serves without a signature carries no credential scope, and this
+    /// emulator serves every Region on one endpoint, so for such a call the Region of the
+    /// regional resource the parameters name is the Region the call was served in — the one
+    /// the client reached the service's endpoint in, since a regional resource answers in
+    /// its own Region only.
+    ///
+    /// `operation` is the modelled name of the operation that served the call and
+    /// `request_parameters` the document the record carries, for the same reason
+    /// [`Self::resources`] takes them.
+    fn served_region(
+        &self,
+        operation: &str,
+        request_parameters: &serde_json::Value,
+        ctx: &OperationContext<'_>,
+    ) -> String {
+        let _ = (operation, request_parameters);
+        self.region(ctx)
+    }
+
     /// The account the call was served for.
     fn account_id(&self) -> String;
 
@@ -544,7 +568,7 @@ impl<O: Operation, S: AuditedService> AuditedOperation<O, S> {
         }) {
             return None;
         }
-        let region = self.service.region(ctx);
+        let region = self.service.served_region(O::NAME, request_parameters, ctx);
         // What the HANDLER reported stands; a service that reports the same field off the
         // request itself answers it where nothing reported one
         // ([`AuditedService::additional_event_data`]).
@@ -866,6 +890,46 @@ impl<S: AuditedService> AuditedTable<S> {
                 Arc::clone(delivery),
             )),
         );
+        self
+    }
+
+    /// Serve `operation` as a DATA event exactly as [`serves_data_event`](Self::serves_data_event)
+    /// does, with the delivering operation itself served behind ONE more wrapper — `wrap` is
+    /// handed it, together with the envelope its pre-dispatch failures render in, and hands
+    /// back what the table serves.
+    ///
+    /// The data-event counterpart of [`serve_behind`](Self::serve_behind), and it exists for the
+    /// same reason: a service whose refusals are reworded by a layer that has to hold the REQUEST
+    /// words them that way on every operation it serves, and an operation of its data plane is one
+    /// of those. Without this, such a layer could be wrapped around a management row and not
+    /// around a data row, so one operation of the service would word a refusal differently from
+    /// the rest.
+    ///
+    /// The delivery stays INSIDE, for the reason [`serve_behind`](Self::serve_behind) states: the
+    /// record is built from the operation's own input and outcome, so a wrapper that changes how a
+    /// response is rendered on the wire cannot change the document a trail receives. `wrap`'s own
+    /// `run` is under the same rule — it must not await anything after the framework sequence it
+    /// drives.
+    pub fn serves_data_event_behind<O, D, W>(
+        &mut self,
+        operation: O,
+        kind: CallKind,
+        delivery: &Arc<D>,
+        wrap: impl FnOnce(
+            crate::data_events::DeliveringDataEvents<AuditedOperation<O, S>, D>,
+            PreDispatchProtocol<'static>,
+        ) -> W,
+    ) -> &mut Self
+    where
+        O: Operation + ErasedOperation,
+        D: crate::data_events::DataEventDelivery,
+        W: ErasedOperation + 'static,
+    {
+        let audited = self.audited(operation, kind, RecordedAs::Data);
+        let delivering =
+            crate::data_events::DeliveringDataEvents::new(audited, Arc::clone(delivery));
+        self.table
+            .add_operation(O::NAME, Box::new(wrap(delivering, self.pre_dispatch)));
         self
     }
 

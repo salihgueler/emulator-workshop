@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use emulator_server::CredentialStore;
 use sha2::{Digest, Sha256};
 
-use crate::ops::types::{Credentials, Tag};
+use crate::ops::types::{Credentials, Tag, TrustedIdentityPropagationContext};
 
 /// Which web identity a presented token stands for: the verification
 /// `AssumeRoleWithWebIdentity` makes of it, and the class a token it cannot federate is
@@ -59,6 +59,17 @@ pub use mfa_challenge::*;
 /// this service that reads the account's centralized root access facts.
 mod root_session;
 pub use root_session::*;
+
+/// The TRUSTED IDENTITY PROPAGATION context a federated mint sets in the session it vends,
+/// and the condition keys that session then answers for. One concern, one file — it is the
+/// only thing in this service that reads an identity provider's token as a context about the
+/// END USER rather than about the principal the session speaks for.
+pub mod identity_propagation;
+
+/// What a `GetScopedCredentials` scope-down of the CALLING session is decided by: how many
+/// layers a session may carry, how long a scoped credential may last, and the sentences a
+/// refused scope-down is stated with. One concern, one file.
+pub mod scoped_session;
 
 /// `AssumeRole`'s default session length: "By default, the value is set to `3600`
 /// seconds." (`AssumeRoleRequest$DurationSeconds`, this service's model).
@@ -273,6 +284,12 @@ pub struct Session {
     /// [`Caller::multi_factor_auth_present`], which is what a policy condition over the
     /// request's MFA key is decided against.
     pub mfa_authenticated: bool,
+    /// The trusted identity propagation context this session carries: what the identity
+    /// provider's token established about the END USER the session acts for, and the
+    /// `aws:OriginIdentity/…` keys a request the credential signs answers
+    /// ([`identity_propagation`]). `None` for a session no federated exchange minted, and
+    /// for one whose token established no such key.
+    pub trusted_identity_propagation: Option<TrustedIdentityPropagationContext>,
     /// The condition keys the WEB IDENTITY this session was minted by exchanging publishes,
     /// as `(key, value)` pairs already named after the provider that issued the token; see
     /// [`federated_claim_keys`]. Empty for a session no web-identity exchange minted.
@@ -281,6 +298,13 @@ pub struct Session {
     /// (`AssumeRoleWithWebIdentityRequest$WebIdentityToken` is `clientTokenType`, length
     /// 4..20000) caps the claims it can carry, and by [`MAX_SESSIONS`] records in all.
     pub federated_claims: Vec<(String, String)>,
+    /// The WEB IDENTITY this session was minted by exchanging, as the audit view of a call
+    /// made with its credential names it: the provider that issued the token and the claims
+    /// it carried ([`::service_common::management_events::RecordedWebIdentityFederation`]).
+    /// `None` for a session no web-identity exchange minted, whose records name no
+    /// federation at all.
+    pub web_identity_federation:
+        Option<::service_common::management_events::RecordedWebIdentityFederation>,
     /// Set once the credential has been deleted from the credential store because
     /// the session expired, so the deletion happens exactly once.
     pub revoked: bool,
@@ -317,6 +341,21 @@ pub struct NewSession {
     pub mfa_authenticated: bool,
     /// See [`Session::federated_claims`].
     pub federated_claims: Vec<(String, String)>,
+    /// See [`Session::trusted_identity_propagation`].
+    pub trusted_identity_propagation: Option<TrustedIdentityPropagationContext>,
+    /// The instant this session stops being valid, where it is INHERITED from another
+    /// session rather than measured from this call: `None` — every mint of a session of its
+    /// own — expires at `now + duration_seconds`.
+    ///
+    /// It exists for the one mint that continues a session the registry already holds: a
+    /// scope-down that names no duration "will inherit the calling session's expiration
+    /// time" (`GetScopedCredentialsRequest$DurationSeconds`, this service's model), and that
+    /// instant is the calling session's own rather than a whole number of seconds from this
+    /// call — which is what keeps the inherited expiry EQUAL to the one it is inherited from.
+    pub expires_at: Option<SystemTime>,
+    /// See [`Session::web_identity_federation`].
+    pub web_identity_federation:
+        Option<::service_common::management_events::RecordedWebIdentityFederation>,
 }
 
 impl NewSession {
@@ -338,6 +377,9 @@ impl NewSession {
             federating_user_arn: None,
             mfa_authenticated: false,
             federated_claims: Vec::new(),
+            trusted_identity_propagation: None,
+            expires_at: None,
+            web_identity_federation: None,
         }
     }
 
@@ -346,8 +388,9 @@ impl NewSession {
     /// The ONE place a [`Session`] record is built out of what a mint asked for, so every
     /// recorded session carries the same derived facts however it was recorded — the one
     /// [`mint_session`] vends a fresh credential for, and the one a caller that already
-    /// holds the access key id records for it. The expiry is `now + duration_seconds`,
-    /// the instant the credential stops being valid, and the record starts un-revoked.
+    /// holds the access key id records for it. The expiry is `now + duration_seconds` — or
+    /// the instant [`NewSession::expires_at`] names, for a mint that INHERITS another
+    /// session's expiry — and the record starts un-revoked.
     ///
     /// This is a constructor and nothing else: recording the session in the registry, and
     /// in the account's audit view of its sessions, stays with the caller that does it.
@@ -363,7 +406,7 @@ impl NewSession {
         Session {
             access_key_id: access_key_id.into(),
             created_at: now,
-            expires_at: now + lasts,
+            expires_at: self.expires_at.unwrap_or(now + lasts),
             duration_seconds: self.duration_seconds,
             identity: self.identity,
             kind: self.kind,
@@ -378,6 +421,8 @@ impl NewSession {
             federating_user_arn: self.federating_user_arn,
             mfa_authenticated: self.mfa_authenticated,
             federated_claims: self.federated_claims,
+            trusted_identity_propagation: self.trusted_identity_propagation,
+            web_identity_federation: self.web_identity_federation,
             revoked: false,
         }
     }
@@ -1191,8 +1236,8 @@ pub struct Caller {
     /// The ARN of the IAM user whose long-term credentials minted a federated-user
     /// credential; see [`Session::federating_user_arn`].
     pub federating_user_arn: Option<String>,
-    /// The condition keys the web identity this credential was minted by exchanging
-    /// publishes; see [`Session::federated_claims`]. Empty for every other credential.
+    /// The condition keys a credential's federated claims publish; see
+    /// [`Session::federated_claims`]. Empty for every other credential.
     pub federated_claims: Vec<(String, String)>,
     /// The session policies the mint of this credential passed, which scope what a
     /// request signed with it may do; see [`SessionPolicies`]. Empty for a long-term
@@ -1477,6 +1522,46 @@ pub fn role_principal_is_withdrawn(
     }
 }
 
+/// Whether the access key id `access_key_id` names a session of this engine whose PRINCIPAL is
+/// gone, so the credential speaks for nobody at all.
+///
+/// The question every service that resolves a credential asks before it reads any policy, in
+/// ONE place: the session registry is read for the record the key names, and the IAM store for
+/// the role that record names, so the same dead sessions are refused whichever service the
+/// credential was presented to. What a service then ANSWERS such a request with is its own
+/// published refusal for an access key id that resolves to nothing
+/// ([`role_principal_is_withdrawn`] states the rule itself).
+///
+/// Read-only in both stores: a credential whose principal is gone is refused, not forgotten,
+/// because the session is still inside the validity window its mint promised and nothing but a
+/// clock may end that. The two guards are taken one after the other and never at once — which
+/// is what [`session_minted_from_role`] copying the two facts out is for.
+///
+/// `false` for every request that presents no session of this engine: an engine carrying no
+/// session registry, a key no session was minted under, a session that is no role's, and every
+/// credential whose principal stands.
+#[must_use]
+pub fn credential_principal_is_withdrawn<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    access_key_id: &str,
+) -> bool {
+    let Some(sessions) = service_state(engine) else {
+        return false;
+    };
+    // WHICH role the session was minted from, copied out so the registry's guard is given up
+    // before the IAM store's is taken.
+    let Some((role_arn, minted_from)) = session_minted_from_role(&sessions.lock(), access_key_id)
+    else {
+        return false;
+    };
+    match iam_state(engine) {
+        Some(iam) => {
+            role_principal_is_withdrawn(Some(&iam.lock()), &role_arn, minted_from.as_deref())
+        }
+        None => role_principal_is_withdrawn(None, &role_arn, minted_from.as_deref()),
+    }
+}
+
 /// The caller a request's access key id names, with everything its credential carries.
 ///
 /// `long_term` is the identity the key speaks for when it names no session this registry
@@ -1752,6 +1837,13 @@ pub fn not_authorized_message(caller_arn: &str, action: &str, resource: &str) ->
 /// A long-term access key (`None`) may call every one of them: `GetSessionToken` and
 /// `GetFederationToken` "must be called by using the long-term ... credentials of an IAM
 /// user" (both operations' documentation, this service's model).
+///
+/// `GetScopedCredentials` is the one operation a `GetSessionToken` session may call BESIDE
+/// the two its own documentation leaves it, because the operation that scopes a session down
+/// names that path itself: "if you want to scope down IAM user credentials, first call
+/// `GetSessionToken` to get temporary security credentials, and then call
+/// `GetScopedCredentials` with those credentials" (`GetScopedCredentials`, this service's
+/// model).
 #[must_use]
 pub fn caller_may_call(kind: Option<SessionKind>, operation: &str) -> bool {
     match kind {
@@ -1760,7 +1852,10 @@ pub fn caller_may_call(kind: Option<SessionKind>, operation: &str) -> bool {
             !matches!(operation, "GetFederationToken" | "GetSessionToken")
         }
         Some(SessionKind::SessionToken) => {
-            matches!(operation, "AssumeRole" | "GetCallerIdentity")
+            matches!(
+                operation,
+                "AssumeRole" | "GetCallerIdentity" | "GetScopedCredentials"
+            )
         }
         Some(SessionKind::FederationToken) => operation == "GetCallerIdentity",
     }
@@ -2361,8 +2456,20 @@ pub const INVALID_ACCESS_KEY_ID_MESSAGE: &str = "Access key ID is not valid.";
 /// what makes the percentage [`packed_policy_size`] reports a measurement of every mint.
 #[must_use]
 pub fn packed_session_token(policy: Option<&str>, policy_arns: &[String], tags: &[Tag]) -> String {
+    packed_scope_token(policy.as_slice(), policy_arns, tags)
+}
+
+/// [`packed_session_token`] for a session scoped by SEVERAL inline documents: the document
+/// its own mint passed and each scope-down document a later call appended
+/// ([`SessionPolicies::scope_downs`]).
+///
+/// Each document is framed as its own policy record, so the measured size is the size of the
+/// session state really packed — a session narrowed twice packs both documents — and the
+/// single-document case is byte for byte the one above.
+#[must_use]
+pub fn packed_scope_token(policies: &[&str], policy_arns: &[String], tags: &[Tag]) -> String {
     let mut records: Vec<u8> = Vec::new();
-    if let Some(policy) = policy {
+    for policy in policies {
         push_packed_record(&mut records, PACKED_POLICY_KIND, policy.as_bytes());
     }
     for arn in policy_arns {
@@ -2377,7 +2484,7 @@ pub fn packed_session_token(policy: Option<&str>, policy_arns: &[String], tags: 
     let mut token: Vec<u8> = Vec::with_capacity(PACKED_TOKEN_HEADER_BYTES + records.len());
     token.push(PACKED_TOKEN_FORMAT_VERSION);
     token.extend_from_slice(&packed_length(records.len()).to_be_bytes());
-    token.extend_from_slice(&packed_length(usize::from(policy.is_some())).to_be_bytes());
+    token.extend_from_slice(&packed_length(policies.len()).to_be_bytes());
     token.extend_from_slice(&packed_length(policy_arns.len()).to_be_bytes());
     token.extend_from_slice(&packed_length(tags.len()).to_be_bytes());
     token.extend_from_slice(&records);
@@ -2460,6 +2567,20 @@ pub fn packed_policy_bytes(policy: Option<&str>, policy_arns: &[String], tags: &
     packed_session_token(policy, policy_arns, tags).len()
 }
 
+/// [`packed_policy_bytes`] for a session scoped by several inline documents
+/// ([`packed_scope_token`]).
+#[must_use]
+pub fn packed_scope_bytes(policies: &[&str], policy_arns: &[String], tags: &[Tag]) -> usize {
+    packed_scope_token(policies, policy_arns, tags).len()
+}
+
+/// [`packed_policy_size`] for a session scoped by several inline documents
+/// ([`packed_scope_token`]).
+#[must_use]
+pub fn packed_scope_size(policies: &[&str], policy_arns: &[String], tags: &[Tag]) -> i32 {
+    percentage_of_token_budget(packed_scope_bytes(policies, policy_arns, tags))
+}
+
 /// The percentage of [`SESSION_TOKEN_SIZE_LIMIT`] a request's session policies and
 /// session tags take up — "a percentage value that indicates the packed size of the
 /// session policies and session tags combined passed in the request" (`PackedPolicySize`,
@@ -2476,7 +2597,12 @@ pub fn packed_policy_bytes(policy: Option<&str>, policy_arns: &[String], tags: &
 /// It passes 100 exactly when the packed size passes the byte limit — the one condition
 /// `PackedPolicyTooLargeException` is answered for.
 pub fn packed_policy_size(policy: Option<&str>, policy_arns: &[String], tags: &[Tag]) -> i32 {
-    let packed = packed_policy_bytes(policy, policy_arns, tags);
+    percentage_of_token_budget(packed_policy_bytes(policy, policy_arns, tags))
+}
+
+/// `packed` as the percentage of [`SESSION_TOKEN_SIZE_LIMIT`] it takes up, rounded up: the
+/// ONE arithmetic behind every percentage this service reports for a packed session state.
+fn percentage_of_token_budget(packed: usize) -> i32 {
     let percent = packed.saturating_mul(100).div_ceil(SESSION_TOKEN_SIZE_LIMIT);
     i32::try_from(percent).unwrap_or(i32::MAX)
 }
@@ -2589,6 +2715,19 @@ pub fn tag_pairs(tags: Option<&[Tag]>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The session tags a SESSION carries, as the modelled shape the packed-token measurement
+/// frames them in ([`packed_scope_token`]) — the reverse of [`tag_pairs`], for a measurement
+/// made over a session this registry already holds rather than over a request.
+#[must_use]
+pub fn session_tags(tags: &[(String, String)]) -> Vec<Tag> {
+    tags.iter()
+        .map(|(key, value)| Tag {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect()
+}
+
 /// The first session tag key that repeats an earlier one, ignoring case. AWS refuses
 /// a request that passes the same session tag key twice.
 pub fn duplicate_tag_key(tags: Option<&[Tag]>) -> Option<&str> {
@@ -2659,17 +2798,22 @@ pub fn inherited_transitive_tags(
         .collect()
 }
 
-/// The whole message `GetFederationToken` answers a malformed session policy with.
+/// The whole message `GetFederationToken` answers a session policy that RAN OUT of input
+/// with.
 ///
 /// Fixed text: every part of it, so nothing of the submitted document reaches it. A
 /// document that stops while a value, object, array or string is still open has no
 /// offending character to point at — the parse ran out of input rather than meeting
-/// something it could not accept — so there is no specific error to describe and this
-/// one sentence is the whole refusal.
+/// something it could not accept — and this operation is recorded answering this one
+/// sentence for it. The ROLE-ASSUMPTION operations are recorded relaying their parser's
+/// own diagnostic for that very class instead
+/// ([`relayed_policy_document_error`]), so the sentence belongs to the operation
+/// answering it and not to the class.
 pub const SYNTAX_ERRORS_IN_POLICY: &str = "Syntax errors in policy.";
 
 /// Why a session policy is not a JSON policy document, as the message
-/// `MalformedPolicyDocumentException` carries — `None` when it is one.
+/// `MalformedPolicyDocumentException` carries — `None` when it is one — for
+/// `GetFederationToken`.
 ///
 /// The refusal's message "describes the specific error"
 /// (`MalformedPolicyDocumentException`, this service's model) WHERE the document gives
@@ -2678,12 +2822,42 @@ pub const SYNTAX_ERRORS_IN_POLICY: &str = "Syntax errors in policy.";
 /// character and its character code, what the parser expected in its place, and the line
 /// and column the failure sits at; a document that parses but is not an object is
 /// reported with the JSON type it carries instead. A document that merely RAN OUT of
-/// input names nothing to describe, and is refused with the fixed sentence
-/// [`SYNTAX_ERRORS_IN_POLICY`].
-///
-/// One reading for every operation that takes an inline session policy: the wording
-/// follows the document's defect, not the operation it was passed to.
+/// input is the ONE class this operation words differently from the role-assumption ones:
+/// it is refused with the fixed sentence [`SYNTAX_ERRORS_IN_POLICY`].
 pub fn policy_document_error(policy: &str) -> Option<String> {
+    session_policy_error(policy, RanOutOfInput::OneSentence)
+}
+
+/// Why a session policy is not a JSON policy document, as the message
+/// `MalformedPolicyDocumentException` carries for a ROLE-ASSUMPTION operation
+/// (`AssumeRole`, `AssumeRoleWithSAML`, `AssumeRoleWithWebIdentity`) — `None` when it is
+/// one.
+///
+/// Every reading [`policy_document_error`] states, and the parser's own diagnostic for the
+/// one class that operation words as a fixed sentence as well: a document that RAN OUT of
+/// input is reported with what was left unterminated, where that construct OPENED and
+/// where the input ended, because these operations are recorded relaying the diagnostic of
+/// the parse that actually ran for every class of parse failure. A caller that assembled
+/// the document programmatically is told which mark it did not close and where, which one
+/// sentence cannot say.
+pub fn relayed_policy_document_error(policy: &str) -> Option<String> {
+    session_policy_error(policy, RanOutOfInput::Relayed)
+}
+
+/// How a session policy that ran out of input is reported: the one class the operations
+/// that take an inline session policy word differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RanOutOfInput {
+    /// The fixed sentence [`SYNTAX_ERRORS_IN_POLICY`] alone.
+    OneSentence,
+    /// The parser's diagnostic, as every other class of parse failure is reported.
+    Relayed,
+}
+
+/// The one reading of a submitted session policy both refusals are built from: the wording
+/// follows the document's defect, and only the class that ran out of input follows the
+/// operation it was passed to.
+fn session_policy_error(policy: &str, ran_out: RanOutOfInput) -> Option<String> {
     match serde_json::from_str::<serde_json::Value>(policy) {
         Ok(value) if value.is_object() => None,
         Ok(value) => Some(format!(
@@ -2691,9 +2865,12 @@ pub fn policy_document_error(policy: &str) -> Option<String> {
             json_type_name(&value)
         )),
         // `Category::Eof` is the parser's own classification of "ran out of input"
-        // (`serde_json::error::Category`), so the two cases are told apart by the parse
+        // (`serde_json::error::Category`), so the classes are told apart by the parse
         // that actually ran rather than by re-reading the document.
-        Err(parse) if parse.classify() == serde_json::error::Category::Eof => {
+        Err(parse)
+            if ran_out == RanOutOfInput::OneSentence
+                && parse.classify() == serde_json::error::Category::Eof =>
+        {
             Some(SYNTAX_ERRORS_IN_POLICY.to_string())
         }
         Err(parse) => Some(policy_parse_message(policy, &parse)),
@@ -2712,20 +2889,32 @@ fn json_type_name(value: &serde_json::Value) -> &'static str {
     }
 }
 
-/// The parse failure of a policy document the parse STOPPED ON, as the refusal reports
-/// it: the offending character and its code, what was expected there, and the
-/// position of the failure in the submitted document.
+/// The parse failure of a policy document, as the refusal relays the parser's own
+/// diagnostic: what the parse stopped on — the offending character and its code, or the
+/// end of the input — what was expected there, where the construct left unterminated
+/// OPENED, and the position the parse stopped at in the submitted document.
 ///
-/// Both readings are the tree's shared one
+/// Every reading is the tree's shared one
 /// ([`::service_common::json_parse_fault`]), so a document this service and another
-/// refuse cannot be reported as failing in two different places. A document that ran out
-/// of input does not reach this: it has nothing to point at, and
-/// [`SYNTAX_ERRORS_IN_POLICY`] is its whole refusal.
+/// refuse cannot be reported as failing in two different places. The start marker is
+/// stated only for the fault it belongs to — a collection the document left open — and the
+/// position the parse stopped at is the one the parse itself reports, which for a document
+/// that ran out of input is where its next character would have gone.
 fn policy_parse_message(document: &str, parse: &serde_json::Error) -> String {
+    use ::service_common::json_parse_fault as fault;
+
+    let reading = fault::unexpected_input(document, parse);
+    let framed = match fault::unclosed_container_start(document, parse) {
+        Some((line, column)) => format!(
+            "{reading} (start marker at {})",
+            fault::location_clause(fault::REDACTED_SOURCE, line, column)
+        ),
+        None => reading,
+    };
+    let (line, column) = fault::stopped_at(document, parse);
     format!(
-        "Unexpected IOException: {}{}",
-        ::service_common::json_parse_fault::unexpected_input(document, parse),
-        ::service_common::json_parse_fault::source_location(parse.line(), parse.column())
+        "Unexpected IOException: {framed}{}",
+        fault::source_location(line, column)
     )
 }
 
@@ -2932,6 +3121,10 @@ pub fn audited_session(session: &Session) -> ::service_common::management_events
         user_name: Some(entity_name_of(&session.identity.arn).to_string()),
         issuer,
         source_identity: session.source_identity.clone(),
+        // The web identity the session was federated from, for a session minted by
+        // exchanging one: the record of a call made with the credential names the
+        // federation the session carries, whatever that call was answered with.
+        web_identity_federation: session.web_identity_federation.clone(),
         created_at: session.created_at,
         expires_at: session.expires_at,
     }

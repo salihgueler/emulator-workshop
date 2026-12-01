@@ -70,8 +70,8 @@ pub const NO_SOFTWARE_TOKEN_CREDENTIAL_MESSAGE: &str = "Invalid Access Token";
 /// (`AssociateSoftwareToken.SecretCode` in this service's model).
 ///
 /// Spelled in base32, the encoding an authenticator app provisioned with a shared
-/// secret reads a key in, and the one [`software_token_emits`] reads it back
-/// from, so the code a user's app shows is computed over the same key this
+/// secret reads a key in, and the one [`User::software_token_step_of`] reads it
+/// back from, so the code a user's app shows is computed over the same key this
 /// service stored.
 ///
 /// Nothing in a service may construct a secret itself, so the material is minted
@@ -249,23 +249,45 @@ pub enum SoftwareTokenRegistration {
     /// The code is one the associated private key emits around now, so the
     /// authenticator is registered and TOTP MFA can be activated for this user.
     Registered,
-    /// The code is none that key emits — and a user that has associated no key
-    /// emits none at all, so a code presented before any association matches
-    /// nothing either.
+    /// The user has associated NO private key, so it holds no software token for
+    /// a presented code to register: there is nothing to verify rather than
+    /// something that did not match
+    /// ([`NO_SOFTWARE_TOKEN_MESSAGE`]).
+    NotAssociated,
+    /// The code is none the associated key emits.
     CodeMismatch,
     /// The user the credential named is no longer held, so nothing was
     /// registered.
     UserGone,
 }
 
-impl User {
-    /// Whether the authenticator this user associated a private key for emits
-    /// `user_code` around `at`. A user that has associated none emits no code,
-    /// so nothing presented for it matches.
-    pub fn software_token_emits(&self, user_code: &str, at: SystemTime) -> bool {
-        self.software_token_step_of(user_code, at).is_some()
-    }
+/// The message a software-token call owes a user that has associated no private
+/// key at all.
+///
+/// A setup "begins ... with a unique private key that Amazon Cognito generates
+/// and returns in the API response" (`AssociateSoftwareToken` in this service's
+/// model), so a user no association minted a key for holds no software token:
+/// there is no TOTP factor of that user for a presented code to be checked
+/// against, which is what `SoftwareTokenMFANotFoundException` reports rather
+/// than a code that failed to match. The sentence names no value from the
+/// request: it states the factor that does not exist and the user it does not
+/// exist for, and nothing of either.
+pub const NO_SOFTWARE_TOKEN_MESSAGE: &str = "Software Token MFA does not exist for the user.";
 
+/// The message a DELETE of a user's software token owes a user that holds none
+/// for it to take away ([`User::holds_software_token`]).
+///
+/// The call "deletes a user's registered time-based one-time password (TOTP)
+/// multi-factor authentication (MFA) factor" (`AdminDeleteSoftwareToken` in this
+/// service's model), so a user that holds no such factor names no resource for
+/// the call to act on: it is refused as the missing resource it is rather than
+/// reported as a deletion that happened. The sentence states the factor that is
+/// not configured and the user it is not configured for, and no value of either
+/// the request or this emulator's state appears in it.
+pub const SOFTWARE_TOKEN_MFA_NOT_CONFIGURED_MESSAGE: &str =
+    "Software token MFA has not been configured for this user.";
+
+impl User {
     /// The time step whose one-time password `user_code` is, for the
     /// authenticator this user associated a private key for as of `at`, and
     /// `None` for a code that key emits in no step of the window — a user that
@@ -274,6 +296,25 @@ impl User {
         self.software_token_key
             .as_ref()
             .and_then(|key| key.emitting_step(user_code, at))
+    }
+
+    /// Whether the one-time password of the time step `step` is one this user's
+    /// software token has already SPENT ([`User::software_token_spent_step`]):
+    /// the step recorded as spent and every step before it, since a password
+    /// older than the last one accepted is at least as used up as that one.
+    pub fn software_token_step_spent(&self, step: u64) -> bool {
+        self.software_token_spent_step
+            .is_some_and(|spent| step <= spent)
+    }
+
+    /// Record the one-time password of the time step `step` as SPENT by this
+    /// user's software token, keeping the LATEST step spent
+    /// ([`User::software_token_spent_step`]).
+    pub fn spend_software_token_step(&mut self, step: u64) {
+        self.software_token_spent_step = Some(match self.software_token_spent_step {
+            Some(spent) => spent.max(step),
+            None => step,
+        });
     }
 
     /// Whether this user holds a software token at all: a registered
@@ -299,7 +340,7 @@ impl User {
     /// private key a presented one-time password is checked against — a new
     /// setup mints its own ([`ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::associate_software_token`]) —
     /// and the time step that key spent
-    /// ([`User::software_token_authenticated_step`]), which belongs to a key
+    /// ([`User::software_token_spent_step`]), which belongs to a key
     /// nothing reads from any more.
     ///
     /// A factor the user can no longer receive is not one it has activated, so
@@ -307,14 +348,16 @@ impl User {
     /// it does ([`User::set_mfa_preference`]) — and a factor that is not
     /// activated is not one the user prefers, so a preference for it goes with
     /// it. A user that holds no software token is left untouched, its
-    /// `UserLastModifiedDate` included: there was nothing to delete.
+    /// `UserLastModifiedDate` included: there was nothing to delete, which the
+    /// `false` this reports is what the caller is refused for
+    /// ([`SOFTWARE_TOKEN_MFA_NOT_CONFIGURED_MESSAGE`]).
     pub fn delete_software_token(&mut self, now: SystemTime) -> bool {
         if !self.holds_software_token() {
             return false;
         }
         self.software_token_registered = false;
         self.software_token_key = None;
-        self.software_token_authenticated_step = None;
+        self.software_token_spent_step = None;
         self.mfa_setting_list
             .retain(|setting| setting != SOFTWARE_TOKEN_MFA_SETTING);
         if self.preferred_mfa_setting.as_deref() == Some(SOFTWARE_TOKEN_MFA_SETTING) {
@@ -425,10 +468,10 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             Some(user) => {
                 user.software_token_key = Some(SoftwareTokenKey::spelled(secret_code));
                 // The key the one-time passwords are read from is a NEW one, so
-                // no step of it has authenticated anything yet: what the user's
-                // previous key spent is not spent on this one
-                // ([`User::software_token_authenticated_step`]).
-                user.software_token_authenticated_step = None;
+                // no step of it has been spent yet: what the user's previous key
+                // spent is not spent on this one
+                // ([`User::software_token_spent_step`]).
+                user.software_token_spent_step = None;
                 true
             }
             None => false,
@@ -444,12 +487,24 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// (`VerifySoftwareToken` in this service's model), which is the delivery
     /// configuration TOTP MFA is delivered with
     /// ([`User::holds_mfa_delivery_config`]), so from here the user can activate
-    /// `SOFTWARE_TOKEN_MFA`. The registration proves the authenticator holds the
-    /// key rather than authenticating a sign-in, so the code it presents is not
-    /// one of the sign-in passwords a later challenge response may not reuse
-    /// ([`User::software_token_authenticated_step`]). Any other code registers
-    /// nothing and leaves the user exactly as it was, so the setup can be
-    /// completed with the next code the authenticator shows.
+    /// `SOFTWARE_TOKEN_MFA`. Any other code registers nothing and leaves the
+    /// user exactly as it was, so the setup can be completed with the next code
+    /// the authenticator shows, and a user that has associated no key at all
+    /// holds no software token to verify ([`SoftwareTokenRegistration`]).
+    ///
+    /// The presented code is neither refused as SPENT nor spent itself here:
+    /// this call proves possession of the key rather than authenticating a
+    /// sign-in — it mints no token and moves no sign-in forward — so the one use
+    /// a time step's password is good for is the sign-in it completes
+    /// ([`User::software_token_spent_step`], which the challenge responses that
+    /// DO authenticate with a code write), and the authenticator a setup just
+    /// registered can complete the sign-in that asked for the setup. The error a
+    /// used-up password earns, `ExpiredCodeException`, is one this operation's
+    /// model does not declare
+    /// (`smithy_query(query="operation",operation="VerifySoftwareToken")` lists
+    /// `CodeMismatchException`, `EnableSoftwareTokenMFAException`,
+    /// `SoftwareTokenMFANotFoundException` and the rest, and no expired-code
+    /// error), so that refusal belongs to those responses alone.
     pub fn register_software_token(
         &mut self,
         caller: &SoftwareTokenCaller,
@@ -462,7 +517,10 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         else {
             return SoftwareTokenRegistration::UserGone;
         };
-        if !user.software_token_emits(user_code, now) {
+        if user.software_token_key.is_none() {
+            return SoftwareTokenRegistration::NotAssociated;
+        }
+        if user.software_token_step_of(user_code, now).is_none() {
             return SoftwareTokenRegistration::CodeMismatch;
         }
         user.software_token_registered = true;

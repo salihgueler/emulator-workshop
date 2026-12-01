@@ -226,19 +226,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // The canned ACL this write names has to be one the `ACL` member publishes. The
-        // value is judged HERE rather than at the boundary because the refusal carries
-        // members of its own — see [`crate::service::wire::rejected_canned_acl`], which is
-        // where the request's own header is read, and
-        // `crate::scaffolded::Scaffolded::invalid_canned_acl`, which is the envelope S3
-        // answers it with. The set is the BUCKET canned ACLs, read off this operation's own
-        // member.
+        // The canned ACL this write names has to be one a BUCKET accepts. The value is judged
+        // HERE rather than at the boundary because the refusal carries members of its own —
+        // see [`crate::service::wire::rejected_canned_acl`], which is where the request's own
+        // header is read, and `crate::scaffolded::Scaffolded::invalid_canned_acl`, which is
+        // the envelope S3 answers it with. The set is the BUCKET canned ACLs
+        // ([`crate::state::is_bucket_canned_acl`]), read off this operation's own member.
         if let Some(value) = crate::service::wire::rejected_canned_acl(
             ctx.parts(),
             super::types::PUT_BUCKET_ACL_INPUT_SCHEMA,
         ) {
             return Err(crate::scaffolded::Scaffolded::invalid_canned_acl(value));
         }
+
+        // An ACCEPTED value the member's own enum does not publish — the bucket row of the
+        // published table the enum omits — is withheld from the codec with every other
+        // unpublished one, so it is put back on the member it travels in and read from there
+        // like any other canned ACL.
+        let mut input = input;
+        if let Some(canned) = crate::service::wire::withheld_canned_acl(
+            ctx.parts(),
+            super::types::PUT_BUCKET_ACL_INPUT_SCHEMA,
+        ) {
+            input.acl = Some(canned.to_string());
+        }
+        let input = input;
 
         // Everything else this write needs is in its deserialized input: the canned ACL, the
         // five grant headers and the expected owner all travel as members. `ContentMD5`
@@ -252,11 +264,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // denied)" — `PutBucketAclRequest$ExpectedBucketOwner`, judged the way
         // `PutBucketVersioning` judges it: this emulator serves one account, so that
         // account owns every bucket it holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 ACCESS_DENIED_CODE,
                 ACCESS_DENIED_STATUS,
@@ -295,14 +306,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "If your bucket uses the bucket owner enforced setting for S3 Object Ownership,
         // ACLs are disabled and no longer affect permissions. … Requests to set ACLs or
         // update ACLs fail and return the AccessControlListNotSupported error code" (this
-        // operation's own documentation).
-        if bucket.acls_disabled() {
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                crate::state::ACL_NOT_SUPPORTED_CODE,
-                ACL_REFUSAL_STATUS,
-                crate::state::ACL_NOT_SUPPORTED_MESSAGE,
-            ));
-        }
+        // operation's own documentation) — a precondition of the BUCKET, judged AFTER the
+        // Block Public Access guardrail below, exactly as `PutObjectAcl` judges it: a public
+        // ACL is denied for being public whether or not ACLs are disabled on the bucket.
+        let acls_disabled = bucket.acls_disabled();
 
         // Both the ACL the request names and the published rules it is judged against are
         // decided BEFORE anything is written, so a refused put leaves the bucket's current
@@ -312,7 +319,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // Block Public Access: with `BlockPublicAcls` on, S3 "causes the following
         // behavior: PUT Bucket ACL and PUT Object ACL calls fail if the specified ACL is
-        // public" (`PublicAccessBlockConfiguration$BlockPublicAcls`). The setting is in force
+        // public" (`PublicAccessBlockConfiguration$BlockPublicAcls`). It is a GUARDRAIL over
+        // the ACL the request names — an authorization decision, taken ahead of the bucket's
+        // Object Ownership precondition, so the caller is told what really prevented the call
+        // rather than that the bucket takes no ACLs. The setting is in force
         // when it is on in the BUCKET's own configuration or in the one the owning ACCOUNT
         // carries ([`crate::state::settings_in_force`]). The refusal is
         // `AccessDenied` — the guardrail denies the call, naming the principal, the action,
@@ -330,6 +340,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     PUT_BUCKET_ACL_ACTION,
                     &crate::state::bucket_arn(&input.bucket),
                 ),
+            ));
+        }
+
+        if acls_disabled {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::ACL_NOT_SUPPORTED_CODE,
+                ACL_REFUSAL_STATUS,
+                crate::state::ACL_NOT_SUPPORTED_MESSAGE,
             ));
         }
 
@@ -491,15 +509,17 @@ fn requested_grants(
     }
 
     if let Some(canned) = input.acl.as_deref() {
-        // `ACL` targets the `BucketCannedACL` enum, so the boundary has already refused a
-        // value outside `BUCKET_CANNED_A_C_L_VALUES` before this handler ran; the refusal
-        // below is what keeps that true if the expansion table and the enum ever part.
+        // The boundary has already withheld an `x-amz-acl` outside the set a BUCKET accepts
+        // ([`crate::state::is_bucket_canned_acl`]) before this handler ran; the refusal
+        // below is what keeps that true if the expansion table and that set ever part.
         return crate::state::canned_acl_grants(canned).ok_or_else(|| {
             crate::scaffolded::Scaffolded::unmodeled(
                 crate::state::INVALID_ARGUMENT_CODE,
                 crate::state::INVALID_ARGUMENT_STATUS,
                 format!(
-                    "x-amz-acl must name one of {BUCKET_CANNED_A_C_L_VALUES:?}, got {canned:?}"
+                    "x-amz-acl must name one of {BUCKET_CANNED_A_C_L_VALUES:?} or {:?}, got \
+                     {canned:?}",
+                    crate::state::LOG_DELIVERY_WRITE_ACL
                 ),
             )
         });
@@ -507,7 +527,7 @@ fn requested_grants(
 
     // No canned ACL, no grant header and no body: the request names no ACL at all, so
     // there is nothing to set. S3 answers a request that carries no document where one is
-    // required with `MissingRequestBodyError` ("Request body is empty", HTTP 400).
+    // required with `MissingRequestBodyError` ("Request Body is empty", HTTP 400).
     Err(crate::scaffolded::Scaffolded::unmodeled(
         crate::state::MISSING_REQUEST_BODY_CODE,
         ACL_REFUSAL_STATUS,

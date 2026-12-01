@@ -5,8 +5,9 @@
 //! `ResourceArn` names, leaving every other key alone, and answers an empty body.
 //!
 //! The mirror of `tag_resource`: both resolve the ARN through
-//! [`crate::state::resolve_resource_arn`] and edit the one tag set the table holds,
-//! which `list_tags_of_resource` reports.
+//! [`crate::state::resolve_resource_arn`] and edit the one tag set that resource holds
+//! — a table's own, or its stream's ([`crate::state::Table::tag_set_mut`]) — which
+//! `list_tags_of_resource` reports.
 //!
 //! The removal is ASYNCHRONOUS, as the doc below says: it leaves the resource with the
 //! remaining set at once, and the eventually consistent reader sees that set one
@@ -188,21 +189,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let now = ::std::time::SystemTime::now();
         let state = crate::state::service_state(&*self.engine).ok_or_else(store_unavailable)?;
 
+        // A tag removal states the keys it removes in a list, so a list with no entries
+        // states no removal: it is refused as INPUT, ahead of the selector the request
+        // addressed a resource by — the list is empty whatever that selector turns out to
+        // name, and a caller told its ARN is wrong would fix the wrong member
+        // ([`crate::state::check_tag_entries_stated`]).
+        crate::state::check_tag_entries_stated(
+            crate::state::TAG_KEY_LIST_ENTRY,
+            input.tag_keys.len(),
+        )
+        .map_err(lift)?;
+
         // The ARN is this operation's whole selector, and it must address a table of
         // the endpoint this request reached — the region it is signed for.
         let resource = crate::state::resolve_resource_arn(
             &input.resource_arn,
             &crate::state::request_region(ctx.parts()),
-        )
-        .map_err(lift)?;
-
-        // A tag removal states the keys it removes in a list, so a list with no entries
-        // states no removal: it is refused as INPUT, before the resource it addressed is
-        // looked up, whichever resource that would have been
-        // ([`crate::state::check_tag_entries_stated`]).
-        crate::state::check_tag_entries_stated(
-            crate::state::TAG_KEY_LIST_ENTRY,
-            input.tag_keys.len(),
         )
         .map_err(lift)?;
 
@@ -245,13 +247,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         }
-        // Exactly the keys named go, and a key the table does not carry is nothing to
+        // Exactly the keys named go, and a key the resource does not carry is nothing to
         // remove — so repeating the call changes nothing further. What is left becomes
         // visible to `ListTagsOfResource` one propagation span later: "The application
         // or removal of tags using TagResource and UntagResource APIs is eventually
-        // consistent" (this operation's own doc above).
+        // consistent" (this operation's own doc above). The set is the one the ARN
+        // addressed — the table's own, or its stream's
+        // ([`crate::state::Table::tag_set_mut`]).
         table
-            .tags
+            .tag_set_mut(&resource)
+            .map_err(lift)?
             .remove(input.tag_keys.iter().map(String::as_str), now);
 
         Ok(UntagResourceOutput)

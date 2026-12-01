@@ -141,16 +141,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let _ = ctx;
         let store = state.lock();
 
-        // Whether the `Id` could be an identifier of THIS resource kind is decided before the
-        // control is resolved, exactly as the control's own read decides it: a value this
-        // account holds as a resource of another kind of the `E`-form family was issued for
-        // THAT kind, so it is the identifier this operation reports it cannot read, and every
-        // other unresolved value is the control that is absent
-        // ([`crate::state::ComAmazonawsCloudfrontCloudfront20200531State::unresolved_origin_access_control`]).
+        // "The unique identifier of the origin access control": one written in the alphabet
+        // CloudFront writes an entity identifier in is resolved against the STORE, and an `Id`
+        // the account holds no control under is the control that is absent; a value written
+        // outside that alphabet was never an identifier of this mint, so it is the identifier
+        // this route reports it cannot read
+        // ([`crate::state::unresolved_origin_access_control_id`] words both), exactly as the
+        // control's own read reports them.
         let Some(stored) = store.origin_access_control(&input.id) else {
             return Err(
                 GetOriginAccessControlConfigErrorModeled::NoSuchOriginAccessControl(
-                    store.unresolved_origin_access_control(&input.id),
+                    crate::state::unresolved_origin_access_control_id(&input.id),
                 )
                 .into(),
             );

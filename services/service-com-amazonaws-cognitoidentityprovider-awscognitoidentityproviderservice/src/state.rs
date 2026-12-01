@@ -88,13 +88,31 @@ mod mfa_challenge;
 /// user's second factor: the device SRP exchange and the credentials it runs
 /// over.
 mod device_auth;
+/// The secure-remote-password sign-in of a user: the exchange that proves the
+/// caller holds the stored password, and what the sign-in owes once it is
+/// proved.
+mod user_srp_auth;
+/// The Secure Remote Password exchange both of this service's SRP legs run: the
+/// group it runs over, its key schedule, and the claim it checks.
+mod srp;
 mod feature_plan;
 /// Why a value presented as an `AccessToken` that no issuance record resolves is
 /// refused: whether its signature fails to check out against the key set the pool it
 /// names publishes, or it is no signed token of this service at all.
 mod access_token_signature;
+/// The one sentence this service refuses an absent required parameter with,
+/// read by every operation that reports one.
+mod missing_parameter;
+/// The NAME a user pool's hosted domain may take: the two forms a `Domain` value has, and
+/// which of them each request is held to.
+mod domain_name;
+/// The four fixed authentication context class reference levels a user pool
+/// reports, and the name each one carries for a pool that overrides none.
+mod acr_levels;
 pub use access_token_signature::*;
+pub use acr_levels::*;
 pub use device_auth::*;
+pub use domain_name::*;
 pub use feature_plan::*;
 pub use attributes::*;
 pub use client_preconditions::*;
@@ -104,6 +122,7 @@ pub use csv_header::*;
 pub use presented_tokens::*;
 pub use identity_providers::*;
 pub use mfa_challenge::*;
+pub use missing_parameter::*;
 pub use openid_discovery::*;
 pub use pool_preconditions::*;
 pub use pool_region_role::*;
@@ -119,6 +138,7 @@ pub use tokens::*;
 pub use user_import::*;
 pub use user_import_role::*;
 pub use user_pool::*;
+pub use user_srp_auth::*;
 pub use users::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -396,7 +416,15 @@ pub const ADMIN_AUTH_FLOW_NOT_ENABLED_MESSAGE: &str = "Auth flow not enabled for
 /// unauthenticated caller can provoke, carries no identifier of the app client
 /// it was sent to. The administrative sign-in's own wording is
 /// [`ADMIN_AUTH_FLOW_NOT_ENABLED_MESSAGE`].
+///
+/// Amazon Cognito does not word this refusal identically for every flow, so the
+/// sentence each flow earns is the one measured for IT: the
+/// secure-remote-password flow is refused with "<flow> is not enabled for the
+/// client." and every other flow with "<flow> flow not enabled for this client".
 pub fn auth_flow_not_enabled_message(auth_flow: &str) -> String {
+    if auth_flow == USER_SRP_AUTH_FLOW {
+        return format!("{auth_flow} is not enabled for the client.");
+    }
     format!("{auth_flow} flow not enabled for this client")
 }
 
@@ -558,35 +586,36 @@ pub const MISSING_REQUIRED_SCOPES_MESSAGE: &str = "Access Token does not have re
 pub const ACCESS_TOKEN_REVOKED_MESSAGE: &str = "Access Token has been revoked";
 
 /// The message a challenge response owes a `Session` that does not belong to the request
-/// it arrived on: one started for another pool or app client, one naming another user than
+/// it arrived on: one the pool issued for another app client, one naming another user than
 /// the response does, or one whose challenge the stored user no longer owes.
 ///
-/// It reports that the session resolves no challenge THIS request can answer and names
-/// nothing of the request, so the refusal is the same whichever of those it was — a value
-/// this emulator never handed out among them — and it is told apart from the replay of a
-/// spent session ([`SESSION_ALREADY_USED_MESSAGE`]) and from a closed validity window
+/// It reports that the session cannot be used by the app client and user THIS request
+/// presents, and names nothing of the request, so the refusal is the same whichever of
+/// those it was — and it is told apart from a value the pool never issued at all
+/// ([`CHALLENGE_SESSION_MISMATCH_MESSAGE`]), from the replay of a spent session
+/// ([`SESSION_ALREADY_USED_MESSAGE`]) and from a closed validity window
 /// ([`SESSION_EXPIRED_MESSAGE`]).
 ///
-/// It is the sentence the SOFTWARE-TOKEN registration operations word such a session
-/// with; a CHALLENGE RESPONSE words it as a code/session mismatch instead
-/// ([`CHALLENGE_SESSION_MISMATCH_MESSAGE`]).
+/// It is the sentence the SOFTWARE-TOKEN registration operations word a session of
+/// another exchange with, and a CHALLENGE RESPONSE words a session bound elsewhere with
+/// ([`resolve_challenge_session`]).
 pub const SESSION_NOT_FOR_THIS_REQUEST_MESSAGE: &str = "Invalid session for the user.";
 
-/// The message a challenge response owes a `Session` that resolves no outstanding
-/// challenge of its own: a value this service never handed out, one started for another
-/// pool or app client, or one started for another user than the response names.
+/// The message a challenge response owes a `Session` value the pool it names NEVER issued,
+/// so that it resolves no challenge of any app client of that pool.
 ///
 /// A challenge response authenticates with the PAIR of the session and the response
-/// parameters the challenge requires, so a pair whose session half resolves no
-/// outstanding challenge is refused as the pair failing rather than as a session state
-/// this service can report: `CodeMismatchException` is "thrown if the provided code
-/// doesn't match what the server was expecting" and the model gives it HTTP 400 on both
-/// response operations
+/// parameters the challenge requires, so a pair whose session half resolves nothing at
+/// all is refused as the pair failing rather than as a session this service can report
+/// anything about: `CodeMismatchException` is "thrown if the provided code doesn't match
+/// what the server was expecting" and the model gives it HTTP 400 on both response
+/// operations
 /// (`smithy_query(query="operation",operation="AdminRespondToAuthChallenge,RespondToAuthChallenge")`).
 /// The sentence names code and session together and carries no value from the request, so
-/// every such refusal carries it in full; a session this service DID hand out for this
-/// request and has since spent ([`SESSION_ALREADY_USED_MESSAGE`]) or expired
-/// ([`SESSION_EXPIRED_MESSAGE`]) is a state of that session and keeps its own wording.
+/// every such refusal carries it in full; a session the pool DID issue is reported on its
+/// binding ([`SESSION_NOT_FOR_THIS_REQUEST_MESSAGE`]) or, where it is this request's own,
+/// on its state — spent ([`SESSION_ALREADY_USED_MESSAGE`]) or expired
+/// ([`SESSION_EXPIRED_MESSAGE`]).
 pub const CHALLENGE_SESSION_MISMATCH_MESSAGE: &str = "Invalid code/session provided";
 
 /// The message a challenge response owes a `Session` this emulator handed out
@@ -1627,7 +1656,28 @@ pub struct ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceS
     /// against the session rather than against the device
     /// ([`Self::start_device_auth_exchange`] drops the ones whose session is
     /// gone).
+    ///
+    /// BOUNDED, like every store a caller can grow: that drop leaves at most one
+    /// entry per STORED session, so this map is held inside the sessions' own
+    /// ceiling `MAX_AUTH_SESSIONS` — a repeated challenge cannot grow it past
+    /// the sessions it belongs to, which `start_session` evicts down to that
+    /// ceiling. The enforcement is at the growth site in
+    /// `crate::state::device_auth`.
     pub device_auth_exchanges: HashMap<String, DeviceSrpExchange>,
+    /// The user SRP exchanges in flight ([`UserSrpExchange`]), keyed by the
+    /// `SECRET_BLOCK` the `PASSWORD_VERIFIER` challenge each was served in: the
+    /// continuation of that challenge is the block itself, which the response
+    /// echoes, so an exchange is held against the block rather than against a
+    /// session token or the user
+    /// ([`Self::start_user_srp_exchange`] drops the ones whose window has
+    /// closed).
+    ///
+    /// BOUNDED, like every store a caller can grow: that same writer evicts the
+    /// oldest past its ceiling (`MAX_USER_SRP_EXCHANGES`, which is
+    /// `MAX_AUTH_SESSIONS` — one sign-in starts one of either), so a repeated
+    /// sign-in cannot grow it without limit. The ceiling and the eviction are at
+    /// the growth site in `crate::state::user_srp_auth`.
+    pub user_srp_exchanges: HashMap<String, UserSrpExchange>,
     /// Every token this emulator issued, keyed by the token string, so a later
     /// operation can resolve a token back to the stored user.
     pub issued_tokens: HashMap<String, TokenRecord>,
@@ -2603,10 +2653,12 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// `DEVICE_KEY` this user already holds — that device is recognized, and only
     /// its last-authenticated instant moves. Anything else is an unrecognized
     /// device: a device is stored for the user and its key, beside the pool's
-    /// device group key, is what the caller gets back. A key the user does not
-    /// hold — another user's, or one nothing minted — is unrecognized by this
-    /// user pool for this user, so it is answered the same way as none at all
-    /// rather than refusing the sign-in the first factor already passed.
+    /// device group key, is what the caller gets back. A sign-in that presented a
+    /// key naming no device of this user on a pool that remembers devices never
+    /// reaches here: it is refused as the device that does not exist
+    /// ([`UserPool::registers_no_presented_device`]), so the device minted here
+    /// is the one of a sign-in that presented NO key, or of a pool that remembers
+    /// no devices and reports nothing for it either way.
     ///
     /// The stored device is NOT confirmed yet: `ConfirmDevice` is what confirms
     /// it and decides whether it is remembered.
@@ -2658,15 +2710,19 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
             .retain(|_, r| !(r.user_pool_id == user_pool_id && r.username == username));
     }
 
-    /// Revoke every token this emulator issued to `username` in `user_pool_id`,
-    /// and forget its outstanding challenge sessions.
+    /// Revoke every token this emulator issued to `username` in `user_pool_id`.
     ///
     /// A revoked record stays stored and stays refused: the token checks reject a
     /// revoked token wherever one is presented, so a token a caller still holds
     /// authorizes nothing after the user it names is deactivated.
+    ///
+    /// An OUTSTANDING challenge session is not a token this service issued to the
+    /// user, so it is left where it stands: the stored session is what tells a
+    /// response naming it apart from a value this service never issued, and
+    /// whether the user it was started for may still sign in is read when that
+    /// response resolves it
+    /// ([`ChallengeSessionRefusal::UserCannotSignIn`]).
     pub fn revoke_user_tokens(&mut self, user_pool_id: &str, username: &str) {
-        self.auth_sessions
-            .retain(|_, s| !(s.user_pool_id == user_pool_id && s.username == username));
         for record in self.issued_tokens.values_mut() {
             if record.user_pool_id == user_pool_id && record.username == username {
                 record.revoked = true;
@@ -3819,9 +3875,9 @@ pub enum AttributeUpdateRefusal {
     /// breaks, for a client to fix the request from, and names no stored value.
     Invalid(String),
     /// The submitted value of the named attribute is one another user of the
-    /// pool already holds as its alias ([`UserPool::alias_taken`]) and which no
-    /// verified flag can take away from that user, so the two would both answer
-    /// to it.
+    /// pool already answers to or is identified by
+    /// ([`UserPool::names_another_user`]) and which no verified flag can take
+    /// away from that user, so the two would both answer to it.
     AliasTaken(String),
 }
 
@@ -3905,6 +3961,11 @@ pub enum SchemaValidationFinding {
     /// (`SchemaAttributeType.Required`), so it has to keep a value: the blank
     /// value the request submitted for it would delete it.
     RequiredNotDeletable,
+    /// The pool's schema declares the attribute `Number`
+    /// (`SchemaAttributeType.AttributeDataType`) and no number could be read out
+    /// of the submitted value at all, so there is no value of that attribute to
+    /// store and no declared bound to compare it against.
+    UnparseableNumber,
 }
 
 impl SchemaValidationFinding {
@@ -3916,6 +3977,7 @@ impl SchemaValidationFinding {
             Self::OutsideDeclaredBound(sentence) => sentence.as_str(),
             Self::NotABoolean => "The attribute is not a valid boolean.",
             Self::RequiredNotDeletable => "Required attribute cannot be deleted.",
+            Self::UnparseableNumber => "Unable to parse the number",
         }
     }
 }
@@ -3947,100 +4009,6 @@ pub fn undetermined_attribute_type_message(attribute_name: &str) -> String {
     format!(
         "Invalid user attributes: Type for attribute {{{attribute_name}}} could not be determined"
     )
-}
-
-/// A new user pool with `name` in `region`, with every configuration default
-/// filled in and `signing_keys` as the key pairs its tokens are signed with. The
-/// caller stores it under [`UserPool::id`].
-///
-/// `issuer_endpoint` is the address of THIS emulator the pool publishes its token
-/// issuer on ([`issuer_endpoint_authority`], which reads it off the request being
-/// served): the issuer is a URL a relying party fetches later, so it is settled
-/// once, here, and never re-derived from the endpoint a later read happened to
-/// reach.
-///
-/// The keys are passed IN rather than minted here: generating them is
-/// milliseconds of CPU per key ([`PoolSigningKeys::generate`]), so the caller
-/// runs that on the blocking pool and only after the store's own bound has
-/// admitted the pool.
-///
-/// The pool's SAML signing certificate IS issued here, once its id is settled:
-/// the certificate is issued to the SAML entity id that id implies, over the
-/// pool's own signing key — the RSA key pair its key set publishes — so the
-/// certificate and that document describe one key pair.
-pub fn new_user_pool(
-    name: String,
-    region: &str,
-    now: SystemTime,
-    signing_keys: PoolSigningKeys,
-    issuer_endpoint: Option<String>,
-) -> UserPool {
-    let region = sanitize_region(region);
-    let id = new_pool_id(&region);
-    let arn = ::engine::emulator_arn(SIGNING_NAME, &region, &format!("userpool/{id}"));
-    let mut pool = UserPool {
-        id,
-        name,
-        arn,
-        region,
-        creation_date: now,
-        last_modified_date: now,
-        policies: effective_policies(None),
-        lambda_config: effective_lambda_config(None),
-        mfa_configuration: effective_mfa_configuration(None),
-        deletion_protection: effective_deletion_protection(None),
-        user_pool_tier: DEFAULT_USER_POOL_TIER.to_string(),
-        username_attributes: Vec::new(),
-        alias_attributes: Vec::new(),
-        auto_verified_attributes: Vec::new(),
-        schema: effective_schema(None),
-        admin_create_user_config: effective_admin_create_user_config(None),
-        username_configuration: None,
-        device_configuration: None,
-        email_configuration: effective_email_configuration(None),
-        sms_configuration: None,
-        verification_message_template: effective_verification_message_template(None),
-        account_recovery_setting: None,
-        user_attribute_update_settings: effective_user_attribute_update_settings(None),
-        user_pool_add_ons: None,
-        key_configuration: effective_key_configuration(None),
-        issuer_configuration: effective_issuer_configuration(None),
-        issuer_endpoint,
-        acr_configuration: None,
-        sms_authentication_message: None,
-        software_token_mfa_configuration: None,
-        email_mfa_configuration: None,
-        web_authn_configuration: None,
-        log_configurations: Vec::new(),
-        tags: HashMap::new(),
-        domain: None,
-        custom_domain: None,
-        replicas: BTreeMap::new(),
-        clients: HashMap::new(),
-        users: HashMap::new(),
-        groups: BTreeMap::new(),
-        resource_servers: BTreeMap::new(),
-        identity_providers: BTreeMap::new(),
-        terms: BTreeMap::new(),
-        managed_login_branding: BTreeMap::new(),
-        ui_customizations: BTreeMap::new(),
-        user_import_jobs: BTreeMap::new(),
-        // A pool's token-signing keys exist from the moment the pool does, as on
-        // AWS, so its key set is publishable before anything signs in: one key
-        // pair per token type, minted by the caller before the pool is built and
-        // never again.
-        signing_keys,
-        // Issued below, once the pool's id — the name the certificate is issued
-        // to — is settled.
-        saml_signing_certificate: None,
-        device_group_key: new_device_group_key(),
-        risk_configuration: None,
-    };
-    // A pool's SAML signing certificate exists from the moment the pool does, as
-    // on AWS: `GetSigningCertificate` answers one for a pool nothing has
-    // federated yet, and the pool keeps the certificate it was issued.
-    pool.issue_saml_signing_certificate();
-    pool
 }
 
 /// The region the request was signed for, or [`DEFAULT_REGION`] when it carries
@@ -4146,11 +4114,15 @@ pub fn user_pool_arn_parts(arn: &str) -> Option<(&str, &str)> {
     Some((region, user_pool_id))
 }
 
-/// A fresh CloudFront endpoint for a custom domain: `<distribution>.cloudfront.net`,
-/// the form AWS reports as "The fully-qualified domain name (FQDN) of the Amazon
-/// CloudFront distribution" (`CreateUserPoolDomain.CloudFrontDomain`) and the
-/// value a caller's alias record has to point at. A CloudFront distribution
-/// domain is `d` followed by 13 lowercase alphanumerics.
+/// A fresh CloudFront endpoint: `<distribution>.cloudfront.net`, the form AWS
+/// reports as "The fully-qualified domain name (FQDN) of the Amazon CloudFront
+/// distribution" (`CreateUserPoolDomain.CloudFrontDomain`) and the value a
+/// caller's alias record has to point at. A CloudFront distribution domain is
+/// `d` followed by 13 lowercase alphanumerics.
+///
+/// Minted for each distribution this service reports: the one that fronts a
+/// pool's hosted UI assets ([`UserPool::hosted_ui_asset_distribution`]), and the
+/// one a CUSTOM domain provisions of its own.
 fn new_cloud_front_domain() -> String {
     format!("d{}.cloudfront.net", random_token(13))
 }
@@ -4220,18 +4192,22 @@ pub const HOSTED_LOGO_FILE: &str = "assets/login_logo.png";
 /// `user_pool_id`: `UICustomizationType.ImageUrl`, "A URL path to the hosted
 /// logo image of your UI customization".
 ///
-/// AWS serves it from the content delivery network that fronts the classic
-/// hosted UI. This emulator provisions none, so the locator names the image on
-/// the endpoint THIS REQUEST ARRIVED AT, which this service serves itself (see
-/// `crate::service`) — a URL a caller can fetch the stored bytes from, rather
-/// than one pointing at the real service. A request that names no host of its
-/// own gets no locator at all.
+/// A URL a BROWSER then fetches, so it is rooted at the endpoint of this
+/// emulator the request being served reached
+/// ([`reached_endpoint_authority`]) — this emulator serves the stored bytes on
+/// that same path itself (see `crate::service`), so the locator leads back to
+/// where the caller is already talking. A caller that resolves AWS's own
+/// hostnames reaches no endpoint of this emulator and is published the
+/// CloudFront distribution that fronts the POOL's hosted UI assets
+/// ([`UserPool::hosted_ui_asset_distribution`]) instead, which is the authority
+/// AWS itself publishes there
+/// ([`UserPool::to_ui_customization_type`] chooses between the two).
 ///
-/// `host` is taken only when it LOOKS like a `host[:port]`, so a caller cannot
-/// get a string of its own into the value this service reports.
-pub fn hosted_logo_url(host: &str, user_pool_id: &str, client_id: &str) -> Option<String> {
-    is_host_shaped(host)
-        .then(|| format!("https://{host}/{user_pool_id}/{client_id}/{HOSTED_LOGO_FILE}"))
+/// `asset_host` is taken only when it LOOKS like a `host[:port]`, so no locator
+/// is published with an empty or invented authority.
+pub fn hosted_logo_url(asset_host: &str, user_pool_id: &str, client_id: &str) -> Option<String> {
+    is_host_shaped(asset_host)
+        .then(|| format!("https://{asset_host}/{user_pool_id}/{client_id}/{HOSTED_LOGO_FILE}"))
 }
 
 /// The path segment under a level's CSS VERSION that the classic hosted UI
@@ -4245,26 +4221,26 @@ pub const HOSTED_CSS_FILE: &str = "assets/CSS/custom-css.css";
 /// hosted UI customization reports beside the `CSSVersion` it is published
 /// under.
 ///
-/// AWS publishes the stylesheet under the asset host that fronts the classic
-/// hosted UI, per pool, per app client and per CSS version. This emulator
-/// provisions no such host, so — exactly as the logo locator does
-/// ([`hosted_logo_url`]) — the URL names the document on the endpoint THIS
-/// REQUEST ARRIVED AT, which this service serves itself (see `crate::service`),
-/// and the version it names is the one the stored document was minted under, so
-/// a locator handed out before a later write still names the document it was
-/// handed out for. A request that names no host of its own gets no locator at
-/// all.
+/// The stylesheet is published per pool, per app client and per CSS version,
+/// and — exactly as the logo locator does ([`hosted_logo_url`]) — the URL is
+/// rooted at the endpoint of this emulator the request being served reached
+/// ([`reached_endpoint_authority`]), falling back to the CloudFront
+/// distribution that fronts the POOL's hosted UI assets for the caller that
+/// reaches no endpoint of this emulator. The version it names is the one the
+/// stored document was minted under, so a locator handed out before a later
+/// write still names the document it was handed out for, and this emulator
+/// serves that document on the same path itself (see `crate::service`).
 ///
-/// `host` is taken only when it LOOKS like a `host[:port]`, so a caller cannot
-/// get a string of its own into the value this service reports.
+/// `asset_host` is taken only when it LOOKS like a `host[:port]`, so no locator
+/// is published with an empty or invented authority.
 pub fn hosted_css_url(
-    host: &str,
+    asset_host: &str,
     user_pool_id: &str,
     client_id: &str,
     css_version: &str,
 ) -> Option<String> {
-    (is_host_shaped(host) && is_css_version_shaped(css_version)).then(|| {
-        format!("https://{host}/{user_pool_id}/{client_id}/{css_version}/{HOSTED_CSS_FILE}")
+    (is_host_shaped(asset_host) && is_css_version_shaped(css_version)).then(|| {
+        format!("https://{asset_host}/{user_pool_id}/{client_id}/{css_version}/{HOSTED_CSS_FILE}")
     })
 }
 
@@ -4295,14 +4271,15 @@ pub fn request_host(ctx: &smithy_server_runtime::OperationContext<'_>) -> Option
         .map(ToString::to_string)
 }
 
-/// Whether `host` is a non-empty `host[:port]` of the characters a hostname
-/// carries.
+/// Whether `host` is a non-empty `host[:port]` a locator may be rooted at.
+///
+/// The workspace's one reading of that question
+/// ([`::service_common::data_plane_addressing::is_host_shaped`]), so a locator this service
+/// publishes is rooted at every address form this emulator is reached at — an IPv6 literal,
+/// which RFC 3986 brackets, included — and the readings of which host a request reached
+/// ([`reached_endpoint_authority`]) and of which host a locator may name cannot disagree.
 fn is_host_shaped(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+    ::service_common::data_plane_addressing::is_host_shaped(host)
 }
 
 /// A fresh `ClientId`: 26 characters, satisfying the modelled `^[\w+]+$`.
@@ -4609,12 +4586,12 @@ impl LimitLookupFailure {
 /// Why a requested rate is not one this account can provision for a limit.
 ///
 /// Either the rate is OUTSIDE the account's range for the limit, or it repeats
-/// a rate this account already PROVISIONED for it — a request that would adjust
-/// nothing it had set.
+/// the rate this account has already PROVISIONED for the limit — a request
+/// that would adjust nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateRefusal {
-    /// The requested rate is the rate this account already provisioned for the
-    /// limit, so the request asks for no adjustment of what it set.
+    /// The requested rate is the rate this account has already provisioned for
+    /// the limit, so the request asks for no adjustment at all.
     AlreadyInForce,
     /// The requested rate is below the rate the limit includes, which is the
     /// lowest rate it can hold.
@@ -4624,8 +4601,8 @@ pub enum RateRefusal {
     AboveQuotaCeiling { requested: i32, ceiling: i32 },
 }
 
-/// What a refusal says for a rate this account already provisioned: fixed text
-/// in full, naming neither the rate asked for nor the one it matched.
+/// What a refusal says for a rate this account has already provisioned: fixed
+/// text in full, naming neither the rate asked for nor the one it matched.
 ///
 /// The request carried the rate, and a read of the limit reports the rate in
 /// force, so the sentence states the rule and quotes nothing back.
@@ -4643,9 +4620,9 @@ impl RateRefusal {
     pub fn message(&self) -> String {
         match self {
             // The rate that adjusts nothing states the RULE and no value: the
-            // rate it asked for is the rate this account already provisioned,
-            // so a caller holds both numbers already and neither is quoted
-            // back.
+            // rate it asked for is the rate this account has already
+            // provisioned, so a caller holds both numbers already and neither
+            // is quoted back.
             Self::AlreadyInForce => RATE_ALREADY_IN_FORCE.to_string(),
             // The rate missing the floor states the rate that was asked for and
             // the floor it missed: the floor is the rate the limit includes at
@@ -4751,6 +4728,18 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         }
     }
 
+    /// The rate this account has PROVISIONED for `category`'s limit, in
+    /// requests per second, or `None` while the account has provisioned none.
+    ///
+    /// A limit no adjustment has moved holds no provisioned rate of its own: it
+    /// REPORTS the rate the category includes, because that is the rate Amazon
+    /// Cognito enforces until the account provisions more, which is not the
+    /// same as the account having set it.
+    #[must_use]
+    pub fn provisioned_api_rate(&self, category: &ApiCategory) -> Option<i32> {
+        self.provisioned_api_rates.get(category.name).copied()
+    }
+
     /// The account's Service Quotas ceiling for `category`'s request-rate
     /// limit, in requests per second: the highest rate this account may
     /// provision for it.
@@ -4800,13 +4789,15 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
     /// reads the limit and writes back the rate it reported provisions that
     /// rate, which is what an apply of observed configuration does.
     ///
-    /// The one rate this account cannot ask for is a repeat of a rate it
-    /// already PROVISIONED for the limit: the limit then holds the account's own
-    /// value, and a request for that same value adjusts nothing it set
-    /// ([`RateRefusal::AlreadyInForce`]). A limit nothing has provisioned holds
-    /// no value of this account's to collide with — the rate it reports in force
-    /// is the rate the category includes at no additional cost — so provisioning
-    /// that rate is an ordinary accepted write.
+    /// The one rate this account cannot ask for is the rate it has ALREADY
+    /// PROVISIONED for the limit: that rate is "the current provisioned limit",
+    /// so a request for it adjusts nothing the account itself has set
+    /// ([`RateRefusal::AlreadyInForce`]). A limit the account has provisioned
+    /// NOTHING on has no such rate to repeat — it reports the rate the category
+    /// includes because that is what Amazon Cognito enforces until the account
+    /// provisions more — so the first write of any rate in the range is stored,
+    /// the included rate itself included, which is what an apply of observed
+    /// configuration writes back.
     ///
     /// A rate OUTSIDE the range is refused as well ([`RateRefusal`]), and every
     /// refused call stores nothing, so the limit a later read reports is the one
@@ -4816,14 +4807,11 @@ impl ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState {
         category: &ApiCategory,
         requested: i32,
     ) -> Result<LimitType, RateRefusal> {
-        // What this account PROVISIONED for the limit is compared FIRST, so a
-        // request repeating the account's own value adjusts nothing and is
-        // refused before either bound is considered. The comparison is against
-        // the stored adjustment rather than against the rate a read reports:
-        // while the account has provisioned nothing there is no value of its
-        // own to repeat, and the included rate a read reports is a rate it may
-        // provision like any other in the range.
-        if self.provisioned_api_rates.get(category.name) == Some(&requested) {
+        // The rate the account PROVISIONED is compared FIRST, so a request
+        // repeating it adjusts nothing and is refused before either bound is
+        // considered. A limit standing at the rate it includes has provisioned
+        // none, so nothing is repeated and the write goes through.
+        if self.provisioned_api_rate(category) == Some(requested) {
             return Err(RateRefusal::AlreadyInForce);
         }
         if requested < category.free_rate {

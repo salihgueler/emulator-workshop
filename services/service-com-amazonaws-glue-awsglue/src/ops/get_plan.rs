@@ -5,11 +5,15 @@
 //! This is the ONLY file to touch for this operation.
 //!
 //! Generates the ETL code that performs a mapping: a linear pipeline per target table,
-//! reading the source table out of the Data Catalog, applying the requested mapping to it,
-//! selecting the mapped fields and writing them to the target. The nodes are the ones Glue
-//! codegen emits — `DataSource`, `ApplyMapping`, `SelectFields`, `ResolveChoice`,
-//! `DataSink` — each annotated with its type, its arguments, the name it binds and the
-//! frame it reads, and named `<kind><position>` in one counter across the whole script.
+//! reading the source table out of the Data Catalog, applying the requested mapping to it
+//! and writing the mapped frame to the target. The nodes are the ones Glue codegen emits —
+//! `DataSource`, `ApplyMapping`, `SelectFields`, `ResolveChoice`, `DataSink` — each
+//! annotated with its type, its arguments, the name it binds and the frame it reads, and
+//! named `<kind><position>` in one counter across the whole script. A pipeline carries only
+//! the nodes its DESTINATION calls for: the mapped fields are selected and their types
+//! resolved where the destination is a catalog TABLE, whose stored schema the written frame
+//! has to match, and a write to a `Location`, which holds no schema of its own, takes the
+//! mapped frame as it is.
 //!
 //! The plan is computed from the STORED table definitions: every table the request names
 //! is resolved in the Data Catalog, the script names the catalog's own spelling of its
@@ -21,7 +25,12 @@
 //! A `Mapping` entry that names a target table belongs to that target's pipeline alone, and
 //! one that names none belongs to every pipeline. `Location` is where the mapped data goes
 //! when no target TABLE says so, so it is the sink of a request that names no `Sinks` and is
-//! not read by one that does.
+//! not read by one that does; the member of `Location` that carries arguments names the
+//! connection type written through, its arguments are the write's connection options, and
+//! the one named `format` is the write's own format argument. A request that states
+//! NEITHER — nowhere for the mapped data to go — is refused with `InvalidInputException`
+//! before anything is looked up, under the rule this operation shares with the mapping
+//! proposal ([`crate::ops::get_mapping::states_a_destination`]).
 //!
 //! `Language` picks which member carries it: `SCALA` answers `ScalaCode`, and `PYTHON` or
 //! no language at all answers `PythonScript`. Nothing is persisted — two identical calls
@@ -105,7 +114,7 @@ use super::types::*;
 
 use ::std::collections::{BTreeMap, HashMap};
 
-use super::get_mapping::{MAX_MAPPING_ENTRIES, MAX_MAPPING_SINKS};
+use super::get_mapping::{states_a_destination, MAX_MAPPING_ENTRIES, MAX_MAPPING_SINKS};
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -145,7 +154,7 @@ impl From<GetPlanErrorModeled> for GetPlanError {
 /// an absent `Language`, is the Python one. The member is an enum of exactly `PYTHON` and
 /// `SCALA` (`smithy_query shape=Language`), and the enum's value set is enforced before
 /// this handler runs, so these two are all that reach it.
-const SCALA_LANGUAGE: &str = "SCALA";
+pub(crate) const SCALA_LANGUAGE: &str = "SCALA";
 
 /// The type a mapped field carries when neither the request's mapping entry nor the stored
 /// column it names declares one: `Column$Type` is not required, and a DynamicFrame field of
@@ -157,19 +166,41 @@ const UNTYPED_FIELD_TYPE: &str = "string";
 /// makes the written frame match the target's stored schema.
 const MATCH_CATALOG_CHOICE: &str = "MATCH_CATALOG";
 
+/// The name of the `Location` argument that states the FORMAT the mapped data is written
+/// in. Every other argument of the location is a connection option of the write, but the
+/// format is an argument of the write itself, so the generated call carries it as one
+/// ([`location_sink`]).
+///
+/// The name is matched exactly: a `CodeGenNodeArg$Name` is the name of an argument of the
+/// generated code, and an argument name of that code is case-sensitive, so an argument named
+/// any other way is one of the connection options rather than this one.
+const FORMAT_ARGUMENT: &str = "format";
+
+/// The format files are written in where the location names none: JSON, the format Glue's
+/// generated code writes a file target in by default. A write of FILES — the `S3` member of
+/// `Location` ([`crate::ops::get_mapping::S3_CONNECTION_TYPE`]) — is a write through a
+/// format, so the generated call names one whether the location does or not; a location
+/// reached by a driver (JDBC, DynamoDB) is written through that driver, which takes a format
+/// only where the location itself states one.
+const DEFAULT_FILE_FORMAT: &str = "json";
+
 /// Which language's member of the answer carries the generated code.
+///
+/// ONE copy, shared with `CreateScript` ([`crate::ops::create_script`]): both operations
+/// answer the code in the language the request's `Language` asks for, and the member that
+/// language's code comes back in is the same choice in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlanLanguage {
+pub(crate) enum ScriptLanguage {
     Python,
     Scala,
 }
 
-/// The language a request asks the plan in.
-fn requested_language(language: Option<&String>) -> PlanLanguage {
+/// The language a request asks the generated code in.
+pub(crate) fn requested_language(language: Option<&String>) -> ScriptLanguage {
     if language.is_some_and(|asked| asked == SCALA_LANGUAGE) {
-        PlanLanguage::Scala
+        ScriptLanguage::Scala
     } else {
-        PlanLanguage::Python
+        ScriptLanguage::Python
     }
 }
 
@@ -338,6 +369,10 @@ enum NodeKind {
     LocationSink {
         connection_type: &'static str,
         options: Vec<(String, String)>,
+        /// The format the frame is written in, which the writer takes as an argument of its
+        /// OWN rather than as one of its connection options: the location's `format`
+        /// argument ([`FORMAT_ARGUMENT`]), where it names one.
+        format: Option<String>,
     },
 }
 
@@ -379,39 +414,45 @@ fn push(nodes: &mut Vec<Node>, kind: NodeKind, input: Option<usize>) -> usize {
     nodes.len() - 1
 }
 
-/// The name the node at `index` binds: its kind's stem and its position in the script, so
-/// every node of a plan is named once however many pipelines it has.
-fn node_name(kind: &NodeKind, index: usize) -> String {
-    format!("{prefix}{index}", prefix = kind.prefix())
-}
-
 /// The location a plan with no catalog target writes to, and the connection type that
 /// location's member names. `Location` is "the parameters for the mapping" — where the
 /// mapped data goes when no target TABLE says so — so it is read only when the request
-/// names no sink. The members are tried in the order the structure declares them (S3,
-/// JDBC, DynamoDB) and the first one carrying arguments is the sink; each argument is a
-/// name and the value it takes (`CodeGenNodeArg`), in the order the request listed them.
+/// names no sink. Which member addresses the location, and the arguments it carries, is the
+/// ONE reading shared with the rule that admits the request at all
+/// ([`crate::ops::get_mapping::addressed_location`]); each argument is a name and the value
+/// it takes (`CodeGenNodeArg`), in the order the request listed them.
 fn location_sink(location: Option<&Location>) -> Option<NodeKind> {
-    let location = location?;
-    let members: [(&'static str, Option<&[CodeGenNodeArg]>); 3] = [
-        ("s3", location.s3.as_deref()),
-        ("jdbc", location.jdbc.as_deref()),
-        ("dynamodb", location.dynamo_db.as_deref()),
-    ];
-    for (connection_type, args) in members {
-        let Some(args) = args else { continue };
-        if args.is_empty() {
-            continue;
+    let (connection_type, args) = super::get_mapping::addressed_location(location)?;
+    let mut format = None;
+    let mut options: Vec<(String, String)> = Vec::with_capacity(args.len());
+    for arg in args {
+        // The format is the writer's own argument, so it is taken OUT of the options the
+        // writer is handed; the last one the location states is the one it writes in.
+        if arg.name == FORMAT_ARGUMENT {
+            format = Some(arg.value.clone());
+        } else {
+            options.push((arg.name.clone(), arg.value.clone()));
         }
-        return Some(NodeKind::LocationSink {
-            connection_type,
-            options: args
-                .iter()
-                .map(|arg| (arg.name.clone(), arg.value.clone()))
-                .collect(),
-        });
     }
-    None
+    // A file target is written through a format, so the generated write names one even where
+    // the location does not.
+    if format.is_none() && connection_type == super::get_mapping::S3_CONNECTION_TYPE {
+        format = Some(DEFAULT_FILE_FORMAT.to_string());
+    }
+    Some(NodeKind::LocationSink {
+        connection_type,
+        options,
+        format,
+    })
+}
+
+/// One OPTIONAL argument of a generated call or annotation, as the generated code spells it
+/// where the plan states it and nothing at all where it does not — the separator included,
+/// since an argument that may be absent cannot leave one behind.
+fn optional_argument(name: &str, value: Option<&String>) -> String {
+    value
+        .map(|stated| format!(", {name} = {}", quoted(stated)))
+        .unwrap_or_default()
 }
 
 /// The whole plan: the source node, then one pipeline per target — map, select, and either
@@ -434,14 +475,14 @@ fn plan(
     const SOURCE: usize = 0;
 
     if sinks.is_empty() {
-        // No target table: the pipeline still maps and selects the fields the request
-        // asked for, and writes them only if the request named a location to write to.
+        // No target table: the pipeline maps the fields the request asked for and writes
+        // the mapped frame to the location the request named, if it named one. A location
+        // holds no schema of its own for the frame to be conformed to, so the mapped frame
+        // is what is written — nothing selects or resolves between the two.
         let fields = fields_of(source, None, mapping);
-        let paths = fields.iter().map(|held| held.target_path.clone()).collect();
         let mapped = push(&mut nodes, NodeKind::ApplyMapping { fields }, Some(SOURCE));
-        let selected = push(&mut nodes, NodeKind::SelectFields { paths }, Some(mapped));
         if let Some(sink) = location_sink(location) {
-            push(&mut nodes, sink, Some(selected));
+            push(&mut nodes, sink, Some(mapped));
         }
         return nodes;
     }
@@ -570,14 +611,17 @@ fn annotated_args(kind: &NodeKind, name: &str) -> String {
         NodeKind::LocationSink {
             connection_type,
             options,
+            format: written_in,
         } => format!(
-            "connection_type = {connection_type}, connection_options = {options}, {context}",
+            "connection_type = {connection_type}, connection_options = {options}{format}, \
+             {context}",
             connection_type = quoted(connection_type),
             options = option_object(
                 options
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
             ),
+            format = optional_argument(FORMAT_ARGUMENT, written_in.as_ref()),
         ),
     }
 }
@@ -634,15 +678,17 @@ fn python_call(kind: &NodeKind, name: &str, input: &str) -> String {
         NodeKind::LocationSink {
             connection_type,
             options,
+            format: written_in,
         } => format!(
             "glueContext.write_dynamic_frame.from_options(frame = {input}, connection_type = \
-             {connection_type}, connection_options = {options}, {context})",
+             {connection_type}, connection_options = {options}{format}, {context})",
             connection_type = quoted(connection_type),
             options = option_object(
                 options
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
             ),
+            format = optional_argument(FORMAT_ARGUMENT, written_in.as_ref()),
         ),
     }
 }
@@ -699,22 +745,30 @@ fn scala_call(kind: &NodeKind, name: &str, input: &str) -> String {
         NodeKind::LocationSink {
             connection_type,
             options,
+            format: written_in,
         } => format!(
             "glueContext.getSinkWithFormat(connectionType = {connection_type}, options = \
-             JsonOptions(\"\"\"{options}\"\"\"), {context}).writeDynamicFrame({input})",
+             JsonOptions(\"\"\"{options}\"\"\"){format}, {context})\
+             .writeDynamicFrame({input})",
             connection_type = quoted(connection_type),
             options = option_object(
                 options
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
             ),
+            format = optional_argument(FORMAT_ARGUMENT, written_in.as_ref()),
         ),
     }
 }
 
 /// What every generated Python script opens with: the Glue job's context and the job the
 /// script's nodes run in.
-const PYTHON_PREAMBLE: &str = "\
+///
+/// The `@params` line is part of the skeleton, not of any node: it is the codegen annotation
+/// naming the job arguments the script resolves, so it stands with the
+/// `getResolvedOptions` call it annotates — the same annotation the Scala skeleton carries
+/// above its own argument parser ([`SCALA_PREAMBLE`]).
+pub(crate) const PYTHON_PREAMBLE: &str = "\
 import sys
 from awsglue.transforms import *
 from awsglue.utils import getResolvedOptions
@@ -722,6 +776,7 @@ from pyspark.context import SparkContext
 from awsglue.context import GlueContext
 from awsglue.job import Job
 
+## @params: [JOB_NAME]
 args = getResolvedOptions(sys.argv, ['JOB_NAME'])
 
 sc = SparkContext()
@@ -732,10 +787,10 @@ job.init(args['JOB_NAME'], args)
 ";
 
 /// What it closes with: the job commit that ends a Glue script.
-const PYTHON_EPILOGUE: &str = "job.commit()\n";
+pub(crate) const PYTHON_EPILOGUE: &str = "job.commit()\n";
 
 /// The same for Scala: the object and `main` the nodes run in.
-const SCALA_PREAMBLE: &str = "\
+pub(crate) const SCALA_PREAMBLE: &str = "\
 import com.amazonaws.services.glue.ChoiceOption
 import com.amazonaws.services.glue.GlueContext
 import com.amazonaws.services.glue.util.GlueArgParser
@@ -754,20 +809,61 @@ object GlueApp {
 ";
 
 /// And its close.
-const SCALA_EPILOGUE: &str = "    Job.commit()\n  }\n}\n";
+pub(crate) const SCALA_EPILOGUE: &str = "    Job.commit()\n  }\n}\n";
+
+/// The skeleton a generated script is written in, in one language: how a codegen annotation
+/// is commented, how far a statement is indented, and the preamble and close the nodes stand
+/// between.
+///
+/// ONE copy, shared with `CreateScript` ([`crate::ops::create_script`]), which generates the
+/// same Glue codegen script from a graph the request states rather than from a mapping this
+/// operation plans: both write their nodes into the same skeleton, so it is described once.
+pub(crate) struct ScriptFrame {
+    /// What opens a codegen annotation comment in this language.
+    pub(crate) comment: &'static str,
+    /// How far a statement of this language's script is indented.
+    pub(crate) indent: &'static str,
+    /// What the script opens with.
+    pub(crate) preamble: &'static str,
+    /// What it closes with.
+    pub(crate) epilogue: &'static str,
+}
+
+/// The skeleton one language's script is written in.
+pub(crate) fn script_frame(language: ScriptLanguage) -> ScriptFrame {
+    match language {
+        ScriptLanguage::Python => ScriptFrame {
+            comment: "##",
+            indent: "",
+            preamble: PYTHON_PREAMBLE,
+            epilogue: PYTHON_EPILOGUE,
+        },
+        ScriptLanguage::Scala => ScriptFrame {
+            comment: "//",
+            indent: "    ",
+            preamble: SCALA_PREAMBLE,
+            epilogue: SCALA_EPILOGUE,
+        },
+    }
+}
+
+/// The name the node at `index` binds: its kind's stem and its position in the script, so
+/// every node of a plan is named once however many pipelines it has.
+fn node_name(kind: &NodeKind, index: usize) -> String {
+    format!("{prefix}{index}", prefix = kind.prefix())
+}
 
 /// The script the plan generates, in one language: the language's preamble, then each node
 /// annotated with its type, arguments, the name it binds and the frame it reads, and then
 /// the language's close.
-fn script(nodes: &[Node], language: PlanLanguage) -> String {
-    let (comment, indent) = match language {
-        PlanLanguage::Python => ("##", ""),
-        PlanLanguage::Scala => ("//", "    "),
-    };
-    let mut script = String::from(match language {
-        PlanLanguage::Python => PYTHON_PREAMBLE,
-        PlanLanguage::Scala => SCALA_PREAMBLE,
-    });
+fn script(nodes: &[Node], language: ScriptLanguage) -> String {
+    let ScriptFrame {
+        comment,
+        indent,
+        preamble,
+        epilogue,
+    } = script_frame(language);
+    let mut script = String::from(preamble);
     for (index, node) in nodes.iter().enumerate() {
         let name = node_name(&node.kind, index);
         let input = node
@@ -786,19 +882,16 @@ fn script(nodes: &[Node], language: PlanLanguage) -> String {
             args = annotated_args(&node.kind, &name),
         ));
         let statement = match language {
-            PlanLanguage::Python => {
+            ScriptLanguage::Python => {
                 format!("{name} = {}", python_call(&node.kind, &name, &input))
             }
-            PlanLanguage::Scala => {
+            ScriptLanguage::Scala => {
                 format!("val {name} = {}", scala_call(&node.kind, &name, &input))
             }
         };
         script.push_str(&format!("{indent}{statement}\n"));
     }
-    script.push_str(match language {
-        PlanLanguage::Python => PYTHON_EPILOGUE,
-        PlanLanguage::Scala => SCALA_EPILOGUE,
-    });
+    script.push_str(epilogue);
     script
 }
 
@@ -858,6 +951,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // `ctx` is therefore read.
         let _ = ctx;
         let sinks = input.sinks.as_deref().unwrap_or_default();
+        // A plan writes the mapped data somewhere, and whether the request says where is a
+        // property of the REQUEST alone, so it is answered before any table is looked up.
+        if !states_a_destination(sinks, input.location.as_ref()) {
+            return Err(invalid_input(
+                crate::state::messages::MAPPING_DESTINATION_MISSING.to_string(),
+            ));
+        }
         // The request-size bounds are properties of the REQUEST, so they are answered
         // before any table is looked up and before the script allocates anything.
         if sinks.len() > MAX_MAPPING_SINKS {
@@ -912,13 +1012,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The answer carries the code in the language the request asked for, and only that
         // one: the other member states no code the caller asked for.
         match requested_language(input.language.as_ref()) {
-            PlanLanguage::Python => Ok(GetPlanOutput {
-                python_script: Some(script(&nodes, PlanLanguage::Python)),
+            ScriptLanguage::Python => Ok(GetPlanOutput {
+                python_script: Some(script(&nodes, ScriptLanguage::Python)),
                 scala_code: None,
             }),
-            PlanLanguage::Scala => Ok(GetPlanOutput {
+            ScriptLanguage::Scala => Ok(GetPlanOutput {
                 python_script: None,
-                scala_code: Some(script(&nodes, PlanLanguage::Scala)),
+                scala_code: Some(script(&nodes, ScriptLanguage::Scala)),
             }),
         }
     }

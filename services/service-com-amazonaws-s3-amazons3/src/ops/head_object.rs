@@ -417,11 +417,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // denied)" — `HeadObjectRequest$ExpectedBucketOwner`, judged exactly as
         // `PutObject` judges it: this emulator serves one account, so the owner of every
         // bucket it holds is that account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -607,8 +606,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // return without carrying the bytes. Resolved FIRST of everything this read is judged
         // by, which is the order `GetObject` resolves its own in: the two cannot disagree
         // about which refusal a request earning several of them is answered with.
+        //
+        // The `If-Range` validator decides whether the request's `Range` is read at all,
+        // exactly as it decides `GetObject`'s ([`crate::state::range_applies`]), so a HEAD and
+        // a GET of one version cannot disagree about whether that range applies to it.
         let total = object.body.len();
-        let span = match (input.part_number, input.range.as_deref()) {
+        let applied_range = input.range.as_deref().filter(|_| {
+            crate::state::range_applies(
+                crate::service::wire::if_range_as_sent(ctx.parts()).as_deref(),
+                &object.etag,
+                object.last_modified,
+            )
+        });
+        let span = match (input.part_number, applied_range) {
             (Some(part_number), _) => match object.part_span(part_number) {
                 Some(span) => Some(span),
                 None => {
@@ -626,6 +636,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         i64::try_from(total).unwrap_or(i64::MAX),
                     ))
                 }
+                // A range selecting no single span of the object is ignored, so the whole
+                // object is described — the same answer `GetObject` gives it.
                 crate::state::RangeRequest::Ignored => None,
             },
             (None, None) => None,
@@ -697,6 +709,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The Object Lock state this HEAD reports, rendered off the version's own record by
         // the renderer `GetObject` reports it through — see the three members below.
         let lock = object.reported_object_lock();
+
+        // The SSE-KMS encryption context this object's data key is bound to, which an answer
+        // about the object reports on `x-amz-server-side-encryption-context`: the pairs the
+        // write supplied plus the entry S3 binds naming what was encrypted
+        // ([`crate::state::sse_kms::reported_encryption_context`]) — the same value the write
+        // was answered with, so a caller can read back the context its data was wrapped
+        // under. `HeadObjectOutput` declares no member for it
+        // (`smithy_query(query="operation",operation="HeadObject")`), so it is recorded for
+        // the serializer to write, the way the other headers no member binds are
+        // ([`crate::service::wire::note_reported_encryption_context`]).
+        crate::service::wire::note_reported_encryption_context(
+            crate::state::sse_kms::reported_encryption_context(
+                &input.bucket,
+                &input.key,
+                &object.encryption,
+            ),
+        );
 
         Ok(HeadObjectOutput {
             e_tag: Some(object.etag.clone()),

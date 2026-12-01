@@ -64,6 +64,12 @@ use crate::ops::types::{
 /// the ARNs the alarm names.
 pub mod alarm_actions;
 
+/// The action lists an alarm writer's request carries, and the refusal of an action ARN whose
+/// vendor publishes the form of its relative id — re-exported beside this module's own
+/// [`foreign_action_region_error`], the other rule every alarm writer judges those same lists
+/// by, so the pair reads alike wherever it is applied.
+pub use alarm_actions::{unknown_action_relative_id_error, ConfiguredActions};
+
 /// The event a change to an ALARM's CONFIGURATION publishes onto the account's default event
 /// bus, and the writes that publish none.
 pub mod alarm_configuration_events;
@@ -187,6 +193,13 @@ pub mod alarm_history_documents;
 
 pub use alarm_history_documents::*;
 
+/// The metric data query definitions this store holds — the saved queries `PutMetricDataQueryDefinition`
+/// writes and the reader, the listing and the delete act on. Re-exported below, so a handler
+/// reaches them as `crate::state::…` like every other part of this store.
+pub mod metric_data_query_definitions;
+
+pub use metric_data_query_definitions::*;
+
 /// The dashboard document this store holds for a dashboard — the submitted body completed with
 /// the top-level members the service defaults — and how many bytes it holds, which is the size a
 /// dashboard is listed with. Re-exported below, so a handler reaches it as `crate::state::…`
@@ -223,7 +236,9 @@ pub struct MetricKey {
 /// * a `StatisticValues` statistic set is stored as given;
 /// * each entry of `Values`/`Counts` becomes its own datum with `sample_count = count`,
 ///   `sum = value * count` and `minimum = maximum = value`, which keeps the individual
-///   published values recoverable for percentile statistics.
+///   published values recoverable for percentile statistics — so an entry counted zero
+///   times weights no sample and no sum into its window while the value it counts still
+///   belongs to the span the window reports.
 #[derive(Debug, Clone)]
 pub struct StoredDatum {
     /// The observation's time stamp, as epoch seconds.
@@ -322,6 +337,7 @@ impl StoredDatum {
     pub fn aggregated_span(&self) -> f64 {
         f64::from(self.storage_resolution).max(1.0)
     }
+
 }
 
 /// The basic statistics of a span of ONE series' datapoints.
@@ -576,6 +592,36 @@ pub fn equal_range_message() -> String {
     request_validation_message(&format!(
         "The parameter {START_TIME} must not equal parameter {END_TIME}."
     ))
+}
+
+/// How the REQUEST-VALIDATION layer states a read whose range runs BACKWARDS: the member that
+/// has to come later and the member it has to come after, and nothing of the instants submitted.
+///
+/// The same requirement [`range_order_message`] states, worded from the END's side and carrying
+/// the terminator of the layer that states it ([`request_validation_message`]) — which is the
+/// layer a read whose model declares none of this service's parameter faults answers EVERY input
+/// refusal in (`crate::ops::get_metric_data`). Shared, so the two readings of one requirement
+/// cannot drift.
+pub fn end_after_start_message() -> String {
+    request_validation_message(&format!(
+        "The parameter {END_TIME} must be greater than {START_TIME}."
+    ))
+}
+
+/// How CloudWatch states a parameter that may not carry one particular value: the parameter and
+/// the value it may not be, and nothing else of the request.
+///
+/// The sibling of [`greater_than_bound_message`] for the one value a bound's own edge excludes: a
+/// count that must be positive is refused against the BOUND when it is below it and against this
+/// value when it IS it, which is why the two sentences are two.
+pub fn must_not_equal_message(parameter: &str, value: &str) -> String {
+    format!("The parameter {parameter} must not equal {value}.")
+}
+
+/// How CloudWatch states a parameter that has to be ABOVE a bound: the parameter and the bound,
+/// and nothing of the value submitted.
+pub fn greater_than_bound_message(parameter: &str, bound: &str) -> String {
+    format!("The parameter {parameter} must be greater than {bound}.")
 }
 
 /// The member a read's range starts at, as that sentence names it.
@@ -959,26 +1005,87 @@ fn upper_camel(segment: &str) -> String {
 /// is stated against the bound it broke ([`non_positive_period_message`]) rather than against a
 /// set or a step it could never have belonged to.
 pub fn period_error(period: i32) -> Option<String> {
+    period_requirement(period).map(|requirement| {
+        period_sentence(
+            PERIOD_PARAMETER,
+            requirement,
+            &announced_set(&sub_minute_periods()),
+        )
+    })
+}
+
+/// The same requirement as the REQUEST-VALIDATION layer in front of the service states it: the
+/// member PATH the period arrived on, the sub-minute set inside that layer's padded brackets, and
+/// the terminator every sentence it renders ends with ([`request_validation_message`]).
+///
+/// The requirement itself is the one shared rule's ([`period_error`]) — what differs is the layer
+/// stating it, which is a property of the OPERATION: a read whose model declares none of this
+/// service's parameter faults answers every input refusal in this class
+/// (`crate::ops::get_metric_data`), and names the member by the request path it arrived on
+/// because one request may carry a period per query.
+pub fn period_validation_error(parameter: &str, period: i32) -> Option<String> {
+    period_requirement(period).map(|requirement| {
+        request_validation_message(&period_sentence(
+            parameter,
+            requirement,
+            &padded_set(&sub_minute_periods()),
+        ))
+    })
+}
+
+/// Which of the three requirements `period` broke, or `None` when it broke none.
+#[derive(Debug, Clone, Copy)]
+enum PeriodRequirement {
+    /// A span of seconds is a POSITIVE number of them.
+    APositiveSpan,
+    /// Below a minute, the granularities there are are the enumerated ones.
+    OneOfTheSubMinuteGranularities,
+    /// From a minute up, a granularity is a whole number of minutes.
+    AWholeNumberOfMinutes,
+}
+
+/// Why `period` is not a granularity a metric can be read at, as the REQUIREMENT it broke.
+fn period_requirement(period: i32) -> Option<PeriodRequirement> {
     let documented = period >= SHORTEST_PERIOD_SECS
         && (SUB_MINUTE_PERIODS.contains(&period) || period % REGULAR_PERIOD_SECS == 0);
     if documented {
         return None;
     }
     if period < SHORTEST_PERIOD_SECS {
-        return Some(non_positive_period_message());
+        return Some(PeriodRequirement::APositiveSpan);
     }
     if period < REGULAR_PERIOD_SECS {
-        return Some(value_in_set_message(
-            PERIOD_PARAMETER,
-            &SUB_MINUTE_PERIODS
-                .iter()
-                .map(i32::to_string)
-                .collect::<Vec<String>>(),
-        ));
+        return Some(PeriodRequirement::OneOfTheSubMinuteGranularities);
     }
-    Some(format!(
-        "The parameter {PERIOD_PARAMETER} must be a multiple of {REGULAR_PERIOD_SECS}."
-    ))
+    Some(PeriodRequirement::AWholeNumberOfMinutes)
+}
+
+/// One of those requirements as a sentence about the member at `parameter`, with the sub-minute
+/// set spelled as `set` — the bracket form belongs to the layer stating the sentence, not to the
+/// requirement.
+fn period_sentence(parameter: &str, requirement: PeriodRequirement, set: &str) -> String {
+    match requirement {
+        PeriodRequirement::APositiveSpan => {
+            greater_than_bound_message(parameter, &NO_SPAN_AT_ALL.to_string())
+        }
+        PeriodRequirement::OneOfTheSubMinuteGranularities => {
+            format!("The parameter {parameter} must be a value in the set {set}.")
+        }
+        PeriodRequirement::AWholeNumberOfMinutes => {
+            format!("The parameter {parameter} must be a multiple of {REGULAR_PERIOD_SECS}.")
+        }
+    }
+}
+
+/// The sub-minute granularities as a refusal lists them ([`SUB_MINUTE_PERIODS`]).
+fn sub_minute_periods() -> Vec<String> {
+    SUB_MINUTE_PERIODS.iter().map(i32::to_string).collect()
+}
+
+/// `values` inside PADDED brackets: the bracket form the request-validation layer announces a set
+/// in, beside the bare one the parameter faults announce ([`announced_set`]).
+fn padded_set(values: &[String]) -> String {
+    format!("[ {} ]", values.join(", "))
 }
 
 /// The granularity every regular-resolution metric is stored at, in seconds — a minute, which is
@@ -996,7 +1103,7 @@ const SHORTEST_PERIOD_SECS: i32 = 1;
 /// whatever its value — and the member is the one every operation that takes a period spells it
 /// with ([`PERIOD_PARAMETER`]).
 pub fn non_positive_period_message() -> String {
-    format!("The parameter {PERIOD_PARAMETER} must be greater than {NO_SPAN_AT_ALL}.")
+    greater_than_bound_message(PERIOD_PARAMETER, &NO_SPAN_AT_ALL.to_string())
 }
 
 /// The bound that sentence states: a span of seconds is a positive number of them.
@@ -1102,41 +1209,56 @@ pub fn retention_secs_at_period(period: i32) -> f64 {
 }
 
 /// Fold one series' datapoints into the `period`-wide windows of `[start, end)`, keyed by the
-/// window's index from `start` and by the UNIT the datapoints in it were published with.
+/// window's index from the instant `start` ROUNDS onto ([`rounded_start`]) and by the UNIT the
+/// datapoints in it were published with.
 ///
 /// `start` is INCLUSIVE and `end` EXCLUSIVE, as both readers' members document, and what the
-/// range selects is every datapoint whose STORED SPAN — the span its own `StorageResolution`
-/// aggregates it into ([`StoredDatum::aggregated_instant`] to that instant plus
-/// [`StoredDatum::aggregated_span`]): the whole minute for a regular-resolution datapoint and
-/// its own second for a high-resolution one — reaches into `[start, end)`. A regular-resolution
-/// datapoint stands for the minute it is stored in rather than for the instant inside that
-/// minute it happened to be published at, so a range that opens or closes part way through that
-/// minute holds it, and it is reported under the whole minute — which may be an instant before
-/// the range's own start, that minute having no other instant to be reported at.
+/// range selects is every datapoint whose OWN TIME STAMP falls in it: "The value specified is
+/// inclusive; results include data points with the specified time stamp"
+/// (`GetMetricStatisticsInput$StartTime`) against "The value specified is exclusive"
+/// (`$EndTime`). So a datapoint stamped before the start or at or after the end of the range the
+/// request named is no datapoint of that range, whatever span it is STORED in and wherever the
+/// start time rounds onto: the rounding decides the grid the windows of the range are stamped on,
+/// not which observations the read answers.
 ///
-/// A period FINER than the span a datapoint is stored at can only be answered with that whole
-/// span's aggregate, and it IS answered with it, at the start of the span the datapoint is
-/// stored in: "For metrics with regular resolution, a period can be as short as one minute (60
-/// seconds) and must be a multiple of 60. For high-resolution metrics that are collected at
-/// intervals of less than one minute, the period can be 1, 5, 10, 20, 30, 60, or any multiple of
-/// 60. High-resolution metrics are those metrics stored by a `PutMetricData` call that includes a
-/// `StorageResolution` of 1 second." (`GetMetricStatisticsInput$Period`) — a read asking for a
-/// granularity the series does not hold is answered at the granularity it DOES hold rather than
-/// with nothing, so a regular-resolution datapoint is reported to a read at any of the
-/// sub-minute divisions of a minute a read's windows are laid on
-/// ([`FINEST_WINDOW_DIVISION_SECS`]) exactly as it is reported at the minute it is stored at.
+/// The window a selected datapoint is reported in is still the one its STORED instant falls in
+/// ([`StoredDatum::aggregated_instant`]): a regular-resolution datapoint is stored at 1-minute
+/// resolution, so it is reported under the whole minute it was published in — which may be an
+/// instant before the range's own start, that minute having no other instant to be reported at.
 ///
-/// The ONE period that asks for detail no regular-resolution span holds at all is the
-/// one-second period, which resolves the per-second detail only high-resolution storage keeps
-/// ("CloudWatch stores the metric with sub-minute resolution down to one second",
-/// `MetricDatum$StorageResolution`): a coarser-stored span is reported to such a read only as
-/// the whole aggregate it is, and only once the clock has LEFT that span, more observations
-/// being publishable into a span that is still running.
+/// The two halves therefore read DIFFERENT instants of one datapoint, deliberately: what the two
+/// range members are documented against is the datapoint's own time stamp ("results include data
+/// points with the specified time stamp"), while what `StorageResolution` is documented to decide
+/// is the granularity CloudWatch STORES the observation at, which is the only instant there is to
+/// report it at. Selecting on the stored instant instead would drop an observation from the range
+/// its publisher stamped it inside — a datapoint published 50 seconds into a minute would answer no
+/// read that opens after that minute began — and the suite that tables this pair asserts exactly
+/// the split (`tests/all/metric_range_selection.rs`:
+/// `a_read_selects_by_the_publish_instant_and_reports_at_the_stored_bucket` beside
+/// `a_range_the_publish_instant_falls_outside_selects_nothing`).
+///
+/// A period FINER than the span a datapoint is stored at still sees that datapoint, in the window
+/// its STORED instant falls in: what a datapoint's `StorageResolution` decides is the granularity
+/// it is aggregated at — "Setting this to 1 specifies this metric as a high-resolution metric, so
+/// that CloudWatch stores the metric with sub-minute resolution down to one second. Setting this
+/// to 60 specifies this metric as regular resolution, which CloudWatch stores at 1-minute
+/// resolution." (`MetricDatum$StorageResolution`) — and not whether a read can retrieve it. So a
+/// read at a sub-minute period over a regular-resolution series answers with that series' whole
+/// minutes, each datapoint reported at the minute it is stored in, while the same read over a
+/// high-resolution series answers with the second each datapoint was published at. That is what
+/// tells the two storage classes apart to a client: WHERE a datapoint is placed, not whether it
+/// appears — the same rule the alarm evaluation grades such a series by
+/// ([`alarm_evaluation`]).
+///
+/// A span the clock has not yet LEFT withholds nothing, though: a read answers from the aggregate
+/// the store holds at the instant it is served, and a later observation published into the same
+/// span is answered by a later read.
 ///
 /// A window holding no datapoint is never inserted, so what this allocates is bounded by the
 /// datapoints the series holds in the range rather than by the range the request spans. A
 /// datapoint the retention tier of `period` no longer holds is not in any window
-/// ([`retained_at_period`]).
+/// ([`retained_at_period`]). A window whose datapoints stand for no SAMPLE is dropped as well:
+/// it defines no statistic of the series.
 ///
 /// The unit is part of the key because it is part of a datapoint's identity: "If you omit
 /// Unit, all data that was collected with any unit is returned, along with the corresponding
@@ -1159,29 +1281,21 @@ pub fn windows_by_unit<'a>(
     now: f64,
 ) -> BTreeMap<(i64, &'a str), Vec<&'a StoredDatum>> {
     // The window width, guarded exactly as the sibling that lays the same windows out guards
-    // it ([`first_window_start`]): a non-positive period is refused at the request boundary
+    // it ([`rounded_start`]): a non-positive period is refused at the request boundary
     // before any read reaches here, and the guard keeps the two helpers' notion of a window's
     // width one notion rather than an invariant each assumes separately.
     let span = f64::from(period.max(1));
+    // The instant the windows of this range are STAMPED from, which is the one every reader of a
+    // series lays its grid on ([`rounded_start`]). The range itself is the caller's, so the grid
+    // is derived here rather than taken as the range's own start.
+    let grid = rounded_start(start, period, now);
     let mut windows: BTreeMap<(i64, &str), Vec<&StoredDatum>> = BTreeMap::new();
     for datum in data {
-        // The span the datapoint is stored as: a read sees it at the granularity it is stored
-        // at, not at a finer one the read asks for, so what the range is judged against is
-        // that whole span rather than the instant inside it the observation was published at.
-        let instant = datum.aggregated_instant();
-        let stored_span = datum.aggregated_span();
-        if instant >= end || instant + stored_span <= start {
-            continue;
-        }
-        // A period FINER than the span the datapoint is stored as can only be answered with
-        // that WHOLE span's aggregate, and that is what such a read is answered with, at the
-        // start of the span the datapoint is stored in — a read at a granularity the series
-        // does not hold is answered at the granularity it does hold rather than with nothing.
-        // Only the one-second period asks for detail a coarser-stored span holds none of at
-        // all ([`FINEST_WINDOW_DIVISION_SECS`]), and there the span is reported only once the
-        // clock has LEFT it and no further observation can land inside it.
-        if stored_span > span && span < FINEST_WINDOW_DIVISION_SECS && now < instant + stored_span
-        {
+        // Whether this observation is IN the range: its own time stamp against the two ends the
+        // request named, the start inclusive and the end exclusive. The span it is stored in says
+        // where it is REPORTED (below), not whether the read answers it — an observation taken
+        // outside the window a caller asked about is none of that window's.
+        if datum.timestamp_secs < start || datum.timestamp_secs >= end {
             continue;
         }
         if unit.is_some_and(|wanted| datum.unit() != wanted) {
@@ -1192,27 +1306,34 @@ pub fn windows_by_unit<'a>(
         if !retained_at_period(datum.timestamp_secs, period, now) {
             continue;
         }
-        // The window the stored span's start falls in, which is where the datapoint is
-        // REPORTED: a span that began before the range did is reported at its own start, so
-        // the index may reach back past the range's first window. A read at a period FINER
-        // than the granularity the datapoint is stored at is answered from it at the start of
-        // the span it IS stored in rather than at an instant the series holds no detail for:
-        // "Setting this to 1 specifies this metric as a high-resolution metric, so that
-        // CloudWatch stores the metric with sub-minute resolution down to one second. Setting
-        // this to 60 specifies this metric as regular resolution, which CloudWatch stores at
-        // 1-minute resolution." (`MetricDatum$StorageResolution`) — so a sub-minute period
-        // over a regular-resolution datapoint buckets it by the minute it is stored in, which
-        // is what the alarm evaluator grades such a series on as well
-        // ([`crate::state::alarm_evaluation`]'s window of a datapoint's stored instant).
+        // The window the STORED instant falls in, which is where the datapoint is REPORTED. A
+        // selected datapoint is stamped at or after the range's start and the grid is that start
+        // rounded DOWN, so the index is never negative: the earliest window a datapoint can land
+        // in is the first one of the grid, whose own stamp may precede the requested start. A
+        // period finer than the datapoint's own storage resolution reports it at that stored
+        // instant all the same — the whole minute a regular-resolution datapoint is aggregated in,
+        // and the second a high-resolution one was published at: "Setting this to 1 specifies this
+        // metric as a high-resolution metric, so that CloudWatch stores the metric with
+        // sub-minute resolution down to one second. Setting this to 60 specifies this metric as
+        // regular resolution, which CloudWatch stores at 1-minute resolution."
+        // (`MetricDatum$StorageResolution`).
         #[allow(clippy::cast_possible_truncation)]
-        let index = ((instant - start) / span).floor() as i64;
+        let index = ((datum.aggregated_instant() - grid) / span).floor() as i64;
         windows.entry((index, datum.unit())).or_default().push(datum);
     }
+    // A window is a span of SAMPLES, and every statistic over one is a statistic OF the
+    // observations it holds: a window whose datapoints stand for no sample at all defines none
+    // of them, so a sum beside a sample count of zero is not a measurement any reader can
+    // report and recovering an average from the pair divides by nothing. Such a window is no
+    // window of the series, so no reader of this fold answers with a datapoint for it.
+    windows.retain(|_window, data| {
+        data.iter().map(|datum| datum.sample_count).sum::<f64>() > 0.0
+    });
     windows
 }
 
 /// Fold one series' datapoints into the `period`-wide windows of `[start, end)`, keyed by the
-/// window's index from `start`, as ONE unit's series.
+/// window's index from the instant `start` rounds onto, as ONE unit's series.
 ///
 /// [`windows_by_unit`] for a reader that answers ONE series per query: a query naming a unit
 /// reads that unit's datapoints, and a query naming NONE resolves to a single unit all the
@@ -1271,23 +1392,8 @@ const SIXTY_THREE_DAYS_SECS: f64 = 63.0 * 24.0 * 60.0 * 60.0;
 /// [`SUB_MINUTE_PERIODS`] admits.
 const START_TIME_ROUNDING_PERIODS: [i32; 4] = [5, 10, 20, 30];
 
-/// The FINEST division of a minute a read's own window grid is laid on, in seconds: "If you set
-/// Period to 5, 10, 20, or 30, the start time of your request is rounded down to the nearest time
-/// that corresponds to even 5-, 10-, 20-, or 30-second divisions of a minute."
-/// (`GetMetricDataInput$StartTime`, in the same words as `GetMetricStatisticsInput$StartTime`) —
-/// the smallest of [`START_TIME_ROUNDING_PERIODS`].
-///
-/// A period at or above it reads a series at one of those divisions, and is answered from every
-/// datapoint the range holds at the granularity that datapoint is STORED at. The one period
-/// BELOW it — the one second [`SUB_MINUTE_PERIODS`] also admits — resolves the per-second detail
-/// only high-resolution storage keeps ("CloudWatch stores the metric with sub-minute resolution
-/// down to one second", `MetricDatum$StorageResolution`), which is what makes it the one period a
-/// span stored coarser than it is reported to only once that span has closed
-/// ([`windows_by_unit`]).
-const FINEST_WINDOW_DIVISION_SECS: f64 = 5.0;
-
-/// The start of the first window a read searches: the requested start time rounded DOWN to the
-/// boundary its age and its period put it on.
+/// The start of the first window a read lays over the range a request named: the requested start
+/// time rounded DOWN to the boundary its age and its period put it on.
 ///
 /// "CloudWatch rounds the specified time stamp as follows: Start time less than 15 days ago -
 /// Round down to the nearest whole minute. […] Start time between 15 and 63 days ago - Round
@@ -1297,8 +1403,18 @@ const FINEST_WINDOW_DIVISION_SECS: f64 = 5.0;
 /// 5-, 10-, 20-, or 30-second divisions of a minute." (`GetMetricDataInput$StartTime`, in the
 /// same words as `GetMetricStatisticsInput$StartTime`)
 ///
+/// That is the WHOLE of the alignment, and the windows a read answers run in `Period`-long steps
+/// FROM it: each datapoint aggregates one such window and is stamped with its own start ("The
+/// time stamp used for the data point", `Datapoint$Timestamp`), so a stamp need not fall on a
+/// multiple of the period measured from the epoch. The model's own example is that grid: a query
+/// "at 15:07:17 for the previous 5 minutes of data, using a period of 5 seconds" receives "data
+/// timestamped between 15:02:15 and 15:07:15" — stamps one period apart from the rounded start
+/// 15:02:15.
+///
 /// Shared by every read that lays period windows over a range, so the windows of one instant
-/// are the same whichever operation reads them.
+/// are the same whichever operation reads them. It decides where the GRID of a read is stamped
+/// from and nothing else: which observations the read answers is the range the request named
+/// ([`windows_by_unit`]).
 pub fn rounded_start(requested_start: f64, period: i32, now: f64) -> f64 {
     let interval = if START_TIME_ROUNDING_PERIODS.contains(&period) {
         f64::from(period)
@@ -1313,30 +1429,6 @@ pub fn rounded_start(requested_start: f64, period: i32, now: f64) -> f64 {
         }
     };
     (requested_start / interval).floor() * interval
-}
-
-/// The start of the FIRST window a read lays over the range a request named: the start of the
-/// `period`-long clock window that the request's rounded start time falls INSIDE.
-///
-/// A read is of whole PERIODS. Each datapoint it answers aggregates one `period`-long window and
-/// is stamped with that window's own start ("The time stamp used for the data point",
-/// `Datapoint$Timestamp`), so the window the range opens in is read WHOLE rather than cut off at
-/// an instant in the middle of it: the datapoint of that period is answered even though the
-/// period began before the instant the caller named, and — because a window is stamped with its
-/// own start — every stamp a read answers with is the start of a clock window of that period.
-///
-/// The documented rounding of the requested start is applied first and unchanged
-/// ([`rounded_start`]: the whole minute, the 5-minute or the 1-hour clock interval the age of the
-/// range puts it on, and its own division of a minute for a sub-minute period). It decides the
-/// instant the range opens at; this is the window that instant falls inside. For a sub-minute
-/// period the two coincide, which is the case the model spells out: a query "at 15:07:17 for the
-/// previous 5 minutes of data, using a period of 5 seconds" receives "data timestamped between
-/// 15:02:15 and 15:07:15" (`GetMetricStatisticsInput$StartTime`) — each stamp the start of one of
-/// that period's own clock windows, the first of them before the instant the query named.
-pub fn first_window_start(requested_start: f64, period: i32, now: f64) -> f64 {
-    let rounded = rounded_start(requested_start, period, now);
-    let interval = f64::from(period.max(1));
-    (rounded / interval).floor() * interval
 }
 
 /// One series ONE write stored datapoints into: its identity, and the unit each of those
@@ -1415,6 +1507,15 @@ pub struct StoredAlarm {
     /// read, because an entry's own transition instant is a fact about when its state last
     /// changed, which only the evaluation that changed it knows.
     pub contributors: Vec<StoredAlarmContributor>,
+    /// Whether the state this alarm now reports was decided over NO datapoint of the series it
+    /// watches — every slot of the window stood in for by its missing-data treatment.
+    ///
+    /// "An explanation for the alarm state" (`MetricAlarm$StateReasonData`) names the datapoints
+    /// the state rests on, so a state reached from the treatment alone is explained again by the
+    /// first evaluation that grades a real datapoint, even where that evaluation computes the
+    /// same state ([`alarm_evaluation`]). Stored rather than read back out of the explanation,
+    /// because what decided a state is a fact about the evaluation that decided it.
+    pub state_reached_without_datapoints: bool,
 }
 
 /// One CONTRIBUTOR of a multi-time-series alarm, as the evaluation that graded it left it: the
@@ -1597,7 +1698,7 @@ pub struct StoredDashboard {
 /// A store with NO record is an account where enrichment has never been configured, which is
 /// not the same as one that has been stopped: both report the stopped status, but only the
 /// latter has a configuration that was ever "last stored" to report an `UpdatedAt` for.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StoredOTelEnrichment {
     /// Whether enrichment is enabled for the account: the `Running` / `Stopped` status
     /// `GetOTelEnrichment` reports.
@@ -1608,6 +1709,14 @@ pub struct StoredOTelEnrichment {
     /// The exclude filters stored for the account, empty when "nothing is excluded"
     /// (`StartOTelEnrichmentInput$ExcludeFilters`).
     pub exclude_filters: Vec<OTelEnrichmentMetricSelector>,
+    /// Whether enriched metrics carry resource tag labels for the account: "If `true`, enriched
+    /// metrics include resource tag labels. If `false`, they include resource ARN labels but no
+    /// resource tag labels." (`StartOTelEnrichmentInput$EnableTagEnrichment`)
+    ///
+    /// Stored as a plain `bool` rather than an `Option`: the setting is part of the
+    /// configuration a start stores, so a request that omits it stores the documented default
+    /// ([`O_TEL_ENRICHMENT_TAG_ENRICHMENT_DEFAULT`]) rather than nothing.
+    pub enable_tag_enrichment: bool,
     /// When enrichment started for the account, as epoch seconds, or `None` while it is
     /// stopped: "The date and time that enrichment started for the account. This parameter is
     /// omitted when enrichment is stopped." (`GetOTelEnrichmentOutput$CreatedAt`)
@@ -1618,6 +1727,27 @@ pub struct StoredOTelEnrichment {
     pub updated_at_secs: f64,
 }
 
+/// A configuration nothing has stored yet, with the tag-enrichment setting at the value a
+/// request that omits it asks for — written out rather than derived, so the default the API
+/// documents is the default this record carries.
+impl Default for StoredOTelEnrichment {
+    fn default() -> Self {
+        Self {
+            running: false,
+            include_filters: Vec::new(),
+            exclude_filters: Vec::new(),
+            enable_tag_enrichment: O_TEL_ENRICHMENT_TAG_ENRICHMENT_DEFAULT,
+            created_at_secs: None,
+            updated_at_secs: 0.0,
+        }
+    }
+}
+
+/// What a start stores for the tag-enrichment setting when the request leaves it out: "If you
+/// omit this parameter, the default is `true`."
+/// (`StartOTelEnrichmentInput$EnableTagEnrichment`)
+pub const O_TEL_ENRICHMENT_TAG_ENRICHMENT_DEFAULT: bool = true;
+
 /// `Running`, one of the two modelled `OTelEnrichmentStatus` values
 /// (`O_TEL_ENRICHMENT_STATUS_VALUES`): "enrichment is enabled"
 /// (`GetOTelEnrichmentOutput$Status`).
@@ -1627,6 +1757,16 @@ pub const O_TEL_ENRICHMENT_RUNNING: &str = "Running";
 /// (`O_TEL_ENRICHMENT_STATUS_VALUES`): "enrichment is disabled"
 /// (`GetOTelEnrichmentOutput$Status`).
 pub const O_TEL_ENRICHMENT_STOPPED: &str = "Stopped";
+
+/// The sentence a refusal of an operation that needs the account's enrichment ENABLED carries
+/// — the whole fixed text of that refusal, with no variable part: the account is the one the
+/// call was signed for, so nothing of the request is stated.
+///
+/// One sentence for the one condition, which is what the state it reports is: an account whose
+/// enrichment was never started and one whose enrichment has been stopped are both accounts
+/// with enrichment not enabled, so the guard that refuses a call needing it answers alike
+/// either way (`crate::ops::update_o_tel_enrichment`).
+pub const O_TEL_ENRICHMENT_NOT_ENABLED: &str = "OTel enrichment is not enabled for this account";
 
 /// The most metric selectors one account's enrichment configuration holds: "A maximum of 100
 /// filters is allowed across `IncludeFilters` and `ExcludeFilters` combined."
@@ -1860,9 +2000,10 @@ impl AnomalyDetectorForm {
                 insert_member(&mut document, "metricName", json_text(&single.metric_name));
                 document.insert(
                     "dimensions".to_string(),
-                    dimensions_document(&dimension_list(&dimension_set(
-                        single.dimensions.as_deref(),
-                    ))),
+                    dimensions_document(
+                        &dimension_list(&dimension_set(single.dimensions.as_deref())),
+                        AlarmDocument::Configuration,
+                    ),
                 );
                 insert_member(&mut document, "stat", json_text(&single.stat));
             }
@@ -1873,7 +2014,9 @@ impl AnomalyDetectorForm {
                         math.metric_data_queries
                             .iter()
                             .flatten()
-                            .map(metric_query_document)
+                            .map(|query| {
+                                metric_query_document(query, AlarmDocument::Configuration)
+                            })
                             .collect(),
                     ),
                 );
@@ -2238,6 +2381,14 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// Which claim on the alarm clock is current, so a clock that stands down releases only
     /// its own.
     pub alarm_clock_generation: u64,
+    /// Which claim the task in [`Self::alarm_clock`] belongs to.
+    ///
+    /// A starter takes the claim and installs its task a moment later, so between those two
+    /// steps the stored task is the PREVIOUS clock's — which may already have ended — while the
+    /// clock holding the claim is alive. This is what tells the two apart, so that a task's
+    /// having ended is read as a statement about the clock that holds the claim only when the
+    /// task really is that clock's ([`alarm_actions::drive_alarm_clock`]).
+    pub alarm_clock_handle_generation: u64,
     /// The account's vended-metric enrichment configuration, once any of the enrichment
     /// operations has stored one.
     pub otel_enrichment: Option<StoredOTelEnrichment>,
@@ -2261,6 +2412,12 @@ pub struct ComAmazonawsCloudwatchGraniteserviceversion20100801State {
     /// round-trips through `GetResourceMetricsConfiguration` without a field-by-field copy
     /// ([`resource_metrics_configurations`]).
     pub resource_metrics_configurations: HashMap<String, ResourceMetricsConfiguration>,
+    /// The metric data query definitions this store holds, by the Region they live in and the id
+    /// the write that created each one minted ([`MetricDataQueryDefinitionKey`]), written by
+    /// `PutMetricDataQueryDefinition` and read back by `GetMetricDataQueryDefinition` and
+    /// `ListMetricDataQueryDefinitions`.
+    pub metric_data_query_definitions:
+        HashMap<MetricDataQueryDefinitionKey, StoredMetricDataQueryDefinition>,
 }
 
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
@@ -2555,6 +2712,37 @@ pub fn names_default_dataset(identifier: &str, region: &str) -> bool {
 
 /// What a dataset is called in the `ResourceType` member of a refusal that names one.
 pub const DATASET_RESOURCE_TYPE: &str = "Dataset";
+
+/// Whether a query naming the account `account` asks for metrics of an account this endpoint can
+/// answer from.
+///
+/// "The ID of the account where the metrics are located. If you are performing a
+/// `GetMetricData` operation in a monitoring account, use this to specify which account to
+/// retrieve this metric from." (`MetricDataQuery$AccountId`) — a monitoring account reads a
+/// SOURCE account's metrics only where the two accounts are LINKED, so a query naming an
+/// unlinked account asks for data the caller may not see. This emulator holds the metrics of the
+/// one account it serves (`emulator_server::emulator_account_id`, which every datapoint
+/// `PutMetricData` writes belongs to) and that account is linked to no other, so the caller's own
+/// account — named or left out — is the only one a read here can answer from.
+///
+/// The ONE place a query's account becomes part of the identity a metric read resolves, so every
+/// reader of a `MetricDataQuery` array scopes it the same way.
+pub fn reads_metrics_of_own_account(account: Option<&str>) -> bool {
+    account.is_none_or(|named| {
+        named.is_empty() || named == ::emulator_server::emulator_account_id()
+    })
+}
+
+/// How CloudWatch reports, on the RESULT of the query that asked for it, metric data of an
+/// account the caller's account is not linked to.
+///
+/// A fixed sentence carrying nothing of the request: what a client repairs is the LINK between
+/// the two accounts, and the account it named is already in the query it sent back as the
+/// result's `Id`. Reported per result rather than refusing the request, because the other
+/// queries of the same request are answered ("A list of messages with additional information
+/// about the data returned", `MetricDataResult$Messages`).
+pub const UNLINKED_METRIC_ACCOUNT_MESSAGE: &str = "Access denied when getting data - please \
+     check that this account and the requested metric account are linked";
 
 /// The ARN namespace of this service's own IAM actions, as an authorization failure names the
 /// action it refused (`cloudwatch:GetDataset`).
@@ -2876,49 +3064,48 @@ pub fn requested_page(token: Option<&str>) -> Option<&str> {
 
 /// Where one page of a listing of this service starts, as the request's `NextToken` names it.
 ///
-/// A token names a POSITION in the enumeration — "The token returned by a previous call to
-/// indicate that there is more data available." (`DescribeAlarmsInput$NextToken`), "The token
-/// returned from a previous call to indicate where to continue retrieving results."
+/// A token names a POSITION an enumeration already REACHED — "The token returned by a previous
+/// call to indicate that there is more data available." (`DescribeAlarmsInput$NextToken`), "The
+/// token returned from a previous call to indicate where to continue retrieving results."
 /// (`ListAlarmMuteRulesInput$NextToken`), "The token that marks the start of the next batch of
-/// returned results." (`DescribeAlarmsOutput$NextToken`) — so a request asks for the beginning
-/// of the enumeration, for the item a cursor names, or for the position PAST its last item,
-/// which is the page a walk that has already delivered everything asks for.
+/// returned results." (`DescribeAlarmsOutput$NextToken`) — so a continuation is served the
+/// REMAINDER of the listing from that position on, and never an item a page already delivered.
+/// Only the ABSENCE of the member asks for the beginning ([`requested_page`]).
 ///
-/// Shared by every listing of this service that SERVES a token it cannot read instead of
-/// refusing one, so one rule decides what such a token does: a token is the mark a previous
-/// page left of how far it got, and one this listing cannot locate in its own enumeration is
-/// the mark of a walk it cannot resume — the recorded answer is the EXHAUSTED page, no items
-/// and no token, rather than a restart that would deliver items a second time and never
-/// terminate. A listing that refuses such a token instead reads the cursor itself
+/// Shared by every listing of this service that SERVES such a token instead of refusing one, so
+/// one rule decides what each kind of value does. A cursor this listing minted names the item it
+/// stopped before. A value it can read NO cursor out of names no position of this enumeration at
+/// all, so there is nothing for it to resume from and it is DISREGARDED: the listing answers the
+/// request as though it had carried no token, which is the first page. A listing that refuses
+/// such a token instead reads the cursor itself
 /// ([`decode_page_token`]) and words the refusal its own model declares
 /// ([`invalid_next_token_message`]).
 pub enum ResumedAt {
-    /// The beginning: what a request carrying no token at all asks for.
+    /// The beginning: what a request carrying NO token at all asks for, what one carrying an
+    /// empty `NextToken` asks for too, since an empty value is no token ([`requested_page`]),
+    /// and what a value this listing can read no cursor out of is served, since such a value
+    /// names no position of this enumeration to resume from ([`ResumedAt::of`]).
     TheFirstItem,
     /// The item the token's cursor names — the one the page that minted it stopped before, so
-    /// the continuation delivers that item and what follows it.
+    /// the continuation delivers that item and what follows it. A cursor naming a key past every
+    /// item of the selection names its end, which holds no item and owes no token
+    /// ([`ResumedAt::page_of`]).
     TheItemNamed(String),
-    /// The position past the last item: the page a walk this listing cannot resume asks for,
-    /// which holds no item and owes no token ([`ResumedAt::page_of`]).
-    TheEndOfTheListing,
 }
 
 impl ResumedAt {
-    /// Which of the three `token` asks for.
+    /// Which of the two `token` asks for.
     ///
     /// An EMPTY `NextToken` is no token at all and asks for the first page, the one rule every
-    /// paginated read of this service shares ([`requested_page`]). A value this listing did not
-    /// mint carries no cursor of this enumeration ([`decode_page_token`]), so it cannot be
-    /// located in it: what it marks is a walk already carried past the items this listing
-    /// holds, which is its end.
+    /// paginated read of this service shares ([`requested_page`]). Any other value is read for
+    /// the cursor this listing mints ([`decode_page_token`]); a value carrying none names no
+    /// position of this enumeration, so a listing that serves such a token rather than refusing
+    /// it disregards it and serves the first page.
     #[must_use]
     pub fn of(token: Option<&str>) -> Self {
-        match requested_page(token) {
+        match requested_page(token).and_then(decode_page_token) {
+            Some(cursor) => Self::TheItemNamed(cursor),
             None => Self::TheFirstItem,
-            Some(token) => match decode_page_token(token) {
-                Some(cursor) => Self::TheItemNamed(cursor),
-                None => Self::TheEndOfTheListing,
-            },
         }
     }
 
@@ -2939,13 +3126,13 @@ impl ResumedAt {
     ) -> ListingPage<'a, T> {
         // The listing's own order is the caller's — a key is both the paging order and the
         // cursor — so the position is located in that order: the page starts at the first item
-        // whose key does not sort before the cursor.
+        // whose key does not sort before the cursor, and the end of the listing is past its last
+        // item.
         let from = match self {
             Self::TheFirstItem => 0,
             Self::TheItemNamed(cursor) => {
                 selected.partition_point(|item| key(item) < cursor.as_str())
             }
-            Self::TheEndOfTheListing => selected.len(),
         };
         let remainder = selected.get(from..).unwrap_or_default();
         let items = remainder.get(..page_size).unwrap_or(remainder);
@@ -2978,8 +3165,8 @@ pub struct ListingPage<'a, T> {
 /// sentence its own recordings show (`crate::ops::list_metric_streams`), the Contributor Insights
 /// listings their coded one ([`insight_rule_records::invalid_page_token_message`]), and two reads
 /// refuse such a token not at all because they serve a page instead: the alarm listing and the
-/// alarm mute rule listing both read it as the position past their last item and serve the
-/// exhausted page ([`ResumedAt`]). So this
+/// alarm mute rule listing both DISREGARD a token they cannot resume from and answer the first
+/// page ([`ResumedAt`]). So this
 /// is the sentence of the reads recorded quoting
 /// the token — the alarm HISTORY listing and the alarm CONTRIBUTOR read
 /// (`crate::ops::describe_alarm_contributors`) — not a fourth wording of one class.
@@ -3010,6 +3197,33 @@ pub const MAX_DATAPOINTS_PER_SERIES: usize = 50_000;
 /// if you do not specify it the default of 60 is used"), so such a count is aggregated in the
 /// minute it happened in.
 pub const SELF_METERED_STORAGE_RESOLUTION: i32 = 60;
+
+/// How many data points a read over `[start, end)` at a `period`-wide window HAS REQUESTED:
+/// the WHOLE `period`-long buckets the range the request named spans.
+///
+/// The range is half-open — "The value specified is inclusive; results include data points with
+/// the specified time stamp" (`GetMetricStatisticsInput$StartTime`) against "The value specified
+/// is exclusive" (`$EndTime`) — so the buckets it asks for are the ones that FIT in it: a range
+/// of exactly N periods asks for N data points, and one that runs part-way into a further period
+/// asks for N as well, because that part is not a period of the window the caller named. A range
+/// narrower than one period therefore asks for none.
+///
+/// Counted over the range the REQUEST named, not over the rounded one: the documented rounding
+/// of a start time ([`rounded_start`]) decides which windows are READ, so a caller that moves
+/// its start time by less than one period has asked for the same number of data points.
+///
+/// One computation for every reader that holds a request against a datapoint cap and states
+/// the count in the refusal ([`datapoint_cap_exceeded`]), so the number a read decides by and
+/// the number its sentence names cannot drift apart.
+#[must_use]
+pub fn requested_datapoint_count(start: f64, end: f64, period: f64) -> f64 {
+    let width = if period.is_finite() && period >= 1.0 {
+        period
+    } else {
+        1.0
+    };
+    ((end - start).max(0.0) / width).floor()
+}
 
 /// What a read that asks for more data points than one call returns is told.
 ///
@@ -3369,13 +3583,15 @@ pub fn parse_taggable_arn(arn: &str) -> Option<TaggableResource<'_>> {
 /// The CloudWatch resource `arn` names, or the sentence saying why it names none. Every
 /// operation that takes a `ResourceARN` resolves it through this one rule and renders the
 /// sentence through whichever parameter fault its own model declares.
+///
+/// The sentence states the REQUIREMENT the member carries — that its value be an ARN of a
+/// resource of this service — and quotes the value the request supplied, which is its only
+/// variable part. It enumerates no resource KIND: which kinds are taggable is the member's
+/// own documentation (`TagResourceInput$ResourceARN`), and a refusal that lists them states
+/// more than the requirement a caller has to satisfy.
 pub fn taggable_resource(arn: &str) -> Result<TaggableResource<'_>, String> {
-    parse_taggable_arn(arn).ok_or_else(|| {
-        format!(
-            "The value {arn} for parameter ResourceARN is not valid: it is not the ARN of a \
-             CloudWatch alarm, dashboard, metric stream or Contributor Insights rule"
-        )
-    })
+    parse_taggable_arn(arn)
+        .ok_or_else(|| format!("ResourceARN must be valid and belong to a CloudWatch resource: {arn}"))
 }
 
 /// The `ResourceNotFoundException` body ("The named resource does not exist") an operation
@@ -3967,6 +4183,50 @@ impl ComAmazonawsCloudwatchGraniteserviceversion20100801State {
             .get(name)
             .map(|stored| stored.child_names.clone())
             .unwrap_or_default()
+    }
+
+    /// How long the alarms `names` need to reach a VERDICT about data published now, in
+    /// seconds: the LONGEST such span among the alarms this store really holds under those
+    /// names, or `None` when it holds none of them under any name — an alarm no store holds
+    /// reaches no verdict at all, so there is no span to wait for.
+    ///
+    /// One alarm's own span is its evaluation's ([`alarm_evaluation::verdict_span_secs`]). A
+    /// COMPOSITE alarm has no series and no period of its own: its state is computed from the
+    /// alarms its rule references ("The alarms specified in a composite alarm's rule expression
+    /// can include metric alarms and other composite alarms", `PutCompositeAlarm`), so the span
+    /// it needs is the longest span of the metric alarms the rule reaches, followed through the
+    /// same children every other reader of a rule resolves ([`Self::child_alarm_states`]). Each
+    /// name is visited at most once, so a rule that references a composite alarm in a circle is
+    /// left after its first visit.
+    ///
+    /// Read by a component of another service that has to WAIT for one of these alarms to speak
+    /// about a change it is watching.
+    #[must_use]
+    pub fn alarms_verdict_span_secs(&self, names: &[String]) -> Option<f64> {
+        let mut pending: Vec<String> = names
+            .iter()
+            .map(|reference| alarm_rule_reference_name(reference).to_string())
+            .collect();
+        let mut visited: Vec<String> = Vec::with_capacity(pending.len());
+        let mut longest: Option<f64> = None;
+        while let Some(name) = pending.pop() {
+            if visited.contains(&name) {
+                continue;
+            }
+            visited.push(name.clone());
+            if let Some(stored) = self.alarms.get(&name) {
+                if let Some(span) = alarm_evaluation::verdict_span_secs(&stored.alarm) {
+                    longest = Some(longest.map_or(span, |held: f64| held.max(span)));
+                }
+                continue;
+            }
+            pending.extend(
+                self.composite_alarm_children(&name)
+                    .iter()
+                    .map(|reference| alarm_rule_reference_name(reference).to_string()),
+            );
+        }
+        longest
     }
 
     /// The composite alarms whose rule references `name`: "These are the composite alarms

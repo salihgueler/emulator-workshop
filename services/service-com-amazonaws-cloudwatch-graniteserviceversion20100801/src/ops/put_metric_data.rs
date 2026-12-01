@@ -303,6 +303,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     })
             }))
             .collect();
+        // A publish states the datums it publishes, so a call that carries none publishes
+        // nothing: there is no series to create, no datapoint to append and nothing for a
+        // later read to find. CloudWatch refuses it as the required parameter it was not
+        // given ([`at_least_one_datum`]) rather than answering a success that did nothing,
+        // which is the only signal a caller whose batching loop produced no datum ever gets.
+        //
+        // Counted over BOTH lists a datum may arrive on, for the reason the cap below is: the
+        // metric data an `EntityMetricData` entry carries is a `MetricData` list too, so a
+        // call that publishes its datums through an entity has stated datums.
+        if data.is_empty() {
+            return Err(at_least_one_datum());
+        }
         if data.len() > MAX_METRICS_PER_REQUEST {
             return Err(collection_too_large("MetricData", MAX_METRICS_PER_REQUEST));
         }
@@ -392,8 +404,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 let dimension_path = member_path(&format!("{path}.Dimensions"), index);
                 let name_path = format!("{dimension_path}.Name");
                 checked_character_set(&dimension.name, &name_path)?;
-                // "Dimension names […] cannot start with a colon (:)." (`Dimension$Name`)
-                if !has_non_whitespace(&dimension.name) || dimension.name.starts_with(':') {
+                // "Dimension names […] cannot start with a colon (:)." (`Dimension$Name`) —
+                // the value the refusal reports is the FORBIDDEN PREFIX itself, not the whole
+                // name the request carried: what is invalid about such a name is the character
+                // it opens with, and reporting that is what tells the caller which character
+                // the service objected to. The same rule as for a publish into the namespace
+                // space AWS reserves, which reports the reserved prefix alone
+                // ([`RESERVED_NAMESPACE_PREFIX`]).
+                if dimension.name.starts_with(FORBIDDEN_DIMENSION_NAME_PREFIX) {
+                    return Err(value_is_invalid(
+                        FORBIDDEN_DIMENSION_NAME_PREFIX,
+                        &name_path,
+                    ));
+                }
+                if !has_non_whitespace(&dimension.name) {
                     return Err(value_is_invalid(&dimension.name, &name_path));
                 }
                 let value_path = format!("{dimension_path}.Value");
@@ -512,6 +536,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                              size."
                         )));
                     }
+                    // "Each number in the Count array is the number of times the corresponding
+                    // value in the Values array occurred during the period."
+                    // (`MetricDatum$Counts`) — a count is HOW MANY times an observation
+                    // happened, so it cannot be NEGATIVE: there is no such number of
+                    // occurrences, and folding one into the series would subtract samples from
+                    // every later aggregate of it and leave a window whose sum no sample count
+                    // explains, so the whole batch is refused instead. Zero IS a number of
+                    // occurrences — none — and is accepted: it weights no sample and nothing of
+                    // its value into the period, while the value it counts still belongs to the
+                    // span the datum published (the ingest below).
+                    // A special value (NaN, +Infinity, -Infinity) is no count either, and is
+                    // refused as the unsupported value the operation documents it as
+                    // ([`checked_value`] below) rather than here — which is why only the FINITE
+                    // entries are judged against the bound: a magnitude the service cannot hold
+                    // is a different fault from a number that is no count at all, and a client
+                    // acts on which one it was told. So this states only the member's own rule.
+                    // The refusal names the `Counts` member of the datum the request put it on,
+                    // which is what locates the array that has to change.
+                    if counts.iter().any(|count| count.is_finite() && *count < 0.0) {
+                        return Err(invalid_parameter_value(format!(
+                            "The parameter {path}.Counts must contain only values greater than 0."
+                        )));
+                    }
                 }
                 let mut observations = Vec::with_capacity(values.len());
                 for (index, value) in values.iter().enumerate() {
@@ -523,6 +570,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         }
                         None => 1.0,
                     };
+                    // A count of zero weights no sample and nothing of the value into the
+                    // period, which is what the fields below hold: the sample count is the
+                    // count itself and the sum is the value weighted by it. The datum still
+                    // SPANS the value it published — a `Values` datum's smallest and largest
+                    // observation are the smallest and largest of the values it carries — so
+                    // the span is stored for every entry whatever its count.
                     observations.push(crate::state::StoredDatum {
                         sample_count: count,
                         sum: value * count,
@@ -545,6 +598,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // stream selecting them is owed a record for, taken before the batch is moved into the
         // store below.
         let published = crate::state::metric_stream_export::published_series(&ingest);
+
+        // The same observations as this metric's HISTORY, for the services whose own answers
+        // are computed from one: a predictive forecast measures no metric itself, and the
+        // store below is keyed by a type private to this crate, so what a reader can see is
+        // the shared directory ([`::service_common::published_metric_data`]). The sum of each
+        // observation is the quantity it contributes to a span of the series, which is what a
+        // reader aggregates over its own period.
+        let history: Vec<(::service_common::published_metric_data::MetricSeries, i64, f64)> =
+            ingest
+                .iter()
+                .flat_map(|(key, observations)| {
+                    observations.iter().map(|datum| {
+                        (
+                            ::service_common::published_metric_data::MetricSeries::new(
+                                key.namespace.clone(),
+                                key.metric_name.clone(),
+                                key.dimensions.clone(),
+                            ),
+                            datum.timestamp_secs as i64,
+                            datum.sum,
+                        )
+                    })
+                })
+                .collect();
 
         // The lock is taken for the ingest only: an alarm evaluation takes it itself, and the
         // notifications it owes are delivered with it released.
@@ -582,6 +659,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             store.make_alarms_due(&written, now);
         }
 
+        // Recorded for the readers of this metric's history only once the batch is stored, so
+        // a publish this operation refused leaves no history behind either. Taken with this
+        // service's own store released, which is the lock order that directory states.
+        if let Some(directory) =
+            ::service_common::published_metric_data::published_metric_data(&*self.engine)
+        {
+            let mut directory = directory.lock();
+            for (series, at_secs, sum) in history {
+                directory.publish(series, at_secs, sum);
+            }
+        }
+
         // A metric stream "can automatically stream CloudWatch metrics to Amazon Web Services
         // destinations" (`PutMetricStream`), so the metric update these datapoints are is
         // exported to every running stream of this Region that selects them — the consumer
@@ -617,6 +706,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// into it with `InvalidParameterValue`, so a client cannot forge a series an AWS service is
 /// supposed to own.
 const RESERVED_NAMESPACE_PREFIX: &str = "AWS/";
+
+/// The prefix a dimension NAME may not open with: "Dimension names must contain only ASCII
+/// characters, must include at least one non-whitespace character, and cannot start with a
+/// colon (:)" (`Dimension$Name`).
+///
+/// It is both what the check looks for and what the refusal REPORTS, exactly as
+/// [`RESERVED_NAMESPACE_PREFIX`] is for a namespace: the offending part of the value is the
+/// character the name opens with.
+const FORBIDDEN_DIMENSION_NAME_PREFIX: &str = ":";
 
 /// How far BEHIND the current instant a datum's time stamp may be: "You can specify time
 /// stamps that are as much as two weeks before the current date" (`PutMetricData`).
@@ -706,6 +804,20 @@ fn value_is_invalid(value: &str, parameter: &str) -> PutMetricDataError {
 /// Refuse a list that carries more entries than its documented cap.
 fn collection_too_large(collection: &str, cap: usize) -> PutMetricDataError {
     invalid_parameter_value(crate::state::collection_too_large_message(collection, cap))
+}
+
+/// Refuse a publish that carries no metric datum at all, through the missing-parameter fault
+/// this operation's model declares (`MissingRequiredParameterException`, "An input parameter
+/// that is required is missing", HTTP 400, `awsQueryError` code `MissingParameter`).
+///
+/// The whole sentence is fixed text of that refusal: a call carrying no datum states no value
+/// for the data it publishes, and there is nothing of the request to name — the member it was
+/// looked for on is the same member for every such call.
+fn at_least_one_datum() -> PutMetricDataError {
+    PutMetricDataErrorModeled::MissingRequiredParameterException(MissingRequiredParameterException {
+        message: Some("At least one MetricDatum object must be present in the request.".to_string()),
+    })
+    .into()
 }
 
 /// Refuse a request that carries two members which state the same thing two ways.

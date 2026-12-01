@@ -1,13 +1,32 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! @op PutBucketPolicy
-//! IMPLEMENTED. Attaches a bucket policy to an existing bucket, which
-//! `GetBucketPolicy` then reports byte for byte. The `Policy` is validated as a policy
+//! IMPLEMENTED. Attaches a bucket policy to an existing bucket. What is STORED — and so what
+//! `GetBucketPolicy` reports byte for byte — is S3's own rendering of the policy the document
+//! expresses rather than the bytes the request carried
+//! ([`crate::state::stored_bucket_policy`]): the whitespace between the JSON tokens is gone,
+//! an element the policy language types "String or Array of strings" that holds one value is
+//! written as that value, and an account principal named by its account id alone is written as
+//! that account's root ARN. The rendering is a fixed point, so a re-put of a document that was
+//! read back stores the same bytes again. The `Policy` is validated as a policy
 //! document and against the published size limit
 //! ([`crate::state::MAX_BUCKET_POLICY_BYTES`]) first (`MalformedPolicy`, 400) and the
 //! bucket is resolved second (`NoSuchBucket`, 404), so a refused request leaves the
 //! bucket's policy as it was. Neither code is in the model — this operation declares no
 //! errors at all — but they are the codes S3 sends, and a client branches on the code.
+//!
+//! Validating the document means the GRANTS it states, not just its JSON. A statement grants
+//! nothing, and the document is refused, when:
+//!
+//! * an `Action` it names is no action the policy language can read, or is performed on no
+//!   resource TYPE any resource that statement names is of
+//!   ([`crate::state::policy_action_fault`]) — the `<Detail>` of that refusal names the
+//!   action and the statement;
+//! * a `Resource` it names is no resource of this service
+//!   ([`crate::state::policy_resource_fault`]);
+//! * a `Principal` it names is written in no form its principal type defines, or names an
+//!   identity the account does not hold
+//!   ([`crate::service::policy_principals::ungrantable_principal`]).
 //!
 //! A SUCCESS answers `204 No Content` with an empty body. The operation's output shape is
 //! `smithy.api#Unit` — no members, so nothing to carry — and S3's own API Reference sample
@@ -251,9 +270,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // provide does not match the actual owner of the bucket, the request fails with the
         // HTTP status code 403 Forbidden (access denied)"
         // (`PutBucketPolicyRequest$ExpectedBucketOwner`), judged through the one rule every
-        // operation of this service judges it by and before the store is reached, so a
+        // operation of this service judges it by for a bucket that exists, so a
         // mismatched guard changes nothing about the bucket.
         if let Some(refusal) = crate::service::authorization::expected_bucket_owner_refusal(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
             input.expected_bucket_owner.as_deref(),
         ) {
             return Err(refusal);
@@ -290,14 +310,43 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // A resource-based policy states WHO it grants to, so every identity the document
-        // names is resolved against this account's IAM before anything is stored: a grant to
-        // an identity that does not exist is a grant to nobody, and a user group is not a
-        // principal at all ([`crate::service::policy_principals`] carries that rule). The
-        // whole write is refused — one unresolvable value in a `Principal` list refuses the
-        // document, not just that statement — and the policy the bucket already carried is
-        // left exactly as it was.
-        if crate::service::policy_principals::unresolvable_principal(&*self.engine, &input.policy)
+        // A statement states its grant as who, which ACTIONS and which RESOURCES, and an
+        // action is performed on a resource TYPE: one named beside resources of no other type
+        // — an object read scoped to the bucket itself, a bucket listing scoped to its
+        // objects — grants nothing, and neither does an action spelled in a way the service
+        // publishes no action under. S3 refuses such a document rather than storing a grant
+        // that cannot work ([`crate::state::policy_action_fault`] is the one reading of both,
+        // over every statement of the document), and the `<Detail>` of the refusal names the
+        // action and the statement the caller has to change. Judged before the store is read,
+        // so the policy the bucket already carries is left exactly as it was.
+        if let Some(fault) = crate::state::policy_action_fault(&input.policy) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::MALFORMED_POLICY_CODE,
+                400,
+                fault.message(),
+            )
+            .naming(crate::scaffolded::ErrorDetail::Detail(fault.detail())));
+        }
+
+        // A statement's `Resource` names the resources its grant covers, and a resource is
+        // named by its ARN ([`crate::state::policy_resource_fault`] adds this service's half
+        // of that reading to the shared one). A value that is no resource of this service
+        // names nothing a bucket policy could grant on, so the document is refused.
+        if crate::state::policy_resource_fault(&input.policy).is_some() {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::MALFORMED_POLICY_CODE,
+                400,
+                crate::state::INVALID_RESOURCE_MESSAGE,
+            ));
+        }
+
+        // A resource-based policy states WHO it grants to: every value is written in a form
+        // its principal type defines, and names an identity the account holds
+        // ([`crate::service::policy_principals`] carries both halves, with the legacy origin
+        // access identity read through CloudFront's own spelling). One value that names
+        // nobody refuses the whole document, not just that statement, and the policy the
+        // bucket already carried is left exactly as it was.
+        if crate::service::policy_principals::ungrantable_principal(&*self.engine, &input.policy)
             .is_some()
         {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
@@ -374,8 +423,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // One policy per bucket: a later put replaces the one that was there.
-        bucket.policy = Some(input.policy);
+        // One policy per bucket: a later put replaces the one that was there. What is stored
+        // is S3's own rendering of the policy the document expresses rather than the bytes the
+        // request carried ([`crate::state::stored_bucket_policy`]), so the read, the policy
+        // status and the authorization decision all read the one form.
+        bucket.policy = Some(crate::state::stored_bucket_policy(&input.policy));
 
         Ok(PutBucketPolicyOutput)
     }

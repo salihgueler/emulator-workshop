@@ -150,21 +150,27 @@ pub struct User {
     /// no association has minted one for.
     ///
     /// It is the key a presented one-time password is checked against
-    /// ([`User::software_token_emits`]), which is what registers the
+    /// ([`User::software_token_step_of`]), which is what registers the
     /// authenticator, so it is held beside the registration rather than with the
     /// call that minted it. Never rendered: no modelled member reports a user's
     /// key, and the one response that carries it is the association's own.
     pub software_token_key: Option<SoftwareTokenKey>,
     /// The time step of the LAST one-time password this user's software token
-    /// authenticated a sign-in with, or `None` while none has
-    /// ([`ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::answer_mfa_challenge`]).
+    /// SPENT, or `None` while it has spent none.
     ///
-    /// One time step's password authenticates once: "the verifier MUST NOT
+    /// One time step's password is good for ONE use: "the verifier MUST NOT
     /// accept the second attempt of the OTP generated for the same time step"
     /// (RFC 6238 §5.2, the resynchronisation rule the drift window comes from),
-    /// so a code presented again after it was accepted authenticates nothing.
-    /// Never rendered: no modelled member reports it.
-    pub software_token_authenticated_step: Option<u64>,
+    /// so a code presented again after it AUTHENTICATED proves nothing more.
+    /// What spends a step is the sign-in a code completes
+    /// ([`ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::answer_mfa_challenge`]),
+    /// so a code accepted by one challenge response completes no second one.
+    /// Registering the authenticator spends none
+    /// ([`ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState::register_software_token`]):
+    /// it proves possession of the key rather than authenticating anything, and
+    /// the setup it completes is answered by the registration itself. Never
+    /// rendered: no modelled member reports it.
+    pub software_token_spent_step: Option<u64>,
     /// Whether this user has activated or deactivated passkey MFA for itself
     /// (`SetUserMFAPreference.WebAuthnMfaSettings.Enabled`), or `None` while the
     /// user has expressed no preference and the pool's passkey configuration
@@ -343,6 +349,25 @@ impl User {
             .any(|setting| mfa_auth_factor_of(setting.as_str()) == Some(factor))
     }
 
+    /// Whether this user has SET `factor` UP as an MFA factor: it holds the
+    /// delivery configuration that factor reaches it through
+    /// ([`User::holds_mfa_delivery_config`]), whether or not it has ACTIVATED
+    /// the setting ([`User::activates_mfa_auth_factor`]).
+    ///
+    /// `ConfiguredUserAuthFactors` reports "the authentication types that are
+    /// available to the user with their current configuration" (this service's
+    /// model), and what a factor is configured WITH is what the user holds for
+    /// it: a registered TOTP authenticator is the software token's configuration
+    /// from the registration on, so it is reported from then on rather than only
+    /// once a preference activates it. A factor whose configuration the user
+    /// does not hold — an unregistered authenticator, an unverified address — is
+    /// set up by nothing.
+    pub fn sets_up_mfa_auth_factor(&self, factor: &str) -> bool {
+        MFA_SETTING_ORDER.iter().any(|setting| {
+            mfa_auth_factor_of(setting) == Some(factor) && self.holds_mfa_delivery_config(setting)
+        })
+    }
+
     /// Whether this user is SET UP to present `factor` as a first authentication
     /// factor of a choice-based (`USER_AUTH`) sign-in.
     ///
@@ -352,8 +377,8 @@ impl User {
     /// passkey factor with a registered passkey. `SOFTWARE_TOKEN` "can only be
     /// used as an MFA factor" (`ConfiguredUserAuthFactors` in this service's
     /// model), so nothing the user configures makes it a first factor; it is
-    /// reported only while activated as an MFA factor
-    /// ([`User::activates_mfa_auth_factor`]).
+    /// reported as the MFA factor it is set up as
+    /// ([`User::sets_up_mfa_auth_factor`]).
     ///
     /// This is what the USER is configured for, not what a sign-in attempt would
     /// be allowed to do with it: whether the pool ADMITS the factor as a first one
@@ -398,13 +423,16 @@ impl User {
     }
 
     /// Apply `requested` as this user's MFA preference as of `now`, or report why
-    /// it is refused.
+    /// it is refused. `offered` is what the user's POOL turns on
+    /// ([`UserPool::mfa_factors_offered`]).
     ///
     /// Each submitted setting REPLACES what this user held for the factor it
     /// configures, and a factor the request names none of is left exactly as it
     /// was. Activating a factor needs the delivery configuration it reaches the
     /// user through ([`User::holds_mfa_delivery_config`]), so a request that asks
-    /// for one the user cannot receive is refused; and a factor the request does
+    /// for one the user cannot receive is refused for the precondition that is
+    /// missing ([`MfaPreferenceRejection::for_activation`]); and a factor the
+    /// request does
     /// not activate is not one it can also make PREFERRED, so a setting that asks
     /// for the preference without the activation is refused for the preference
     /// itself. The WHOLE request is checked before anything is written, so a
@@ -420,6 +448,7 @@ impl User {
     pub fn set_mfa_preference(
         &mut self,
         requested: &[MfaSettingRequest<'_>],
+        offered: MfaFactorsOffered,
         now: SystemTime,
     ) -> Result<(), MfaPreferenceRejection> {
         // "Only one factor can be set as preferred" (`SetUserMFAPreference` in
@@ -449,8 +478,17 @@ impl User {
             .iter()
             .find(|setting| setting.activates() && !self.holds_mfa_delivery_config(setting.setting))
         {
-            return Err(MfaPreferenceRejection::NoDeliveryConfig(
-                refused.setting.to_string(),
+            // Which precondition is missing depends on how far this user's own
+            // enrolment got: a registration already UNDER WAY — the private key
+            // an association minted, with no verification succeeded — is refused
+            // for the verification it still owes, and a user that has associated
+            // nothing for the factor is refused for the delivery configuration
+            // ([`MfaPreferenceRejection::for_activation`]).
+            let enrolling = self.software_token_key.is_some();
+            return Err(MfaPreferenceRejection::for_activation(
+                refused.setting,
+                offered,
+                enrolling,
             ));
         }
         for setting in requested {
@@ -1119,6 +1157,26 @@ pub enum TokenRejection {
     PasswordResetRequired,
 }
 
+/// The most groups ONE user of a pool belongs to: Amazon Cognito's published
+/// account limit "Groups per user" (Amazon Cognito Developer Guide, "Quotas in
+/// Amazon Cognito"), which the refusal of a membership past it states in full
+/// ([`groups_per_user_limit_message`]).
+///
+/// It bounds a user's own memberships rather than the pool's groups
+/// ([`crate::state::MAX_GROUPS_PER_POOL`]), so a pool may hold more groups than
+/// any one of its users can belong to.
+pub const MAX_GROUPS_PER_USER: usize = 100;
+
+/// The message the refusal of a membership past [`MAX_GROUPS_PER_USER`] carries.
+///
+/// Amazon Cognito names the API whose limit was reached and the limit itself:
+/// the fixed text is `The limit for addUserToGroup is: ` and the trailing `.`,
+/// and the one variable part is the quota, so the sentence and the ceiling the
+/// handler enforces can never drift apart.
+pub fn groups_per_user_limit_message() -> String {
+    format!("The limit for addUserToGroup is: {MAX_GROUPS_PER_USER}.")
+}
+
 /// How ONE group's `Precedence` ranks against another's, lowest first.
 ///
 /// `CreateGroup`'s `Precedence` (this service's model): "Groups with lower `Precedence`
@@ -1183,10 +1241,12 @@ pub struct ResourceServer {
     pub user_pool_id: String,
     pub identifier: String,
     pub name: String,
-    /// The custom scopes of this resource server, in the order they were
-    /// submitted: an ordinary list member, which every read of the resource
-    /// server renders as the request that declared it sequenced it. A resource
-    /// server created with no `Scopes` holds none.
+    /// The custom scopes of this resource server, in the order it HOLDS them:
+    /// the collection is keyed by the scope name, and the order is the one the
+    /// table keyed on those names is walked
+    /// ([`crate::state::held_resource_server_scopes`]), so every read of the
+    /// resource server renders that one order whatever sequence declared the
+    /// scopes. A resource server declared with no `Scopes` holds none.
     pub scopes: Vec<ResourceServerScopeType>,
 }
 

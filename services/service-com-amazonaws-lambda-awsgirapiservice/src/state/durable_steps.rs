@@ -41,6 +41,15 @@
 
 use super::*;
 
+// The four details members a CALLBACK's own events carry, which this service's shapes declare
+// beside the ones a step and a wait carry: `super::*` re-exports what the state module itself
+// uses, and these are reached through the operations' own types.
+use crate::ops::{
+    CallbackFailedDetails, CallbackStartedDetails, CallbackSucceededDetails,
+    CallbackTimedOutDetails, ChainedInvokeFailedDetails, ChainedInvokeStartedDetails,
+    ChainedInvokeStoppedDetails, ChainedInvokeSucceededDetails,
+};
+
 /// The member names of the document the runtime's durable SDK reports one checkpoint as.
 ///
 /// They are the model's own members of an `OperationUpdate`: the operation's `Type`, the
@@ -51,6 +60,9 @@ const TYPE_MEMBER: &str = "type";
 const ACTION_MEMBER: &str = "action";
 /// See [`TYPE_MEMBER`].
 const ID_MEMBER: &str = "id";
+/// See [`TYPE_MEMBER`]: the id of the operation this one runs INSIDE, which
+/// `OperationUpdate$ParentId` names.
+const PARENT_ID_MEMBER: &str = "parentId";
 /// See [`TYPE_MEMBER`].
 const NAME_MEMBER: &str = "name";
 /// See [`TYPE_MEMBER`].
@@ -64,6 +76,21 @@ const NEXT_ATTEMPT_DELAY_MEMBER: &str = "nextAttemptDelaySeconds";
 /// See [`TYPE_MEMBER`]: the span a WAIT was asked for, which is the model's own
 /// `WaitOptions$WaitSeconds` ("the number of seconds to wait").
 const WAIT_SECONDS_MEMBER: &str = "waitSeconds";
+
+/// See [`TYPE_MEMBER`]: the id of the CALLBACK an operation of that type is the wait for,
+/// which `CallbackStartedDetails$CallbackId` reports.
+const CALLBACK_ID_MEMBER: &str = "callbackId";
+/// See [`TYPE_MEMBER`]: the `CallbackOptions$TimeoutSeconds` the callback was configured with.
+const CALLBACK_TIMEOUT_MEMBER: &str = "timeoutSeconds";
+/// See [`TYPE_MEMBER`]: the `CallbackOptions$HeartbeatTimeoutSeconds` it was configured with.
+const CALLBACK_HEARTBEAT_MEMBER: &str = "heartbeatTimeoutSeconds";
+
+/// See [`TYPE_MEMBER`]: the function a CHAINED INVOCATION invoked, which
+/// `ChainedInvokeOptions$FunctionName` names and `ChainedInvokeStartedDetails$FunctionName`
+/// reports.
+const FUNCTION_NAME_MEMBER: &str = "functionName";
+/// See [`TYPE_MEMBER`]: the `ChainedInvokeOptions$TenantId` that invocation carried.
+const TENANT_ID_MEMBER: &str = "tenantId";
 
 /// The `OperationType` of the unit of work a durable handler runs through `context.step(…)`
 /// (`smithy_query(query="shape", shape="OperationType")`: `EXECUTION`, `CONTEXT`, `STEP`,
@@ -82,6 +109,10 @@ pub const CONTEXT_TYPE: &str = "CONTEXT";
 /// the execution rather than one its history takes a step-shaped event for; see
 /// [`STEP_TYPE`].
 pub const EXECUTION_TYPE: &str = "EXECUTION";
+
+/// The `OperationType` of the invocation of ANOTHER function a durable handler runs through
+/// `context.invoke(…)` ([`super::execution::durable_sdk_guest`]); see [`STEP_TYPE`].
+pub const CHAINED_INVOKE_TYPE: &str = "CHAINED_INVOKE";
 
 /// The `OperationAction` values a checkpoint carries (`smithy_query(query="shape",
 /// shape="OperationAction")`: `START`, `SUCCEED`, `FAIL`, `RETRY`, `CANCEL`).
@@ -124,6 +155,22 @@ pub const EVENT_TYPE_CONTEXT_SUCCEEDED: &str = "ContextSucceeded";
 
 /// The model's `EventType` for a child CONTEXT that raised; see [`EVENT_TYPE_STEP_STARTED`].
 pub const EVENT_TYPE_CONTEXT_FAILED: &str = "ContextFailed";
+
+/// The model's `EventType` for a CHAINED INVOCATION that began; see
+/// [`EVENT_TYPE_STEP_STARTED`].
+pub const EVENT_TYPE_CHAINED_INVOKE_STARTED: &str = "ChainedInvokeStarted";
+
+/// The model's `EventType` for a CHAINED INVOCATION that answered; see
+/// [`EVENT_TYPE_STEP_STARTED`].
+pub const EVENT_TYPE_CHAINED_INVOKE_SUCCEEDED: &str = "ChainedInvokeSucceeded";
+
+/// The model's `EventType` for a CHAINED INVOCATION that did not answer — the service
+/// refused it, or the function it invoked failed; see [`EVENT_TYPE_STEP_STARTED`].
+pub const EVENT_TYPE_CHAINED_INVOKE_FAILED: &str = "ChainedInvokeFailed";
+
+/// The model's `EventType` for a CHAINED INVOCATION something cut off before it answered,
+/// which is the operation being CANCELLED; see [`EVENT_TYPE_STEP_STARTED`].
+pub const EVENT_TYPE_CHAINED_INVOKE_STOPPED: &str = "ChainedInvokeStopped";
 
 /// The member names the runtime's error document carries inside a failed operation's `error`.
 const ERROR_TYPE_MEMBER: &str = "errorType";
@@ -207,6 +254,11 @@ pub struct Checkpoint {
     pub action: String,
     /// The operation's own id, which `Event$Id` reports.
     pub id: Option<String>,
+    /// The id of the operation this one runs INSIDE, which `OperationUpdate$ParentId` names
+    /// ("the unique identifier of the parent operation, if this operation is running within a
+    /// child context") and `Event$ParentId` reports. `None` for an operation the execution
+    /// itself runs rather than one a child context does.
+    pub parent_id: Option<String>,
     /// The operation's customer-provided name, which `Event$Name` reports.
     pub name: Option<String>,
     /// Which attempt of the operation this checkpoint is of, which
@@ -222,6 +274,23 @@ pub struct Checkpoint {
     /// The span a WAIT was asked for, in seconds, which `WaitOptions$WaitSeconds` names and
     /// `WaitStartedDetails$Duration` reports.
     pub wait_seconds: Option<i32>,
+    /// The id of the CALLBACK this operation is the wait for, which
+    /// `CallbackStartedDetails$CallbackId` reports — minted where the callback is
+    /// ([`super::durable_callbacks::mint_callback_id`]).
+    pub callback_id: Option<String>,
+    /// The `CallbackOptions$TimeoutSeconds` the callback was configured with, which
+    /// `CallbackStartedDetails$Timeout` reports.
+    pub callback_timeout_seconds: Option<i32>,
+    /// The `CallbackOptions$HeartbeatTimeoutSeconds` it was configured with, which
+    /// `CallbackStartedDetails$HeartbeatTimeout` reports.
+    pub callback_heartbeat_timeout_seconds: Option<i32>,
+    /// The function a CHAINED INVOCATION invoked, which
+    /// `ChainedInvokeStartedDetails$FunctionName` reports — as the operation NAMED it, which is
+    /// one of the documented `FunctionName` forms.
+    pub function_name: Option<String>,
+    /// The `ChainedInvokeOptions$TenantId` that invocation carried, which
+    /// `ChainedInvokeStartedDetails$TenantId` reports.
+    pub tenant_id: Option<String>,
 }
 
 impl Checkpoint {
@@ -241,6 +310,22 @@ impl Checkpoint {
             (CONTEXT_TYPE, START_ACTION) => Some(EVENT_TYPE_CONTEXT_STARTED),
             (CONTEXT_TYPE, SUCCEED_ACTION) => Some(EVENT_TYPE_CONTEXT_SUCCEEDED),
             (CONTEXT_TYPE, FAIL_ACTION) => Some(EVENT_TYPE_CONTEXT_FAILED),
+            // A CHAINED INVOCATION: the one a durable handler started, the one the invoked
+            // function answered, the one that did not answer — because the service refused the
+            // invocation or the function it reached failed — and the one something cut off
+            // before it answered, which is the operation being CANCELLED.
+            (CHAINED_INVOKE_TYPE, START_ACTION) => Some(EVENT_TYPE_CHAINED_INVOKE_STARTED),
+            (CHAINED_INVOKE_TYPE, SUCCEED_ACTION) => Some(EVENT_TYPE_CHAINED_INVOKE_SUCCEEDED),
+            (CHAINED_INVOKE_TYPE, FAIL_ACTION) => Some(EVENT_TYPE_CHAINED_INVOKE_FAILED),
+            (CHAINED_INVOKE_TYPE, CANCEL_ACTION) => Some(EVENT_TYPE_CHAINED_INVOKE_STOPPED),
+            // A CALLBACK: the one the handler minted and is waiting on, the one a client
+            // completed or failed, and the one whose window the clock closed — which is the
+            // operation being CANCELLED, the action the model has for an operation nothing
+            // completed ([`super::durable_callbacks`]).
+            (CALLBACK_TYPE, START_ACTION) => Some(EVENT_TYPE_CALLBACK_STARTED),
+            (CALLBACK_TYPE, SUCCEED_ACTION) => Some(EVENT_TYPE_CALLBACK_SUCCEEDED),
+            (CALLBACK_TYPE, FAIL_ACTION) => Some(EVENT_TYPE_CALLBACK_FAILED),
+            (CALLBACK_TYPE, CANCEL_ACTION) => Some(EVENT_TYPE_CALLBACK_TIMED_OUT),
             _ => None,
         }
     }
@@ -268,6 +353,7 @@ impl Checkpoint {
             operation: text(TYPE_MEMBER)?,
             action: text(ACTION_MEMBER)?,
             id: text(ID_MEMBER),
+            parent_id: text(PARENT_ID_MEMBER),
             name: text(NAME_MEMBER),
             attempt: whole(ATTEMPT_MEMBER).unwrap_or_default().max(0),
             next_attempt_delay_seconds: whole(NEXT_ATTEMPT_DELAY_MEMBER)
@@ -275,6 +361,13 @@ impl Checkpoint {
             payload: text(PAYLOAD_MEMBER),
             error: checkpoint_error(update.get(ERROR_MEMBER)),
             wait_seconds: whole(WAIT_SECONDS_MEMBER).filter(|seconds| *seconds >= 0),
+            callback_id: text(CALLBACK_ID_MEMBER),
+            callback_timeout_seconds: whole(CALLBACK_TIMEOUT_MEMBER)
+                .filter(|seconds| *seconds >= 0),
+            callback_heartbeat_timeout_seconds: whole(CALLBACK_HEARTBEAT_MEMBER)
+                .filter(|seconds| *seconds >= 0),
+            function_name: text(FUNCTION_NAME_MEMBER),
+            tenant_id: text(TENANT_ID_MEMBER),
         })
     }
 }
@@ -316,6 +409,10 @@ pub fn append_checkpoint(
     };
     let mut event = execution.next_event(event_type, now);
     event.id = checkpoint.id.clone();
+    // The operation this one runs INSIDE, when a child context runs it: `Event$ParentId` is
+    // what a reader of the history reconstructs that nesting from, and it is the operation's
+    // own fact rather than one of this event.
+    event.parent_id = checkpoint.parent_id.clone();
     // The operation's own name, kept at the length the model gives one.
     event.name = checkpoint
         .name
@@ -398,6 +495,68 @@ pub fn append_checkpoint(
         EVENT_TYPE_CONTEXT_FAILED => {
             event.context_failed_details = Some(ContextFailedDetails { error: failure() });
         }
+        // The CHAINED INVOCATION events, each carrying the one details member of its own type:
+        // the function the operation invoked and the input it was handed, the answer it came
+        // back with, and the error of one that did not answer or was cut off.
+        EVENT_TYPE_CHAINED_INVOKE_STARTED => {
+            // `ChainedInvokeStartedDetails$FunctionName` is REQUIRED: a checkpoint of a chained
+            // invocation starting that names no function is not an event this history can take.
+            let Some(function_name) = checkpoint.function_name.clone() else {
+                return false;
+            };
+            // "The JSON input payload provided to the chained invocation": the payload of the
+            // operation that STARTED, which is what the invocation carried, and none reported
+            // for one that carried none.
+            event.chained_invoke_started_details = Some(ChainedInvokeStartedDetails {
+                function_name,
+                tenant_id: checkpoint.tenant_id.clone(),
+                input: checkpoint.payload.is_some().then(|| {
+                    let held = result();
+                    EventInput {
+                        payload: held.payload,
+                        truncated: held.truncated,
+                    }
+                }),
+                executed_version: None,
+                durable_execution_arn: None,
+            });
+        }
+        EVENT_TYPE_CHAINED_INVOKE_SUCCEEDED => {
+            event.chained_invoke_succeeded_details =
+                Some(ChainedInvokeSucceededDetails { result: result() });
+        }
+        EVENT_TYPE_CHAINED_INVOKE_FAILED => {
+            event.chained_invoke_failed_details =
+                Some(ChainedInvokeFailedDetails { error: failure() });
+        }
+        EVENT_TYPE_CHAINED_INVOKE_STOPPED => {
+            event.chained_invoke_stopped_details =
+                Some(ChainedInvokeStoppedDetails { error: failure() });
+        }
+        // The CALLBACK events, each carrying the one details member of its own type: the id the
+        // handler's durable context minted and the timeouts it was configured with, the result
+        // a client completed it with, and the error a failure or a closed window carried.
+        EVENT_TYPE_CALLBACK_STARTED => {
+            // `CallbackStartedDetails$CallbackId` is REQUIRED: a checkpoint of a callback
+            // starting that names no id is not an event this history can take.
+            let Some(callback_id) = checkpoint.callback_id.clone() else {
+                return false;
+            };
+            event.callback_started_details = Some(CallbackStartedDetails {
+                callback_id,
+                timeout: checkpoint.callback_timeout_seconds,
+                heartbeat_timeout: checkpoint.callback_heartbeat_timeout_seconds,
+            });
+        }
+        EVENT_TYPE_CALLBACK_SUCCEEDED => {
+            event.callback_succeeded_details = Some(CallbackSucceededDetails { result: result() });
+        }
+        EVENT_TYPE_CALLBACK_FAILED => {
+            event.callback_failed_details = Some(CallbackFailedDetails { error: failure() });
+        }
+        EVENT_TYPE_CALLBACK_TIMED_OUT => {
+            event.callback_timed_out_details = Some(CallbackTimedOutDetails { error: failure() });
+        }
         // Every event [`Checkpoint::event_type`] names is built above; a type it does not
         // name reached none of these arms.
         _ => return false,
@@ -449,6 +608,55 @@ impl DurableStepJournal {
             function: function.to_string(),
             execution: execution.to_string(),
         }
+    }
+
+    /// What is LEFT of the `ExecutionTimeout` of the execution this journal writes to, at
+    /// `now` — and `None` for an execution whose function names no timeout, or that the store
+    /// no longer holds.
+    ///
+    /// `DurableConfig$ExecutionTimeout` is "the maximum time (in seconds) that a durable
+    /// execution can run before timing out. This timeout applies to the entire durable
+    /// execution, not individual function invocations", so this is the span the RUN of that
+    /// execution has ([`super::execution::run_invocation`]): the execution's own timeout
+    /// falls due at one instant ([`DurableExecutionRecord::timeout_due`]) however many spans
+    /// its handler spends inside it, and an execution whose timeout has already fallen due
+    /// has nothing left. Nothing here is written: the span is read off the stored execution.
+    #[must_use]
+    pub fn execution_timeout_left(&self, now: SystemTime) -> Option<Duration> {
+        let store = self.state.lock();
+        let due = store
+            .functions
+            .get(&self.function)?
+            .durable_executions
+            .get(&self.execution)?
+            .timeout_due?;
+        Some(due.duration_since(now).unwrap_or_default())
+    }
+
+    /// Answer ONE call the run made about a CALLBACK of the execution it is the run of: the
+    /// callback a `wait_for_callback` MINTS, and what that callback has come to while the
+    /// handler waits on it ([`super::durable_callbacks`]).
+    ///
+    /// `document` is the JSON the runtime's own durable SDK states the call as. The one bound
+    /// that is this seam's is the same one a checkpoint carries ([`MAX_CHECKPOINT_BYTES`]), so
+    /// a handler cannot turn a callback into an unbounded write.
+    #[must_use]
+    pub fn callback(&self, document: &str) -> String {
+        if document.len() > MAX_CHECKPOINT_BYTES {
+            return ::serde_json::json!({
+                "refused": format!(
+                    "a durable execution's callback may carry at most {MAX_CHECKPOINT_BYTES} \
+                     bytes"
+                ),
+            })
+            .to_string();
+        }
+        super::durable_callbacks::answered_for_run(
+            &self.state,
+            &self.function,
+            &self.execution,
+            document,
+        )
     }
 
     /// Record the checkpoint `document` reports, as the history event it is.

@@ -7,10 +7,19 @@
 //! The request half of such a step returns the data source's own request object: an
 //! `operation` naming the call to make and, beside it, the members that call takes — the
 //! `key` of one item, the `attributeValues` of one to write, the `update` and `condition`
-//! expressions, or the `query`/`filter` of a selection. The result the response half is then
-//! handed is what DynamoDB answered, with every attribute value UNMARSHALLED
+//! expressions, or the `query`/`filter` of a selection. Code written for the APPSYNC_JS
+//! runtime may have that object BUILT for it rather than writing it out, by the DynamoDB
+//! helper module AppSync publishes for exactly that ([`helpers`]). The result the response half
+//! is then handed is what DynamoDB answered, with every attribute value UNMARSHALLED
 //! ([`plain_value`]): a single-item operation answers the item itself, and `Query` and `Scan`
 //! answer `items`, `nextToken` and `scannedCount`.
+//!
+//! A DELTA SYNC (`Sync`) is the operation of the same data source a client that holds a copy of
+//! the data reads its CHANGES with: it answers the page of rows changed after the moment the
+//! client last synced at — the tombstones a versioned delete left among them — beside the
+//! `nextToken` that continues that page and the `startedAt` the client carries into its next
+//! sync. The rows it selects on are the ones a versioned write stamps ([`versioned`]), so it is
+//! served over the very table those writes went to.
 //!
 //! Three things make this a real call rather than a reported one:
 //!
@@ -53,6 +62,9 @@ use super::mapping_template::utilities::dynamodb::{
 };
 use super::PlaneContext;
 
+pub mod conditional;
+pub mod delta_sync;
+pub mod helpers;
 pub mod versioned;
 
 /// The `AMAZON_DYNAMODB` data source a step resolves against, as the step's own record
@@ -82,6 +94,14 @@ pub struct Configured<'a> {
     /// stored in the data source", which is how long the row a versioned delete leaves behind
     /// is retained, and `0` for a data source that configures no delta sync at all.
     pub base_table_ttl: i64,
+    /// `dynamodbConfig.deltaSyncConfig.deltaSyncTableName` — "The Delta Sync table name", the
+    /// table every accepted write of a versioned data source logs its change to
+    /// ([`delta_sync`]), and `None` for a data source configuring no delta sync.
+    pub delta_sync_table: Option<&'a str>,
+    /// `dynamodbConfig.deltaSyncConfig.deltaSyncTableTTL` — "The number of minutes that a Delta
+    /// Sync log entry is stored in the Delta Sync table", which is how long one such record is
+    /// kept, and `0` for a data source configuring no delta sync at all.
+    pub delta_sync_table_ttl: i64,
 }
 
 /// Make the call `requested` asks for against `source`'s table and answer the result the
@@ -122,7 +142,28 @@ pub async fn answered(
         .map(str::trim)
         .filter(|region| !region.is_empty())
         .unwrap_or(&context.region);
+    // A selection RESUMING from a token is built from the key that token stands for, which this
+    // endpoint holds beside it ([`resuming`]). Only a selection reports a cursor at all, so only
+    // a selection's request object carries one: for every other call `nextToken` is a member of
+    // the caller's own item, which is left exactly as it was written.
+    let resumed = call
+        .selects()
+        .then(|| resuming(context, requested))
+        .transpose()?
+        .flatten();
+    let requested = resumed.as_ref().unwrap_or(requested);
     let body = call.wire_request(table, requested)?;
+    // The call is made as a SESSION of the data source's role, so AppSync has to be able to TAKE
+    // THAT ROLE ON before anything is read or written: a role whose trust policy withholds the
+    // assume from this service makes no call at all, and the refusal is AppSync's OWN rather than
+    // anything the table's service answered ([`super::data_source_role::unassumable`]).
+    if let Some(refusal) = unassumable(context, source).await {
+        return Err(Refused {
+            message: refusal,
+            error_type: super::data_source_role::UNAUTHORIZED_ERROR_TYPE.to_string(),
+            data: None,
+        });
+    }
     // The permissions are weighed BEFORE the hop: a call they do not admit reads and writes
     // nothing, which is what lets a denied read leave the item it addressed untouched. A
     // BATCH call addresses the tables its own request names, so each of them is weighed.
@@ -146,9 +187,15 @@ pub async fn answered(
     // resolution strategy the resolver configured ([`versioned`]). Every other call — a read,
     // a selection, and the batches, which that detection is not defined over — is made as it
     // stands.
+    // A write whose CONDITION did not hold is not reported before the row the key holds has
+    // been compared with the row the write would have left: the two being the same row is the
+    // caller's own work already done, which reads as the success it was ([`conditional`]). It
+    // is the same comparison whether the data source keeps versions or not, so both paths are
+    // answered through it.
+    let absorbing = versioned::Write::of(call);
     if source.versioned {
-        if let Some(write) = versioned::Write::of(call) {
-            return versioned::written(
+        if let Some(write) = absorbing {
+            let made = versioned::written(
                 context,
                 source,
                 sync,
@@ -161,10 +208,64 @@ pub async fn answered(
                 },
             )
             .await;
+            return match made {
+                Ok(result) => Ok(result),
+                Err(refusal) => {
+                    conditional::absorbed(
+                        context, region, table, write, requested, &body, refusal,
+                    )
+                    .await
+                }
+            };
         }
     }
-    let answer = called(context, region, call.target(), &body).await?;
-    Ok(call.read_answer(&body, &answer))
+    let started_at = (call == Call::Sync).then(versioned::now_millis);
+    let mut body = body;
+    // A delta SYNC of a data source that keeps a log of its changes reads the CHANGES out of
+    // that log rather than re-reading the rows the base table still holds ([`delta_sync`]).
+    if call == Call::Sync {
+        delta_sync::synced(source, table, requested, &mut body);
+    }
+    let answer = match called(context, region, call.target(), &body).await {
+        Ok(answer) => answer,
+        Err(refusal) => {
+            let Some(write) = absorbing else {
+                return Err(refusal);
+            };
+            return conditional::absorbed(
+                context, region, table, write, requested, &body, refusal,
+            )
+            .await;
+        }
+    };
+    let mut result = call.read_answer(&body, &answer);
+    // The cursor a SELECTION reports is the opaque token that continues it, never the key the
+    // table answered as the one it stopped at ([`continued`]); no other call reports one.
+    if call.selects() {
+        continued(context, &mut result);
+    }
+    // A delta sync's page is reported with the moment that sync STARTED, which is the value a
+    // client carries into its NEXT sync as `lastSync`. It is read before the page is, so a
+    // write accepted while the page was being read is one the next sync still answers rather
+    // than one neither page carries.
+    if let (Some(started_at), Some(page)) = (started_at, result.as_object_mut()) {
+        page.insert(STARTED_AT_MEMBER.to_string(), json!(started_at));
+    }
+    Ok(result)
+}
+
+/// The sentence this call is refused with when AppSync may not TAKE ON the role it would be made
+/// under, or `None` when nothing is known against the assume.
+///
+/// A data source that uses the CALLER's credentials assumes no role at all — "set to TRUE to use
+/// Amazon Cognito credentials with this data source" — so there is no assume to weigh for it; one
+/// that names no role names nothing to take on either. Everything else is the shared reading of a
+/// data source's role ([`super::data_source_role::unassumable`]).
+async fn unassumable(context: &PlaneContext, source: &Configured<'_>) -> Option<String> {
+    if source.use_caller_credentials {
+        return None;
+    }
+    super::data_source_role::unassumable(context, source.service_role_arn?).await
 }
 
 /// The sentence this call is refused with when the permissions in force do not admit it, or
@@ -211,6 +312,7 @@ enum Call {
     DeleteItem,
     Query,
     Scan,
+    Sync,
     BatchGetItem,
     BatchPutItem,
     BatchDeleteItem,
@@ -225,6 +327,7 @@ impl Call {
         "DeleteItem",
         "Query",
         "Scan",
+        "Sync",
         "BatchGetItem",
         "BatchPutItem",
         "BatchDeleteItem",
@@ -239,11 +342,19 @@ impl Call {
             "DeleteItem" => Some(Self::DeleteItem),
             "Query" => Some(Self::Query),
             "Scan" => Some(Self::Scan),
+            "Sync" => Some(Self::Sync),
             "BatchGetItem" => Some(Self::BatchGetItem),
             "BatchPutItem" => Some(Self::BatchPutItem),
             "BatchDeleteItem" => Some(Self::BatchDeleteItem),
             _ => None,
         }
+    }
+
+    /// Whether this call answers a PAGE of a selection rather than items it addressed: the three
+    /// calls that read as far as their limit takes them and report the cursor that continues
+    /// them, which is also the only cursor a request of this data source carries.
+    fn selects(self) -> bool {
+        matches!(self, Self::Query | Self::Scan | Self::Sync)
     }
 
     /// Whether this call addresses MANY items across the tables its own request names, rather
@@ -260,7 +371,11 @@ impl Call {
     ///
     /// A batch operation of this data source is one DynamoDB call over many items: the two
     /// WRITE batches are both that service's `BatchWriteItem`, which takes a put and a delete
-    /// request alike, and the read batch is its `BatchGetItem`.
+    /// request alike, and the read batch is its `BatchGetItem`. A delta SYNC is that service's
+    /// `Scan` over the table the data source names: what it answers is the rows of that table
+    /// whose last change is later than the moment the caller synced at, and that moment is a
+    /// value of the rows themselves rather than of any key, so it is read by scanning the
+    /// table and selecting on it ([`Self::wire_request`]).
     fn target(self) -> &'static str {
         match self {
             Self::GetItem => "GetItem",
@@ -268,7 +383,7 @@ impl Call {
             Self::UpdateItem => "UpdateItem",
             Self::DeleteItem => "DeleteItem",
             Self::Query => "Query",
-            Self::Scan => "Scan",
+            Self::Scan | Self::Sync => "Scan",
             Self::BatchGetItem => "BatchGetItem",
             Self::BatchPutItem | Self::BatchDeleteItem => "BatchWriteItem",
         }
@@ -362,6 +477,35 @@ impl Call {
                 carry_number(&mut input, requested, SEGMENT_MEMBER, SEGMENT_INPUT)?;
                 carry_number(&mut input, requested, TOTAL_SEGMENTS_MEMBER, TOTAL_SEGMENTS_INPUT)?;
             }
+            // A delta SYNC answers the rows that changed since the moment the caller last
+            // synced at: `lastSync` is that moment in epoch milliseconds, and every write of a
+            // versioned data source stamps the moment of the change onto the row itself
+            // ([`versioned::LAST_CHANGED_AT_ATTRIBUTE`]), so the page is the table's rows
+            // SELECTED on that attribute — the tombstones a versioned delete left among them,
+            // which is how a client observes a removal. A request stating no such moment asks
+            // for the whole table, which is the sync a client makes when it holds nothing yet.
+            Self::Sync => {
+                let mut selection = expression(requested, FILTER_MEMBER)?;
+                if let Some(since) = changed_since(requested)? {
+                    let name = format!("#{}Since", versioned::PLACEHOLDER_PREFIX);
+                    let placeholder = format!(":{}Since", versioned::PLACEHOLDER_PREFIX);
+                    let term = format!("{name} > {placeholder}");
+                    // The caller's own filter still holds: both have to, so the two are
+                    // conjoined and the caller's is bracketed, which is what keeps an
+                    // expression of its own that reads `a OR b` from widening the page.
+                    selection.expression = Some(match selection.expression {
+                        Some(stated) => format!("({stated}) AND {term}"),
+                        None => term,
+                    });
+                    selection.names.insert(
+                        name,
+                        Json::String(versioned::LAST_CHANGED_AT_ATTRIBUTE.to_string()),
+                    );
+                    selection.values.insert(placeholder, json!({NUMBER: since}));
+                }
+                selection.carry(&mut input, FILTER_EXPRESSION_INPUT);
+                carry_selection(&mut input, requested)?;
+            }
             // Both write batches are one `BatchWriteItem` over the write requests the tables
             // the request names carry: a put request per item written, a delete request per
             // key removed. How MANY writes one such call may carry is bounded before any of
@@ -449,6 +593,9 @@ impl Call {
     /// it removed — and a selection answers the page it read: its items, the token that
     /// continues it and how many values it examined. `null` is the result of a read that found
     /// no item, which is what a field whose item is not there resolves to.
+    ///
+    /// A delta SYNC answers the page it read too, and the moment that sync STARTED beside it,
+    /// which is stamped on by [`answered`] because it is read BEFORE the page.
     fn read_answer(self, requested: &Json, answered: &Json) -> Json {
         match self {
             Self::GetItem => plain_member(answered, ITEM_OUTPUT),
@@ -460,23 +607,17 @@ impl Call {
                 .map_or(Json::Null, plain_value),
             Self::UpdateItem | Self::DeleteItem => plain_member(answered, ATTRIBUTES_OUTPUT),
             Self::Query | Self::Scan => {
-                let items: Vec<Json> = answered
-                    .get(ITEMS_OUTPUT)
-                    .and_then(Json::as_array)
-                    .map(|items| items.iter().map(plain_value).collect())
-                    .unwrap_or_default();
-                json!({
-                    ITEMS_MEMBER: items,
-                    NEXT_TOKEN_MEMBER: answered
-                        .get(LAST_EVALUATED_KEY_OUTPUT)
-                        .filter(|key| !key.is_null())
-                        .map_or(Json::Null, |key| Json::String(encoded_token(key))),
-                    SCANNED_COUNT_MEMBER: answered
+                let mut page = read_page(answered);
+                page.insert(
+                    SCANNED_COUNT_MEMBER.to_string(),
+                    answered
                         .get(SCANNED_COUNT_OUTPUT)
                         .cloned()
                         .unwrap_or_else(|| json!(0)),
-                })
+                );
+                Json::Object(page)
             }
+            Self::Sync => Json::Object(read_page(answered)),
             // What a write batch came to is what it wrote or removed, per table, which the
             // request itself describes: `BatchWriteItem` answers only what it did NOT carry
             // out, which is reported beside it under the member that batch states it in.
@@ -501,6 +642,106 @@ impl Call {
             Self::BatchGetItem => read_batch_answer(requested, answered),
         }
     }
+}
+
+/// The page every selection answers, read out of what the call answered: the items it read,
+/// unmarshalled, and the token that continues the selection where it left off — `null` where
+/// the call read the selection to its end.
+///
+/// The one reading of a page, so a `Query`, a `Scan` and a delta `Sync` report the items they
+/// read and the cursor that continues them the same way.
+fn read_page(answered: &Json) -> JsonMap<String, Json> {
+    let items: Vec<Json> = answered
+        .get(ITEMS_OUTPUT)
+        .and_then(Json::as_array)
+        .map(|items| items.iter().map(plain_value).collect())
+        .unwrap_or_default();
+    let mut page = JsonMap::new();
+    page.insert(ITEMS_MEMBER.to_string(), Json::Array(items));
+    page.insert(
+        NEXT_TOKEN_MEMBER.to_string(),
+        answered
+            .get(LAST_EVALUATED_KEY_OUTPUT)
+            .filter(|key| key.is_object())
+            .cloned()
+            .unwrap_or(Json::Null),
+    );
+    page
+}
+
+/// Replace the key a page stopped at with the TOKEN that continues the selection from it: an id
+/// minted for that key and kept beside it ([`crate::state::resolver_pages`]), which carries
+/// nothing of the key itself — not the stored key values, and not the attributes they are held
+/// under.
+fn continued(context: &PlaneContext, result: &mut Json) {
+    let Some(page) = result.as_object_mut() else {
+        return;
+    };
+    let Some(key) = page
+        .get(NEXT_TOKEN_MEMBER)
+        .filter(|stopped| stopped.is_object())
+        .cloned()
+    else {
+        return;
+    };
+    let token = {
+        let mut store = context.state.lock();
+        store.resolver_pages.mint(&key)
+    };
+    page.insert(NEXT_TOKEN_MEMBER.to_string(), Json::String(token));
+}
+
+/// The request object a selection is built from, with the token it resumes from REPLACED by the
+/// key that token stands for — or the refusal for a token this endpoint cannot resume from.
+///
+/// A selection naming no token starts at the beginning and is built from the request as it
+/// stands. One naming a token resumes from the key this endpoint minted that token for: a value
+/// it did not mint, or no longer holds, continues nothing, so the selection is refused rather
+/// than silently read from the beginning again.
+fn resuming(context: &PlaneContext, requested: &Json) -> Result<Option<Json>, Refused> {
+    let token = match requested.get(NEXT_TOKEN_MEMBER) {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::String(token)) => token.clone(),
+        Some(_) => return Err(Refused::not_a_pagination_token()),
+    };
+    let stopped = {
+        let store = context.state.lock();
+        store.resolver_pages.resumed(&token).cloned()
+    };
+    let stopped = stopped.ok_or_else(Refused::not_a_pagination_token)?;
+    let mut resumed = requested.clone();
+    if let Some(members) = resumed.as_object_mut() {
+        members.insert(
+            NEXT_TOKEN_MEMBER.to_string(),
+            Json::String(encoded_token(&stopped)),
+        );
+    }
+    Ok(Some(resumed))
+}
+
+/// The moment a delta sync is to report the changes made AFTER, in epoch milliseconds, or
+/// `None` for a request that states none — the sync of a client that holds nothing yet, which
+/// is answered the whole table.
+///
+/// "`lastSync`" is that moment as the caller last read it off a sync's own `startedAt`, so a
+/// value that is no whole number of milliseconds is refused by its member rather than read as
+/// no moment at all — a moment carried as a fractional number is that same whole moment where
+/// it has no fraction, which is the form a field typed as a timestamp renders it in. A moment at
+/// or before the epoch is no claim about what the caller holds, and is the same whole-table sync.
+fn changed_since(requested: &Json) -> Result<Option<i64>, String> {
+    let held = match requested.get(LAST_SYNC_MEMBER) {
+        None | Some(Json::Null) => return Ok(None),
+        Some(held) => held,
+    };
+    let since = held
+        .as_i64()
+        .or_else(|| {
+            held.as_f64()
+                .filter(|moment| moment.fract() == 0.0)
+                .map(|moment| moment as i64)
+        })
+        .ok_or_else(|| format!("{A_COUNT_IS_A_NUMBER} {LAST_SYNC_MEMBER}."))?;
+    Ok(Some(since).filter(|since| *since > 0))
 }
 
 /// The result of one READ batch: for every table the request named, the item answered for each
@@ -600,9 +841,44 @@ fn batch_answer(
     );
     result.insert(
         unprocessed_member.to_string(),
-        per_table(answered.get(UNPROCESSED_ITEMS_OUTPUT), carried),
+        left_per_table(
+            requested.get(REQUEST_ITEMS_INPUT),
+            answered.get(UNPROCESSED_ITEMS_OUTPUT),
+            carried,
+        ),
     );
     Json::Object(result)
+}
+
+/// What a write batch did NOT carry out, reported for EVERY table the request addressed: that
+/// table's own unprocessed writes, and the empty list where the call got to all of them.
+///
+/// One entry per table named, as the read batch reports its own unprocessed keys
+/// ([`read_batch_answer`]): a resolver retries by walking the tables it asked about, so a table
+/// the call finished has to be an empty list there rather than a missing entry — a map holding
+/// no entry at all says nothing about which table has work left.
+fn left_per_table(
+    requested: Option<&Json>,
+    left: Option<&Json>,
+    read: impl Fn(&Json) -> Vec<Json>,
+) -> Json {
+    let left = left.and_then(Json::as_object);
+    let tables = requested
+        .and_then(Json::as_object)
+        .map(|tables| {
+            tables
+                .iter()
+                .map(|(name, _)| {
+                    let writes = left
+                        .and_then(|tables| tables.get(name))
+                        .map(&read)
+                        .unwrap_or_default();
+                    (name.clone(), Json::Array(writes))
+                })
+                .collect::<JsonMap<String, Json>>()
+        })
+        .unwrap_or_default();
+    Json::Object(tables)
 }
 
 /// One per-table map of a batch's result: every table the map `stated` names, with `read`
@@ -1153,9 +1429,15 @@ const CONDITION_MEMBER: &str = "condition";
 const QUERY_MEMBER: &str = "query";
 const FILTER_MEMBER: &str = "filter";
 const PROJECTION_MEMBER: &str = "projection";
-const EXPRESSION_MEMBER: &str = "expression";
-const EXPRESSION_NAMES_MEMBER: &str = "expressionNames";
-const EXPRESSION_VALUES_MEMBER: &str = "expressionValues";
+/// The three members an EXPRESSION document carries, which is both what this data source's
+/// request object states a predicate in and what the `$util.transform` helper that builds one
+/// answers ([`crate::service::graphql_api::mapping_template::transform`]): one reading of the
+/// names, so the builder and the reader cannot disagree about one document.
+pub(super) const EXPRESSION_MEMBER: &str = "expression";
+/// See [`EXPRESSION_MEMBER`].
+pub(super) const EXPRESSION_NAMES_MEMBER: &str = "expressionNames";
+/// See [`EXPRESSION_MEMBER`].
+pub(super) const EXPRESSION_VALUES_MEMBER: &str = "expressionValues";
 const INDEX_MEMBER: &str = "index";
 const LIMIT_MEMBER: &str = "limit";
 const CONSISTENT_READ_MEMBER: &str = "consistentRead";
@@ -1164,6 +1446,22 @@ const SELECT_MEMBER: &str = "select";
 const SEGMENT_MEMBER: &str = "segment";
 const TOTAL_SEGMENTS_MEMBER: &str = "totalSegments";
 const NEXT_TOKEN_MEMBER: &str = "nextToken";
+/// The members a delta SYNC and a write through a VERSIONED data source state about the LOG of
+/// changes beside the table: the partition a write logs its change under, whether the record it
+/// appends carries the index attributes, the index a sync reads the log through, and the
+/// partition it narrows the records to ([`delta_sync`]). One reading of each name, so the helper
+/// module that BUILDS such a request and the module that reads it cannot disagree about one.
+const CUSTOM_PARTITION_KEY_MEMBER: &str = "customPartitionKey";
+const POPULATE_INDEX_FIELDS_MEMBER: &str = "populateIndexFields";
+const DELTA_INDEX_NAME_MEMBER: &str = "deltaIndexName";
+const BASE_PARTITION_KEY_MEMBER: &str = "basePartitionKey";
+/// The members a delta SYNC states and reports: the moment the caller last synced at, and the
+/// moment this sync started — both in epoch milliseconds, because that is the unit every write
+/// of a versioned data source stamps the moment of its change in
+/// ([`versioned::LAST_CHANGED_AT_ATTRIBUTE`]), and the one is what a client carries back as the
+/// other.
+const LAST_SYNC_MEMBER: &str = "lastSync";
+const STARTED_AT_MEMBER: &str = "startedAt";
 /// The members a BATCH request and its result carry: the tables it addresses, the keys a read
 /// batch states per table, and the two members the result reports under.
 const TABLES_MEMBER: &str = "tables";
@@ -1451,6 +1749,66 @@ mod tests {
                     "Select": "ALL_ATTRIBUTES",
                 }),
             ),
+            (
+                "a delta Sync of the changes after one moment",
+                json!({"operation": "Sync", "lastSync": 1_700_000_000_000_i64, "limit": 2}),
+                json!({
+                    "TableName": "items",
+                    "Limit": 2,
+                    // The rows selected are the ones whose last change is later than the
+                    // moment the caller synced at, which is an attribute of the rows.
+                    "FilterExpression": "#appsyncSystemSince > :appsyncSystemSince",
+                    "ExpressionAttributeNames": {"#appsyncSystemSince": "_lastChangedAt"},
+                    "ExpressionAttributeValues": {
+                        ":appsyncSystemSince": {"N": "1700000000000"},
+                    },
+                }),
+            ),
+            (
+                "the same moment carried as a fractional number, as a timestamp field renders \
+                 one",
+                json!({"operation": "Sync", "lastSync": 1_700_000_000_000.0_f64, "limit": 2}),
+                json!({
+                    "TableName": "items",
+                    "Limit": 2,
+                    "FilterExpression": "#appsyncSystemSince > :appsyncSystemSince",
+                    "ExpressionAttributeNames": {"#appsyncSystemSince": "_lastChangedAt"},
+                    "ExpressionAttributeValues": {
+                        ":appsyncSystemSince": {"N": "1700000000000"},
+                    },
+                }),
+            ),
+            (
+                "a delta Sync of a client that holds nothing yet, which selects the whole table",
+                json!({"operation": "Sync"}),
+                json!({"TableName": "items"}),
+            ),
+            (
+                "a delta Sync whose own filter holds beside the moment it syncs from",
+                json!({
+                    "operation": "Sync",
+                    "lastSync": 10,
+                    "filter": {
+                        "expression": "#o = :o OR #o = :p",
+                        "expressionNames": {"#o": "owner"},
+                        "expressionValues": {":o": {"S": "ada"}, ":p": {"S": "bob"}},
+                    },
+                }),
+                json!({
+                    "TableName": "items",
+                    "FilterExpression":
+                        "(#o = :o OR #o = :p) AND #appsyncSystemSince > :appsyncSystemSince",
+                    "ExpressionAttributeNames": {
+                        "#o": "owner",
+                        "#appsyncSystemSince": "_lastChangedAt",
+                    },
+                    "ExpressionAttributeValues": {
+                        ":o": {"S": "ada"},
+                        ":p": {"S": "bob"},
+                        ":appsyncSystemSince": {"N": "10"},
+                    },
+                }),
+            ),
         ];
         for (case, requested, expected) in rows {
             let operation = requested
@@ -1503,6 +1861,11 @@ mod tests {
                 "a Scan whose limit is no whole number",
                 json!({"operation": "Scan", "limit": "ten"}),
                 "limit",
+            ),
+            (
+                "a Sync whose lastSync is no whole number of milliseconds",
+                json!({"operation": "Sync", "lastSync": "yesterday"}),
+                "lastSync",
             ),
             (
                 "a GetItem whose consistentRead is no flag",
@@ -1564,7 +1927,7 @@ mod tests {
             ("a value that is no text", json!(7)),
             ("a value that is a document", json!({"id": {"S": "A-1"}})),
         ];
-        for operation in ["Query", "Scan"] {
+        for operation in ["Query", "Scan", "Sync"] {
             let call = Call::named(operation).expect("the operation must be served");
             for (form, token) in carried {
                 let case = format!("{operation} carrying {form}");
@@ -1632,7 +1995,9 @@ mod tests {
             ]}}),
             "a put batch must carry one put request per item, got {built}"
         );
-        // What it came to is the items it carried, per table, beside what was not processed.
+        // What it came to is the items it carried, per table, beside what was not processed —
+        // which is stated for every table the REQUEST named, the empty list where the call got
+        // to all of that table's writes.
         let read = put.read_answer(&built, &json!({}));
         assert_eq!(
             read,
@@ -1641,7 +2006,7 @@ mod tests {
                     {"id": "A-1", "value": 7},
                     {"id": "A-2", "value": 7},
                 ]},
-                "unprocessedItems": {},
+                "unprocessedItems": {"items": []},
             }),
             "a put batch must report the items it wrote per table, got {read}"
         );
@@ -1850,10 +2215,22 @@ mod tests {
             json!(3),
             "case a page of one item: expected the count it examined, got {page}"
         );
+        // The cursor the page carries at this point is the KEY the call stopped at: it is
+        // replaced by the opaque token that continues the selection before the page leaves the
+        // module ([`continued`]), which the suite drives end to end.
         assert_eq!(
-            decoded_token(page["nextToken"].as_str().unwrap_or_default()),
-            Some(json!({"id": {"S": "A-1"}})),
-            "case a page with more to read: expected a token for the key it ended on, got {page}"
+            page["nextToken"],
+            json!({"id": {"S": "A-1"}}),
+            "case a page with more to read: expected the key it ended on, got {page}"
+        );
+        let read_to_the_end = Call::Query.read_answer(
+            &Json::Null,
+            &json!({"Items": [{"id": {"S": "A-1"}}], "ScannedCount": 1}),
+        );
+        assert_eq!(
+            read_to_the_end["nextToken"],
+            Json::Null,
+            "case a selection read to its end: expected no cursor, got {read_to_the_end}"
         );
         let written = Call::PutItem.read_answer(
             &json!({"TableName": "items", "Item": {"id": {"S": "A-1"}, "n": {"N": "2"}}}),
@@ -1863,6 +2240,33 @@ mod tests {
             written,
             json!({"id": "A-1", "n": 2}),
             "case a put: expected the item it wrote, got {written}"
+        );
+        // A delta sync's page is the rows it read and the cursor that continues them, read the
+        // same way a selection's is.
+        let synced = Call::Sync.read_answer(
+            &Json::Null,
+            &json!({
+                "Items": [
+                    {"id": {"S": "A-1"}, "_version": {"N": "2"}},
+                    {"id": {"S": "A-2"}, "_version": {"N": "3"}, "_deleted": {"BOOL": true}},
+                ],
+                "LastEvaluatedKey": {"id": {"S": "A-2"}},
+            }),
+        );
+        assert_eq!(
+            synced["items"],
+            json!([
+                {"id": "A-1", "_version": 2},
+                // The tombstone a versioned delete left travels in the page, marked deleted,
+                // which is how a client observes the removal.
+                {"id": "A-2", "_version": 3, "_deleted": true},
+            ]),
+            "case a delta sync: expected the changed rows, got {synced}"
+        );
+        assert_eq!(
+            synced["nextToken"],
+            json!({"id": {"S": "A-2"}}),
+            "case a delta sync with more to read: expected the key it ended on, got {synced}"
         );
     }
 

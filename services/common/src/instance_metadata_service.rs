@@ -17,8 +17,22 @@
 //! Two kinds of node in this emulator publish one: an Amazon EC2 instance's guest, and a node
 //! of an Amazon EMR cluster. WHAT each publishes is its own service's fact
 //! ([`PublishedInstanceMetadata`], implemented by the service that holds the node); the wire —
-//! the address, the session token a request presents, the client's options and the statuses it
-//! exits with — is the same for both and is therefore stated HERE rather than once per service.
+//! the address, the session token a request presents, the STATUS each request is answered with
+//! ([`METADATA_OK`] and the refusals beside it), the client's options and the statuses it exits
+//! with — is the same for both and is therefore stated HERE rather than once per service.
+//!
+//! # What a program reads back
+//!
+//! A program reads the document the service served, and it reads the STATUS the service
+//! answered through the format the client was asked to write once the transfer was over
+//! (`-w '%{http_code}'`, [`written_out`]) — which is how a script observes the enforcement
+//! boundary of this service rather than guessing it from an empty body: a read made without the
+//! session token on a node that requires one is answered [`METADATA_UNAUTHORIZED`], a token
+//! request stating a lifetime outside the range the service issues a token for is answered
+//! [`METADATA_BAD_REQUEST`], and a path the node publishes nothing at is answered
+//! [`METADATA_NOT_FOUND`]. The client's own exit status is not that status: a transfer it made
+//! is a success however the service answered it, unless it was asked to report an HTTP error as
+//! a failure ([`HTTP_RETURNED_ERROR`]).
 //!
 //! # No network, no host
 //!
@@ -87,6 +101,47 @@ pub const WRITE_ERROR: i32 = 23;
 
 /// How many bytes one session token is minted out of.
 const TOKEN_BYTES: usize = 32;
+
+/// The statuses a node's metadata service ANSWERS a request with, which is what a client asked
+/// to report the response code reports and what `-f`/`--fail` decides on. They are the ones the
+/// Amazon EC2 User Guide publishes for the service ("Instance metadata and user data", the
+/// error codes a metadata request is answered with):
+///
+/// * the request was served;
+/// * a token request that did not state the lifetime it asks for is a bad request;
+/// * a read that presented no valid session token where the node requires one is unauthorized;
+/// * a path the service publishes nothing at is not found;
+/// * a method the addressed path does not take is not allowed;
+/// * a request this process could not complete at all — a session token it could not mint —
+///   leaves the service unable to serve it.
+const SERVED: u16 = 200;
+const BAD_REQUEST: u16 = 400;
+const UNAUTHORIZED: u16 = 401;
+const NOT_FOUND: u16 = 404;
+const METHOD_NOT_ALLOWED: u16 = 405;
+const SERVICE_UNAVAILABLE: u16 = 503;
+
+/// The lowest status that is an error of the request or of the service, which is the class
+/// `-f`/`--fail` reports as the client's own failure rather than serving.
+///
+/// Read by every client of this reading, so two of them cannot disagree about which statuses
+/// that flag reports ([`crate::posix_shell_session`]'s sessions each have one).
+pub const FIRST_ERROR_STATUS: u16 = 400;
+
+/// The media type the metadata service serves every value as, which is what a client asked for
+/// the media type of the answer reports.
+const SERVED_MEDIA_TYPE: &str = "text/plain";
+
+/// The method a read is made with, and the one a session token is asked for with.
+const GET_METHOD: &str = "GET";
+const PUT_METHOD: &str = "PUT";
+
+/// The lifetimes a token request may state, in seconds: the header's value is "the lifetime of
+/// the token, in seconds. The maximum is 21,600 seconds (6 hours)", and the shortest one a
+/// token is issued for is one second — so a request stating a lifetime outside that range is a
+/// request the service will not answer with a token.
+pub const SHORTEST_TOKEN_LIFETIME: i64 = 1;
+pub const LONGEST_TOKEN_LIFETIME: i64 = 21_600;
 
 /// What ONE node's metadata service publishes, which is the service holding that node's own
 /// fact.
@@ -167,72 +222,208 @@ impl EnvironmentPrograms for MetadataClient {
     }
 }
 
+/// What a node's metadata service ANSWERED one request: the status it answered with, and the
+/// lines it serves for one it served.
+///
+/// Carries NO debug form: the value a read is answered with is the node's own session token or
+/// the credentials of the role it runs as, so there is no formatting of this type for one to
+/// reach a log through.
+struct Answer {
+    /// The status, and `None` for a request nothing answered at all — a node whose metadata
+    /// endpoint is turned off, which is a connection the client could not make.
+    status: Option<u16>,
+    /// The value the service serves, which is empty for every status but [`SERVED`]: the body
+    /// of such a response is the service's own error page, which this metadata service
+    /// publishes none of.
+    body: Vec<String>,
+}
+
+impl Answer {
+    /// The service serving `body`.
+    fn served(body: Vec<String>) -> Self {
+        Self {
+            status: Some(SERVED),
+            body,
+        }
+    }
+
+    /// The service answering `status` and no document.
+    fn refused(status: u16) -> Self {
+        Self {
+            status: Some(status),
+            body: Vec::new(),
+        }
+    }
+}
+
 impl MetadataClient {
     /// Perform one invocation of the client: `None` for an invocation naming anything but this
     /// node's metadata service, or written in a form the client does not perform.
+    ///
+    /// What the client WRITES is the document the service served, in the file `-o` named or on
+    /// the program's own output, and after it the format `-w` asked for — which is how a script
+    /// reads the STATUS the service answered ([`written_out`]) beside the document. The status
+    /// the program exits with is the client's own: a transfer it made is a success however the
+    /// service answered it, unless the invocation asked for an HTTP error to be reported as a
+    /// failure (`-f`).
     fn fetch(&self, arguments: &[String], files: &mut dyn ProgramFiles) -> Option<ProgramOutcome> {
         let invocation = Invocation::read(arguments)?;
         let path = metadata_path(&invocation.url)?;
         if !self.published.endpoint_enabled() {
-            return Some(ProgramOutcome {
-                status: COULD_NOT_CONNECT,
-                output: Vec::new(),
-            });
+            // Nothing is listening at the address on such a node, so no request was answered at
+            // all: the client reports a connection it could not make, and a format it was asked
+            // to write reports the code of a transfer that never happened.
+            return Some(reported(
+                &invocation,
+                &Answer {
+                    status: None,
+                    body: Vec::new(),
+                },
+                COULD_NOT_CONNECT,
+                files,
+            ));
         }
-        let Some(answered) = self.answer(&invocation, &path) else {
-            // `curl` reports an HTTP error as a failure only when it was asked to
-            // (`-f`/`--fail`); otherwise the request is over with a status of success and
-            // nothing written, since the body of such a response is an error page this
-            // metadata service publishes none of.
-            return Some(ProgramOutcome {
-                status: if invocation.fail { HTTP_RETURNED_ERROR } else { 0 },
-                output: Vec::new(),
-            });
-        };
-        match invocation.output.as_deref() {
-            // `-o PATH` writes the answer to the node's own storage instead of its output.
-            Some(written) => {
-                let body: String = answered.iter().map(|line| format!("{line}\n")).collect();
-                let status = if files.write(written, &body) {
-                    0
-                } else {
-                    WRITE_ERROR
-                };
-                Some(ProgramOutcome {
-                    status,
-                    output: Vec::new(),
-                })
-            }
-            None => Some(ProgramOutcome {
-                status: 0,
-                output: answered,
-            }),
+        let answered = self.answer(&invocation, &path);
+        // `curl` reports an HTTP error as a failure only when it was asked to (`-f`/`--fail`),
+        // in which case the document is not served at all; otherwise the request is over with a
+        // status of success and the service's answer reported as it stands.
+        let failing = invocation.fail
+            && answered
+                .status
+                .is_some_and(|status| status >= FIRST_ERROR_STATUS);
+        if failing {
+            return Some(reported(
+                &invocation,
+                &Answer {
+                    status: answered.status,
+                    body: Vec::new(),
+                },
+                HTTP_RETURNED_ERROR,
+                files,
+            ));
         }
+        Some(reported(&invocation, &answered, 0, files))
     }
 
-    /// What the metadata service answers `invocation` for `path`, or `None` for a request it
-    /// answers with an error: a path it publishes nothing at, a method it does not take, or a
-    /// request without the session token this node requires.
-    fn answer(&self, invocation: &Invocation, path: &str) -> Option<Vec<String>> {
-        if invocation.method == "PUT" {
+    /// What the metadata service answers `invocation` for `path`: the value it publishes there,
+    /// or the status it answers a request it will not serve — a path it publishes nothing at, a
+    /// method that path does not take, a token request stating a lifetime it issues none for, or
+    /// a read without the session token this node requires.
+    fn answer(&self, invocation: &Invocation, path: &str) -> Answer {
+        if invocation.method == PUT_METHOD {
+            // The token path is the one path a PUT addresses; every other path takes reads
+            // alone.
             if path != METADATA_TOKEN_PATH {
-                return None;
+                return Answer::refused(METHOD_NOT_ALLOWED);
             }
-            // A token request states how long the token is to be good for, and a PUT that does
-            // not is refused.
-            invocation.header(METADATA_TOKEN_TTL_HEADER)?;
-            return Some(vec![self.token.clone()?]);
+            // A token request states how long the token is to be good for, and one that states
+            // none — or a lifetime outside the range the service issues a token for
+            // ([`LONGEST_TOKEN_LIFETIME`]) — is a request the service will not answer.
+            let stated = invocation
+                .header(METADATA_TOKEN_TTL_HEADER)
+                .and_then(|stated| stated.trim().parse::<i64>().ok());
+            if stated.is_none_or(|lifetime| {
+                !(SHORTEST_TOKEN_LIFETIME..=LONGEST_TOKEN_LIFETIME).contains(&lifetime)
+            }) {
+                return Answer::refused(BAD_REQUEST);
+            }
+            return match self.token.clone() {
+                Some(token) => Answer::served(vec![token]),
+                // This process could not mint one, so the service issues no token: the request
+                // is one it could not complete rather than one it answered with a token.
+                None => Answer::refused(SERVICE_UNAVAILABLE),
+            };
         }
-        if invocation.method != "GET" || path == METADATA_TOKEN_PATH {
-            return None;
+        // A read of the token path is the method that path does not take, and so is every
+        // method but a read of a path that publishes a value.
+        if invocation.method != GET_METHOD || path == METADATA_TOKEN_PATH {
+            return Answer::refused(METHOD_NOT_ALLOWED);
         }
-        if self.published.token_required()
-            && invocation.header(METADATA_TOKEN_HEADER) != self.token
-        {
-            return None;
+        if self.published.token_required() {
+            // "If the state is `required`, you must send a session token with any instance
+            // metadata retrieval requests": the read presents the token this service ISSUED,
+            // and a process that could not mint one has issued none — so there is no token
+            // such a read could be presenting and the service cannot serve it, which is what
+            // its own token request answers too. Nothing is served by comparing a presented
+            // credential against a token that does not exist.
+            let Some(issued) = self.token.as_deref() else {
+                return Answer::refused(SERVICE_UNAVAILABLE);
+            };
+            if invocation.header(METADATA_TOKEN_HEADER).as_deref() != Some(issued) {
+                return Answer::refused(UNAUTHORIZED);
+            }
         }
-        self.published.published(path)
+        match self.published.published(path) {
+            Some(body) => Answer::served(body),
+            None => Answer::refused(NOT_FOUND),
+        }
     }
+}
+
+/// What the client ANSWERS for the response `answered`: the document where the invocation writes
+/// it, the format it asked the client to write once the transfer was over, and the status it
+/// exits with — `status` unless the document could not be written where it was to go.
+///
+/// The ONE place this client reports a transfer, so what it writes out and where it puts the
+/// document cannot disagree about which response they belong to.
+fn reported(
+    invocation: &Invocation,
+    answered: &Answer,
+    status: i32,
+    files: &mut dyn ProgramFiles,
+) -> ProgramOutcome {
+    let mut output: Vec<String> = Vec::new();
+    let mut status = status;
+    let body: String = answered
+        .body
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    match invocation.output.as_deref() {
+        // `-o PATH` writes the answer to the node's own storage instead of its output, so the
+        // client's own output carries nothing of it; a path the tree will not take is the
+        // client's own write failure — which is the client's status only where the transfer
+        // itself left it none, since a connection that was never made is what such a client
+        // reports first.
+        Some(written) => {
+            if !files.write(written, &body) && status == 0 {
+                status = WRITE_ERROR;
+            }
+        }
+        None => output.extend(answered.body.iter().cloned()),
+    }
+    // "-w, --write-out <format>  Make curl display information on stdout after a completed
+    // transfer": the variables that format names are what this request came to
+    // ([`written_out`]), which is where a script reads the response code the service answered.
+    if let Some(format) = &invocation.write_out {
+        output.extend(lines_of(&written_out(
+            format,
+            &TransferOutcome {
+                status: answered.status,
+                size: body.len(),
+                content_type: answered
+                    .status
+                    .filter(|status| *status == SERVED)
+                    .map(|_| SERVED_MEDIA_TYPE.to_string()),
+            },
+        )));
+    }
+    ProgramOutcome { status, output }
+}
+
+/// The lines `written` carries, as a session takes a program's output line by line: a text
+/// ending in a line break describes no line after the break, and a text with no break at all is
+/// still the one line it wrote.
+///
+/// The ONE reading of a client's written text this workspace has, beside [`written_out`] whose
+/// answer it most often takes, so every guest's client reports what it wrote the same way.
+#[must_use]
+pub fn lines_of(written: &str) -> Vec<String> {
+    let mut lines: Vec<String> = written.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
 }
 
 /// The path `url` addresses on a node's metadata service, or `None` when it addresses something
@@ -361,8 +552,9 @@ const HEAD_FLAGS: &[&str] = &["-I", "--head"];
 const REMOTE_NAME_FLAGS: &[&str] = &["-O", "--remote-name"];
 
 /// The flags that carry no value and change nothing about what is answered here: how much the
-/// client would say about itself, whether it would follow a redirection, and whether it would
-/// check a certificate.
+/// client would say about itself, whether it would follow a redirection, whether it would check
+/// a certificate, which address family it would resolve the host in, and what it would show
+/// while the transfer runs.
 const IGNORED_FLAGS: &[&str] = &[
     "-S",
     "--show-error",
@@ -373,6 +565,15 @@ const IGNORED_FLAGS: &[&str] = &[
     "-g",
     "--globoff",
     "-q",
+    "-v",
+    "--verbose",
+    "-4",
+    "--ipv4",
+    "-6",
+    "--ipv6",
+    "--no-progress-meter",
+    "-#",
+    "--progress-bar",
 ];
 
 /// Whether `flag` is a valueless flag this client reads: one it acts on, or one it ignores.
@@ -518,6 +719,80 @@ impl Invocation {
             .find(|(carried, _)| carried == name)
             .map(|(_, value)| value.clone())
     }
+}
+
+/// What ONE request this client made came to, as the variables a write-out format name it.
+///
+/// The counterpart of [`Invocation`] on the answer's side: one reading of the command line, one
+/// reading of what the format it asked for then says about the transfer, whichever of this
+/// emulator's guests performed it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TransferOutcome {
+    /// The status the server answered, and `None` for a request that was never answered at all
+    /// — a connection nothing accepted, or packets nothing carried.
+    pub status: Option<u16>,
+    /// How many bytes of document came back.
+    pub size: usize,
+    /// The media type the server served them as, where it named one.
+    pub content_type: Option<String>,
+}
+
+/// The variables a write-out format carries that this client answers, each as the name the
+/// format names it by.
+///
+/// The ONE a script reads to learn the status is the response code, which curl publishes under
+/// two names for the same value ("`http_code`  The numerical response code … `response_code`
+/// The numerical response code"); beside it, how many bytes came back and the media type they
+/// came as.
+const WRITE_OUT_STATUS: &[&str] = &["http_code", "response_code"];
+const WRITE_OUT_SIZE: &str = "size_download";
+const WRITE_OUT_CONTENT_TYPE: &str = "content_type";
+
+/// How many digits the response code is written in: "`http_code`  The numerical response code
+/// … in a 3-digit form", which is also what makes the value a request that was NEVER answered
+/// reports (`000`) tell itself from any status a server could answer.
+const WRITE_OUT_STATUS_DIGITS: usize = 3;
+
+/// The format `format` asked for, with the variables it names replaced by what `outcome` came
+/// to and the escapes it carries read as the characters they name.
+///
+/// A variable this client answers nothing for is left out, which is what the client itself
+/// writes for one it has no value for.
+#[must_use]
+pub fn written_out(format: &str, outcome: &TransferOutcome) -> String {
+    let mut written = String::new();
+    let mut rest = format;
+    while let Some(at) = rest.find("%{") {
+        written.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let Some(end) = after.find('}') else {
+            written.push_str(&rest[at..]);
+            rest = "";
+            break;
+        };
+        let named = &after[..end];
+        if WRITE_OUT_STATUS.contains(&named) {
+            // Written into the buffer rather than through a String of its own, as every other
+            // variable of this format is.
+            let _ = ::std::fmt::Write::write_fmt(
+                &mut written,
+                format_args!(
+                    "{:0width$}",
+                    outcome.status.unwrap_or_default(),
+                    width = WRITE_OUT_STATUS_DIGITS
+                ),
+            );
+        } else if named == WRITE_OUT_SIZE {
+            written.push_str(&outcome.size.to_string());
+        } else if named == WRITE_OUT_CONTENT_TYPE {
+            written.push_str(outcome.content_type.as_deref().unwrap_or_default());
+        }
+        rest = &after[end + 1..];
+    }
+    written.push_str(rest);
+    // The format is read for its escapes, which is what lets `-w '%{http_code}\n'` end its own
+    // line.
+    written.replace("\\n", "\n").replace("\\t", "\t")
 }
 
 /// One `Name: value` header as the pair it states, or `None` for a word that is not one.

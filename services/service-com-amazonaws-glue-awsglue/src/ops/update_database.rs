@@ -2,6 +2,16 @@
 
 //! @op UpdateDatabase
 //!
+//! Writes the submitted `DatabaseInput` into the database `Name` addresses, so the next
+//! `GetDatabase` reports what this request sent.
+//!
+//! `DatabaseInput$Name` is the name the stored definition carries, so a request whose
+//! submitted name is not the addressed one asks for the database to be RENAMED: the catalog
+//! refuses that with this operation's modelled `InvalidInputException`
+//! ([`crate::state::messages::DATABASE_CANNOT_BE_RENAMED`]) and writes nothing, so the
+//! database keeps its name, its definition and its tables, and the submitted name resolves
+//! to no database.
+//!
 //! A write that supplies no name at all for either of the two name members it carries —
 //! `Name`, the database it addresses, and `DatabaseInput$Name`, the name the updated
 //! definition takes — is refused with this operation's own `InvalidInputException` and the
@@ -177,6 +187,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::catalog_refusal(&state.lock(), &catalog_id, &region, Self::NAME);
         match catalog_refusal {
             None => {}
+            Some(crate::state::CatalogRefusal::Invalid(message)) => {
+                return Err(UpdateDatabaseErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
             Some(crate::state::CatalogRefusal::NotFound(message)) => {
                 return Err(UpdateDatabaseErrorModeled::EntityNotFoundException(
                     EntityNotFoundException {
@@ -194,6 +213,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into())
             }
+        }
+        // ... and whether IAM lets the CALLER write this database is decided here, on the
+        // database the request names, before anything is looked up or stored
+        // (`crate::state::identity_authorization`).
+        if let Some(message) = crate::state::identity_refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::database_arn(&region, &catalog_id, &input.name),
+        ) {
+            return Err(UpdateDatabaseErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
         }
         // An update is a catalog WRITE, so it is encrypted under the key the catalog's
         // setting names NOW, not under the one the create used: "the specified encryption
@@ -218,7 +253,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // ("For Hive compatibility, this is folded to lowercase").
         let addressed = crate::state::fold_name(&input.name);
         let submitted = crate::state::fold_name(&input.database_input.name);
-        let renaming = submitted != addressed;
+        // The submitted definition carries the database's own name, so a submitted name
+        // that is not the addressed one asks for the database to be RENAMED — which the
+        // catalog does not do: a database's name is its identity, and every table and
+        // partition reference is keyed on it. The update is refused with this operation's
+        // modelled `InvalidInputException` before anything is read or written, so the
+        // stored definition and the submitted name are both left as they were
+        // ([`crate::state::messages::DATABASE_CANNOT_BE_RENAMED`]).
+        if submitted != addressed {
+            return Err(UpdateDatabaseErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(
+                        crate::state::messages::DATABASE_CANNOT_BE_RENAMED.to_string(),
+                    ),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
 
         let mut store = state.lock();
         let Some(catalog) = store.catalogs.get_mut(&catalog_id) else {
@@ -230,26 +282,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        // The submitted definition carries the database's own name, so an update that
-        // submits a different one moves the database to that name — and the destination
-        // may be taken, which is the `AlreadyExistsException` this operation models. A
-        // taken destination is only a conflict when the addressed database exists at
-        // all; otherwise the request is a miss, reported as such below.
-        if renaming
-            && catalog.databases.contains_key(&addressed)
-            && catalog.databases.contains_key(&submitted)
-        {
-            return Err(UpdateDatabaseErrorModeled::AlreadyExistsException(
-                AlreadyExistsException {
-                    message: Some(crate::state::messages::DATABASE_ALREADY_EXISTS.to_string()),
-                },
-            )
-            .into());
-        }
-        // Taking the entry out and putting it back under the submitted name is what
-        // makes a rename reachable by the new name and unreachable by the old one; for
-        // an update that keeps the name, the key does not change.
-        let Some(mut entry) = catalog.databases.remove(&addressed) else {
+        let Some(entry) = catalog.databases.get_mut(&addressed) else {
             return Err(UpdateDatabaseErrorModeled::EntityNotFoundException(
                 EntityNotFoundException {
                     message: Some(crate::state::messages::database_not_found(&input.name)),
@@ -264,28 +297,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The definition now stored is the one THIS write encrypted, so the database is
         // read back through the key this write used.
         entry.encryption = encryption;
-        catalog.databases.insert(submitted.clone(), entry);
-        // A rename rewrites the database each of those tables records, and a table's
-        // PARTITION INDEX records are keyed by the table as it is stored
-        // (`crate::service::partition_indexes`), so they move to the new name with the tables
-        // they belong to: renaming a database around a table changes neither the table nor
-        // the indexes registered on it. Written while the catalog's guard is still held,
-        // which is the order every path takes the two stores in.
-        if renaming {
-            if let Some(records) =
-                crate::service::partition_indexes::partition_index_store(&*self.engine)
-            {
-                records
-                    .lock()
-                    .rename_database(&catalog_id, &addressed, &submitted);
-            }
-        }
         ::tracing::info!(
             operation = "UpdateDatabase",
             catalog_id = %catalog_id,
-            database = %submitted,
-            previous_name = %addressed,
-            renamed = renaming,
+            database = %addressed,
             "updated a Data Catalog database"
         );
 

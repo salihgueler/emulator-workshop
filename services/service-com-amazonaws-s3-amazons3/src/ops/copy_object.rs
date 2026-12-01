@@ -421,6 +421,53 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         // The Object Lock MODE, RETAIN-UNTIL DATE, LEGAL HOLD and EVENT HOLD are not in this
         // list either: they are the lock the destination version is stored with, recorded on
         // it below exactly as `PutObject` records its own.
+        //
+        // What IS refused here is the one FORM of a destination precondition S3 does not
+        // implement: `If-None-Match` "expects the '*' (asterisk) character"
+        // (`CopyObjectRequest$IfNoneMatch`), so a specific entity tag in it asks for a copy
+        // conditioned on WHICH representation the destination holds — functionality the
+        // header implies and the operation does not implement
+        // ([`crate::state::if_none_match_is_unsupported`]). Refused before anything is read
+        // or written, so no destination object is created.
+        if crate::state::if_none_match_is_unsupported(input.if_none_match.as_deref()) {
+            return Err(crate::scaffolded::Scaffolded::not_implemented_header(
+                crate::state::IF_NONE_MATCH_CONDITION,
+            ));
+        }
+
+        // A `Range` header asks this copy for a BYTE RANGE, which a whole-object copy has no
+        // form for: the only ranged copy S3 serves is a PART copy's
+        // `x-amz-copy-source-range`, so each of the two headers that states one is refused
+        // rather than dropped — the `Range` with the sentence that names the header
+        // ([`crate::state::RANGE_IN_COPY_MESSAGE`]) and the part copy's own header with the
+        // sentence S3 words for a copy header this operation does not take
+        // ([`crate::state::ILLEGAL_COPY_HEADER_MESSAGE`]).
+        // [`crate::service::wire::unbound_header`] reads each off the request against THIS
+        // operation's own members, so the two are refused exactly where the model binds no
+        // member for them. Refused BEFORE anything is read or written, so no destination
+        // object is created for a request S3 serves no copy for at all.
+        for (header, message) in [
+            (
+                crate::state::RANGE_ARGUMENT,
+                crate::state::RANGE_IN_COPY_MESSAGE,
+            ),
+            (
+                crate::state::COPY_SOURCE_RANGE_ARGUMENT,
+                crate::state::ILLEGAL_COPY_HEADER_MESSAGE,
+            ),
+        ] {
+            if let Some(value) = crate::service::wire::unbound_header(
+                ctx.parts(),
+                super::types::COPY_OBJECT_INPUT_SCHEMA,
+                header,
+            ) {
+                return Err(crate::scaffolded::Scaffolded::invalid_argument(
+                    header,
+                    Some(&value),
+                    message,
+                ));
+            }
+        }
 
         // The CUSTOMER-PROVIDED key this copy presents for the SOURCE object, read off the
         // three `x-amz-copy-source-` members that carry it through the one rule every call of
@@ -438,20 +485,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
         )
         .map_err(crate::scaffolded::Scaffolded::customer_key)?;
 
-        // The confused-deputy guard for either bucket, judged through the one rule every
-        // operation of this service judges it by: "if the account ID that you provide does
-        // not match the actual owner of the destination bucket, the request fails with the
-        // HTTP status code 403 Forbidden" (`CopyObjectRequest$ExpectedBucketOwner`, and the
-        // same sentence for the source bucket on `ExpectedSourceBucketOwner`).
-        for expected in [
+        // The confused-deputy guard for the DESTINATION bucket, judged through the one rule
+        // every operation of this service judges it by: "if the account ID that you provide
+        // does not match the actual owner of the destination bucket, the request fails with
+        // the HTTP status code 403 Forbidden" (`CopyObjectRequest$ExpectedBucketOwner`).
+        //
+        // It is judged against that bucket's existence, because a bucket has an owner once it
+        // exists: a destination that is not there is answered about its ABSENCE below,
+        // whatever account the request expected to own it. The SOURCE carries the same guard
+        // on `ExpectedSourceBucketOwner`, taken where that bucket is resolved below.
+        if let Some(refusal) = crate::service::authorization::expected_bucket_owner_refusal(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
             input.expected_bucket_owner.as_deref(),
-            input.expected_source_bucket_owner.as_deref(),
-        ] {
-            if let Some(refusal) =
-                crate::service::authorization::expected_bucket_owner_refusal(expected)
-            {
-                return Err(refusal);
-            }
+        ) {
+            return Err(refusal);
         }
 
         // The DESTINATION key this copy writes, judged on its bytes alone before anything
@@ -568,6 +615,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             }
         }
 
+        // And the context has to be the MAP that member carries, judged by the one rule every
+        // write that accepts the header is judged by
+        // ([`crate::state::sse_kms::malformed_encryption_context`]), so nothing is stored
+        // under a context no reader could decode.
+        if let Some(value) = crate::state::sse_kms::malformed_encryption_context(
+            requested.kms_encryption_context.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::invalid_argument(
+                crate::state::sse_kms::ENCRYPTION_CONTEXT_HEADER,
+                Some(value),
+                crate::state::sse_kms::ENCRYPTION_CONTEXT_MESSAGE,
+            ));
+        }
+
         // "Specifies whether the metadata is copied from the source object or replaced
         // with metadata that's provided in the request … If this header isn't specified,
         // COPY is the default behavior" (`CopyObjectRequest$MetadataDirective`), and the
@@ -682,19 +743,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             requested.clone()
         };
         // The ACL this copy asks the DESTINATION object to be stored with is judged against
-        // that bucket's ownership exactly as `PutObject` judges its own: "buckets that use
-        // this setting only accept PUT requests that don't specify an ACL or PUT requests
-        // that specify bucket owner full control ACLs … PUT requests that contain other ACLs
-        // … fail and return a 400 error with the error code AccessControlListNotSupported"
-        // (`CopyObjectRequest$ACL`). A bucket whose ACLs are disabled therefore refuses a
-        // copy that names one, before anything is written, so a request S3 would not serve
-        // cannot leave an object behind here.
-        if destination.acls_disabled() && names_an_acl(&input) {
-            return Err(crate::scaffolded::Scaffolded::unmodeled(
-                crate::state::ACL_NOT_SUPPORTED_CODE,
-                crate::state::ACL_REFUSAL_STATUS,
-                crate::state::ACL_NOT_SUPPORTED_MESSAGE,
-            ));
+        // that bucket's ownership exactly as `PutObject` judges its own, through the one gate
+        // every object write shares
+        // ([`crate::service::object_write::disabled_acl_refusal`] carries the rule): a bucket
+        // whose ACLs are disabled refuses a copy naming an ACL that reaches beyond its owner,
+        // before anything is written, so a request S3 would not serve cannot leave an object
+        // behind here — while an owner-only ACL, which grants nobody but that owner anything,
+        // is accepted and stored.
+        if let Some(refusal) = crate::service::object_write::disabled_acl_refusal(
+            destination,
+            input.acl.as_deref(),
+            requested_acl_grants(&input).as_deref(),
+        ) {
+            return Err(refusal);
         }
 
         // A retention and a legal hold are the two halves of S3 Object Lock, which a bucket
@@ -771,6 +832,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             )
             .naming_bucket(&source.bucket));
         };
+
+        // The confused-deputy guard for the SOURCE bucket — "if the account ID that you
+        // provide does not match the actual owner of the source bucket, the request fails with
+        // the HTTP status code 403 Forbidden" (`CopyObjectRequest$ExpectedSourceBucketOwner`)
+        // — taken HERE rather than beside the destination's: a bucket has an owner once it
+        // exists, so that bucket's existence is settled by the refusal just above and the
+        // account the request expected to own it is compared after it. This emulator serves
+        // one account, so that account owns every bucket it holds.
+        if crate::service::authorization::names_another_owner_of_a_resolved_bucket(
+            input.expected_source_bucket_owner.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::ACCESS_DENIED_CODE,
+                crate::state::ACCESS_DENIED_STATUS,
+                crate::state::ACCESS_DENIED_MESSAGE,
+            ));
+        }
+
+        // Whether this copy has a DIRECTORY bucket on EITHER side, which is what decides
+        // whether an S3 Bucket Key serves it at all — read here, while both buckets are
+        // resolved, and carried to the answer below
+        // ([`crate::state::ObjectEncryption::reported_copy_bucket_key_enabled`] holds the rule
+        // for every copy of this service).
+        let across_a_directory_bucket = into_a_directory_bucket || source_bucket.is_directory();
 
         // WHO is asking, for the READ half of this copy. "You must have READ access to the
         // source object" (`CopyObject`'s own documentation), which is `s3:GetObject` on the
@@ -1321,42 +1406,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
             crate::state::ObjectWrite::MetadataTooLarge { bytes } => {
                 return Err(crate::scaffolded::Scaffolded::metadata_too_large(bytes));
             }
-            // The emulator's own ceilings, not AWS quotas, so no AWS error code describes
-            // them: they go out through the framework's 400 `ValidationException` channel,
-            // the same channel `PutObject` uses for them.
-            crate::state::ObjectWrite::ObjectCountReached => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "the bucket {:?} already holds the maximum of {} objects this \
-                     emulator keeps per bucket; delete an object before copying {:?} \
-                     into it",
-                    input.bucket,
-                    crate::state::MAX_OBJECTS_PER_BUCKET,
-                    input.key
-                )));
-            }
-            crate::state::ObjectWrite::ByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "copying {:?} would leave the bucket {:?} holding {would_hold} bytes \
-                     of objects, past the {} bytes this emulator keeps per bucket",
-                    input.key,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            crate::state::ObjectWrite::TotalObjectCountReached => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "this emulator already holds the maximum of {} objects across every \
-                     bucket; delete an object before copying {:?}",
-                    crate::state::MAX_OBJECTS_TOTAL, input.key
-                )));
-            }
-            crate::state::ObjectWrite::TotalByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "copying {:?} would leave this emulator holding {would_hold} bytes of \
-                     objects across every bucket, past the {} bytes it keeps in total",
-                    input.key,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: S3 bounds neither
+            // what a bucket holds nor what an account holds, so the answer is the code it
+            // publishes for a request it cannot handle, worded in the one place every write
+            // of this service words it ([`crate::service::object_write::store_full`]).
+            crate::state::ObjectWrite::TotalVersionCountReached
+            | crate::state::ObjectWrite::TotalByteBudgetReached { .. } => {
+                return Err(crate::service::object_write::store_full());
             }
         }
 
@@ -1458,7 +1514,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CopyObject<Eng> {
                 &input.key,
                 &encryption,
             ),
-            bucket_key_enabled: encryption.reported_bucket_key_enabled(),
+            // Whether an S3 Bucket Key served THIS COPY, which is not the setting the object
+            // it wrote is stored under whenever a directory bucket is on either side of it:
+            // such a copy makes a per-object KMS call instead
+            // ([`crate::state::ObjectEncryption::reported_copy_bucket_key_enabled`] carries the
+            // rule and its published sentence), while every reader of the destination object
+            // goes on reporting what that object was stored with.
+            bucket_key_enabled: encryption
+                .reported_copy_bucket_key_enabled(across_a_directory_bucket),
             // "If the object expiration is configured, the response includes this header"
             // (`CopyObjectOutput$Expiration`): the DESTINATION bucket's lifecycle
             // configuration applied to the copy just stored, computed from it the way
@@ -1496,56 +1559,26 @@ const DIRECTIVE_REPLACE: &str = "REPLACE";
 /// the copy carries over.
 const DIRECTIVE_EXCLUDE: &str = "EXCLUDE";
 
-/// Whether this copy names an access control list the DESTINATION object would carry beyond
-/// the one its owner already has.
-///
-/// "Buckets that use [the bucket-owner-enforced] setting only accept PUT requests that don't
-/// specify an ACL or PUT requests that specify bucket owner full control ACLs"
-/// (`CopyObjectRequest$ACL`), so what decides it is the ACL the request DESCRIBES rather
-/// than the spelling it used: the canned value is expanded through the one expansion every
-/// object ACL in this service is read by ([`crate::state::object_canned_acl_grants`]) and the
-/// explicit grant headers are parsed through the one parse every grant header is read by
-/// ([`crate::state::acl_grants_from_header`]), and the result is compared with the owner's
-/// own ACL ([`crate::state::default_acl_grants`]) — which is the ACL the object already has,
-/// and the one `PutObject` judges its own write by.
-fn names_an_acl(input: &CopyObjectInput) -> bool {
-    requested_acl_grants(input).is_some_and(|grants| grants != crate::state::default_acl_grants())
-}
-
 /// The grants this copy describes for the destination object, or `None` when it names no ACL
 /// at all.
 ///
 /// A canned ACL and the explicit grant headers are the two forms of one member
 /// (`CopyObjectRequest$ACL` against the four `x-amz-grant-*` headers the operation binds),
-/// and a request naming both is refused before this is read. A grant header whose value is
-/// no grantee contributes nothing: the request names an ACL either way, and WHICH grants it
-/// names is only asked of a bucket that accepts none.
+/// and a request naming both is refused before this is read. Each form is read through the
+/// one reading every object write of this service shares — the canned value through
+/// [`crate::state::object_canned_acl_grants`], the headers through
+/// [`crate::service::object_write::grants_from_headers`] — so a copy and a one-shot write
+/// naming the same ACL describe the same grants.
 fn requested_acl_grants(input: &CopyObjectInput) -> Option<Vec<crate::state::AclGrant>> {
     if let Some(canned) = input.acl.as_deref() {
         return crate::state::object_canned_acl_grants(canned);
     }
-    let mut grants: Vec<crate::state::AclGrant> = Vec::new();
-    for (value, permission) in [
-        (
-            input.grant_full_control.as_deref(),
-            crate::state::PERMISSION_FULL_CONTROL,
-        ),
-        (input.grant_read.as_deref(), crate::state::PERMISSION_READ),
-        (
-            input.grant_read_acp.as_deref(),
-            crate::state::PERMISSION_READ_ACP,
-        ),
-        (
-            input.grant_write_acp.as_deref(),
-            crate::state::PERMISSION_WRITE_ACP,
-        ),
-    ] {
-        let Some(value) = value else { continue };
-        grants.extend(
-            crate::state::acl_grants_from_header(value, permission).unwrap_or_default(),
-        );
-    }
-    (!grants.is_empty()).then_some(grants)
+    crate::service::object_write::grants_from_headers(
+        input.grant_full_control.as_deref(),
+        input.grant_read.as_deref(),
+        input.grant_read_acp.as_deref(),
+        input.grant_write_acp.as_deref(),
+    )
 }
 
 /// Whether this copy names explicit GRANTS for the object it writes — any of the four grant

@@ -231,7 +231,8 @@ async fn serve_session(
         database,
         context.take_connection_id(),
     )
-    .with_dialect(context.dialect());
+    .with_dialect(context.dialect())
+    .with_optimistic(context.optimistic());
     send(&mut conn, b'R', &0i32.to_be_bytes()).await?;
     for (name, value) in [
         ("server_version", session.server_version().to_string()),
@@ -528,8 +529,15 @@ fn sqlstate(wire: EngineWire, kind: EngineErrorKind) -> &'static str {
     match kind {
         EngineErrorKind::Syntax => "42601",
         EngineErrorKind::UndefinedObject => "42P01",
+        // `undefined_object`: the TYPE a declaration named is not one this
+        // engine has, which is not the same condition as a relation that is not
+        // there.
+        EngineErrorKind::UndefinedType => "42704",
         // `duplicate_object`: an object of that name is already there.
         EngineErrorKind::DuplicateObject => "42710",
+        // `undefined_object`: the user, group or role the statement named is
+        // not one the database holds.
+        EngineErrorKind::UndefinedPrincipal => "42704",
         EngineErrorKind::UniqueViolation => "23505",
         EngineErrorKind::NotNullViolation => "23502",
         EngineErrorKind::CheckViolation => "23514",
@@ -539,6 +547,11 @@ fn sqlstate(wire: EngineWire, kind: EngineErrorKind) -> &'static str {
         EngineErrorKind::LimitExceeded => "54000",
         EngineErrorKind::FeatureNotSupported => "0A000",
         EngineErrorKind::InsufficientPrivilege => "42501",
+        // `serialization_failure`: the class PostgreSQL's "Appendix A. Error
+        // Codes" names for a transaction that cannot be allowed to stand beside
+        // the ones that already have, which is what an engine resolving two
+        // writers optimistically refuses the losing commit under.
+        EngineErrorKind::SerializationFailure => "40001",
         EngineErrorKind::Internal => "XX000",
     }
 }
@@ -640,16 +653,23 @@ async fn ready(
 }
 
 /// Write one message: its type byte, its length (counting the length itself)
-/// and its body.
+/// and its body — as ONE write.
+///
+/// A client reads a message's type and length before it reads the body, so a write
+/// that carries only the header leaves it waiting for a second segment the kernel
+/// holds back until the first is acknowledged (Nagle against the client's delayed
+/// acknowledgement), which adds tens of milliseconds to every message.
 async fn send(
     conn: &mut ::emulator_server::ListenerConn,
     kind: u8,
     body: &[u8],
 ) -> std::io::Result<()> {
     let length = i32::try_from(body.len() + 4).unwrap_or(i32::MAX);
-    conn.write_all(&[kind]).await?;
-    conn.write_all(&length.to_be_bytes()).await?;
-    conn.write_all(body).await
+    let mut message = Vec::with_capacity(body.len() + 5);
+    message.push(kind);
+    message.extend_from_slice(&length.to_be_bytes());
+    message.extend_from_slice(body);
+    conn.write_all(&message).await
 }
 
 /// Read the next message: its type byte and its body, or `None` at end of

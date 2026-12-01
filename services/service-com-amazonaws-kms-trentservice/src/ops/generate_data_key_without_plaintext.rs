@@ -329,7 +329,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        // A token that is not one this service minted names no grant at all, so the
+        // A value that is not a grant token at all names no grant at all, so the
         // TOKEN "is not valid". Everything else about permission is the service's one
         // authorization decision (`crate::state::authorization`): the key's own key
         // policy, the calling principal's identity policies, and the grants on this key
@@ -379,11 +379,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // an asymmetric ENCRYPT_DECRYPT key is refused by the modelled error rather
         // than sealing a data key under material it does not have.
         if !key.is_symmetric_encryption() {
-            return Err(invalid_key_usage(format!(
-                "{} has KeySpec {}, which is not a symmetric encryption key spec and so \
-                 cannot generate a data key.",
-                key.arn, key.key_spec
-            )));
+            return Err(invalid_key_usage(
+                crate::state::NOT_SYMMETRIC_ENCRYPTION_MESSAGE,
+            ));
         }
 
         // "You must also specify the length of the data key. Use either the KeySpec or

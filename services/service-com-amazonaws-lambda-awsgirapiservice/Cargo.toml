@@ -41,6 +41,12 @@ service-com-amazonaws-sqs-amazonsqs = { workspace = true }
 # owning service's state TYPE. The same store holds the QUEUES of each broker's own data
 # plane, which the mapping's poller consumes (`state::mq_poller`).
 # WASM SPIKE: Amazon MQ and `amq-protocol` are under the not-wasm target below.
+# An event source mapping on an Amazon MSK cluster CONSUMES the topics it names, and a
+# cluster's topics and their partition logs live in the Amazon MSK emulator's own store
+# (`state::kafka_poller`): the records are read through the same data-plane reading that
+# cluster's Apache Kafka wire protocol serves a fetch from, reached through the shared engine,
+# which needs the owning service's state TYPE.
+service-com-amazonaws-kafka-kafka = { workspace = true }
 # The AMQP 0-9-1 basic properties a message of such a broker carries, which is how the
 # message is stored and what the event a RabbitMQ mapping hands its function reports for it
 # (`state::mq_poller`): the same codec the broker's own wire is served with, so one process
@@ -68,6 +74,13 @@ service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = t
 # written into, and taken back out of, the Amazon EC2 emulator's inventory over the shared
 # engine — which needs that service's state TYPE — so the subnets they sit in resolve to the
 # VPC the function reports and a client reading `DescribeNetworkInterfaces` sees them.
+# A function's `FileSystemConfigs` mounts an Amazon EFS ACCESS POINT into the execution
+# environment, and the files behind it are the file system's own, held by the service that
+# owns it (`state::file_system_mounts`): the access point's root directory, its `PosixUser`
+# and that one shared tree are read out of the Amazon EFS emulator's store over the shared
+# engine, which needs that service's state TYPE — so what one function writes under its mount
+# path, every other client of that file system reads.
+service-com-amazonaws-efs-magnolioapiservice-v20150201 = { workspace = true }
 # A container-image package names an image in the Amazon ECR registry, and Lambda follows
 # that reference when the package is stored (`state::image_source`): the registry's own
 # image and tag records are reached through the shared engine, which needs the owning
@@ -127,6 +140,37 @@ brotli = "9"
 # * and the CRC-32 it checksums bytes with (`zlib.crc32`), which is also the checksum a gzip
 #   member carries.
 crc32fast = "1"
+# The two other COMPRESSION engines of this runtime's PYTHON standard library, which the `bz2`
+# and `lzma` modules a handler imports are written over
+# (`state::execution::guest_compression`). Both are LIBRARIES computing over the bytes they are
+# handed, in this process: neither opens a socket, starts a process, loads a shared library or
+# reads a host path.
+#
+# * `bzip2` on its default `libbz2-rs-sys` backend is the bzip2 format's own implementation
+#   rewritten in Rust, so a bzip2 stream is read and written by Rust throughout;
+# * `liblzma` is the xz project's own implementation of the `.xz` and the legacy `.lzma`
+#   streams, built from the sources it vendors (`static`, with the binding generator left out
+#   of the build) and linked into this binary. It is taken rather than a Rust codec because the
+#   format's own implementation is the one that reads and writes every stream of it: the Rust
+#   codec tried first writes an `.xz` stream its own reader cannot read back once the payload
+#   passes one LZMA2 chunk.
+#   It is a NATIVE component, and the one in this set that is: `liblzma-sys` compiles the
+#   vendored xz C sources with `cc` at build time — the `xz` release those sources are is the
+#   one that sys crate's own 0.4 line carries (the 5.8 line), identified by the pinned
+#   `liblzma-sys` version and its checksum in Cargo.lock, which is also what an advisory
+#   database is asked about; the `uncheck_liblzma_version` escape is NOT taken, so the build
+#   refuses sources whose version its bindings do not expect. That C, and the `unsafe` binding
+#   layer over it, are outside this crate's forbidden `unsafe_code` exactly as the QuickJS
+#   sources `rquickjs-sys` compiles and the SQLite sources `rusqlite`'s `bundled` feature
+#   compiles already are. What reaches that decoder is CALLER bytes — a handler's
+#   `lzma.decompress` — so the seam that hands them over bounds them in host code no guest can
+#   reach (`state::execution::guest_compression`: `MAX_CALL_BYTES` on what one call may be
+#   handed and may answer, `MEMORY_LIMIT` on what the engine may allocate to read one stream),
+#   a stream it cannot read is reported as the failure the module raises for one, and the
+#   invocation's own deadline, step and memory bounds hold the rest. Nothing is decoded at
+#   build time and no stream is read from a host path.
+bzip2 = "0.6"
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
 # The hexadecimal the guest hands bytes over and reads digests back as.
 hex = { workspace = true }
 # The regular-expression engine the WHOLE-VALUE reading of a `@pattern` whose branches are
@@ -246,6 +290,11 @@ aws-sdk-ec2 = { version = "1", default-features = false }
 # service: it is asked over the same in-process callback
 # (`state::execution::environment_key`).
 aws-sdk-kms = { version = "1", default-features = false }
+# Whether the customer managed key an event source mapping's FILTER CRITERIA are sealed
+# under lets this service open them again is KMS's OWN decision over the key policy its
+# handlers wrote (`state::filter_criteria_key`): the key record and that decision are
+# reached through the shared engine, which needs the owning service's state TYPE.
+service-com-amazonaws-kms-trentservice = { workspace = true }
 # The CloudWatch store Lambda publishes its own metrics to (the `AWS/Lambda` namespace,# `state::metrics`). CloudWatch refuses a `PutMetricData` into a reserved `AWS/`
 # namespace, so a service's own metrics never travel over that API; this writes the very
 # store `ListMetrics`/`GetMetricStatistics` read.
@@ -306,6 +355,28 @@ aws-sdk-eventbridge = { version = "1", default-features = false }
 #   `cc` at build time, which is outside this crate's forbidden `unsafe_code`; the
 #   version is pinned and resolves with a checksum in Cargo.lock. No advisory stands
 #   against this line.
+# The WebAssembly interpreter a `nodejs*` handler's `WebAssembly` global stands on
+# (`crate::state::execution::node::wasm`): the managed runtimes are stock Node.js, where a
+# module a handler compiles RUNS, so the bytes are executed by this engine rather than
+# answered for. `default-features = false` drops the `wat` text-format reader — a handler
+# hands the API BYTES, never source text — and takes only the standard library, the
+# validator and the 64-bit memory the binary format admits. Pure Rust with no C toolchain,
+# no WASI and no host surface of its own: an instance reaches only its own memory, tables
+# and globals, bounded by the store's own limits and by the interpreter's fuel. No advisory
+# stands against this line.
+wasmi = { version = "2.0", default-features = false, features = [
+    "std",
+    "validate",
+    "memory64",
+    "auto-dispatch",
+] }
+# The CONTAINED Python interpreter, shared with the other service of this emulator that runs
+# caller-supplied Python (`service-com-amazonaws-lambdamicrovms-lambdamicrovms`, which runs a
+# MicroVM image's guest): the interpreter's construction and native-module narrowing, the
+# containment patches the host reads back, the clamped sleep and recursion limit, the watch
+# that samples a run from outside it, and the memory reading a run's ceiling is judged on all
+# live there, so a hole cannot be closed in one service and left open in the other.
+python-guest-substrate = { path = "../python-guest-substrate" }
 rustpython-vm = { version = "0.6", default-features = false, features = [
     "compiler",
 ] }
@@ -316,6 +387,27 @@ rustpython-ruff_python_parser = "=0.16.5"
 rustpython-ruff_python_trivia = "=0.16.5"
 rustpython-ruff_source_file = "=0.16.5"
 rustpython-ruff_text_size = "=0.16.5"
+# The DATABASE ENGINE the `sqlite3` module of the Python standard library this runtime
+# supplies runs its statements on (`state::execution::guest_sqlite`): the `bundled` SQLite
+# already in this workspace, at the version and feature set every other in-process database
+# of this emulator builds (`services/common`, and the Athena, Redshift Data and RDS Data
+# services). `column_decltype` carries the declared type of a column, which is what
+# `detect_types` converts a value by; `limits` installs the per-connection bounds on a
+# statement, a value and a database; `hooks` carries the default-deny authorizer that confines
+# a handler's SQL to its own database and the progress handler that bounds one statement's run;
+# `serialize` answers the BYTE IMAGE of a database, which is what the file a handler named it by
+# holds in the function's ephemeral storage, and `backup` carries the `DatabaseName` that call
+# names the main database by.
+# An in-process library over data: it opens no listener, writes no host file (every database is
+# opened in memory, with its temp store in memory too) and spawns nothing.
+rusqlite = { version = "0.41", features = [
+    "backup",
+    "bundled",
+    "column_decltype",
+    "hooks",
+    "limits",
+    "serialize",
+] }
 # The TRAFFIC SPLIT an alias with a `RoutingConfig` performs: one uniform draw per
 # invocation decides which of the two versions that invocation runs on
 # (`state::alias_routing`).

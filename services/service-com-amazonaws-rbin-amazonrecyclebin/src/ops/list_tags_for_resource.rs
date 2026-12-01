@@ -56,7 +56,8 @@
 //! ## Output
 //!
 //! * `Tags` (TagList, len 0..200) — Information about the tags assigned to the retention
-//!   rule.
+//!   rule. Reported as a list that is always present: a rule carrying no tags is a
+//!   collection of length zero, rendered `[]`.
 //!
 //! ## Errors
 //!
@@ -171,10 +172,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         };
-        // The tag list is reported even when empty: `Tags` is a modelled list, so an
-        // untagged rule answers `[]` rather than omitting the member.
+        // The tags assigned to the rule are reported through the one normalisation every
+        // renderer of that member shares: the stored assignments as a PRESENT list, which
+        // is empty for a rule carrying none. A caller that reads the collection this
+        // operation exists to report therefore always finds it.
         Ok(ListTagsForResourceOutput {
-            tags: Some(rule.tags.clone()),
+            tags: Some(rule.reported_tags()),
         })
     }
 }

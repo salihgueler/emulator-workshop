@@ -5,20 +5,25 @@
 //! be replicated to at all — and the replica each destination holds, which is
 //! what replication leaves behind there.
 //!
-//! Setting a replication configuration provisions a table at the destination:
-//! the operation that sets one takes "s3tables:CreateTable permission for the
-//! destination" and "s3tables:CreateNamespace permission for the destination"
-//! (`PutTableReplication`), so a destination table bucket of a configuration
-//! this store holds really does hold the replica — and the state a read reports
-//! for that destination is a fact about that record rather than a claim about
-//! work nothing performed.
+//! Replication provisions a table at the destination: the operation that sets a
+//! configuration takes "s3tables:CreateTable permission for the destination" and
+//! "s3tables:CreateNamespace permission for the destination"
+//! (`PutTableReplication`), so a destination replication has copied the table to
+//! really does hold the replica — and the state a read reports for that
+//! destination is a fact about that record rather than a claim about work
+//! nothing performed. That write is the REPLICATION's, not the configuring
+//! call's: the put answers before anything has been copied anywhere, so a
+//! destination takes its replica only once the replication of the table's state
+//! to it is due and the configuration's role permits the writes replication
+//! performs ([`ComAmazonawsS3tablesS3tablebucketsState::replicate_due`]).
 //!
-//! Nothing a READ does here is written: a destination's state is DERIVED from
+//! Nothing a derivation does here is written: a destination's state is DERIVED from
 //! records this store already holds — the replication configuration that covers
 //! the table, the table itself, the destination table bucket and the replica in
-//! it — plus the clock, exactly as a maintenance job's status is
-//! ([`super::maintenance_jobs`]). So two reads of a table nobody reconfigured
-//! answer the same, and a read never moves a destination's state.
+//! it — plus what the account's IAM holds about the configuration's role
+//! ([`super::replication_role`]) and the clock, exactly as a maintenance job's
+//! status is ([`super::maintenance_jobs`]). So two reads of a table nobody
+//! reconfigured answer the same, and a read never moves a destination's state.
 
 use std::time::{Duration, SystemTime};
 
@@ -47,6 +52,23 @@ pub const REPLICATION_COMPLETION_DELAY: Duration = Duration::from_secs(3);
 /// principal — which is also what keeps a caller's own table of the same name
 /// from ever being taken over by one.
 pub const REPLICATION_SERVICE_PRINCIPAL: &str = "replication.s3tables.amazonaws.com";
+
+/// How this service states a destination replication can never write the replica
+/// to: one whose table bucket already holds a table under the source table's
+/// namespace and name that replication did not create.
+///
+/// A table name is unique within its namespace and a table that is not
+/// replication's own is never taken over ([`REPLICATION_SERVICE_PRINCIPAL`]), so
+/// such a destination is terminally failed rather than pending. It is also what a
+/// destination reads as once its replica has been disassociated from replication
+/// (`DisassociateTableReplication`: "On the source table,
+/// GetTableReplicationStatus reports a failure for this destination the next time
+/// replication to it is attempted").
+///
+/// FIXED text: it names the CLASS of the failure and takes neither the
+/// destination, the namespace nor the table name from state.
+pub const REPLICA_NAME_TAKEN_MESSAGE: &str =
+    "The destination holds a table of this name that replication does not manage.";
 
 /// `ReplicationStatus` — the state of replication to ONE destination. Values
 /// from `com.amazonaws.s3tables#ReplicationStatus`.
@@ -102,8 +124,29 @@ pub struct ReplicationDestinationStatus {
     /// member is left out rather than claiming an update nothing copied.
     pub last_successful_update: Option<ReplicatedUpdate>,
     /// Why replication to this destination cannot proceed, set for exactly the
-    /// destinations in [`ReplicationState::Failed`].
-    pub failure_message: Option<&'static str>,
+    /// destinations in [`ReplicationState::Failed`]. Owned, because the reason a
+    /// role withholds the replication names that role
+    /// ([`super::replication_role`]), while the reason a destination table
+    /// bucket is not held is this service's own fixed sentence.
+    pub failure_message: Option<String>,
+}
+
+/// When the replication of `table`'s current state under `configuration` to a
+/// destination completes.
+///
+/// Replication copies the table AS IT STANDS, so what is owed is the
+/// replication of its current state: the span runs from the later of the
+/// instant the configuration was set and the instant the table last changed.
+/// `checked_add`, so a clock far enough in the future that the span does not
+/// fit cannot panic a read.
+fn replication_completes_at(
+    configuration: &ReplicationConfiguration,
+    table: &Table,
+) -> SystemTime {
+    let since = configuration.configured_at.max(table.modified_at);
+    since
+        .checked_add(REPLICATION_COMPLETION_DELAY)
+        .unwrap_or(since)
 }
 
 impl ComAmazonawsS3tablesS3tablebucketsState {
@@ -132,16 +175,68 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
             .as_ref()
     }
 
+    /// Carry out the replication of the table `table_arn` that the CLOCK has
+    /// already made due, answering the ARN of each replica that stands at a
+    /// destination afterwards.
+    ///
+    /// A destination holds the replica only once replication to it has actually
+    /// happened, which is NOT what the call that configures replication does: a
+    /// put answers synchronously while the copying is carried out afterwards, as
+    /// the role the configuration names, so this is owed for a destination once
+    /// the replication of the table's current state to it is due
+    /// ([`REPLICATION_COMPLETION_DELAY`]) and `role_refusals` withholds nothing
+    /// for it. A configuration removed before any of its destinations came due
+    /// therefore leaves every destination table bucket exactly as it was, with
+    /// no namespace and no replica of this store's making in it.
+    ///
+    /// Owed at the same instant whether or not anybody asked, which is why the
+    /// read that REPORTS replication takes it ([`Self::table_replication_status`]
+    /// derives from what this leaves behind), and IDEMPOTENT, so two reads of a
+    /// table nobody reconfigured answer the same.
+    ///
+    /// `role_refusals` is handed in rather than read here for the same reason
+    /// [`Self::table_replication_status`] takes it: the records it rests on
+    /// belong to another service's store, whose guard is taken with no guard of
+    /// this one held.
+    pub fn replicate_due(
+        &mut self,
+        table_arn: &str,
+        at: SystemTime,
+        role_refusals: &super::replication_role::ReplicationRoleRefusals,
+    ) -> Vec<String> {
+        let Some(table) = self.table_by_arn(table_arn) else {
+            return Vec::new();
+        };
+        let Some(configuration) = self.replicating_configuration(table) else {
+            return Vec::new();
+        };
+        if at < replication_completes_at(configuration, table) {
+            return Vec::new();
+        }
+        let source_table_arn = table.table_arn.clone();
+        let destinations: Vec<String> = configuration
+            .rules
+            .iter()
+            .flat_map(|rule| rule.destinations.iter())
+            // Replication is carried out acting as the configuration's role, so
+            // a destination that role cannot be used to write to takes nothing:
+            // what the read reports for it is the modeled failed state, and
+            // nothing is created there.
+            .filter(|destination| role_refusals.refusal_for(destination).is_none())
+            .cloned()
+            .collect();
+        self.provision_replicas(&source_table_arn, &destinations, at)
+    }
+
     /// Provision the replica of the table `source_table_arn` at every
     /// destination table bucket `destinations` names, answering the ARN of each
     /// replica that stands at a destination afterwards.
     ///
-    /// This is what the write that SETS a replication configuration leaves at
-    /// the destinations: the replica lives under the source table's own
-    /// namespace and name, in a namespace created there when the destination
-    /// holds none of that name — which is why setting a configuration takes
-    /// permission to create a namespace and a table at the destination
-    /// (`PutTableReplication`).
+    /// What a replication leaves at its destinations: the replica lives under
+    /// the source table's own namespace and name, in a namespace created there
+    /// when the destination holds none of that name — which is why setting a
+    /// configuration takes permission to create a namespace and a table at the
+    /// destination (`PutTableReplication`).
     ///
     /// IDEMPOTENT, and it never takes anything over: a destination table bucket
     /// this store does not hold takes no replica (a configuration may name one
@@ -151,7 +246,7 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
     /// the model allows one configuration (`@length(min: 1, max: 5)`), and each
     /// destination's own bounds ([`super::NAMESPACES_PER_TABLE_BUCKET`],
     /// [`super::TABLES_PER_NAMESPACE`]) refuse a replica past them.
-    pub fn provision_replicas(
+    fn provision_replicas(
         &mut self,
         source_table_arn: &str,
         destinations: &[String],
@@ -189,24 +284,6 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
         provisioned
     }
 
-    /// Every table of the table bucket `table_bucket_arn`, by its own ARN.
-    ///
-    /// What a configuration set on the BUCKET covers: its rules "define which
-    /// tables to replicate and where to replicate them"
-    /// (`TableBucketReplicationConfiguration`), so the tables the bucket holds
-    /// are the tables it replicates. The list is as long as the bucket's
-    /// resident tables, which this store's own bounds cap
-    /// ([`super::NAMESPACES_PER_TABLE_BUCKET`], [`super::TABLES_PER_NAMESPACE`]).
-    pub fn table_arns_in_bucket(&self, table_bucket_arn: &str) -> Vec<String> {
-        self.table_buckets
-            .get(table_bucket_arn)
-            .into_iter()
-            .flat_map(|bucket| bucket.namespaces.values())
-            .flat_map(|namespace| namespace.tables.values())
-            .map(|table| table.table_arn.clone())
-            .collect()
-    }
-
     /// The state of replication of `table` to each destination that replicates
     /// it, as of `at`, or `None` when no configuration replicates the table at
     /// all — a table with no destination has no status to report.
@@ -216,46 +293,33 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
     /// configuration and in one stable order. A destination is pending until
     /// the destination table bucket holds the replica and the replication of
     /// the table's current state to it is due, completed once both hold, and
-    /// failed when the store holds no such destination table bucket at all.
+    /// failed when replication to it cannot proceed at all: when the
+    /// configuration's role withholds it (`role_refusals`, which the caller
+    /// asks the account's IAM for — [`super::replication_role`]) or when the
+    /// store holds no such destination table bucket.
+    ///
+    /// `role_refusals` is handed in rather than read here because the records it
+    /// rests on belong to another service's store, whose guard is taken with no
+    /// guard of this one held.
     pub fn table_replication_status(
         &self,
         table: &Table,
         at: SystemTime,
+        role_refusals: &super::replication_role::ReplicationRoleRefusals,
     ) -> Option<Vec<ReplicationDestinationStatus>> {
         let configuration = self.replicating_configuration(table)?;
         let location = self.tables_by_arn.get(&table.table_arn)?;
-        // Replication copies the table AS IT STANDS, so what is owed is the
-        // replication of its current state: the span runs from the later of the
-        // instant the configuration was set and the instant the table last
-        // changed. `checked_add`, so a clock far enough in the future that the
-        // span does not fit cannot panic a read.
-        let since = configuration.configured_at.max(table.modified_at);
-        let completes_at = since
-            .checked_add(REPLICATION_COMPLETION_DELAY)
-            .unwrap_or(since);
+        let completes_at = replication_completes_at(configuration, table);
         Some(
             configuration
                 .rules
                 .iter()
                 .flat_map(|rule| rule.destinations.iter())
                 .map(|destination| {
-                    // A destination table bucket this store does not hold
-                    // cannot be written to, so replication to it never
-                    // completes: that is the modeled failed state, and the
-                    // failure it states is that class of fact about the
-                    // destination.
-                    let Some(bucket) = self.table_buckets.get(destination) else {
-                        return ReplicationDestinationStatus {
-                            destination_table_bucket_arn: destination.clone(),
-                            destination_table_arn: None,
-                            state: ReplicationState::Failed,
-                            last_successful_update: None,
-                            failure_message: Some(BUCKET_NOT_FOUND_MESSAGE),
-                        };
-                    };
-                    let replica = bucket
-                        .namespaces
-                        .get(&location.namespace)
+                    let replica = self
+                        .table_buckets
+                        .get(destination)
+                        .and_then(|bucket| bucket.namespaces.get(&location.namespace))
                         .and_then(|namespace| namespace.tables.get(&location.name))
                         // The REPLICA, not merely a table standing under the
                         // same name: a table a caller created at the
@@ -265,6 +329,64 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
                             held.managed_by_service.as_deref() == Some(REPLICATION_SERVICE_PRINCIPAL)
                         })
                         .map(|held| held.table_arn.clone());
+                    // The ROLE first: replication is carried out acting as the
+                    // configuration's role, so a role the replication principal
+                    // cannot assume, or one that may not make the reads and
+                    // writes replication performs, is a replication that can
+                    // never copy anything to this destination — the modeled
+                    // failed state is terminal for it, whatever the clock says,
+                    // and the failure it states is what IAM answered about that
+                    // role. The replica the destination holds is still reported,
+                    // because that is a record this store holds; what the
+                    // failure says is that nothing is being copied into it.
+                    if let Some(refusal) = role_refusals.refusal_for(destination) {
+                        return ReplicationDestinationStatus {
+                            destination_table_bucket_arn: destination.clone(),
+                            destination_table_arn: replica,
+                            state: ReplicationState::Failed,
+                            last_successful_update: None,
+                            failure_message: Some(refusal.to_string()),
+                        };
+                    }
+                    // A destination table bucket this store does not hold
+                    // cannot be written to, so replication to it never
+                    // completes: that is the modeled failed state, and the
+                    // failure it states is that class of fact about the
+                    // destination.
+                    if !self.table_buckets.contains_key(destination) {
+                        return ReplicationDestinationStatus {
+                            destination_table_bucket_arn: destination.clone(),
+                            destination_table_arn: None,
+                            state: ReplicationState::Failed,
+                            last_successful_update: None,
+                            failure_message: Some(BUCKET_NOT_FOUND_MESSAGE.to_string()),
+                        };
+                    }
+                    // Nor can a destination whose bucket already holds a table
+                    // under the source table's namespace and name that
+                    // replication does not manage: a name is unique within its
+                    // namespace, and a table that is not replication's own is
+                    // never taken over. Replication to it can therefore never
+                    // complete, which is the modeled failed state
+                    // ([`REPLICA_NAME_TAKEN_MESSAGE`]) rather than one that is
+                    // still pending.
+                    if replica.is_none()
+                        && self
+                            .table_buckets
+                            .get(destination)
+                            .and_then(|bucket| bucket.namespaces.get(&location.namespace))
+                            .is_some_and(|namespace| {
+                                namespace.tables.contains_key(&location.name)
+                            })
+                    {
+                        return ReplicationDestinationStatus {
+                            destination_table_bucket_arn: destination.clone(),
+                            destination_table_arn: None,
+                            state: ReplicationState::Failed,
+                            last_successful_update: None,
+                            failure_message: Some(REPLICA_NAME_TAKEN_MESSAGE.to_string()),
+                        };
+                    }
                     // A replication is reported completed only when BOTH hold:
                     // the destination holds the replica, which is what a
                     // completed replication leaves behind there, and the
@@ -294,8 +416,9 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
                                 metadata_location,
                                 timestamp: completes_at,
                             }),
-                        // Nothing refuses a destination this store holds, so
-                        // such a destination carries no failure to state.
+                        // Nothing refuses a destination this store holds and
+                        // whose role withholds nothing, so such a destination
+                        // carries no failure to state.
                         failure_message: None,
                     }
                 })

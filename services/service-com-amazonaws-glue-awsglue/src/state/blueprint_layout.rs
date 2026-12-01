@@ -527,10 +527,17 @@ async fn run_layout(
                     // run is passed beside it: the role session its own AWS calls are made as,
                     // built from the start's `RoleArn`.
                     tenant_id: None,
+                    // Nor an Amazon Cognito identity: a layout is this service's own run,
+                    // made by no identity a pool vended credentials to.
+                    cognito_identity: None,
                     budget,
                     aws: access.as_ref(),
                     // A layout is no Lambda durable execution's run.
                     durable: None,
+                    // And it mounts no Amazon EFS file system: a blueprint's layout is run
+                    // from the script this service holds, not from a function configured with
+                    // one.
+                    file_systems: &[],
                 },
                 &python::Clock::driven(BLUEPRINT_LAYOUT_CLOCK_TICK)
                     .waiting()

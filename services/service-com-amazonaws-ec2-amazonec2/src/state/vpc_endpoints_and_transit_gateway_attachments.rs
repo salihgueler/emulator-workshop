@@ -186,6 +186,124 @@ impl ComAmazonawsEc2Amazonec2State {
             }
         }
     }
+
+    /// Charge the usage of the endpoint `vpc_endpoint_id` inside the scope `scope` to
+    /// `payer_responsibility_type`, and answer the settings the endpoint holds afterwards —
+    /// or `None` when NOTHING was written: this store holds no endpoint under that id, or
+    /// either value is outside the set the model publishes for it.
+    ///
+    /// "The scope of usage/charges for which the billing account is being modified"
+    /// (`ModifyVpcEndpointPayerResponsibilityRequest$Scope`): a setting belongs to ONE scope,
+    /// so a scope already settled is RE-settled rather than listed twice, and every other
+    /// scope's setting is left as it was. The entries are held in scope order, so two callers
+    /// that settle the same scopes read the same list back whatever order they settled them
+    /// in.
+    ///
+    /// Both values are held to their own published sets HERE
+    /// ([`crate::ops::types::PAYER_RESPONSIBILITY_SCOPE_VALUES`] and
+    /// [`crate::ops::types::PAYER_RESPONSIBILITY_TYPE_VALUES`]) rather than assumed of the
+    /// caller, through [`catalog_member`] — the crate's one reader of a catalog member, and
+    /// what keeps request text out of a store — so what is stored is the MODEL's own spelling
+    /// rather than the bytes the request carried. This record therefore holds at most one
+    /// entry per published scope whatever reaches it, and no stream of calls can grow it or
+    /// the mirrored copy below. That bound is what makes the entries fixed-size state, charged
+    /// against the store's byte budget no more than the endpoint's own enumerated members are,
+    /// and what keeps the walk and the two clones per call constant work.
+    ///
+    /// The ONE writer of a payer responsibility setting, so the set the endpoint's consumer
+    /// reads off the endpoint ("the payer responsibility settings for the endpoint",
+    /// `VpcEndpoint$PayerResponsibilities`) and the set the service's owner reads off its
+    /// connection (`VpcEndpointConnection$PayerResponsibilities`, the same sentence) cannot
+    /// drift apart.
+    pub fn set_vpc_endpoint_payer_responsibility(
+        &mut self,
+        vpc_endpoint_id: &str,
+        scope: &str,
+        payer_responsibility_type: &str,
+    ) -> Option<Vec<PayerResponsibilityEntry>> {
+        // The published spellings this write stores, found in the model's own value sets
+        // through the crate's one reader of a catalog member: a value outside either set names
+        // no scope and no payer account, so nothing is written for it at all.
+        let scope: &'static str =
+            catalog_member(crate::ops::types::PAYER_RESPONSIBILITY_SCOPE_VALUES, scope)?;
+        let payer_responsibility_type: &'static str = catalog_member(
+            crate::ops::types::PAYER_RESPONSIBILITY_TYPE_VALUES,
+            payer_responsibility_type,
+        )?;
+        let endpoint = self.vpc_endpoints.get_mut(vpc_endpoint_id)?;
+        let mut settings = endpoint.payer_responsibilities.take().unwrap_or_default();
+        match settings
+            .iter_mut()
+            .find(|entry| entry.scope.as_deref() == Some(scope))
+        {
+            Some(settled) => {
+                settled.payer_responsibility_type = Some(payer_responsibility_type.to_string());
+            }
+            None => settings.push(PayerResponsibilityEntry {
+                scope: Some(scope.to_string()),
+                payer_responsibility_type: Some(payer_responsibility_type.to_string()),
+            }),
+        }
+        // One entry per published scope, so a record that somehow carried more than the model
+        // publishes is cut back to the bound rather than reported and stored as it stands.
+        settings.sort_by(|left, right| left.scope.cmp(&right.scope));
+        settings.truncate(crate::ops::types::PAYER_RESPONSIBILITY_SCOPE_VALUES.len());
+        endpoint.payer_responsibilities = Some(settings.clone());
+        if let Some(connection) = self.vpc_endpoint_connections.get_mut(vpc_endpoint_id) {
+            connection.payer_responsibilities = Some(settings.clone());
+        }
+        Some(settings)
+    }
+}
+
+/// The accounts AWS names as the ones a VPC ENDPOINT's usage may be charged to, in the order
+/// its refusal lists them: the endpoint's own account and the account that owns the endpoint
+/// service it connects to — the two parties to a VPC endpoint.
+///
+/// What [`invalid_payer_responsibility_message`] states, which is why the list lives beside it
+/// rather than being written into the sentence: the modelled `PayerResponsibilityType` catalog
+/// ([`crate::ops::types::PAYER_RESPONSIBILITY_TYPE_VALUES`]) also carries the account of a
+/// RESOURCE GATEWAY, which that sentence does not name.
+pub const VPC_ENDPOINT_CHARGE_PAYERS: [&str; 2] =
+    ["vpc-endpoint-account", "vpc-endpoint-service-account"];
+
+/// The sentence EC2 refuses a `PayerResponsibility` outside the value set it publishes with:
+/// fixed text naming the accounts a VPC endpoint's usage is charged to
+/// ([`VPC_ENDPOINT_CHARGE_PAYERS`]). Nothing of the request is echoed into it.
+///
+/// The ONE place that sentence is built, so the request boundary's refusal of a value outside
+/// the modelled catalog ([`crate::service::parameter_refusals`]) and the handler's own backstop
+/// for the same member cannot word one class two ways.
+pub fn invalid_payer_responsibility_message() -> String {
+    format!(
+        "Invalid payer responsibility. Valid values are: {}",
+        VPC_ENDPOINT_CHARGE_PAYERS.join(", "),
+    )
+}
+
+/// Refuse a `PayerResponsibility` the service does not publish: HTTP 400 [`INVALID_PARAMETER`]
+/// — EC2's own code for a parameter error, which is what an EC2 client branches on — with the
+/// sentence [`invalid_payer_responsibility_message`] words for that class.
+pub fn invalid_payer_responsibility<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PARAMETER,
+        400,
+        invalid_payer_responsibility_message(),
+    )
+}
+
+/// Is `allowed` — the value set the boundary's constraint walk reports a refused enum value
+/// against — the modelled `PayerResponsibilityType` catalog, the accounts a VPC endpoint's
+/// usage can be charged to ([`crate::ops::types::PAYER_RESPONSIBILITY_TYPE_VALUES`])?
+///
+/// Keyed on the TYPE's value set, the way every catalog-keyed refusal of this crate is
+/// ([`is_modelled_catalog`] records that rule), so the refusal belongs to the member's type
+/// rather than to any one operation that carries it.
+pub fn is_payer_responsibility_type_catalog(allowed: &[String]) -> bool {
+    is_modelled_catalog(
+        allowed,
+        crate::ops::types::PAYER_RESPONSIBILITY_TYPE_VALUES,
+    )
 }
 
 /// The description EC2 gives the endpoint network interface serving the endpoint
@@ -734,6 +852,66 @@ pub fn resource_id_shaped(value: &str) -> bool {
         && suffix
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `value` is printed at one of the WIDTHS this service prints a resource id at: a
+/// non-empty prefix, a `-`, and an identifier of [`SHORT_RESOURCE_ID_DIGITS`] or
+/// [`LONG_RESOURCE_ID_DIGITS`] characters.
+///
+/// The PRINTING half of [`prefixed_id_is_well_formed`], asked of the printed value alone: it
+/// says whether the value could be an id this service printed, not whether this service could
+/// have ISSUED it — the hexadecimal alphabet, the long form's leading digit and the identifier
+/// the suffix carries are that second question
+/// ([`ComAmazonawsEc2Amazonec2State::id_was_issued`]) — and not of which kind.
+///
+/// Published for the CONSUMER of a resource of this service that resolves a reference to one
+/// rather than refusing the member at this service's own request boundary: Amazon EC2 Auto
+/// Scaling resolving the launch template a group is configured with reads this question first,
+/// because the mint screen beside it has an identifier to ask about only where the value is
+/// printed as this service prints one, while a value printed at any other width is simply
+/// looked up. This service's OWN boundary refuses every value its mint did not issue, so no
+/// reader here asks this on its own.
+#[must_use]
+pub fn id_is_printed_at_a_published_width(value: &str) -> bool {
+    let Some((prefix, suffix)) = value.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && matches!(
+            suffix.chars().count(),
+            SHORT_RESOURCE_ID_DIGITS | LONG_RESOURCE_ID_DIGITS
+        )
+}
+
+/// Whether `value` belongs to the id SPACE the kind `prefix` names: `<prefix>-` followed by a
+/// non-empty run of lowercase letters and digits, and nothing else.
+///
+/// The LOOSEST of this module's id readings, for the kinds whose refusals show EC2 screening
+/// only the space a value belongs to and reporting everything inside it as absent: AWS answers
+/// a `vpce-` value of this form `InvalidVpcEndpointId.NotFound` and names the character rule in
+/// the refusal of a value outside it — "the Id may only contain lowercase alphanumeric
+/// characters and a single dash" — so the digits are NOT held to the hexadecimal alphabet or to
+/// one of the two published lengths that [`prefixed_id_is_well_formed`] requires. The same
+/// reading the IPAM pool and the EC2 Instance Connect Endpoint are recorded taking.
+///
+/// Which reading a kind (or one operation's validator) takes is a fact recorded with it, exactly
+/// as it is for the stricter readings beside this one: a kind recorded answering
+/// `Invalid<Kind>.Malformed` for a value merely outside the hexadecimal form keeps
+/// [`prefixed_id_is_well_formed`], and one recorded refusing anything but an id EC2 could have
+/// issued keeps [`issued_long_id_is_well_formed`] or
+/// [`ComAmazonawsEc2Amazonec2State::id_was_issued`]. `prefix` carries no trailing separator,
+/// the way every other reader of this module takes it.
+pub fn value_is_in_id_space(prefix: &str, value: &str) -> bool {
+    let Some(suffix) = value
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'z'))
 }
 
 /// The most characters of a refused resource id that [`invalid_id_message`] repeats back.
@@ -2730,6 +2908,20 @@ pub fn ipam_pool_is_deleting(pool: &IpamPool) -> bool {
     state == IPAM_POOL_STATE_DELETE_IN_PROGRESS || state == IPAM_POOL_STATE_DELETE_COMPLETE
 }
 
+/// Whether the deletion of `pool` has FINISHED: it has reached
+/// [`IPAM_POOL_STATE_DELETE_COMPLETE`], the terminal state of a pool's life, at which point
+/// the pool has been deleted and no longer exists.
+///
+/// The ONE definition of "is this pool gone", told apart from
+/// [`ipam_pool_is_deleting`] — which covers the transient
+/// [`IPAM_POOL_STATE_DELETE_IN_PROGRESS`] as well — because the two are answered differently:
+/// a deletion still under way is a state a call can be refused FOR, while a deletion that has
+/// finished leaves nothing to refuse for and the id resolves to no pool at all
+/// ([`ComAmazonawsEc2Amazonec2State::existing_ipam_pool`]).
+pub fn ipam_pool_is_deleted(pool: &IpamPool) -> bool {
+    pool.state.as_deref() == Some(IPAM_POOL_STATE_DELETE_COMPLETE)
+}
+
 /// The `IpamPool$Locale` a pool created without one reports: the pool's default locale,
 /// spelled out.
 ///
@@ -2853,6 +3045,33 @@ pub const INVALID_VPC_ENDPOINT_ID_MALFORMED: &str = "InvalidVpcEndpointId.Malfor
 /// identically.
 pub const VPC_ENDPOINT_ID_KIND: &str = "Vpc Endpoint Id";
 
+/// Refuse a value a VPC endpoint describe cannot read as an endpoint id: HTTP 400
+/// [`INVALID_VPC_ENDPOINT_ID_MALFORMED`], in the sentence that operation's own recorded refusal
+/// carries — `Invalid Id: '<value>' (expecting '<prefix>-...; the Id may only contain lowercase
+/// alphanumeric characters and a single dash')`, naming the id form EXPECTED and the character
+/// rule behind it, with the value from the REQUEST (bounded by [`echoed_resource_id`]).
+///
+/// NOT [`invalid_id_message`]'s `Invalid id: "<value>"`: that shorter template is what the other
+/// validators of this id space answer, and which sentence an operation words is a fact of THAT
+/// operation's validator, read off its own recorded refusal — the split this crate already
+/// carries under one code for an AMI id ([`invalid_ami_id_malformed`] beside
+/// [`invalid_ami_id_malformed_expecting_ami`]) and for a VPC endpoint named as a ROUTE TARGET
+/// ([`invalid_vpc_endpoint_route_target_malformed`]).
+///
+/// The expected form is built from [`VPC_ENDPOINT_ID_PREFIX`] rather than spelt out, so the one
+/// definition of this id space's prefix is what the hint names.
+pub fn invalid_vpc_endpoint_id_malformed_expecting_vpce<E>(value: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_VPC_ENDPOINT_ID_MALFORMED,
+        400,
+        format!(
+            "Invalid Id: '{}' (expecting '{VPC_ENDPOINT_ID_PREFIX}-...; the Id may only contain \
+             lowercase alphanumeric characters and a single dash')",
+            echoed_resource_id(value)
+        ),
+    )
+}
+
 /// Refuse a well-formed VPC endpoint id this account holds no endpoint for: HTTP 400
 /// [`INVALID_VPC_ENDPOINT_ID_NOT_FOUND`].
 ///
@@ -2954,6 +3173,37 @@ pub const VPC_ENDPOINT_SERVICE_ID_KIND: &str = "VpcEndpointService Id";
 /// deleted and is reported with this cause instead.
 pub const EXISTING_VPC_ENDPOINT_CONNECTIONS: &str = "ExistingVpcEndpointConnections";
 
+/// Refuse a value a VPC endpoint CONNECTION acceptance cannot read as an endpoint service id:
+/// HTTP 400 [`INVALID_VPC_ENDPOINT_SERVICE_ID_MALFORMED`], in the sentence that operation's own
+/// recorded refusal carries — `Invalid Id: '<value>' (expecting '<prefix>-...; the Id may only
+/// contain lowercase alphanumeric characters and two dashes')`, naming the id form EXPECTED and
+/// the character rule behind it, with the value from the REQUEST (bounded by
+/// [`echoed_resource_id`]).
+///
+/// TWO dashes, because that is how many an endpoint SERVICE id carries
+/// ([`VPC_ENDPOINT_SERVICE_ID_PREFIX`] — `vpce-svc`), where the endpoint id's own hint names a
+/// single one ([`invalid_vpc_endpoint_id_malformed_expecting_vpce`]); the expected form is built
+/// from that one definition of the prefix rather than spelt out.
+///
+/// NOT [`invalid_id_message`]'s `Invalid id: "<value>"`: that shorter template is what the other
+/// validators of this id space answer, and which sentence an operation words is a fact of THAT
+/// operation's validator, read off its own recorded refusal — the split this crate already
+/// carries under one code for an endpoint id and for an AMI id ([`invalid_ami_id_malformed`]
+/// beside [`invalid_ami_id_malformed_expecting_ami`]).
+pub fn invalid_vpc_endpoint_service_id_malformed_expecting_vpce_svc<E>(
+    value: &str,
+) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_VPC_ENDPOINT_SERVICE_ID_MALFORMED,
+        400,
+        format!(
+            "Invalid Id: '{}' (expecting '{VPC_ENDPOINT_SERVICE_ID_PREFIX}-...; the Id may only \
+             contain lowercase alphanumeric characters and two dashes')",
+            echoed_resource_id(value)
+        ),
+    )
+}
+
 /// Refuse a well-formed VPC endpoint service id this account holds no endpoint service for:
 /// HTTP 400 [`INVALID_VPC_ENDPOINT_SERVICE_ID_NOT_FOUND`].
 ///
@@ -2984,6 +3234,32 @@ pub const IPAM_POOL_ID_KIND: &str = "ipam-pool ID";
 
 /// `InvalidIpamPoolId.Malformed` (HTTP 400).
 pub const INVALID_IPAM_POOL_ID_MALFORMED: &str = "InvalidIpamPoolId.Malformed";
+
+/// How AWS names an IPAM pool in the refusal the DESCRIBE of the pools themselves answers: the
+/// resource in prose, the way [`invalid_ipam_scope_id_not_found`] names the scope beside it,
+/// rather than by the `ipam-pool` wire token [`IPAM_POOL_ID_KIND`] spells.
+pub const IPAM_POOL_DISPLAY_NAME: &str = "IPAM pool";
+
+/// Refuse an IPAM pool id the DESCRIBE of the account's pools holds no pool for: HTTP 400
+/// [`INVALID_IPAM_POOL_ID_NOT_FOUND`], in that operation's own recorded sentence — `The IPAM
+/// pool (<id>) does not exist.`, the parenthesised form the IPAM family's own refusals take
+/// ([`invalid_ipam_scope_id_not_found`] is the scope's) — built from the id the REQUEST named.
+///
+/// NOT the sentence [`id_not_found`] builds around [`IPAM_POOL_ID_KIND`], which is what the
+/// operations that resolve an `IpamPoolId` as a PARAMETER of some other action (a provision, a
+/// deprovision, an allocation, a read of the pool's ranges) were recorded answering and keep:
+/// which sentence an operation words is a fact of THAT operation's validator, read off its own
+/// recorded refusal.
+pub fn ipam_pool_does_not_exist<E>(ipam_pool_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_IPAM_POOL_ID_NOT_FOUND,
+        400,
+        format!(
+            "The {IPAM_POOL_DISPLAY_NAME} ({}) does not exist.",
+            echoed_resource_id(ipam_pool_id)
+        ),
+    )
+}
 
 /// `InvalidIpamScopeId.NotFound` (HTTP 400): the request named an IPAM scope id this account
 /// holds no scope for — the code AWS answers a `CreateIpamPool` naming an unknown scope
@@ -3043,8 +3319,13 @@ pub fn id_not_found<E>(code: &'static str, kind: &str, id: &str) -> Scaffolded<E
 /// Separate from the refusal because a BULK operation reports this same cause PER ITEM, in an
 /// `Unsuccessful` entry rather than as the call's error — the code and the sentence travel
 /// inside a 200 there — and the two must not word one cause two ways.
+///
+/// The id is named the way every refusal of this crate that quotes a value the caller chose
+/// names one: its leading [`MAX_ECHOED_RESOURCE_ID_CHARS`] characters ([`echoed_resource_id`]),
+/// far above the longest id EC2 issues, so a caller cannot turn a small request into an
+/// arbitrarily long response through an id kind whose reader takes a value of any length.
 pub fn id_not_found_message(kind: &str, id: &str) -> String {
-    format!("The {kind} '{id}' does not exist")
+    format!("The {kind} '{}' does not exist", echoed_resource_id(id))
 }
 
 /// What the owner of an attached resource decided about a transit gateway attachment.

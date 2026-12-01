@@ -234,6 +234,25 @@ pub struct ServiceError {
     pub status: u16,
 }
 
+impl ServiceError {
+    /// `TagLimitExceeded` (HTTP 400) as the service error ITSELF: the refusal a write past
+    /// a tag or stored-byte bound carries, reported as data rather than through an
+    /// operation's error channel.
+    ///
+    /// [`Scaffolded::tag_limit_exceeded`] is this same refusal lifted into that channel, and
+    /// is built from here, so the code and the status this service answers for the cause live
+    /// in ONE place — which is what lets another surface that reports this service's refusal
+    /// per resource (the Resource Groups Tagging API's `FailedResourcesMap`) carry exactly
+    /// the code, status and sentence this service would have answered.
+    pub fn tag_limit_exceeded(message: impl Into<String>) -> Self {
+        Self {
+            code: "TagLimitExceeded",
+            message: message.into(),
+            status: 400,
+        }
+    }
+}
+
 impl std::fmt::Display for ServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
@@ -419,11 +438,20 @@ impl<E> Scaffolded<E> {
 
     /// `InvalidID` (HTTP 400): the request named a resource id of a kind this
     /// operation cannot resolve at all.
+    ///
+    /// The value the REQUEST sent is quoted back only as far as
+    /// [`crate::state::echoed_resource_id`] quotes one — the crate's single bound on an
+    /// echoed caller value, which every other refusal that repeats an id back holds to
+    /// ([`Self::instance_id_is_malformed`], [`crate::state::invalid_id_message`]) — so this
+    /// sentence cannot be made to carry an arbitrary payload either.
     pub fn invalid_id(resource_id: &str) -> Self {
         Self::service_error(
             "InvalidID",
             400,
-            format!("The ID '{resource_id}' is not valid"),
+            format!(
+                "The ID '{}' is not valid",
+                crate::state::echoed_resource_id(resource_id)
+            ),
         )
     }
 
@@ -568,8 +596,12 @@ impl<E> Scaffolded<E> {
 
     /// `TagLimitExceeded` (HTTP 400): the request would push a resource past the
     /// documented maximum number of tags.
+    ///
+    /// The code and the status live on [`ServiceError::tag_limit_exceeded`], which this
+    /// lifts into the error channel, so a surface that reports this service's refusal as
+    /// data reports the same two.
     pub fn tag_limit_exceeded(message: impl Into<String>) -> Self {
-        Self::service_error("TagLimitExceeded", 400, message)
+        Self::ServiceError(ServiceError::tag_limit_exceeded(message))
     }
 
     /// `InstanceLimitExceeded` (HTTP 400): the launch would take the account past
@@ -664,6 +696,39 @@ impl<E> Scaffolded<E> {
             "UnsupportedHibernationConfiguration",
             400,
             "For hibernation, the root device volume must be encrypted.",
+        )
+    }
+
+    /// `UnsupportedHibernationConfiguration` (HTTP 400): a launch asked to enable hibernation
+    /// on an instance type hibernation is not offered on.
+    ///
+    /// "Supported instance families" (the EC2 User Guide's hibernation prerequisites): which
+    /// types hibernate is a published fact of the instance type
+    /// (`InstanceTypeInfo$HibernationSupported`), so the sentence names the type the launch
+    /// asked for — the one value of the request this refusal is about.
+    pub fn hibernation_not_supported_by_instance_type(instance_type: &str) -> Self {
+        Self::service_error(
+            "UnsupportedHibernationConfiguration",
+            400,
+            format!("Hibernation is not supported for instance type '{instance_type}'."),
+        )
+    }
+
+    /// `UnsupportedHibernationConfiguration` (HTTP 400): a launch asked to enable hibernation
+    /// over a root device volume too small to hold the instance's memory beside what it boots
+    /// from.
+    ///
+    /// "The root volume must be large enough to hold the instance's RAM contents" and
+    /// "accommodate your expected usage" (the same prerequisites). AWS's sentence for the class
+    /// is fixed text that interpolates nothing from the request — the sibling
+    /// [`Self::hibernation_requires_encrypted_root_volume`] is worded the same way — because a
+    /// launch names no one volume for it to name.
+    pub fn hibernation_root_volume_too_small() -> Self {
+        Self::service_error(
+            "UnsupportedHibernationConfiguration",
+            400,
+            "For hibernation, the root device volume must be large enough to store the \
+             instance memory (RAM) and accommodate your expected usage.",
         )
     }
 

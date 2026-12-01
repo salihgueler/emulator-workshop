@@ -95,6 +95,11 @@ pub mod expected_bucket_owner;
 // The refusal a request addressing a bucket by a name S3 can address no bucket by earns, for
 // every operation of this service but the create — see `service/invalid_bucket_name.rs`.
 pub mod invalid_bucket_name;
+// How a request whose credential travels among its OWN query parameters — the
+// `AWSAccessKeyId` / `Signature` / `Expires` presentation of a presigned URL, which no
+// authenticator registered with the framework can read — is authenticated by this service
+// itself; see `service/legacy_query_credential.rs`.
+pub mod legacy_query_credential;
 // What an update of one of an S3 Metadata configuration's tables must satisfy about the
 // configuration's journal table — see `service/metadata_tables.rs`.
 pub mod metadata_tables;
@@ -332,6 +337,22 @@ fn addressed_bucket_in<Eng: Send + Sync + 'static>(engine: &Eng, address: &str) 
         .map(|route| route.bucket)
 }
 
+/// Whether the address `address` reaches a bucket this emulator holds at all — the question
+/// above, asked for the ANSWER rather than for the bucket's name.
+///
+/// `pub(crate)`: this is the question the EXPECTED BUCKET OWNER guard of every operation is
+/// judged against ([`authorization::expected_bucket_owner_refusal`] and
+/// [`authorization::names_another_bucket_owner`] take the answer as their first argument,
+/// because a bucket has an owner once it exists). A handler asks it through this one reader —
+/// with no guard of the store held, and holding none when it answers — so the seams of this
+/// service and its handlers cannot disagree about which addresses reach a bucket.
+pub(crate) fn holds_addressed_bucket<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    address: &str,
+) -> bool {
+    addressed_bucket_in(engine, address).is_some()
+}
+
 /// Whether `host` carries a BUCKET as its first label, by shape alone: the label and what
 /// REMAINS of the host behind it, for a host of at least two labels whose first could be a
 /// bucket name.
@@ -492,26 +513,19 @@ pub(crate) fn access_point_addressed_path(
     Some(path_with_bucket(&route.bucket, rest))
 }
 
-/// The query parameters a LEGACY presigned URL carries its credential in: the access key
-/// id, the signature and the expiry, all three required — "`AWSAccessKeyId`, `Signature`
-/// and `Expires`" (AWS General Reference, *Authenticating requests: using query
-/// parameters*). The signing scope of that form names no service, which is why a request
-/// carrying it resolves no routing key at all.
-const LEGACY_PRESIGNED_PARAMETERS: [&str; 3] = ["AWSAccessKeyId", "Signature", "Expires"];
-
-/// Whether `uri`'s query carries all three of [`LEGACY_PRESIGNED_PARAMETERS`] — the shape
-/// that makes a request a legacy presigned S3 URL rather than any other unroutable request.
+/// Whether `uri` carries a LEGACY presigned URL's credential: the access key id, the
+/// signature and the expiry, all three required — "`AWSAccessKeyId`, `Signature` and
+/// `Expires`" (AWS General Reference, *Authenticating requests: using query parameters*) —
+/// which is the shape that makes a request a legacy presigned S3 URL rather than any other
+/// unroutable request. The signing scope of that form names no service, which is why such a
+/// request resolves no routing key at all.
+///
+/// Asked of the one reading of a presigned URL's own credential this emulator has
+/// (`service_common::presigned_url_credential`), which the seam that carries a running
+/// function's outbound HTTP into this emulator attributes such a URL by: the form is this
+/// service's, so both have to read it the same way.
 fn carries_legacy_presigned_credential(uri: &http::Uri) -> bool {
-    let Some(query) = uri.query() else {
-        return false;
-    };
-    let names: ::std::collections::BTreeSet<&str> = query
-        .split('&')
-        .filter_map(|pair| pair.split('=').next())
-        .collect();
-    LEGACY_PRESIGNED_PARAMETERS
-        .iter()
-        .all(|parameter| names.contains(parameter))
+    ::service_common::presigned_url_credential::carries_a_legacy_credential(uri.query())
 }
 
 /// The host a request was addressed to: its `Host` header, else the authority its URI
@@ -625,6 +639,70 @@ pub const XML_DOCUMENT_PAYLOAD_MEMBERS: &[&str] = &[
     "websiteConfiguration",
 ];
 
+/// The members of [`XML_DOCUMENT_PAYLOAD_MEMBERS`] the model marks `@required`: the
+/// operations whose document is not optional, so a request that carries no body at all
+/// carried no document for them.
+///
+/// What a refusal needs this for: S3 answers a request that sent NO body where the operation
+/// requires one with the code its error-responses list publishes for exactly that
+/// ([`crate::state::MISSING_REQUEST_BODY_CODE`]), not with the schema refusal a document that
+/// did arrive and did not validate earns — the caller has to send a document, not fix the one
+/// it sent. An operation whose document the model leaves OPTIONAL is absent from this list and
+/// keeps the reading its own handler gives a request that names none (`PutBucketAcl`'s ACL
+/// travels in headers instead, and `CreateBucket` with no body creates a bucket).
+///
+/// Source: the `@required` structured `@httpPayload` members of this service's operation
+/// inputs, re-derived from the model by `tests/all/missing_request_body.rs` so a model update
+/// that requires another document cannot quietly leave it out. It is a LIST rather than a
+/// question asked of the member's schema because the runtime `Schema` a request is read
+/// against carries no `@required` trait at all — the macro turns required-ness into a
+/// non-`Option` field — so there is nothing to ask; were such an accessor to appear, the
+/// predicate would be read off the member and both this list and
+/// [`XML_DOCUMENT_PAYLOAD_MEMBERS`] would go.
+pub const REQUIRED_XML_DOCUMENT_PAYLOAD_MEMBERS: &[&str] = &[
+    "abacStatus",
+    "accelerateConfiguration",
+    "analyticsConfiguration",
+    "annotationTableConfiguration",
+    "bucketLoggingStatus",
+    "cORSConfiguration",
+    "delete",
+    "intelligentTieringConfiguration",
+    "inventoryConfiguration",
+    "inventoryTableConfiguration",
+    "journalTableConfiguration",
+    "metadataConfiguration",
+    "metadataTableConfiguration",
+    "metricsConfiguration",
+    "notificationConfiguration",
+    "objectEncryption",
+    "ownershipControls",
+    "publicAccessBlockConfiguration",
+    "replicationConfiguration",
+    "requestPaymentConfiguration",
+    "serverSideEncryptionConfiguration",
+    "tagging",
+    "versioningConfiguration",
+    "websiteConfiguration",
+];
+
+/// Whether `violation` reports that the DOCUMENT an operation requires in its body did not
+/// arrive at all — the refusal [`wire::missing_request_body_violation`] mints for a request
+/// whose body carries no bytes.
+///
+/// The document is bound to ONE input member, so the violation names that member and nothing
+/// below it; a value refused INSIDE a document always descends past it
+/// ([`violation_is_in_request_document`] reads the same shape of path).
+fn violation_is_the_absent_request_document(violation: &Violation) -> bool {
+    let mut segments = violation.path.split('.');
+    let Some(root) = segments.next() else {
+        return false;
+    };
+    violation.kind == ViolationKind::MissingRequiredMember
+        && segments.next().is_none()
+        && REQUIRED_XML_DOCUMENT_PAYLOAD_MEMBERS.contains(&root)
+}
+
 /// Whether `violation` names a value that arrived inside the request's XML document.
 ///
 /// Two things decide it. The path is the trail of member names from the operation input
@@ -658,6 +736,11 @@ fn violation_is_in_request_document(violation: &Violation) -> bool {
 /// fails one in a header, a query parameter or a URI label is `InvalidArgument`, "invalid
 /// argument". Both are HTTP 400, the status the protocol already renders a refusal with.
 ///
+/// A request that carried NO BODY where the operation requires a document is refused for
+/// the body itself ([`crate::state::MISSING_REQUEST_BODY_CODE`]) ahead of all of these: no
+/// member of a document nobody sent can be named, and the caller has to send a document
+/// rather than fix the one it sent.
+///
 /// A field S3 PUBLISHES its own refusal for is answered with that refusal (see
 /// [`published_refusal`]) ahead of either, because the published wording is the contract
 /// for that field. Otherwise `MalformedXML` carries the fixed text its own error-responses
@@ -666,6 +749,16 @@ fn violation_is_in_request_document(violation: &Violation) -> bool {
 /// member, and the constraint it broke — since that is the only thing left that says which
 /// argument was rejected.
 fn s3_refusal(violation: &Violation) -> Refused {
+    // A body that did not arrive at all is reported against the BODY, before anything about
+    // the document it would have carried: S3 publishes one code for a request that sends
+    // none where the operation requires one, and no member of a document nobody sent can be
+    // named.
+    if violation_is_the_absent_request_document(violation) {
+        return Refused {
+            code: crate::state::MISSING_REQUEST_BODY_CODE.to_string(),
+            message: crate::state::MISSING_REQUEST_BODY_MESSAGE.to_string(),
+        };
+    }
     if let Some(published) = published_refusal(violation) {
         return published;
     }
@@ -747,6 +840,20 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
         "bucket" => (
             crate::state::INVALID_BUCKET_NAME_CODE,
             crate::state::INVALID_BUCKET_NAME_MESSAGE.to_string(),
+        ),
+        // The `ChecksumAlgorithm` every write that may checksum its payload binds — the
+        // `x-amz-checksum-algorithm` of the two copies and the `x-amz-sdk-checksum-algorithm`
+        // of the others: S3 publishes its OWN refusal for a value outside the set it
+        // implements, naming every algorithm it does
+        // ([`crate::state::unsupported_checksum_algorithm_message`]), which is the only thing
+        // that tells a caller which value to send instead — where the generic enum clause
+        // names the member path the value travelled on and no set to choose from. The CODE is
+        // its own too: the request names a parameter S3 cannot carry out
+        // ([`crate::state::INVALID_REQUEST_CODE`]), which a client branches on separately
+        // from a bad argument.
+        "checksumAlgorithm" if matches!(violation.kind, ViolationKind::EnumValue(_)) => (
+            crate::state::INVALID_REQUEST_CODE,
+            crate::state::unsupported_checksum_algorithm_message(),
         ),
         // The two `CopyObject` directives, each an enum over [COPY, REPLACE].
         "taggingDirective" => (
@@ -958,6 +1065,30 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
                 format!("Invalid target Storage class for {action} action"),
             )
         }
+        // `PutBucketReplication`'s container: a tag predicate's KEY is the one member of it
+        // the model can refuse by itself (`Tag$Key` targets `ObjectKey`, `length {min 1}`, and
+        // is itself `@required`), and a key of no characters is a key the predicate cannot
+        // select by rather than a document whose shape is wrong — which S3 reports against the
+        // KEY, in this family's own sentence for it
+        // ([`crate::state::EMPTY_TAG_KEY_MESSAGE`]), under the code it answers a
+        // configuration it cannot apply with.
+        //
+        // Nothing else in the container is refused here: every other rule it breaks is one the
+        // model cannot state, which the handler's own validator refuses
+        // ([`crate::state::replication_configuration_refusal`]).
+        "replicationConfiguration" => {
+            if !matches!(
+                violation.kind,
+                ViolationKind::MinLength(_) | ViolationKind::MissingRequiredMember
+            ) || !violation.path.split('.').any(|segment| segment == "key")
+            {
+                return None;
+            }
+            (
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::EMPTY_TAG_KEY_MESSAGE.to_string(),
+            )
+        }
         // `PutBucketLifecycleConfiguration`'s
         // `x-amz-transition-default-minimum-object-size` header: the value "indicates which
         // default minimum object size behavior is applied" (that member's own
@@ -986,6 +1117,33 @@ fn published_refusal(violation: &Violation) -> Option<Refused> {
                 &crate::state::MAX_ANNOTATION_RESULTS_BOUNDS,
             ),
         ),
+        // `CreateBucketMetadataConfiguration`'s `MetadataConfiguration` document: every
+        // member of it whose value the model confines to a published set names a STATE the
+        // configuration is to be created in — which table is enabled
+        // (`AnnotationTableConfiguration$ConfigurationState`,
+        // `InventoryTableConfiguration$ConfigurationState`), whether journal records expire
+        // (`RecordExpiration$Expiration`), and the encryption a table is created under
+        // (`MetadataTableEncryptionConfiguration$SseAlgorithm`). A value outside its set names
+        // no state S3 can create the configuration in, so what is refused is the REQUEST
+        // rather than the shape of the document, which validates as a document: S3 answers it
+        // with the code of a request it cannot carry out
+        // ([`crate::state::INVALID_REQUEST_CODE`]) under that refusal's own terse fixed
+        // sentence, where the generic schema refusal would blame the document's shape and the
+        // generic enum clause would quote the modelled member path.
+        //
+        // Nothing else in the container is refused here: every other rule it breaks is one the
+        // model cannot state, which the handler refuses itself (the record-expiration range,
+        // the KMS key a KMS algorithm needs, and the role an enabled annotation table is
+        // filled through).
+        "metadataConfiguration" => {
+            if !matches!(violation.kind, ViolationKind::EnumValue(_)) {
+                return None;
+            }
+            (
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::METADATA_CONFIGURATION_INVALID_REQUEST_MESSAGE.to_string(),
+            )
+        }
         _ => return None,
     };
     Some(Refused {
@@ -1499,6 +1657,25 @@ fn front_door<Eng: Send + Sync + 'static>(
         chunked_upload::REFUSE_UNFRAMED_CHUNKED_BODY,
         Box::new(chunked_upload::RefuseUnframedChunkedBody::new()),
     );
+    // And the refusal a framed write earns for the TRAILING DATA its body carried: trailing
+    // headers that are not the ones `x-amz-trailer` declared, or a trailing checksum that is
+    // not a digest of the payload received ([`chunked_upload`]). Held here for the same reason
+    // and under a key of the same kind: it stands in front of every write of this service.
+    table.add_operation(
+        chunked_upload::REFUSE_MALFORMED_TRAILER,
+        Box::new(chunked_upload::RefuseMalformedTrailer::new()),
+    );
+    // And the refusals a request presenting its own QUERY CREDENTIAL earns, one entry per
+    // condition: the credential travels in a presentation no authenticator registered with
+    // the framework can read, so this service recomputes its signature itself and answers the
+    // request from here ([`legacy_query_credential`]). Held in this table for the same reason
+    // the refusals above are, and under keys of the same kind.
+    for (key, refusal) in legacy_query_credential::QUERY_CREDENTIAL_DENIED_KEYS {
+        table.add_operation(
+            key,
+            Box::new(legacy_query_credential::QueryCredentialDenied::new(refusal)),
+        );
+    }
     // And the refusal a request earns for the CREDENTIAL it presents — a session whose
     // principal no longer exists — held here for the same reason and under a key of the same
     // kind ([`withdrawn_credential`]): it stands in front of every operation of this service,
@@ -2257,13 +2434,13 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
                 .is_some_and(|bucket| key == bucket),
             // A request whose ONLY credential is a query-string one the framework's routing
             // key does not read: the legacy presigned form, whose three parameters
-            // ([`LEGACY_PRESIGNED_PARAMETERS`]) are S3's own — "you can use query parameters
-            // to … authenticate the request" (AWS General Reference, *Authenticating
-            // requests: using query parameters*). It names no service in a scope, so the
-            // framework resolves no routing key and no service would claim it; where the
-            // credential travels is not part of addressing, so it is this service's request
-            // and is claimed as one. Whether it then VERIFIES is the framework's own
-            // judgement, exactly as for the SigV4 query form.
+            // ([`carries_legacy_presigned_credential`]) are S3's own — "you can use query
+            // parameters to … authenticate the request" (AWS General Reference,
+            // *Authenticating requests: using query parameters*). It names no service in a
+            // scope, so the framework resolves no routing key and no service would claim it;
+            // where the credential travels is not part of addressing, so it is this
+            // service's request and is claimed as one. Whether it then VERIFIES is the
+            // framework's own judgement, exactly as for the SigV4 query form.
             //
             // An ANONYMOUS (unsigned) request names no service either: it carries no
             // credential scope and no `X-Amz-Target`, and the endpoint host a client of this
@@ -2303,6 +2480,15 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // worded from that bucket's own configuration, and the seam that words it is handed
         // no request to read it from.
         sigv4::remember(req, first_path_segment(&self.path_style_path(req)));
+        // And the `Referer` it states, read once here for the reason
+        // [`crate::state::stated_referer`] gives: a bucket policy may be written over that
+        // header — AWS's own guidance for a published site narrows its public read to the
+        // requests stating one — and the decision that policy is taken by is reached deep
+        // inside the store, which is handed no request to read it from.
+        crate::state::stated_referer::remember(
+            req.headers()
+                .get(crate::state::stated_referer::REFERER_HEADER),
+        );
         // And WHICH SURFACE it reached, read once here for the same reason: the framework
         // decides whether to authenticate this request before any handler runs, and the seam
         // that states how an operation is authenticated is handed no request to read it from.
@@ -2314,6 +2500,15 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             Some(_) => unsigned_request::Admission::WebsiteEndpoint,
             None if unsigned_request::presents_no_credential(req) => {
                 unsigned_request::Admission::Anonymous
+            }
+            // A credential the framework's own authenticator cannot read, whose signature this
+            // service can itself recompute: such a request is this service's to authenticate,
+            // so the framework is told no scheme signs the operation it addressed and the
+            // signature is recomputed below. One whose secret this process does not hold is
+            // NOT claimed here — it keeps the answer the boundary already gives it (see
+            // [`legacy_query_credential`]).
+            None if legacy_query_credential::authenticates(req) => {
+                unsigned_request::Admission::OwnQueryCredential
             }
             None => unsigned_request::Admission::Credentialed,
         });
@@ -2328,6 +2523,23 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         if website_endpoint::addressed_website_of(req).is_some() {
             return self.door.get(website_endpoint::WEBSITE_ENDPOINT);
         }
+        // A request presenting its own QUERY CREDENTIAL is authenticated HERE, because no
+        // authenticator registered with the framework can read that presentation: the
+        // signature the URL carries is recomputed over the resource it addresses — the
+        // PATH-STYLE address of it ([`Self::path_style_path`]), which is the resource such a
+        // request signs in either address form — and a request whose window has passed, whose
+        // key id this emulator holds no secret for, or whose signature does not verify is
+        // refused for its credential, whichever operation its address names and before
+        // anything about the resource is read. See [`legacy_query_credential`].
+        if let Some(key) = legacy_query_credential::denial_key(
+            req,
+            &self.path_style_path(req),
+            ::std::time::SystemTime::now(),
+        ) {
+            if let Some(refusal) = self.door.get(key) {
+                return Some(refusal);
+            }
+        }
         // A write whose body arrived in the `aws-chunked` transfer encoding without saying how
         // long its payload is states the length of the object it carries nowhere, so it is
         // refused for the FRAMING, whichever operation its address names and before anything
@@ -2340,12 +2552,28 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
                 return Some(refusal);
             }
         }
+        // And a framed write whose TRAILING DATA is not what it declared is refused below, after
+        // the CREDENTIAL the request presents.
         // A request whose CREDENTIAL resolves to no principal at all — a session of a role the
         // account no longer holds — is refused for the credential, whichever operation its
         // address names and before any policy is read: resolving the signing key is what
         // stands in front of every authorization decision. See [`withdrawn_credential`].
         if self.presents_a_withdrawn_credential(req) {
             return self.door.get(withdrawn_credential::REFUSE_WITHDRAWN_CREDENTIAL);
+        }
+        // And a framed write whose TRAILING DATA is not what it declared — a trailing header
+        // other than the one `x-amz-trailer` named, or a trailing checksum that is not a
+        // digest of the payload those chunks decoded to — is refused for that trailer,
+        // whichever operation its address names and before anything is stored: the trailing
+        // checksum is the only integrity signal a streamed upload carries, so a value that
+        // does not describe the bytes cannot be stored as though it did. AFTER the credential
+        // above, because in the signed streaming forms the trailing data is itself covered by
+        // the chunk signature chain, so what a badly signed request is told is about its
+        // credential. See [`chunked_upload`].
+        if chunked_upload::trailer_refusal().is_some() {
+            if let Some(refusal) = self.door.get(chunked_upload::REFUSE_MALFORMED_TRAILER) {
+                return Some(refusal);
+            }
         }
         // A request addressing a bucket by a name S3 can address no bucket by is refused for
         // the NAME, whichever operation its address names; see
@@ -2589,15 +2817,20 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
     /// Three answers, one per surface ([`unsigned_request::Admission`], recorded for every
     /// request by this service's routing seam before the framework authenticates it):
     ///
-    /// * a request presenting a CREDENTIAL gets the generated table, unchanged: it is the
-    ///   caller that credential names, and the operation the model's routing key names states
-    ///   the schemes its signature is verified under;
+    /// * a request presenting a CREDENTIAL the framework's own authenticator reads gets the
+    ///   generated table, unchanged: it is the caller that credential names, and the operation
+    ///   the model's routing key names states the schemes its signature is verified under;
     /// * a request presenting NONE gets this service's own door table, where the operations
     ///   that judge the ANONYMOUS principal themselves are served behind
     ///   [`unsigned_request::ServedUnsigned`] — so those state no scheme and are admitted to be
     ///   authorized by the bucket's own ACL, policy and Block Public Access settings, while
     ///   every other operation still states the model's SigV4 and the unsigned caller is still
     ///   refused before any handler runs;
+    /// * a request presenting its own QUERY CREDENTIAL, which that authenticator cannot read,
+    ///   gets the EMPTY table: what states how such a request is authenticated is the
+    ///   operation this service's routing seam resolved for it, which is either the refusal of
+    ///   that credential ([`legacy_query_credential`]) or the operation it addressed behind the
+    ///   wrapper that admits the caller whose signature this service recomputed itself;
     /// * a request on the WEBSITE ENDPOINT gets the EMPTY table, because the model declares no
     ///   operation on that surface at all: the same method and path mean something else there,
     ///   so the endpoint's own operation is what states how the request is authenticated
@@ -2610,7 +2843,8 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
         match unsigned_request::admission() {
             unsigned_request::Admission::Credentialed => self.entry.routing_table(),
             unsigned_request::Admission::Anonymous => &self.door,
-            unsigned_request::Admission::WebsiteEndpoint => &self.unmodelled_surface,
+            unsigned_request::Admission::OwnQueryCredential
+            | unsigned_request::Admission::WebsiteEndpoint => &self.unmodelled_surface,
         }
     }
 
@@ -2678,6 +2912,22 @@ impl<Eng: Send + Sync + 'static> ErasedServiceDefinition for EmulatedService<Eng
     }
 
     fn wire_protocol(&self, req: &RtRequest) -> smithy_server_runtime::WireProtocol<'_> {
+        // This is the FIRST thing the framework asks this service about a request it is about
+        // to serve, so it is where the request-scoped notes of the dispatch to come are put
+        // back to what they say about no request: the surface a request is admitted on
+        // ([`unsigned_request::forget`]) demands the model's own schemes until this service's
+        // routing seam records otherwise, so a dispatch that never reaches that seam — or one
+        // that unwound before it did — can never be authenticated on a note another request
+        // left behind.
+        unsigned_request::forget();
+        // The TRAILER the body of this request arrived with, read once here for the reason
+        // [`chunked_upload`] gives: the framework decides the protocol before it strips the
+        // `aws-chunked` framing off the body, so this is the one seam this service is handed
+        // the request with its body AS IT ARRIVED, and the trailing headers exist nowhere
+        // after it. Recorded as a request-scoped note the routing seam reads
+        // ([`EmulatedService::override_operation`]); what it decides is nothing about the
+        // protocol, which is the entry's own answer below.
+        chunked_upload::remember_framed_body(req);
         self.entry.wire_protocol(req)
     }
 }

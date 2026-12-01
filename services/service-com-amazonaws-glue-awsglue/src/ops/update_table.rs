@@ -281,6 +281,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::catalog_refusal(&state.lock(), &catalog_id, &region, Self::NAME);
         match catalog_refusal {
             None => {}
+            Some(crate::state::CatalogRefusal::Invalid(message)) => {
+                return Err(UpdateTableErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
             Some(crate::state::CatalogRefusal::NotFound(message)) => {
                 return Err(UpdateTableErrorModeled::EntityNotFoundException(
                     EntityNotFoundException {
@@ -298,6 +307,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into())
             }
+        }
+        // ... and whether IAM lets the CALLER write this table is decided here, on the table the
+        // request names, before anything is looked up or stored
+        // (`crate::state::identity_authorization`).
+        if let Some(message) = crate::state::identity_refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::table_arn(
+                &region,
+                &catalog_id,
+                &input.database_name,
+                &table_input.name,
+            ),
+        ) {
+            return Err(UpdateTableErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
         }
         // An update is a catalog WRITE, so it is encrypted under the key the catalog's
         // setting names NOW, not under the one the create used: "the specified encryption

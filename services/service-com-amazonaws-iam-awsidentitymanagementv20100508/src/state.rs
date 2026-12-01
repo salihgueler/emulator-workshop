@@ -21,6 +21,7 @@ use crate::ops::types::{
 };
 
 pub mod account;
+pub mod account_creation_roles;
 pub mod account_summary;
 pub mod action_resource_types;
 pub mod authorization;
@@ -33,8 +34,10 @@ pub mod identity_provider_metadata;
 pub mod input_formats;
 pub mod member_forms;
 pub mod mfa_devices;
+pub mod open_id_connect_provider_urls;
 pub mod outbound_web_identity_federation;
 pub mod outbound_web_identity_keys;
+pub mod password_history;
 pub mod permissions_boundary;
 pub mod policy_arn_identity;
 pub mod policy_document_reports;
@@ -57,10 +60,13 @@ pub mod trust_policy_principals;
 pub mod virtual_mfa_devices;
 mod managed_policy_catalog;
 mod saml_metadata;
+mod session_scope;
+pub use session_scope::*;
 pub use saml_metadata::*;
 pub use managed_policy_catalog::*;
 
 pub use account::*;
+pub use account_creation_roles::*;
 pub use account_summary::*;
 pub use action_resource_types::*;
 pub use credential_report::*;
@@ -72,8 +78,10 @@ pub use identity_provider_metadata::*;
 pub use input_formats::*;
 pub use member_forms::*;
 pub use mfa_devices::*;
+pub use open_id_connect_provider_urls::*;
 pub use outbound_web_identity_federation::*;
 pub use outbound_web_identity_keys::*;
+pub use password_history::*;
 pub use permissions_boundary::*;
 pub use policy_arn_identity::*;
 pub use policy_document_reports::*;
@@ -510,18 +518,27 @@ const SAML_KEY_USE_SIGNING: &str = "signing";
 /// takes a fixed number of steps however deeply a document nests anything else around it.
 const SAML_KEY_DESCRIPTOR_ANCESTRY: usize = 4;
 
-/// The prefix of a minted `SAMLProviderUUID`. `privateKeyIdType` (which
-/// `GetSAMLProvider$SAMLProviderUUID` targets) is len 22..64 with pattern
-/// `^[A-Z0-9]+$`; this prefix plus [`UNIQUE_ID_SUFFIX_LEN`] base32 characters is 22
-/// characters of uppercase alphanumerics, so it satisfies both. AWS publishes no
-/// prefix for this identifier, so one is chosen here that cannot collide with the
-/// entity-id prefixes above.
-const SAML_PROVIDER_UUID_PREFIX: &str = "SAMLP";
+/// How many characters a minted `SAMLPrivateKey$KeyId` carries.
+///
+/// `privateKeyIdType` — which that member and `GetSAMLProvider$SAMLProviderUUID` both target
+/// — publishes nothing of its values but a length and an alphabet (len 22..64, pattern
+/// `^[A-Z0-9]+$`, `smithy_query(query="shape", shape="privateKeyIdType")`), and AWS
+/// publishes no entity-type prefix for it the way the "IAM identifiers" page of the IAM User
+/// Guide does for a user, a role or a certificate. So an id of this type is OPAQUE: every
+/// character is base32 ([`BASE32_ALPHABET`], uppercase alphanumerics), none of them spelling
+/// out what minted the value, and the count is the type's minimum length.
+pub const PRIVATE_KEY_ID_CHARACTERS: usize = 22;
 
-/// The prefix of a minted `SAMLPrivateKey$KeyId`, which targets the same
-/// `privateKeyIdType` as [`SAML_PROVIDER_UUID_PREFIX`] and is built the same way, from
-/// its own prefix so a key id is never a provider uuid.
-const SAML_PRIVATE_KEY_ID_PREFIX: &str = "SAMLK";
+/// What the counter behind a minted `SAMLProviderUUID` is keyed with, so the provider uuids
+/// and the private key ids — two id families of one opaque type, each counted from its own
+/// sequence — are drawn from independent mixes and a key id is never a provider uuid
+/// ([`opaque_id`], [`opaque_uuid`]). Keying the counter is what a visible prefix would
+/// otherwise have to do, and it leaves no trace of the family in the value.
+const SAML_PROVIDER_UUID_FAMILY_KEY: u64 = 0x5A4D_4C50_524F_5649;
+
+/// What the counter behind a minted `SAMLPrivateKey$KeyId` is keyed with, for the same
+/// reason [`SAML_PROVIDER_UUID_FAMILY_KEY`] exists.
+const SAML_PRIVATE_KEY_ID_FAMILY_KEY: u64 = 0x4B45_594D_4154_4552;
 
 /// The prefix AWS gives a server certificate's unique id — the `ASCA` prefix the "IAM
 /// identifiers" page of the IAM User Guide lists for a certificate under "unique ID
@@ -1103,201 +1120,6 @@ pub struct RoleSessionRecord {
     pub tags: Vec<(String, String)>,
 }
 
-/// The session policies ONE mint of a temporary credential passed, which scope the
-/// session's permissions down.
-///
-/// "The resulting session's permissions are the intersection of the role's identity-based
-/// policy and the session policies… You cannot use session policies to grant more
-/// permissions than those allowed by the identity-based policy of the role that is being
-/// assumed" (`AssumeRoleRequest$PolicyArns`, the STS model): what a request signed with the
-/// credential may do is what the identity's own policies allow AND what these documents
-/// allow, and an explicit `Deny` in any of them refuses whatever a grant says. A managed
-/// session policy named by ARN narrows exactly as an inline document does.
-///
-/// They live beside the role-session record ([`RoleSessionRecord::scope`]) because the
-/// credential is the only thing a later request carries, and this store is what the service
-/// deciding that request reads the principal out of. The inline document is held exactly as
-/// the mint passed it; a managed session policy is held by ARN instead, because what it says
-/// is what its DEFAULT version says at the instant of the request, which is read then
-/// ([`session_scoping_documents`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionPolicies {
-    /// The inline session policy document the mint passed, if any.
-    pub inline: Option<String>,
-    /// The managed session policies the mint named, by ARN, in the order it named them.
-    pub managed_arns: Vec<String>,
-    /// Set when the credential's permissions come from these session policies and from
-    /// nothing else, so a mint that passed NONE vends a credential with no permissions at
-    /// all: "though the session policy parameters are optional, if you do not pass a policy,
-    /// then the resulting federated user session has no permissions"
-    /// (`GetFederationToken`, the STS model).
-    ///
-    /// Clear for a mint whose credential stands for an identity it keeps the permissions of
-    /// — a role an `AssumeRole` session was minted for, the IAM user a `GetSessionToken`
-    /// session is of — where passing no session policy caps nothing. It is what tells an
-    /// EMPTY scope that grants nothing from an empty scope that withholds nothing
-    /// ([`ScopingPolicies::decision`]).
-    pub none_means_no_permissions: bool,
-}
-
-/// The session policy DOCUMENTS in force on a credential, read for one request.
-#[derive(Debug, Clone, Default)]
-pub struct ScopingPolicies {
-    /// Every scoping document that could be read, in the order the mint named them.
-    pub documents: Vec<String>,
-    /// Set when the mint named a managed session policy whose document this emulator does
-    /// not hold — an entry of AWS's catalog it does not carry — so the scope may allow
-    /// more than [`Self::documents`] shows.
-    pub unreadable: bool,
-    /// Carried over from the mint ([`SessionPolicies::none_means_no_permissions`]): set when
-    /// a scope holding NO document grants nothing rather than withholding nothing.
-    pub none_means_no_permissions: bool,
-}
-
-impl ScopingPolicies {
-    /// What this scope says about one request.
-    ///
-    /// A session policy CAPS what the identity's own documents grant and grants nothing of
-    /// its own: "the resulting session's permissions are the intersection of the role's
-    /// identity-based policy and the session policies" (`AssumeRoleRequest$PolicyArns`, the
-    /// STS model), and "you cannot use session policies to grant more permissions than
-    /// those allowed by the identity-based policy of the role that is being assumed". So
-    /// the answer is read exactly as a permissions boundary's is by the gate that asks:
-    /// an explicit `Deny` refuses whatever any grant says, a call this does not allow is
-    /// refused even where the identity's documents allow it, and a call only this allows is
-    /// refused as if it had allowed nothing.
-    ///
-    /// A credential NO mint scoped — every long-term access key, and every session minted
-    /// without session policies — is capped by nothing, which is the position of a scope
-    /// that allows the call. A credential scoped by a managed session policy whose document
-    /// this emulator does not hold ([`Self::unreadable`]) is in that same position:
-    /// refusing on evidence it does not have would deny access AWS permits, while a `Deny`
-    /// in a document it CAN read still refuses.
-    ///
-    /// The ONE exception is a mint whose credential draws its permissions from the session
-    /// policies alone ([`Self::none_means_no_permissions`]): passing none there left the
-    /// session with no permissions, so an empty scope allows nothing instead of capping
-    /// nothing.
-    ///
-    /// The ONE reading of a resolved scope, so this service's gate and every other service
-    /// that decides a request signed with such a credential cannot cap one differently.
-    ///
-    /// For a gate that asks about SEVERAL resources of one request, ask through
-    /// [`Self::prepare`] instead: this reading parses the scope's documents each time it is
-    /// called, and a request addressing many resources would pay that parse per resource.
-    #[must_use]
-    pub fn decision(
-        &self,
-        request: &::service_common::iam_authorization::Request<'_>,
-    ) -> ::service_common::iam_authorization::Decision {
-        self.prepare().decision(request)
-    }
-
-    /// This scope with its documents PARSED ONCE, for a gate that reads it more than once
-    /// per request — the form [`::service_common::iam_authorization::prepare_documents`]
-    /// exists for.
-    #[must_use]
-    pub fn prepare(&self) -> PreparedScopingPolicies {
-        PreparedScopingPolicies {
-            documents: ::service_common::iam_authorization::prepare_documents(&self.documents),
-            caps_nothing: self.caps_nothing(),
-        }
-    }
-
-    /// Whether this scope caps NOTHING, so every reading of it allows the request: a scope
-    /// holding no document — unless the mint it came from vends its permissions through
-    /// session policies alone, where passing none left the credential with no permissions at
-    /// all ([`SessionPolicies::none_means_no_permissions`]), which is an absence of grant
-    /// rather than a deny — and a scope naming a managed session policy whose document this
-    /// emulator does not hold, where refusing on evidence it does not have would deny access
-    /// AWS permits ([`Self::unreadable`]).
-    #[must_use]
-    pub fn caps_nothing(&self) -> bool {
-        (self.documents.is_empty() && !self.none_means_no_permissions) || self.unreadable
-    }
-}
-
-/// A resolved scope whose documents are parsed once, for the gate that reads it several
-/// times while deciding ONE request — once per resource the request addresses.
-///
-/// Both readings a gate needs, in the one place the unprepared
-/// [`ScopingPolicies::decision`] states them, so neither can drift from it: what the scope
-/// says about a request on a NAMED resource ([`Self::decision`]), and whether it allows an
-/// action on any resource at all ([`Self::may_allow_action`]), which is the weaker question
-/// asked where the resource a statement must cover is not known.
-#[derive(Debug, Clone, Default)]
-pub struct PreparedScopingPolicies {
-    /// Every scoping document that could be read, parsed, in the order the mint named them.
-    documents: Vec<::service_common::iam_authorization::PreparedDocument>,
-    /// Carried over from [`ScopingPolicies::caps_nothing`].
-    caps_nothing: bool,
-}
-
-impl PreparedScopingPolicies {
-    /// What this scope says about one request — [`ScopingPolicies::decision`], over the
-    /// documents already parsed.
-    #[must_use]
-    pub fn decision(
-        &self,
-        request: &::service_common::iam_authorization::Request<'_>,
-    ) -> ::service_common::iam_authorization::Decision {
-        use ::service_common::iam_authorization::{identity_decision_prepared, Decision};
-
-        let stated = identity_decision_prepared(&self.documents, request);
-        if stated != Decision::Denied && self.caps_nothing {
-            return Decision::Allowed;
-        }
-        stated
-    }
-
-    /// Whether this scope allows `action` on ANY resource: the weaker question a gate asks
-    /// for a request whose resource it could not read, where a statement scoped to resource
-    /// ARNs may well cover whatever the request addresses
-    /// ([`::service_common::iam_authorization::identity_may_allow_action`]).
-    ///
-    /// A scope that caps nothing allows it, for the reason
-    /// [`ScopingPolicies::caps_nothing`] states; every other scope allows it only by stating
-    /// an `Allow` of the action, so an EMPTY scope on a credential that draws its
-    /// permissions from its session policies alone allows nothing.
-    #[must_use]
-    pub fn may_allow_action(&self, action: &str) -> bool {
-        self.caps_nothing
-            || ::service_common::iam_authorization::identity_may_allow_action(
-                &self.documents,
-                action,
-            )
-    }
-}
-
-/// The documents the session policies `policies` stand for, as they read at the instant of
-/// the request: the inline document the mint passed, and the version of each managed
-/// session policy that is in force now ([`ComAmazonawsIamAwsidentitymanagementv20100508State::default_version_document`]).
-///
-/// The ONE resolution of "what scopes this session down", so this service's own gate and
-/// every other service that decides a request signed with such a credential read the same
-/// documents. `store` is the account's IAM records, or `None` where there are none to read —
-/// in which case every managed session policy is unreadable, while the inline document the
-/// mint passed scopes the session whether or not a store is there.
-#[must_use]
-pub fn session_scoping_documents(
-    store: Option<&ComAmazonawsIamAwsidentitymanagementv20100508State>,
-    policies: &SessionPolicies,
-) -> ScopingPolicies {
-    let mut documents: Vec<String> = policies.inline.iter().cloned().collect();
-    let mut unreadable = false;
-    for policy_arn in &policies.managed_arns {
-        match store.and_then(|store| store.default_version_document(policy_arn)) {
-            Some(document) => documents.push(document),
-            None => unreadable = true,
-        }
-    }
-    ScopingPolicies {
-        documents,
-        unreadable,
-        none_means_no_permissions: policies.none_means_no_permissions,
-    }
-}
-
 /// One X.509 signing certificate an IAM user holds, keyed in
 /// [`ComAmazonawsIamAwsidentitymanagementv20100508State::signing_certificates`] by its
 /// `CertificateId` — the handle every other operation on one takes
@@ -1371,6 +1193,10 @@ pub struct OpenIdConnectProviderRecord {
     /// (`GetOpenIDConnectProvider$Url`), WITHOUT its scheme: the host-and-path form
     /// the provider's ARN is built from, which is also the issuer form a client
     /// compares an OIDC token's `iss` claim against.
+    ///
+    /// A read reports this text exactly as the create registered it
+    /// ([`registered_open_id_connect_url`]): it is the provider's identity and caller
+    /// input, not an address this emulator mints.
     pub url: String,
     /// "A list of client IDs (also known as audiences) that are associated with the
     /// specified IAM OIDC provider resource object"
@@ -1573,6 +1399,12 @@ pub struct LoginProfileRecord {
     /// The verifier of the password in force: the one the create set, or the one a
     /// later `UpdateLoginProfile` or `ChangePassword` replaced it with.
     pub password: PasswordVerifier,
+    /// The verifiers of the passwords this user NO LONGER has, most recently superseded
+    /// first: what the account's `PasswordReusePrevention` window is decided against
+    /// (`crate::state::password_history`), bounded by the most any policy can ask about.
+    /// Every entry is held exactly as the password in force is, so a superseded password is
+    /// no more readable than the current one.
+    pub superseded_passwords: Vec<PasswordVerifier>,
 }
 
 /// The account's password policy, as `UpdateAccountPasswordPolicy` wrote it.
@@ -1669,11 +1501,11 @@ impl AccountPasswordPolicy {
     /// Only the rules about the SUPPLIED PASSWORD's content are decided here, because they
     /// are the only ones a password-setting call can break: the length and the four
     /// character classes. `MaxPasswordAge` and `HardExpiry` govern a password already in
-    /// force rather than one being set, `AllowUsersToChangePassword` grants a permission,
-    /// and `PasswordReusePrevention` is a rule about passwords the account no longer holds
-    /// — this store keeps the verifier of the password IN FORCE and of no superseded one
-    /// ([`LoginProfileRecord::password`]), so there is nothing to compare a new password
-    /// against.
+    /// force rather than one being set, and `AllowUsersToChangePassword` grants a permission.
+    /// `PasswordReusePrevention` is a rule about the passwords ONE user had before this one,
+    /// not about the password's content, so it is decided where that user's superseded
+    /// passwords are ([`ComAmazonawsIamAwsidentitymanagementv20100508State::password_reuse_violation`])
+    /// rather than here, which is handed a password and no user.
     ///
     /// The rules are taken in the order `PasswordPolicy` declares them, so a password
     /// breaking several is refused by the first of them and one call cannot answer two
@@ -2012,6 +1844,11 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
     // `src/ops/update_compute_environment.rs`: "the AWSServiceRoleForBatch
     // service-linked role".
     ("batch.amazonaws.com", "AWSServiceRoleForBatch"),
+    // Amazon Braket: "Using service-linked roles for Amazon Braket" names the role the
+    // service creates to run quantum tasks and hybrid jobs on a caller's behalf,
+    // AWSServiceRoleForAmazonBraket — the service's own name in mixed case behind the
+    // prefix, which the principal's single label (`braket`) is no transformation of.
+    ("braket.amazonaws.com", "AWSServiceRoleForAmazonBraket"),
     (
         "cassandra.application-autoscaling.amazonaws.com",
         "AWSServiceRoleForApplicationAutoScaling_CassandraTable",
@@ -2086,6 +1923,14 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
         "elasticmapreduce.application-autoscaling.amazonaws.com",
         "AWSServiceRoleForApplicationAutoScaling_EMRInstanceGroup",
     ),
+    // Amazon OpenSearch Service answers to BOTH of its principals — `es.amazonaws.com`,
+    // the one its Elasticsearch-era endpoint prefix carries, and
+    // `opensearchservice.amazonaws.com` below — and each links a role of its own:
+    // "Using service-linked roles for Amazon OpenSearch Service" names
+    // AWSServiceRoleForAmazonElasticsearchService for the former, the role a domain
+    // reached through the legacy principal places in a VPC, and
+    // AWSServiceRoleForAmazonOpenSearchService for the latter.
+    ("es.amazonaws.com", "AWSServiceRoleForAmazonElasticsearchService"),
     // [model] service-com-amazonaws-fms-awsfms-20180101
     // `src/ops/put_notification_channel.rs`: "a role other than the
     // AWSServiceRoleForFMS".
@@ -2108,7 +1953,31 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
         "AWSServiceRoleForApplicationAutoScaling_LambdaConcurrency",
     ),
     ("lex.amazonaws.com", "AWSServiceRoleForLexBots"),
+    // AWS License Manager and its two subscription features, each reached through its own
+    // principal and each linking a role AWS names for the FEATURE rather than for the
+    // principal's label, which carries the hyphenated endpoint spelling: "Using
+    // service-linked roles for License Manager" names
+    // AWSServiceRoleForAWSLicenseManagerRole for the service itself, and the
+    // Linux-subscriptions and user-based-subscriptions pages name the roles those
+    // features create to discover subscriptions and to associate users.
+    (
+        "license-manager-linux-subscriptions.amazonaws.com",
+        "AWSServiceRoleForAWSLicenseManagerLinuxSubscriptions",
+    ),
+    (
+        "license-manager-user-subscriptions.amazonaws.com",
+        "AWSServiceRoleForAWSLicenseManagerUserSubscriptions",
+    ),
+    ("license-manager.amazonaws.com", "AWSServiceRoleForAWSLicenseManagerRole"),
     ("macie.amazonaws.com", "AWSServiceRoleForAmazonMacie"),
+    // The Amazon Chime SDK's media-pipeline feature, whose principal carries the feature
+    // ahead of the service (`mediapipelines.chime`): "Using service-linked roles for the
+    // Amazon Chime SDK" names AWSServiceRoleForAmazonChimeSDKMediaPipelines, the role
+    // media pipelines and Kinesis Video Stream pools are created through.
+    (
+        "mediapipelines.chime.amazonaws.com",
+        "AWSServiceRoleForAmazonChimeSDKMediaPipelines",
+    ),
     // [model] service-com-amazonaws-mgn-applicationmigrationservice
     // `src/state/account_initialization.rs`: an account initialization establishes
     // this service's own service-linked role for the principal `mgn.amazonaws.com`
@@ -2143,6 +2012,20 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
         "neptune.application-autoscaling.amazonaws.com",
         "AWSServiceRoleForApplicationAutoScaling_NeptuneCluster",
     ),
+    // Amazon OpenSearch Serverless: its role is assumed through a principal that carries
+    // the feature ahead of the service's API label (`observability.aoss`), and "Using
+    // service-linked roles for Amazon OpenSearch Serverless" names the role the service
+    // creates for a collection, AWSServiceRoleForAmazonOpenSearchServerless.
+    (
+        "observability.aoss.amazonaws.com",
+        "AWSServiceRoleForAmazonOpenSearchServerless",
+    ),
+    // Amazon CloudWatch Observability Admin, which links one role for the service and a
+    // second, SUFFIXED one for its telemetry-enablement feature (below) — the two
+    // principals this repository's own Config surface already carries
+    // (service-com-amazonaws-configservice-starlingdoveservice `src/state.rs`, the
+    // principals a service-linked configuration recorder is created for).
+    ("observabilityadmin.amazonaws.com", "AWSServiceRoleForObservabilityAdmin"),
     (
         "opensearchservice.amazonaws.com",
         "AWSServiceRoleForAmazonOpenSearchService",
@@ -2188,6 +2071,10 @@ pub const PUBLISHED_SERVICE_LINKED_ROLE_NAMES: &[(&str, &str)] = &[
     ("ssm.amazonaws.com", "AWSServiceRoleForAmazonSSM"),
     ("sso.amazonaws.com", "AWSServiceRoleForSSO"),
     ("support.amazonaws.com", "AWSServiceRoleForSupport"),
+    (
+        "telemetry-enablement.observabilityadmin.amazonaws.com",
+        "AWSServiceRoleForObservabilityAdmin_TelemetryEnablement",
+    ),
     ("trustedadvisor.amazonaws.com", "AWSServiceRoleForTrustedAdvisor"),
     // Amazon WorkSpaces Instances: the role the service requires in the account before
     // it will launch an instance, so the name every client reads back as that
@@ -2321,16 +2208,21 @@ pub fn service_linked_role_path(service_principal: &str) -> String {
 ///
 /// Computed from the principal, so the document a read returns says which service
 /// controls the role rather than being a fixed blob.
+///
+/// Written in the order a policy document states a statement in — the language version, then
+/// the statement's effect, the principal it names and the action it allows. Building it out of
+/// a JSON map instead would answer with the members sorted by name (the order a map holds them
+/// in), which is not the order any policy document AWS serves carries, and a client that diffs
+/// or hashes the document it read to detect drift reads the order as part of it. The PRINCIPAL
+/// is written by the JSON serializer, so a value carrying a quote or a backslash is escaped
+/// rather than breaking the document.
 pub fn service_linked_role_trust_policy(service_principal: &str) -> String {
-    ::serde_json::json!({
-        "Version": POLICY_LANGUAGE_VERSION,
-        "Statement": [{
-            "Effect": "Allow",
-            "Principal": { "Service": service_principal },
-            "Action": ["sts:AssumeRole"],
-        }],
-    })
-    .to_string()
+    let principal = ::serde_json::Value::String(service_principal.to_string()).to_string();
+    format!(
+        "{{\"Version\":\"{POLICY_LANGUAGE_VERSION}\",\"Statement\":[{{\"Effect\":\"Allow\",\
+         \"Principal\":{{\"Service\":{principal}}},\
+         \"Action\":\"sts:AssumeRole\"}}]}}"
+    )
 }
 
 /// Write the service-linked role `role_name`, linked to `service_principal`, into this
@@ -2360,9 +2252,9 @@ pub fn insert_service_linked_role(
         create_date: now(),
         // The service that the role is linked to is the one that can assume it.
         assume_role_policy_document: Some(service_linked_role_trust_policy(service_principal)),
-        // The one spelling a record keeps for the absence of a description
-        // ([`held_description`]), so a create that supplied none and one that supplied no
-        // text leave the same record behind.
+        // The one reading a record keeps a description by ([`held_description`]): the text
+        // the create carried, the empty string included, and no description at all where it
+        // carried no member.
         description: held_description(description),
         max_session_duration: Some(DEFAULT_MAX_SESSION_DURATION_SECONDS),
         // A brand-new role carries neither a boundary nor tags, and has never been assumed,
@@ -2579,6 +2471,10 @@ const SERVICE_PROVISIONED_ROLE_CREATE_MILLIS: i64 = 0;
 ///   every client that follows a service's documented bootstrap (create the role,
 ///   then read it back under the published name) depends on that create succeeding.
 ///   The created record then supersedes this one for every later read.
+/// * The roles AWS creates WITH the account are not resolved here at all: the account
+///   HOLDS them, so they are stored records from the moment it exists
+///   ([`account_creation_roles`]) and every enumeration of its roles reports them. Every
+///   other row of the catalog stays a record only this function derives.
 /// * The operations that report the ACCOUNT's own record of a role's attachments or
 ///   change a member no protection covers (`UpdateRole`, `Get`/`DeleteRolePolicy`'s
 ///   policy lookup, `Tag`/`UntagRole`, the `ListRole*` listings and `ListRoles`) keep
@@ -3245,14 +3141,23 @@ pub struct SourcedPolicy {
 /// Every condition context key the IAM policy documents in `documents` reference,
 /// folded to one entry per key and ordered.
 ///
-/// A policy references a context key by TESTING it: "context keys can be evaluated
+/// A policy references a context key in the two places IAM substitutes or tests one.
+/// It TESTS one in a statement's `Condition` element — "context keys can be evaluated
 /// by testing against a value in an IAM policy"
-/// (`GetContextKeysForPrincipalPolicy`), and the place a statement tests one is its
-/// `Condition` element, whose every condition-operator block is a map from context
-/// key to the values that key is tested against — so the keys of those blocks are
-/// the keys the document references. A statement with no `Condition` tests none, and
-/// `Statement` is read both as the list and as the single statement the IAM policy
-/// grammar admits.
+/// (`GetContextKeysForPrincipalPolicy`) — whose every condition-operator block is a map
+/// from context key to the values that key is tested against, so the keys of those
+/// blocks are referenced. And it SUBSTITUTES one through a policy VARIABLE,
+/// `${<context key>}`, which "IAM policy elements: variables and tags" admits in a
+/// statement's `Resource`/`NotResource` element and in a `Condition` clause's values:
+/// such an element cannot be matched at all without a value for that key, so the key it
+/// names is referenced just as a tested one is. The variable grammar is the one the
+/// evaluation substitutes through
+/// ([`::service_common::iam_authorization::policy_variable_keys`]), so a key reported
+/// here is a key a decision would ask the request for, and IAM's three literal escapes
+/// name characters rather than keys.
+///
+/// A statement with no `Condition` and no variable references none, and `Statement` is
+/// read both as the list and as the single statement the IAM policy grammar admits.
 ///
 /// Context key names are not distinguished by case, so two spellings of one key are
 /// one key: the folded name is the identity and the first spelling seen is the one
@@ -3260,6 +3165,10 @@ pub struct SourcedPolicy {
 /// a policy document refuse one ([`is_policy_document`]) before reaching here.
 pub fn context_keys_in_policies<'a, I: IntoIterator<Item = &'a str>>(documents: I) -> Vec<String> {
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut record = |key: &str| {
+        keys.entry(key.to_ascii_lowercase())
+            .or_insert_with(|| key.to_string());
+    };
     for document in documents {
         let Ok(parsed) = ::serde_json::from_str::<::serde_json::Value>(document) else {
             continue;
@@ -3272,13 +3181,25 @@ pub fn context_keys_in_policies<'a, I: IntoIterator<Item = &'a str>>(documents: 
             None => ::std::slice::from_ref(statement),
         };
         for statement in statements {
+            for element in RESOURCE_ELEMENTS {
+                for value in statement.get(element).map(element_values).unwrap_or_default() {
+                    for key in ::service_common::iam_authorization::policy_variable_keys(value) {
+                        record(key);
+                    }
+                }
+            }
             let Some(condition) = statement.get("Condition").and_then(|c| c.as_object()) else {
                 continue;
             };
             for tested in condition.values().filter_map(|block| block.as_object()) {
-                for key in tested.keys() {
-                    keys.entry(key.to_ascii_lowercase())
-                        .or_insert_with(|| key.clone());
+                for (key, compared) in tested {
+                    record(key);
+                    for value in element_values(compared) {
+                        for key in ::service_common::iam_authorization::policy_variable_keys(value)
+                        {
+                            record(key);
+                        }
+                    }
                 }
             }
         }
@@ -3286,29 +3207,25 @@ pub fn context_keys_in_policies<'a, I: IntoIterator<Item = &'a str>>(documents: 
     keys.into_values().collect()
 }
 
+/// The two elements of a statement that name RESOURCES, which is where IAM substitutes a
+/// policy variable outside a `Condition` clause: `Resource` and its complement
+/// `NotResource`.
+const RESOURCE_ELEMENTS: [&str; 2] = ["Resource", "NotResource"];
+
 /// The `Effect` value that makes a statement a GRANT rather than a refusal, as the
 /// IAM policy grammar spells it.
 const EFFECT_ALLOW: &str = "Allow";
-
-/// The character separating a service namespace from an action name in an action
-/// element's value (`iam:CreateUser`).
-const ACTION_SEPARATOR: char = ':';
-
-/// The whole-element wildcard: the value that stands for every action, and the one
-/// action element the grammar admits with no service namespace in front of it.
-const ANY_ACTION: &str = "*";
 
 /// Whether the IAM policy document `document` grants access to the service whose
 /// namespace is `service_namespace` — that is, whether one of its statements ALLOWS
 /// at least one action belonging to that service.
 ///
-/// A policy grants access to a service when it permits an action of that service:
-/// an action element's value is `<namespace>:<action>` (or the whole-element `*`),
-/// so the namespace a value reaches is the part before the separator, matched with
-/// IAM's `*` and `?` wildcards and without regard to case — the comparison
-/// [`::service_common::iam_authorization::wildcard_match`] makes for every action
-/// name in the tree. A `NotAction` element permits everything its values do NOT, so
-/// it reaches the namespace unless one of its values covers EVERY action of it.
+/// The decision is [`::service_common::iam_authorization::identity_may_allow_an_action_of`]'s,
+/// the tree's ONE reading of that question — a policy grants access to a service when a
+/// statement of it permits an action of that service, whichever resource the statement is
+/// scoped to, and a `NotAction` element reaches the namespace unless one of its values covers
+/// EVERY action of it — so this service's report of which policies grant access to a service
+/// and a gate deciding a call to it cannot answer differently.
 ///
 /// Only a statement's EFFECT and its action element decide this: what the policy
 /// grants access to is a property of the policy, so a statement's resource scope
@@ -3318,41 +3235,15 @@ const ANY_ACTION: &str = "*";
 /// [`context_keys_in_policies`] gives such a document, and `Statement` is read both
 /// as the list and as the single statement the grammar admits.
 pub fn grants_service_access(document: &str, service_namespace: &str) -> bool {
-    let Ok(parsed) = ::serde_json::from_str::<::serde_json::Value>(document) else {
-        return false;
-    };
-    let Some(statement) = parsed.get("Statement") else {
-        return false;
-    };
-    let statements = match statement.as_array() {
-        Some(statements) => statements.as_slice(),
-        None => ::std::slice::from_ref(statement),
-    };
-    statements.iter().any(|statement| {
-        let allows = statement
-            .get("Effect")
-            .and_then(::serde_json::Value::as_str)
-            .is_some_and(|effect| effect == EFFECT_ALLOW);
-        if !allows {
-            return false;
-        }
-        if let Some(permitted) = statement.get("Action") {
-            return element_values(permitted)
-                .into_iter()
-                .any(|value| reaches_namespace(value, service_namespace));
-        }
-        if let Some(excluded) = statement.get("NotAction") {
-            return !element_values(excluded)
-                .into_iter()
-                .any(|value| covers_namespace(value, service_namespace));
-        }
-        // A statement with neither element is about no action at all.
-        false
-    })
+    ::service_common::iam_authorization::identity_may_allow_an_action_of(
+        &::service_common::iam_authorization::prepare_documents(&[document.to_string()]),
+        service_namespace,
+    )
 }
 
-/// The string values one policy element carries: the IAM grammar writes
-/// `Action`/`NotAction` either as one string or as a list of them.
+/// The string values one policy element carries: the IAM grammar writes an element that
+/// names actions, resources or the values a condition key is tested against either as one
+/// string or as a list of them, and a value of any other JSON type names nothing.
 fn element_values(element: &::serde_json::Value) -> Vec<&str> {
     match element.as_array() {
         Some(values) => values.as_slice(),
@@ -3361,38 +3252,6 @@ fn element_values(element: &::serde_json::Value) -> Vec<&str> {
     .iter()
     .filter_map(::serde_json::Value::as_str)
     .collect()
-}
-
-/// Whether the action-element value `value` names at least ONE action of the service
-/// whose namespace is `service_namespace`.
-fn reaches_namespace(value: &str, service_namespace: &str) -> bool {
-    match value.split_once(ACTION_SEPARATOR) {
-        Some((namespace, _action)) => ::service_common::iam_authorization::wildcard_match(
-            namespace,
-            service_namespace,
-            false,
-        ),
-        // Without a separator the only value that names an action is the
-        // whole-element wildcard, which names every action of every service.
-        None => value == ANY_ACTION,
-    }
-}
-
-/// Whether the action-element value `value` names EVERY action of the service whose
-/// namespace is `service_namespace` — what a `NotAction` value has to do to put the
-/// whole service outside the statement's grant.
-fn covers_namespace(value: &str, service_namespace: &str) -> bool {
-    match value.split_once(ACTION_SEPARATOR) {
-        Some((namespace, action)) => {
-            action == ANY_ACTION
-                && ::service_common::iam_authorization::wildcard_match(
-                    namespace,
-                    service_namespace,
-                    false,
-                )
-        }
-        None => value == ANY_ACTION,
-    }
 }
 
 /// The most `(action, resource)` asks one delegation request's permission policy is
@@ -3681,13 +3540,15 @@ pub fn principal_has_no_scope(principal_id: &str) -> String {
 /// membership and retry sees the same text whichever entity kind it addressed.
 ///
 /// Where SEVERAL classes block one delete, IAM names exactly one of them, and which one
-/// follows a fixed precedence: a binding held by a SEPARATE resource (the instance
-/// profile that holds a role) comes first, then a policy EMBEDDED in the entity, then a
-/// managed policy ATTACHED to it — the binding no delete of this entity could clear
-/// before the policies, and the policies in the order the entity deletes' own
-/// documentation lists the items to remove in ("inline policies, attached managed
-/// policies"). Each delete handler checks in that order, so the caller is told to remove
-/// the same dependent IAM would name.
+/// is the precedence that entity's delete is OBSERVED answering with — not the order the
+/// operation's own documentation happens to list the items to remove in. A binding held
+/// by a SEPARATE resource (the instance profile that holds a role) comes first, because
+/// no delete of the entity itself could clear it. Of the two policy classes, a USER's and
+/// a ROLE's delete names the managed policies ATTACHED to the identity before the
+/// policies EMBEDDED in it — recorded behaviour for an identity carrying both — while a
+/// GROUP's delete names the policies it embeds first, which is the sentence its own
+/// recorded refusal carries. Each delete handler checks in the order its own entity is
+/// refused in, so the caller is told to remove the dependent IAM would name.
 pub const DELETE_CONFLICT_DETACH_POLICIES: &str =
     "Cannot delete entity, must detach all policies first.";
 
@@ -4083,6 +3944,35 @@ fn unique_id_of_length(prefix: &str, seq: u64, suffix_len: usize) -> String {
     id
 }
 
+/// An OPAQUE identifier at position `seq` of the id family keyed by `family`:
+/// `characters` base32 characters and nothing else.
+///
+/// What an id type publishes only as a length and an alphabet is minted with no prefix at
+/// all — a prefix would spell out which operation minted the value, which is a property of
+/// this emulator rather than of the identifier family AWS guarantees. Uniqueness comes from
+/// the same place [`unique_id`]'s does: `seq` is bijectively mixed into the first
+/// [`BASE32_CHARACTERS_PER_WORD`] characters, and `family` keys the counter so two families
+/// counted from their own sequences do not spell one id twice.
+fn opaque_id(family: u64, seq: u64, characters: usize) -> String {
+    unique_id_of_length("", seq ^ family, characters)
+}
+
+/// The uuid at position `seq` of the id family keyed by `family`, spelled for an id type
+/// that admits neither separators nor lowercase: 128 bits as 32 uppercase hex characters.
+///
+/// `privateKeyIdType`'s `^[A-Z0-9]+$` admits no `-`, so a member that NAMES its value a uuid
+/// (`GetSAMLProvider$SAMLProviderUUID`) carries the same 128 bits the 8-4-4-4-12 grouping
+/// spells ([`uuid_from_counter`]) without the grouping, and in the one case the pattern
+/// leaves. Unique for the same reason: the high word carries all 64 bits of the counter's
+/// bijective mix, and `family` keys the counter so two id families do not spell one id
+/// twice.
+fn opaque_uuid(family: u64, seq: u64) -> String {
+    let keyed = seq ^ family;
+    let high = splitmix64(keyed);
+    let low = splitmix64(keyed ^ JOB_ID_LOW_WORD_KEY);
+    format!("{high:016X}{low:016X}")
+}
+
 /// SplitMix64's finalizer: a bijection on `u64` that scatters consecutive inputs.
 fn splitmix64(seq: u64) -> u64 {
     let mut z = seq.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -4134,6 +4024,18 @@ pub const ACCESS_REPORT_GENERATION_SECONDS: i64 = 3;
 /// allowed to start work without limit. AWS publishes no figure for it, so the bound is
 /// the emulator's own.
 pub const MAX_CONCURRENT_ACCESS_REPORT_JOBS: usize = 5;
+
+/// The sentence AWS refuses an UNAUTHORIZED caller of this service's Organizations
+/// surface with: fixed text, with no variable part at all.
+///
+/// Recorded behaviour, which the model cannot state (`Message` is a plain string): the
+/// refusal says only that the caller is not authorized to perform the operation. It names
+/// neither the operation, nor the organization the request was about, nor the credentials
+/// that would have been needed — so a refusal served to a principal outside the
+/// organization's management account discloses nothing about the account's organizations,
+/// and a client matching AWS's text sees exactly it.
+pub const NOT_AUTHORIZED_FOR_THIS_OPERATION: &str =
+    "You are not authorized to perform this operation.";
 
 /// How many FINISHED report jobs of ONE kind the account keeps.
 ///
@@ -4443,24 +4345,44 @@ fn held_tags(held: Option<&Vec<Tag>>) -> &[Tag] {
 }
 
 /// The tag set an entity holding `held` carries after a tag call supplying
-/// `incoming`, or `None` when the merged set would pass
+/// `incoming` for `target`'s tags, or `None` when the merged set would pass
 /// [`MAX_TAGS_PER_ENTITY`].
 ///
 /// The rule every IAM tag operation follows, in one place: "if a tag with the same
 /// key name already exists, then that tag is overwritten with the new value"
 /// (`TagRole`), so a supplied key REPLACES the held value in place — the held
-/// order is preserved and only a key the entity does not hold yet is appended.
-/// Keys compare exactly: "tag keys and values are case sensitive" ("Tagging IAM
-/// resources", IAM User Guide), so two spellings of one word are two tags. A list
+/// order is preserved, the HELD key keeps the spelling it was stored under, and only
+/// a key the entity does not hold yet is appended. WHEN a supplied key is one the
+/// entity already holds is `target`'s comparison
+/// ([`TagListTarget::same_tag_key`]), so a user's or a role's tag is overwritten by
+/// any casing of its key while another resource's is overwritten by its text. A list
 /// naming one key twice never reaches here: it is refused before anything is read
 /// or written ([`supplied_tags::has_duplicate_tag_key`]).
 ///
 /// The merged set is what the bound is taken against, so re-tagging a held key is
-/// never refused however many tags the entity already carries.
-pub fn merge_tags(held: Option<&Vec<Tag>>, incoming: Vec<Tag>) -> Option<Vec<Tag>> {
+/// never refused however many tags the entity already carries — and a key that is
+/// held under another casing consumes no further room in a principal's set.
+pub fn merge_tags(
+    target: TagListTarget,
+    held: Option<&Vec<Tag>>,
+    incoming: Vec<Tag>,
+) -> Option<Vec<Tag>> {
+    // The bound comes FIRST, so the comparison below runs over a set already inside it.
+    // A supplied list longer than the quota can never merge into a set within it: its keys
+    // are distinct by the time it reaches here (a repeated key is refused before anything
+    // is read or written, [`supplied_tags::has_duplicate_tag_key`]), so the merged set is
+    // at least as long as the list. A held set is itself a merged set, so it is inside the
+    // bound too, and the work the loop does is bounded by the quota squared rather than by
+    // what the request supplies.
+    if incoming.len() > MAX_TAGS_PER_ENTITY {
+        return None;
+    }
     let mut merged: Vec<Tag> = held.cloned().unwrap_or_default();
     for tag in incoming {
-        match merged.iter_mut().find(|existing| existing.key == tag.key) {
+        match merged
+            .iter_mut()
+            .find(|existing| target.same_tag_key(&existing.key, &tag.key))
+        {
             Some(existing) => existing.value = tag.value,
             None => merged.push(tag),
         }
@@ -4530,24 +4452,29 @@ pub fn tag_page(
 }
 
 /// The tag set an entity holding `held` carries after an untag call naming
-/// `keys`.
+/// `keys` among `target`'s tags.
 ///
 /// The rule every IAM untag operation follows, in one place: the call "removes the
 /// specified tags from the role" (`UntagRole`), so each held tag whose key is named
 /// is dropped and every tag it does not name keeps its value and its position in
-/// the held order. Keys compare exactly: "tag keys and values are case sensitive"
-/// ("Tagging IAM resources", IAM User Guide), so a key spelled in another case
-/// names a different tag. A named key the entity does not hold removes nothing —
+/// the held order. WHICH held tag a named key names is `target`'s comparison
+/// ([`TagListTarget::same_tag_key`]), so a user's or a role's tag is removed by any
+/// casing of its key while another resource's is removed by its text. A named key
+/// the entity does not hold removes nothing —
 /// these operations model no error for one — so the call is idempotent and naming
 /// no keys at all leaves the held set as it was.
 pub fn remove_tags<'a, I: IntoIterator<Item = &'a str>>(
+    target: TagListTarget,
     held: Option<&Vec<Tag>>,
     keys: I,
 ) -> Vec<Tag> {
-    let removed: BTreeSet<&str> = keys.into_iter().collect();
+    let removed: BTreeSet<String> = keys
+        .into_iter()
+        .map(|key| target.tag_key_identity(key).into_owned())
+        .collect();
     held.into_iter()
         .flatten()
-        .filter(|tag| !removed.contains(tag.key.as_str()))
+        .filter(|tag| !removed.contains(target.tag_key_identity(&tag.key).as_ref()))
         .cloned()
         .collect()
 }

@@ -11,7 +11,7 @@ static files.
 |---|---|---|
 | Target | `wasm32-wasip1` | `wasm32-wasip1-threads`, `--cfg emulator_full` |
 | Services | SQS, EventBridge, S3, DynamoDB, DynamoDB Streams, CloudWatch, IAM, STS | the same, plus Lambda (Python and Node.js handlers), KMS, Kinesis, CloudWatch Logs, Cognito user pools, Glue |
-| Download | 6.8 MB gzipped | 29.7 MB gzipped |
+| Download | 6.9 MB gzipped | 31.8 MB gzipped |
 | Page needs | any modern browser | cross-origin isolation (COOP and COEP headers), for shared memory |
 
 A workshop picks its build (`build` in its `Workshop`, small by default); the
@@ -40,8 +40,14 @@ the build it runs, once per version (hashed asset, cached for a year).
 - No Amazon MQ: its store links a real AMQP network client, so a Lambda event
   source mapping on an MQ broker is not checked against the broker, and no
   poller consumes its queue.
-- A Lambda handler cannot open a stream socket (it is refused), and a Function
-  URL gets no listener of its own. A Function URL still answers through the same
+- No Amazon MSK listener: the MSK crate is compiled in (Lambda's event source mappings read
+  its store) but not mounted, and a cluster's broker endpoints open no listener in the
+  browser, so `GetBootstrapBrokers` would answer its modelled error.
+- A Lambda handler cannot open a stream socket (it is refused), also to a service's
+  endpoint host that a client library bundled in the deployment package dials (the name
+  still resolves, to loopback). A handler's own AWS SDK calls do not use sockets and are
+  answered.
+- A Function URL gets no listener of its own. It still answers through the same
   request handler as every other call, addressed by its host.
 - No JSONata (Step Functions uses it; Step Functions is not in the build): it
   needs panics to unwind, and WebAssembly panics abort.
@@ -153,11 +159,14 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
 ## Layout
 
 - `vendor/`, `services/`: copies of the emulator crates from
-  [aws/aws-emulator](https://github.com/aws/aws-emulator) at tag v1.0.598 (commit
-  `fc05151cc`, tag object `078bb708d`). The workspace builds the four services and the IAM,
+  [aws/aws-emulator](https://github.com/aws/aws-emulator) at tag v1.0.918 (commit
+  `8f8590f34`, tag object `2230ae81c`). The workspace builds the four services and the IAM,
   STS and CloudWatch crates they call, plus the Account, S3 Tables and IAM Toolbox crates
   that IAM and S3 link to (they are compiled in but not mounted; S3 Tables' KMS key
-  check is skipped). The CloudFront and AppSync crates that S3 and EventBridge now link
+  check is skipped). Since v1.0.918 Lambda also links the Amazon MSK and Amazon EFS crates,
+  ACM links ACM Private CA, and Route 53 Domains links Billing (with Billing Conductor,
+  Organizations, Partner Central Benefits, RAM and Support behind it); these are compiled
+  into the full build but not mounted. The CloudFront and AppSync crates that S3 and EventBridge now link
   to are left out of both builds: each serves its data plane on listeners of its own, and
   neither is mounted, so a bucket policy naming a CloudFront origin access identity is
   accepted and an EventBridge target that is an AppSync API is not delivered to. The other
@@ -219,13 +228,16 @@ npm run serve                                  # loopback only, with COOP/COEP: 
 `full-services.mjs` and `lambda-spike.mjs` read the module named by `MODULE`
 (default: the small one): `MODULE=src/generated/emulator_wasm_full.wasm.gz`.
 
-Known failure since v1.0.598: in `lambda-spike.mjs` the `boto` handler's first
-DynamoDB `put_item` does not return before the function's 3-second `Timeout`
-(the run reports a timeout after about 7 s). With `FN_TIMEOUT=10` it answers in
-under a second. The cause is not found yet.
+Known failure since v1.0.598, still there on v1.0.918: in `lambda-spike.mjs` the
+`boto` handler's first DynamoDB `put_item` does not return before the function's
+3-second `Timeout` (the run reports a timeout after about 7 s; the same with
+`FN_TIMEOUT=4` and `6`). On v1.0.918 `FN_TIMEOUT=10` is worse: both Python
+handlers (`hello` too) get no answer and the invoke is given up on after 82 s.
+With `FN_TIMEOUT=30` every handler answers, `boto` in under a second. The cause is
+not found yet.
 
 The native Rust tests in `emulator-wasm/tests/` have not been run since the
-v1.0.488 update (they were not run for v1.0.598 either).
+v1.0.488 update (they were not run for v1.0.598 or v1.0.918 either).
 
 ## Deploy
 

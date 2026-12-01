@@ -322,8 +322,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     }
 }
 
-/// The invitation message one create or resend sends: the user it is addressed to, and the
-/// temporary password it carries.
+/// The invitation message one create or resend sends: the user it is addressed to, the
+/// temporary password it carries, and the mediums it travels over.
 ///
 /// No `Debug`: the password it holds is a credential, and a type that carries one stays out
 /// of every formatter.
@@ -332,13 +332,15 @@ struct Invitation {
     /// The STORED username of the user invited, however the request named it.
     username: String,
     /// The temporary password the message carries, which is what its recipient signs in
-    /// with once.
-    temporary_password: String,
-    /// The custom senders this invitation is handed to: the DISTINCT senders of the mediums
-    /// the request asked for whose function the pool configures, since each sender is the
-    /// channel of its own medium and a medium carries one message however many times the
-    /// request names it.
-    senders: ::std::collections::BTreeSet<crate::state::lambda_triggers::custom_sender::Sender>,
+    /// with once. `None` where nothing is handed the credential itself: the pool delivers
+    /// the message over every medium asked for, and only a custom sender is handed the
+    /// password rather than a message worded around it.
+    temporary_password: Option<String>,
+    /// The mediums this invitation travels over: the DISTINCT mediums the request asked for,
+    /// since each medium carries one message however many times the request names it, and
+    /// each is routed to whatever the pool's `LambdaConfig` puts over its message
+    /// ([`crate::state::lambda_triggers::message_delivery`]).
+    mediums: ::std::collections::BTreeSet<crate::state::lambda_triggers::message_delivery::Sender>,
 }
 
 /// The `MessageActionType` value that sends no message at all: "set to SUPPRESS to suppress
@@ -380,6 +382,12 @@ struct Creating {
     /// The invitation this create sends once the account is stored, or `None` where it
     /// sends none.
     invitation: Option<Invitation>,
+    /// The OTHER users this create takes an alias value away from, as `(storage key,
+    /// verified flag)`: the alias each held is the new account's now, so the flag that
+    /// made it theirs no longer vouches for anything
+    /// (`AdminCreateUser.ForceAliasCreation`). Empty for a create that migrates nothing,
+    /// which is every create that claims no held alias value.
+    migrations: Vec<(String, &'static str)>,
 }
 
 impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<Eng> {
@@ -422,44 +430,56 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         // send the welcome message. Specify SMS if the phone number will be used. The
         // default value is SMS" (`AdminCreateUser.DesiredDeliveryMediums`) — so the
         // invitation travels over each medium the request asked for, where it asked for a
-        // message at all. A pool whose `LambdaConfig` routes a medium's messages to a custom
-        // sender delivers it by handing the temporary password it carries to that function —
+        // message at all. What the pool's `LambdaConfig` puts over that message is what this
+        // emulator carries it on: a medium whose messages are ROUTED AWAY —
         // `CustomEmailSender` "rout[ing] all email notifications from a user pool to a
         // Lambda function" and `CustomSMSSender` "all SMS notifications ... to a Lambda
-        // function that delivers the message using custom logic" (this service's model) —
-        // which is the one channel this emulator carries a message over. The senders are the
-        // DISTINCT senders of the mediums asked for — a medium is one channel however many
-        // times the list names it, so the invitation is handed over once per medium — and
-        // there are two mediums in all ([`crate::state::DELIVERY_MEDIUM_ATTRIBUTES`]), so
-        // what this create hands over is bounded by them rather than by the request's size.
+        // function that delivers the message using custom logic" — hands the temporary
+        // password to that function, and a medium the pool delivers itself has its message
+        // WORDED by the pool's custom message function, which "returns a runtime-customized
+        // message subject and body for your user pool to deliver to a user" (this service's
+        // model). The mediums are the DISTINCT ones asked for — a medium is one channel
+        // however many times the list names it, so the invitation is carried once per medium
+        // — and there are two mediums in all ([`crate::state::DELIVERY_MEDIUM_ATTRIBUTES`]),
+        // so what this create fires is bounded by them rather than by the request's size.
         let sends_message = input.message_action.as_deref() != Some(SUPPRESS_MESSAGE);
         let requested_mediums = input
             .desired_delivery_mediums
             .clone()
             .unwrap_or_default();
-        let senders: ::std::collections::BTreeSet<
-            crate::state::lambda_triggers::custom_sender::Sender,
+        let mediums: ::std::collections::BTreeSet<
+            crate::state::lambda_triggers::message_delivery::Sender,
         > = requested_mediums
             .iter()
             .filter_map(|medium| {
-                crate::state::lambda_triggers::custom_sender::Sender::of_medium(medium)
+                crate::state::lambda_triggers::message_delivery::Sender::of_medium(medium)
             })
-            .filter(|sender| sender.configured_function(pool).is_some())
             .collect();
-        let delivers_invitation = sends_message && !senders.is_empty();
+        // The mediums whose messages this pool routes to a custom sender, which is what is
+        // handed the credential the invitation carries.
+        let hands_over_the_password = sends_message
+            && mediums
+                .iter()
+                .any(|sender| sender.configured_function(pool).is_some());
+        let words_the_message = sends_message
+            && !mediums.is_empty()
+            && crate::state::lambda_triggers::custom_message::configured(&pool.lambda_config)
+                .is_some();
+        let delivers_invitation = hands_over_the_password || words_the_message;
         // The credential the invitation carries: the one the request submitted, or — "if you
         // don't specify a value, Amazon Cognito generates one for you"
         // (`AdminCreateUser.TemporaryPassword`) — one the pool mints itself
         // ([`crate::state::UserPool::generated_temporary_password`]). It is minted only
-        // where the invitation that carries it is delivered: a password nothing can read
-        // would be a credential that does not exist.
+        // where something is HANDED it: a password nothing can read would be a credential
+        // that does not exist, and a function asked for the wording of a message is handed
+        // the placeholder the credential travels in rather than the credential.
         let temporary_password = match input
             .temporary_password
             .clone()
             .filter(|submitted| !submitted.is_empty())
         {
             Some(submitted) => Some(submitted),
-            None => delivers_invitation.then(|| pool.generated_temporary_password()),
+            None => hands_over_the_password.then(|| pool.generated_temporary_password()),
         };
         // Every attribute written has to be one the pool's schema declares.
         let requested_attributes = input.user_attributes.clone().unwrap_or_default();
@@ -627,10 +647,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         // just the key the name would be stored under: "the username can't be a
         // duplicate of another username in the same user pool"
         // (`AdminCreateUser.Username`), and a `Username` "can be any of their alias
-        // attributes ... [or] the sub of a local user"
-        // (`AdminGetUser.Username`) — so a name the pool already resolves to a user
-        // (its username, its `sub`, or a value of one of the pool's sign-in or alias
-        // attributes that currently names it) names that user here too
+        // attributes" (`AdminGetUser.Username`) — so a name the pool already
+        // resolves to a user (its username, a federated username linked to it, or
+        // a value of one of the pool's sign-in or alias attributes that currently
+        // names it) names that user here too
         // ([`crate::state::UserPool::user_storage_key`]). A create under such a name
         // is the duplicate this operation refuses, and a resend addresses the user it
         // resolves to.
@@ -664,13 +684,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
                 answer: Box::new(AdminCreateUserOutput {
                     user: Some(stored),
                 }),
-                invitation: temporary_password
-                    .filter(|_| delivers_invitation)
-                    .map(|temporary_password| Invitation {
-                        username,
-                        temporary_password,
-                        senders: senders.clone(),
-                    }),
+                invitation: delivers_invitation.then(|| Invitation {
+                    username,
+                    temporary_password,
+                    mediums: mediums.clone(),
+                }),
             });
         }
         if resend {
@@ -683,10 +701,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         // an email address or phone number as a username when they sign up" (this
         // service's model), and either way the value resolves one user
         // ([`crate::state::UserPool::sign_in_name_holder_key`]). So a create that
-        // would hand a second user a sign-in value another user already answers to is
-        // the same duplicate as a create under a taken name, and this operation —
-        // which models no `AliasExistsException` — reports the account that exists.
+        // would hand a second user a sign-in value another user already answers to
+        // either MIGRATES that value to the new account or is refused as the
+        // duplicate it is: "if this parameter is set to `True` and the phone number
+        // or email address specified in the `UserAttributes` parameter already exists
+        // as an alias with a different user, the API call will migrate the alias from
+        // the previous user to the newly created user. The previous user will no
+        // longer be able to log in using that alias. If this parameter is set to
+        // `False`, the API throws an `AliasExistsException` error if the alias already
+        // exists" (`AdminCreateUser.ForceAliasCreation`) — and this operation, which
+        // models no `AliasExistsException`, reports the account that exists.
         // An empty value is stored for no user at all, so it takes nothing.
+        //
+        // Only an ALIAS of the pool can move: an `email` or a `phone_number` is its
+        // holder's alias while that holder's verified flag vouches for the value
+        // ([`crate::state::verified_flag`]), so taking the flag away is what takes the
+        // alias away. A value of a `UsernameAttributes` attribute IS the other user's
+        // sign-in name rather than an alias of it, and an alias attribute carrying no
+        // such flag has nothing to take away, so neither moves however this request
+        // asks: both stay the duplicate this operation refuses.
         //
         // Asked of the DISTINCT attributes the pool signs users in with: `AliasAttributes`
         // takes `AliasAttributeType` values and `UsernameAttributes` takes
@@ -701,16 +734,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
             .chain(pool.username_attributes.iter())
             .map(String::as_str)
             .collect();
-        let claims_a_held_sign_in_value = sign_in_attributes.iter().any(|name| {
-            requested_attributes
+        let mut migrations: Vec<(String, &'static str)> = Vec::new();
+        for name in &sign_in_attributes {
+            let Some(value) = requested_attributes
                 .iter()
                 .find(|attribute| attribute.name == **name)
                 .and_then(|attribute| attribute.value.as_deref())
                 .filter(|value| !value.is_empty())
-                .is_some_and(|value| pool.sign_in_name_holder_key(value).is_some())
-        });
-        if claims_a_held_sign_in_value {
-            return Err(username_exists());
+            else {
+                continue;
+            };
+            let Some(holder) = pool.sign_in_name_holder_key(value) else {
+                continue;
+            };
+            let movable_alias = pool
+                .is_alias_attribute(name)
+                .then(|| crate::state::verified_flag(name))
+                .flatten();
+            match movable_alias {
+                Some(flag) if input.force_alias_creation => migrations.push((holder, flag)),
+                _ => return Err(username_exists()),
+            }
         }
         // This emulator holds a pool's users in memory, so the store is bounded.
         if pool.users.len() >= crate::state::MAX_USERS_PER_POOL {
@@ -777,7 +821,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
             // for one minted, and it has expressed no passkey MFA preference of
             // its own.
             software_token_registered: false,
-            software_token_authenticated_step: None,
+            software_token_spent_step: None,
             software_token_key: None,
             web_authn_mfa_enabled: None,
             // Nothing has been attempted against this user yet, so its threat
@@ -803,28 +847,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         Ok(Planned::Create(Box::new(Creating {
             user_pool_id: input.user_pool_id.clone(),
             key,
-            invitation: temporary_password
-                .filter(|_| delivers_invitation)
-                .map(|temporary_password| Invitation {
-                    username: user.username.clone(),
-                    temporary_password,
-                    senders,
-                }),
+            invitation: delivers_invitation.then(|| Invitation {
+                username: user.username.clone(),
+                temporary_password,
+                mediums,
+            }),
             user,
             dispatch,
+            migrations,
             registration,
         })))
     }
 
-    /// Deliver `invitation`, which on a pool that routes a medium's messages to a custom
-    /// sender means handing the temporary password it carries to the configured function —
-    /// one invocation per medium the create asked for.
+    /// Deliver `invitation` over each medium it travels on: on a medium whose messages the pool
+    /// routes to a custom sender that means handing the temporary password it carries to the
+    /// configured function, and on one the pool delivers itself it means asking the pool's
+    /// custom message function for the wording
+    /// ([`crate::state::lambda_triggers::message_delivery`]) — one invocation per medium.
     ///
     /// Called with this service's lock RELEASED, and with the account the invitation is for
     /// already stored: the message reports the user as the create or resend left it, and
     /// nothing else of this service waits on the function being invoked. A request that
-    /// sends no invitation, and a pool that configures no custom sender for the mediums it
-    /// asked for, hand over nothing.
+    /// sends no invitation, and a pool that puts no trigger over the mediums it asked for,
+    /// invoke nothing.
     async fn deliver_invitation(
         &self,
         input: &AdminCreateUserInput,
@@ -838,20 +883,39 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
-        for sender in &invitation.senders {
-            crate::state::lambda_triggers::custom_sender::fire(
-                ctx,
-                &state,
-                &input.user_pool_id,
-                &invitation.username,
-                *sender,
-                crate::state::lambda_triggers::custom_sender::Stage::AdminCreateUser,
-                caller,
-                input.client_metadata.as_ref(),
-                &invitation.temporary_password,
-            )
-            .await
-            .map_err(trigger_failed)?;
+        for sender in &invitation.mediums {
+            // The credential is handed to a custom sender and to nothing else, so a medium
+            // the pool delivers itself fires the invocation that asks only for the wording.
+            let fired = match invitation.temporary_password.as_deref() {
+                Some(temporary_password) => {
+                    crate::state::lambda_triggers::message_delivery::fire(
+                        ctx,
+                        &state,
+                        &input.user_pool_id,
+                        &invitation.username,
+                        *sender,
+                        crate::state::lambda_triggers::message_delivery::Stage::AdminCreateUser,
+                        caller,
+                        input.client_metadata.as_ref(),
+                        temporary_password,
+                    )
+                    .await
+                }
+                None => {
+                    crate::state::lambda_triggers::message_delivery::fire_wording(
+                        ctx,
+                        &state,
+                        &input.user_pool_id,
+                        &invitation.username,
+                        *sender,
+                        crate::state::lambda_triggers::message_delivery::Stage::AdminCreateUser,
+                        caller,
+                        input.client_metadata.as_ref(),
+                    )
+                    .await
+                }
+            };
+            fired.map_err(trigger_failed)?;
         }
         Ok(())
     }
@@ -875,6 +939,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
             user_pool_id,
             key,
             mut user,
+            migrations,
             registration,
             ..
         } = creating;
@@ -891,6 +956,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminCreateUser<E
         // it is before the function is asked.
         if pool.users.contains_key(&key) {
             return Err(username_exists());
+        }
+        // The migrated alias is no longer the previous holders': each value stays, but the
+        // flag that made it an alias no longer vouches for it, so the value names this
+        // account alone (`AdminCreateUser.ForceAliasCreation`). A holder another call
+        // removed in the meantime has nothing left to lose.
+        for (holder_key, flag) in &migrations {
+            if let Some(previous) = pool.users.get_mut(holder_key) {
+                previous
+                    .attributes
+                    .insert((*flag).to_string(), crate::state::FLAG_UNCONFIRMED.to_string());
+                previous.user_last_modified_date = user.user_last_modified_date;
+            }
         }
         pool.users.insert(key.clone(), user);
 

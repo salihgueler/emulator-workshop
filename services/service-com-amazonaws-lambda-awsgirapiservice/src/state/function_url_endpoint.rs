@@ -61,48 +61,32 @@
 //! request a browser sent from another site is refused unless the configuration admits that
 //! origin, and a URL configured with no CORS settings admits none, which is the core's own
 //! default.
+//!
+//! # How an answer is framed
+//!
+//! The FRAMING of an answer is this listener's to decide, because the connection the answer is
+//! written to is: it is the function URL's own `InvokeMode` ([`Framing`]), read off the same
+//! records the plane serves the request from. A URL that streams its answer has no length to
+//! announce when the headers go out, so its body is written in chunks and carries no
+//! `Content-Length`; a buffered URL announces the length of the whole body.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
 
 use ::bytes::Bytes;
 use ::emulator_server::{
-    listener_caps, BrowserVerdict, ListenerConn, RemoteOrigins, ResourceListener, TlsUpgrader,
+    BrowserVerdict, ListenerConn, RemoteOrigins, ResourceListener, TlsUpgrader,
 };
-use ::http_body_util::{BodyExt as _, Full, Limited};
 use ::smithy_server_runtime::EmbeddedEmulator;
-use ::tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use aws_smithy_runtime_api::client::http::HttpConnector;
 use aws_smithy_runtime_api::http::Request as RtRequest;
 use aws_smithy_types::body::SdkBody;
 
 use super::ComAmazonawsLambdaAwsgirapiserviceState as ServiceState;
 
-/// How many request BODIES this service reads at once across every function URL's listener:
-/// the core's own HTTP in-flight cap, one permit per request, taken before a byte of a body
-/// is read and released when the answer is written.
-///
-/// ONE semaphore for the whole service, because a caller chooses how many function URLs
-/// exist and each one would otherwise raise the peak again. A request that finds no permit is
-/// shed, which is what the core's own HTTP listener answers such a request.
-fn in_flight() -> Arc<Semaphore> {
-    static IN_FLIGHT: ::std::sync::OnceLock<Arc<Semaphore>> = ::std::sync::OnceLock::new();
-    Arc::clone(IN_FLIGHT.get_or_init(|| Arc::new(Semaphore::new(listener_caps::MAX_HTTP_INFLIGHT))))
-}
-
-/// How long one request on this address may take, and how much of a body it may carry: the
-/// core's own ceilings for its HTTP listeners, so this address and a core listener bound a
-/// request alike.
-fn request_deadline() -> Duration {
-    Duration::from_secs(listener_caps::HTTP_REQUEST_DEADLINE_SECS)
-}
-
-/// See [`request_deadline`].
-fn body_ceiling() -> usize {
-    usize::try_from(listener_caps::MAX_BYTES_PER_CONN).unwrap_or(usize::MAX)
-}
+/// The bounds and the connection scaffolding every address of this service answers under,
+/// stated and applied once ([`super::in_process_http_plane`]).
+use super::in_process_http_plane::serve;
 
 /// The headers the forwarded leg does not copy from the client's request.
 ///
@@ -254,10 +238,9 @@ impl ::emulator_server::NativeHandler for FunctionUrlFrontDoor {
 /// Speak HTTP/1.1 on one accepted connection until the client closes it, answering each
 /// request from this service's own function URL plane.
 ///
-/// The encryption is negotiated in band first ([`::service_common::in_band_tls`]), so one
-/// address serves the `http://` and the `https://` a client may dial. HTTP/1.1 only, as the
-/// emulator's own front door offers: every request is fully buffered, so nothing relies on
-/// HTTP/2 streaming.
+/// The connection, the in-band encryption and the panic containment are the scaffolding every
+/// address of this service serves through ([`super::in_process_http_plane::serve`]); what is
+/// this address's own is the answer below.
 async fn serve_connection(
     url_id: String,
     state: ::engine::ServiceState<ServiceState>,
@@ -265,93 +248,182 @@ async fn serve_connection(
     upgrader: Option<TlsUpgrader>,
     conn: ListenerConn,
 ) {
-    let Some(conn) = ::service_common::in_band_tls::negotiated(conn, upgrader).await else {
-        return;
-    };
-    let io = ::hyper_util::rt::TokioIo::new(conn);
-    let service = ::hyper::service::service_fn(move |request: ::http::Request<_>| {
-        let url_id = url_id.clone();
-        let state = state.clone();
-        let callback = callback.clone();
-        async move {
-            // A panic anywhere behind this address — in the dispatch machinery or in the
-            // handler of the operation the forwarded leg reaches — is CONTAINED here and
-            // answered as the protocol-shaped internal failure, exactly as the endpoint a
-            // control call arrives on answers the same request: one client cannot take the
-            // connection, the listener or the process down with it.
-            let facts = ::emulator_server::RequestFacts::from_request(&request);
-            Ok::<_, ::std::convert::Infallible>(
-                ::emulator_server::contain_panics(
-                    facts,
-                    answer(url_id, state, callback, request),
-                )
-                .await,
-            )
-        }
-    });
-    if let Err(error) = ::hyper::server::conn::http1::Builder::new()
-        .timer(::hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(request_deadline())
-        .serve_connection(io, service)
-        .await
-    {
-        // A connection the client dropped, or a request this emulator could not frame, ends
-        // here and takes nothing else with it: the next connection is served normally.
-        ::tracing::debug!(%error, "a connection to a function URL address ended before its response");
-    }
+    serve(
+        conn,
+        upgrader,
+        "a function URL address",
+        move |parts, body| {
+            let url_id = url_id.clone();
+            let state = state.clone();
+            let callback = callback.clone();
+            async move { answer(url_id, state, callback, parts, body).await }
+        },
+    )
+    .await;
 }
 
 /// Answer one request to the published address of the function URL this listener was opened
 /// for: the plane's own answer, reached over the in-process transport.
+///
+/// `parts` and `body` are the request as the scaffolding above read it, inside every bound it
+/// applies ([`super::in_process_http_plane::serve`]).
 async fn answer(
     url_id: String,
     state: ::engine::ServiceState<ServiceState>,
     callback: EmbeddedEmulator,
-    request: ::http::Request<::hyper::body::Incoming>,
-) -> ::http::Response<Full<Bytes>> {
-    let (parts, body) = request.into_parts();
+    parts: ::http::request::Parts,
+    body: Bytes,
+) -> ::http::Response<AnswerBody> {
     if let Some(refused) = refused_before_the_plane(&parts, &state, &url_id) {
         return refused;
     }
-    // One permit per request IN FLIGHT, taken BEFORE a byte of the body is read.
-    let Ok(permit) = in_flight().try_acquire_owned() else {
-        return generated(SERVICE_UNAVAILABLE, SERVER_BUSY);
+    // How the plane's answer is FRAMED on this connection, which is the function URL's own
+    // `InvokeMode` ([`framing_of`]): read before the invocation, off the same records the plane
+    // serves the request from.
+    let framing = framing_of(&state, &url_id);
+    let Some(forwarded) = forwarded(parts, body) else {
+        return generated(BAD_REQUEST, UNREADABLE_REQUEST);
     };
-    let limited = Limited::new(body, body_ceiling());
-    let served = ::tokio::time::timeout(request_deadline(), async move {
-        // Held for the whole read and dispatch, and released with it.
-        let _permit: OwnedSemaphorePermit = permit;
-        let Ok(collected) = limited.collect().await else {
-            return generated(PAYLOAD_TOO_LARGE, BODY_TOO_LARGE);
-        };
-        let Some(forwarded) = forwarded(parts, collected.to_bytes()) else {
-            return generated(BAD_REQUEST, UNREADABLE_REQUEST);
-        };
-        match callback.http_connector().call(forwarded).await {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let mut answer = ::http::Response::builder().status(status);
-                for (name, value) in response.headers().iter() {
-                    answer = answer.header(name, value);
+    match callback.http_connector().call(forwarded).await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let mut answer = ::http::Response::builder().status(status);
+            for (name, value) in response.headers().iter() {
+                if !carried_to_the_client(name, framing) {
+                    continue;
                 }
-                let body = Bytes::from(
-                    response
-                        .into_body()
-                        .bytes()
-                        .map(<[u8]>::to_vec)
-                        .unwrap_or_default(),
-                );
-                answer
-                    .body(Full::new(body.clone()))
-                    .unwrap_or_else(|_| ::http::Response::new(Full::new(body)))
+                answer = answer.header(name, value);
             }
-            // The plane is this same process, so this is no answer about a function URL; it
-            // is reported as the request this address could not have served.
-            Err(_) => generated(BAD_GATEWAY, NO_PLANE),
+            let body = Bytes::from(
+                response
+                    .into_body()
+                    .bytes()
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default(),
+            );
+            answer
+                .body(AnswerBody::framed(body.clone(), framing))
+                .unwrap_or_else(|_| ::http::Response::new(AnswerBody::framed(body, framing)))
         }
+        // The plane is this same process, so this is no answer about a function URL; it
+        // is reported as the request this address could not have served.
+        Err(_) => generated(BAD_GATEWAY, NO_PLANE),
+    }
+}
+
+/// How the body of one answer is FRAMED on the wire, which is what a client tells a streaming
+/// function URL from a buffered one by.
+///
+/// `InvokeMode` gives "BUFFERED – … Invocation results are available when the payload is
+/// complete" against "RESPONSE_STREAM – Your function streams payload results as they become
+/// available": an answer whose bytes become available as the handler writes them has no length
+/// to announce when its headers go out, so its body is written in chunks and announces none,
+/// while a buffered answer announces the length of the whole body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// The body's length is announced: the whole of it is known before it is written.
+    Announced,
+    /// It is not announced: the body is written in chunks, as a streamed answer's bytes become
+    /// available.
+    InChunks,
+}
+
+/// How the answer to a request to the function URL `url_id` is framed: the mode that URL
+/// SERVES IN decides it ([`crate::state::FunctionUrlConfigRecord::served_invoke_mode`]), read
+/// out of this store. A url id this store holds no configuration for frames as the documented
+/// default does — such a request is answered by nothing of the function anyway.
+fn framing_of(state: &::engine::ServiceState<ServiceState>, url_id: &str) -> Framing {
+    let streams = url_config(state, url_id, |config| {
+        config.served_invoke_mode() == crate::service::function_url::INVOKE_MODE_RESPONSE_STREAM
     })
-    .await;
-    served.unwrap_or_else(|_| generated(GATEWAY_TIMEOUT, REQUEST_TIMED_OUT))
+    .unwrap_or(false);
+    if streams {
+        Framing::InChunks
+    } else {
+        Framing::Announced
+    }
+}
+
+/// Whether the header `name` of the plane's answer travels on to the client under `framing`.
+///
+/// `content-length` is the one header the framing decides: a body written in chunks announces
+/// no length at all, and the value the in-process leg put on the answer describes the body it
+/// buffered for THAT hop rather than the framing of this connection. Every other header the
+/// plane answered with is the function's or the endpoint's own and travels on.
+fn carried_to_the_client(name: &str, framing: Framing) -> bool {
+    framing == Framing::Announced || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+}
+
+/// The header a response announces its body's length in, which only an answer whose length is
+/// announced carries ([`carried_to_the_client`]).
+const CONTENT_LENGTH: &str = "content-length";
+
+/// The body of one answer this address writes to a client's connection: its bytes, and whether
+/// their length is announced ([`Framing`]).
+///
+/// A body whose length is announced reports it as its exact size, which is what the HTTP stack
+/// writes `Content-Length` from; one framed in chunks reports no size at all, so that stack
+/// writes it in chunks and announces no length.
+struct AnswerBody {
+    /// The bytes still to be written, taken when the one frame of this body is yielded.
+    remaining: Option<Bytes>,
+    /// How this body is framed.
+    framing: Framing,
+}
+
+impl AnswerBody {
+    /// The body `framing` says, carrying `bytes`.
+    fn framed(bytes: Bytes, framing: Framing) -> Self {
+        Self {
+            remaining: Some(bytes),
+            framing,
+        }
+    }
+}
+
+/// A body made of bytes alone announces its length: that is every answer this module makes of
+/// its own, each of which is complete before it is written. The conversion is also what the
+/// core's panic containment builds its answer with
+/// ([`::emulator_server::contain_panics`]).
+impl From<Bytes> for AnswerBody {
+    fn from(bytes: Bytes) -> Self {
+        Self::framed(bytes, Framing::Announced)
+    }
+}
+
+impl ::hyper::body::Body for AnswerBody {
+    type Data = Bytes;
+    /// Nothing can fail while writing a body this process already holds whole.
+    type Error = ::std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut ::std::task::Context<'_>,
+    ) -> ::std::task::Poll<Option<Result<::hyper::body::Frame<Bytes>, Self::Error>>> {
+        // One frame, which is the whole body; a body of no bytes yields none at all, so
+        // nothing writes an empty chunk.
+        ::std::task::Poll::Ready(
+            self.get_mut()
+                .remaining
+                .take()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| Ok(::hyper::body::Frame::data(bytes))),
+        )
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining.is_none()
+    }
+
+    fn size_hint(&self) -> ::hyper::body::SizeHint {
+        match self.framing {
+            Framing::Announced => ::hyper::body::SizeHint::with_exact(
+                u64::try_from(self.remaining.as_ref().map_or(0, Bytes::len)).unwrap_or(u64::MAX),
+            ),
+            // No size: the length of a streamed answer is not known when its headers go out.
+            Framing::InChunks => ::hyper::body::SizeHint::default(),
+        }
+    }
 }
 
 /// The request the plane is handed for one client request: THE CLIENT'S OWN REQUEST — the
@@ -482,7 +554,7 @@ fn refused_before_the_plane(
     parts: &::http::request::Parts,
     state: &::engine::ServiceState<ServiceState>,
     url_id: &str,
-) -> Option<::http::Response<Full<Bytes>>> {
+) -> Option<::http::Response<AnswerBody>> {
     let header = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok());
 
     // HTTP/1.1 requires a `Host`, and without an authority the rebinding guard cannot be run
@@ -537,15 +609,34 @@ fn published_at(
 /// store: the one statement about cross-origin access its configuration carries. Empty for a
 /// URL this store no longer holds and for one configured with no CORS settings.
 fn admitted_origins(state: &::engine::ServiceState<ServiceState>, url_id: &str) -> Vec<String> {
+    url_config(state, url_id, |config| {
+        config
+            .cors
+            .as_ref()
+            .and_then(|cors| cors.allow_origins.clone())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// What `read` makes of the configuration of the function URL `url_id`, or `None` for a url id
+/// this store holds no configuration for.
+///
+/// The ONE lookup of a function URL's configuration in this module, so what the browser check
+/// admits and how the answer is framed are read off the same record — the same one the plane
+/// serves the request from.
+fn url_config<T>(
+    state: &::engine::ServiceState<ServiceState>,
+    url_id: &str,
+    read: impl FnOnce(&crate::state::FunctionUrlConfigRecord) -> T,
+) -> Option<T> {
     let store = state.lock();
     store
         .functions
         .values()
         .flat_map(|function| function.url_configs.values())
         .find(|config| config.url_id == url_id)
-        .and_then(|config| config.cors.as_ref())
-        .map(|cors| cors.allow_origins.clone().unwrap_or_default())
-        .unwrap_or_default()
+        .map(read)
 }
 
 /// What this address answers a request whose `Host` is not the address it serves, or that
@@ -558,24 +649,11 @@ const NOT_IMPLEMENTED: u16 = 501;
 /// What it answers a request a browser made cross-site.
 const FORBIDDEN: u16 = 403;
 
-/// What it answers a request that arrived while this service was already reading as many
-/// bodies as it reads at once.
-const SERVICE_UNAVAILABLE: u16 = 503;
-
-/// What it answers a request carrying more than one connection may.
-const PAYLOAD_TOO_LARGE: u16 = 413;
-
 /// What it answers a request it could not render as one for the plane at all.
 const BAD_REQUEST: u16 = 400;
 
 /// What it answers when the plane itself could not be reached.
 const BAD_GATEWAY: u16 = 502;
-
-/// What it answers a request that did not finish within one request deadline.
-const GATEWAY_TIMEOUT: u16 = 504;
-
-/// The body of an answer for a request shed at the in-flight cap.
-const SERVER_BUSY: &str = "This address is serving as many requests as it can. Try again.\n";
 
 /// The body of an answer for a request whose `Host` is not the address it serves.
 const HOST_NOT_ALLOWED: &str = "This address does not serve that host.\n";
@@ -587,30 +665,28 @@ const HOST_REQUIRED: &str = "This address requires the host it is addressed by.\
 /// The body of an answer for a WebSocket upgrade, which no function URL serves.
 const NO_WEBSOCKETS: &str = "This address does not serve WebSocket connections.\n";
 
-/// The body of an answer for a request larger than this address accepts.
-const BODY_TOO_LARGE: &str = "This request is larger than this address accepts.\n";
-
 /// The body of an answer for a request this address could not read as one.
 const UNREADABLE_REQUEST: &str = "This request could not be read as an HTTP request.\n";
 
 /// The body of an answer for a request the plane never saw.
 const NO_PLANE: &str = "This function URL could not be reached.\n";
 
-/// The body of an answer for a request that outlasted one request deadline.
-const REQUEST_TIMED_OUT: &str = "This request took longer than this address allows.\n";
-
 /// One answer of this address's own, for a request the plane never saw. Plain text, and every
 /// message is a constant of this module rather than anything built from the request.
-fn generated(status: u16, message: &str) -> ::http::Response<Full<Bytes>> {
+///
+/// Its length is announced: the whole of it is this module's own constant, known before a byte
+/// of it is written.
+fn generated(status: u16, message: &str) -> ::http::Response<AnswerBody> {
     let body = Bytes::from(message.to_string());
     ::http::Response::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")
-        .body(Full::new(body.clone()))
+        .body(AnswerBody::framed(body.clone(), Framing::Announced))
         // Every argument is this function's own, so the builder cannot fail; answer a bare
         // status rather than panicking if it ever does.
         .unwrap_or_else(|_| {
-            let mut response = ::http::Response::new(Full::new(body));
+            let mut response =
+                ::http::Response::new(AnswerBody::framed(body, Framing::Announced));
             *response.status_mut() = ::http::StatusCode::BAD_GATEWAY;
             response
         })
@@ -755,6 +831,58 @@ mod tests {
             assert_eq!(
                 carried, expected,
                 "case {case:?}: expected {name:?} to be {expected:?}, got {carried:?}"
+            );
+        }
+    }
+
+    /// RULE: the FRAMING of an answer is the function URL's own `InvokeMode`. A buffered URL's
+    /// answer announces its length, so it reports an exact size and carries the
+    /// `content-length` the plane's answer travelled with; a streaming URL's announces none, so
+    /// it reports no size at all and that header is not carried.
+    ///
+    /// The rows span what the rule generalises over: the framing, the size of the body (none,
+    /// one byte, many), and the headers an answer carries.
+    #[test]
+    fn a_streamed_answer_announces_no_length_and_a_buffered_one_announces_its_own() {
+        use ::hyper::body::Body as _;
+
+        // (case, the framing, the bytes, the size the body reports)
+        let rows: &[(&str, Framing, &[u8], Option<u64>)] = &[
+            ("a buffered answer", Framing::Announced, b"part-0;done", Some(11)),
+            ("a buffered empty answer", Framing::Announced, b"", Some(0)),
+            ("a buffered answer of one byte", Framing::Announced, b"x", Some(1)),
+            ("a streamed answer", Framing::InChunks, b"part-0;done", None),
+            ("a streamed empty answer", Framing::InChunks, b"", None),
+            ("a streamed answer of one byte", Framing::InChunks, b"x", None),
+        ];
+        for (case, framing, bytes, expected) in rows {
+            let body = AnswerBody::framed(Bytes::from(bytes.to_vec()), *framing);
+            let announced = body.size_hint().exact();
+            assert_eq!(
+                announced, *expected,
+                "case {case:?}: expected the announced length {expected:?}, got {announced:?}"
+            );
+        }
+
+        // (case, the header, the framing, whether it reaches the client)
+        let headers: &[(&str, &str, Framing, bool)] = &[
+            ("the length of a buffered answer", "content-length", Framing::Announced, true),
+            ("the length of a streamed answer", "content-length", Framing::InChunks, false),
+            (
+                "the length of a streamed answer, cased otherwise",
+                "Content-Length",
+                Framing::InChunks,
+                false,
+            ),
+            ("the media type of a streamed answer", "content-type", Framing::InChunks, true),
+            ("a cookie the handler set", "set-cookie", Framing::InChunks, true),
+            ("the request id", "x-amzn-requestid", Framing::InChunks, true),
+        ];
+        for (case, name, framing, expected) in headers {
+            let carried = carried_to_the_client(name, *framing);
+            assert_eq!(
+                carried, *expected,
+                "case {case:?}: expected carried == {expected}, got {carried}"
             );
         }
     }

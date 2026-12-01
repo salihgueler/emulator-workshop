@@ -233,11 +233,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // 403 (Access Denied) error" (`PutObjectAnnotationRequest$ExpectedBucketOwner`),
         // judged the way every other handler here judges it: this emulator serves one
         // account, so the owner of every bucket it holds is that account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -300,6 +299,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(PutObjectAnnotationErrorModeled::InvalidRequest(InvalidRequest {}).into());
         }
 
+        // The conditional member this operation defines for itself, judged as the ARGUMENT it
+        // is — before the address is resolved and before any precondition is evaluated — so a
+        // value this API cannot compare is reported as an illegal request form rather than as
+        // a condition that did not hold ([`crate::state::object_if_match_is_unacceptable`],
+        // the one rule the delete of the same subresource judges the same header by).
+        if crate::state::object_if_match_is_unacceptable(input.object_if_match.as_deref()) {
+            return Err(crate::scaffolded::Scaffolded::object_if_match_not_accepted());
+        }
+
         // A `versionId` that is not SHAPED like one cannot name a version of anything, so
         // it is a malformed argument rather than an absent version — the way `GetObject`
         // and `CopyObject` answer the same argument.
@@ -345,14 +353,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // provided value" (`PutObjectAnnotationRequest$ObjectIfMatch`) — judged against the
         // entity tag of the version just addressed, and before anything is written, so a
         // request whose precondition does not hold leaves the object's annotations exactly
-        // as they were. S3 answers a precondition that does not hold `PreconditionFailed`
-        // (412), a code this model carries no shape for, naming the header that did not hold
-        // in its `<Condition>`.
-        if input
-            .object_if_match
-            .as_deref()
-            .is_some_and(|expected| expected != object.etag)
-        {
+        // as they were. The two tags are compared by VALUE through the one place this member
+        // is compared ([`crate::state::object_if_match_is_unmet`]), so a tag sent back with
+        // or without HTTP's quoted-string quotes names the same object. S3 answers a
+        // precondition that does not hold `PreconditionFailed` (412), a code this model
+        // carries no shape for, naming the header that did not hold in its `<Condition>`.
+        if crate::state::object_if_match_is_unmet(input.object_if_match.as_deref(), &object.etag) {
             return Err(crate::scaffolded::Scaffolded::precondition_failed(
                 crate::state::OBJECT_IF_MATCH_CONDITION,
             ));
@@ -434,25 +440,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     would_hold, limit,
                 ))
             }
-            // The emulator's own ceilings, not AWS limits, so no AWS error code describes
-            // them: they go out through the framework's 400 `ValidationException` channel,
-            // the same channel `PutObject` uses for the same two budgets.
-            Some(crate::state::AnnotationWrite::ByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "annotating {:?} would leave the bucket {:?} holding {would_hold} bytes \
-                     of objects, past the {} bytes this emulator keeps per bucket",
-                    input.key,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )))
-            }
-            Some(crate::state::AnnotationWrite::TotalByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "annotating {:?} would leave this emulator holding {would_hold} bytes \
-                     of objects across every bucket, past the {} bytes it keeps in total",
-                    input.key,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )))
+            // The store's own memory guard, which is no quota of the API: S3 bounds neither
+            // what a bucket holds nor what an account holds, so the answer is the code it
+            // publishes for a request it cannot handle, worded where every write of this
+            // service words it ([`crate::service::object_write::store_full`]).
+            Some(crate::state::AnnotationWrite::TotalByteBudgetReached { .. }) => {
+                return Err(crate::service::object_write::store_full())
             }
         }
 

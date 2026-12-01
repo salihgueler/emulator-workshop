@@ -239,6 +239,15 @@ impl FunctionRecord {
         if self.last_update_due.is_some_and(|due| now >= due) {
             self.last_update_status = Some(LAST_UPDATE_STATUS_SUCCESSFUL.to_string());
             self.last_update_due = None;
+            // "A unique identifier for the current revision of the function" — one state of
+            // the function, so it advances at every change to which state that is. An update
+            // SETTLING is such a change: the function a caller reads once it has been applied
+            // is not the one the update was accepted on, and the revision the update's own
+            // answer carried names that earlier, in-flight state. So the settle mints a fresh
+            // one, which is what makes a precondition taken from the update response stale by
+            // the time the update completes. It is minted ONCE, by whichever read the clock
+            // first makes the settle due on, and stands for every read after it.
+            self.config.revision_id = mint_revision_id();
         }
         // A replaced deployment keeps serving only while an update is in flight, so it is
         // dropped whenever the window is CLOSED rather than only where this reader closed it:
@@ -292,6 +301,13 @@ impl FunctionRecord {
         for execution in self.durable_executions.values_mut() {
             execution.materialize(now);
         }
+        // And the deletion a caller accepted: "the execution has `DELETING` status until the
+        // deletion finishes", so an execution whose removal the clock has already made due is
+        // no longer held and every read of it is the not-found it now is
+        // (`crate::state::durable_pause`). The record cannot drop itself, so it is dropped
+        // here.
+        self.durable_executions
+            .retain(|_, execution| !execution.is_deleted(now));
     }
 
     /// Record that an update to this function's code or configuration was accepted at
@@ -401,7 +417,16 @@ impl FunctionRecord {
             request_id: request_id.to_string(),
             payload,
             received: iso8601(now),
-            attempt_due: now + ASYNC_DELIVERY_DELAY,
+            // When Lambda sends this event to the function: after the queueing delay, and
+            // never before the function is INVOCABLE. "For asynchronous invocation, Lambda
+            // adds events to a queue before sending them to your function" (`Invoke`), and
+            // the function cannot be invoked while it is still being provisioned ("During
+            // this time, you can't invoke or modify the function", `CreateFunction`) — so an
+            // event accepted inside that window waits on the queue until the instant the
+            // clock already owes the move to `Active` ([`Self::active_due`]) and is sent to
+            // the function then. COMPARED, never arithmetic on a stored instant: both
+            // instants exist already.
+            attempt_due: (now + ASYNC_DELIVERY_DELAY).max(self.active_due),
             attempts: 0,
             // Whether an attempt is coming for this event is [`deliver`]'s to say, which the
             // accepting call asks it right after this: a queued event nothing is delivering
@@ -542,12 +567,14 @@ impl FunctionRecord {
     ) -> DurableExecutionStart {
         if let Some(held) = self.durable_executions.get(name) {
             if held.tenant_id.as_deref() != tenant_id {
-                return DurableExecutionStart::NameAlreadyStarted;
+                return DurableExecutionStart::NameAlreadyStarted(None);
             }
             if held.input_payload == payload {
                 return DurableExecutionStart::AlreadyStarted(self.durable_execution_arn(held));
             }
-            return DurableExecutionStart::NameAlreadyStarted;
+            return DurableExecutionStart::NameAlreadyStarted(Some(
+                self.durable_execution_arn(held),
+            ));
         }
         if self.durable_executions.len() >= MAX_DURABLE_EXECUTIONS {
             return DurableExecutionStart::LimitExceeded;
@@ -592,6 +619,12 @@ impl FunctionRecord {
             checkpoint_token: crate::state::mint_checkpoint_token(),
             // Nothing has been checkpointed yet, so no duplicate request can be identified.
             answered_checkpoint: None,
+            // Nor has the run taken any wait for something outside itself, so there is no
+            // callback for a client to signal yet (`crate::state::durable_callbacks`).
+            callbacks: BTreeMap::new(),
+            // And nobody has paused, resumed or deleted it, so the clock owes it none of
+            // those moves (`crate::state::durable_pause`).
+            lifecycle: crate::state::DurableLifecycle::default(),
         };
         // The history opens with the event the start itself is: "The input payload
         // provided for the durable execution" and "the maximum amount of time that the
@@ -923,16 +956,24 @@ impl FunctionRecord {
                 self.resolved_version(version)
                     .unwrap_or_else(|| version.to_string()),
             ),
-            environment: (!config.environment.is_empty()).then(|| EnvironmentResponse {
-                variables: Some(
-                    config
-                        .environment
-                        .iter()
-                        .map(|(name, value)| (name.clone(), value.clone()))
-                        .collect(),
-                ),
-                error: None,
-            }),
+            // `FunctionConfiguration$Environment` reports "the function's environment
+            // variables", which a function HAS exactly when a call configured one: the member
+            // is part of every answer about such a function, carrying the variables it holds —
+            // an empty map for one configured with no variable — and part of no answer about a
+            // function no call ever stated the member for. An explicitly configured empty
+            // environment and no environment at all are therefore told apart by every read.
+            environment: config
+                .environment
+                .as_ref()
+                .map(|variables| EnvironmentResponse {
+                    variables: Some(
+                        variables
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                    ),
+                    error: None,
+                }),
             kms_key_arn: config.kms_key_arn.clone(),
             tracing_config: Some(TracingConfigResponse {
                 mode: Some(config.tracing_mode.clone()),
@@ -948,12 +989,6 @@ impl FunctionRecord {
                     .map(|layer| Layer {
                         arn: Some(layer.arn.clone()),
                         code_size: layer.code_size,
-                        // `UncompressedCodeSize` is the size of that layer version's
-                        // archive once expanded, which is what a client sums its layers'
-                        // sizes over to see how much of Lambda's unzipped-size limit the
-                        // function has left; it is measured off the stored archive when the
-                        // version is attached (`crate::state::FunctionLayer`).
-                        uncompressed_code_size: layer.uncompressed_code_size,
                         ..Layer::default()
                     })
                     .collect()
@@ -1066,6 +1101,12 @@ impl FunctionRecord {
             }),
             capacity_provider_config: config.capacity_provider_config.clone(),
             durable_config: config.durable_config.clone(),
+            // The customer-managed runtime and the accelerator the execution environment
+            // was asked for, as the write that applied this configuration stored them. A
+            // function on a managed runtime and one that asked for no accelerator report
+            // neither member, because neither is configured.
+            runtime_config: config.runtime_config.clone(),
+            accelerator_config: config.accelerator_config.clone(),
             tenancy_config: config.tenancy_config.clone(),
             // "The ARN of the signing profile version" and "The ARN of the signing job" of
             // the deployment package this configuration holds: both are read off the

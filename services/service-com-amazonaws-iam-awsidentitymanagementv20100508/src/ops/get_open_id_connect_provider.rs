@@ -213,6 +213,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
         Ok(GetOpenIDConnectProviderOutput {
+            // "The URL that the IAM OIDC provider resource object is associated with"
+            // (`$Url`): the value the create REGISTERED, scheme-stripped, reported exactly
+            // as the account holds it — the provider's own identity, which its ARN is
+            // derived from and which a token's `iss` claim is compared against. Nothing of
+            // this emulator's own addressing goes into it.
             url: Some(provider.url.clone()),
             client_id_list: Some(provider.client_id_list.clone()),
             thumbprint_list: Some(provider.thumbprint_list.clone()),

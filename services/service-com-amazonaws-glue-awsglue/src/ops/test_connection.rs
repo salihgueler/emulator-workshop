@@ -284,6 +284,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 );
                 match catalog_refusal {
                     None => {}
+                    Some(crate::state::CatalogRefusal::Invalid(message)) => {
+                        return Err(TestConnectionErrorModeled::InvalidInputException(
+                            InvalidInputException {
+                                message: Some(message),
+                                from_federation_source: None,
+                            },
+                        )
+                        .into())
+                    }
                     Some(crate::state::CatalogRefusal::NotFound(message)) => {
                         return Err(TestConnectionErrorModeled::EntityNotFoundException(
                             EntityNotFoundException {
@@ -353,7 +362,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         Err(TestConnectionErrorModeled::InvalidInputException(
             InvalidInputException {
                 message: Some(
-                    crate::state::messages::connection_test_did_not_reach_the_source(
+                    crate::state::messages::connection_did_not_reach_the_source(
                         &connection_type,
                     ),
                 ),

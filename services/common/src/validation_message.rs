@@ -98,7 +98,9 @@
 //! paths, since the same member states its value for one requirement and withholds it for
 //! another. It passes the decision to [`aws_validation_refusal_withholding_violations`],
 //! which asks it about the VIOLATION; that is the only difference between the two, and both
-//! run the one body below.
+//! run the one body below. A service that ALSO quotes a `@pattern` other than
+//! [`crate::validation::unanchored`] passes both of those choices at once to
+//! [`aws_validation_refusal_withholding_violations_with`], which runs that same body.
 //!
 //! One rendering here is not a sentence but an ORDER: [`in_sorted_enum_order`] states an
 //! enumerated type's value set lexicographically, which is how AWS lists it where a model
@@ -938,6 +940,38 @@ pub fn in_member_path_order(violations: &[Violation]) -> Vec<&Violation> {
     ordered
 }
 
+/// The violations of ONE refusal in the order a front door that holds its findings in a HASH
+/// TABLE keyed on the MEMBER PATH states them: by ascending bucket, and within one bucket in
+/// the order they were added.
+///
+/// The third order a refusal's clauses are seen in, beside the walk's own (the input shape's
+/// member order, which [`in_member_path_order`] and this one both replace) and
+/// lexicographic: a layer that collects what it found per member, rather than in a list,
+/// enumerates that table instead. The recorded listing of the six members AWS Backup's
+/// scan-job start requires opens `Value at 'malwareScanner' …; Value at 'recoveryPointArn' …`,
+/// which is neither the model's order (`BackupVaultName` first) nor lexicographic.
+///
+/// The table is the one a map's entries are stated from
+/// ([`crate::submitted_collections::map_entry_table_buckets`],
+/// [`crate::submitted_collections::map_entry_bucket`]): 16 buckets doubling past three
+/// quarters full, and the bucket taken from the shared [`string_hash`] folded by its own high
+/// half. A value SET of an enumerated type sits in a different collection and is ordered by
+/// [`in_hashed_enum_order`] instead, whose recordings show a 32-bucket unfolded table read
+/// backwards; neither order is derived from the other.
+///
+/// STABLE, and over the path alone, so two requirements of ONE member keep the order the walk
+/// collected them in and only the members move. Only the ORDER changes: each clause, its
+/// member path and its requirement stay the framework's.
+#[must_use]
+pub fn in_hashed_member_path_order(violations: &[Violation]) -> Vec<&Violation> {
+    let buckets = crate::submitted_collections::map_entry_table_buckets(violations.len());
+    let mut ordered: Vec<&Violation> = violations.iter().collect();
+    ordered.sort_by_key(|violation| {
+        crate::submitted_collections::map_entry_bucket(&violation.path, buckets)
+    });
+    ordered
+}
+
 /// A service's own statement of the value sets it lists in an order of its own: one row
 /// per enumerated type, holding the values as the MODEL declares them and the values as
 /// the SERVICE states them, in the order it states them.
@@ -1347,9 +1381,8 @@ pub fn map_key_requirements_refusal(
         None => "Value at".to_string(),
     };
     let clause = format!(
-        "{stated_value} '{member_path}' failed to satisfy constraint: Map keys must satisfy \
-         constraint: {}",
-        bracketed_findings(requirements)
+        "{stated_value} '{member_path}' failed to satisfy constraint: {}",
+        map_key_set_requirement(requirements)
     );
     // The ENVELOPE is the framework's too: one placeholder violation about the same
     // member renders it, and that violation's own clause is then swapped for the one
@@ -1521,6 +1554,26 @@ pub fn aws_validation_refusal_withholding_violations(
     withholds_value: impl Fn(&Violation) -> bool,
 ) -> Option<Refused> {
     stated_refusal(refusal, unanchored, withholds_value)
+}
+
+/// [`aws_validation_refusal_withholding_violations`], with the `@pattern` rendering chosen by
+/// the caller too — the one entry point taking a VIOLATION-keyed value half and a rendering
+/// at once.
+///
+/// A service needs it when its recordings show BOTH of those: the value withheld for a whole
+/// constraint CLASS, which no set of member paths expresses, and a `@pattern` requirement
+/// quoted other than [`unanchored`] — the model's own text for an expression that anchors its
+/// own BRANCHES ([`crate::validation::unanchored_keeping_inner_anchors`]) is one such
+/// rendering. `withholds_value` is asked about each violation as it will be STATED, its
+/// `@pattern` requirement already requoted by `quote_pattern`, and everything neither choice
+/// covers is the same [`stated_refusal`] body every other entry point here runs, so no
+/// combination of the two can drift into a second envelope.
+pub fn aws_validation_refusal_withholding_violations_with(
+    refusal: &Refusal,
+    quote_pattern: impl Fn(&str) -> String,
+    withholds_value: impl Fn(&Violation) -> bool,
+) -> Option<Refused> {
+    stated_refusal(refusal, quote_pattern, withholds_value)
 }
 
 /// [`aws_validation_refusal_withholding`], with the `@pattern` rendering chosen by the
@@ -2156,12 +2209,30 @@ const MAP_VALUE_SET_OPEN: &str = "Map value must satisfy constraint: [";
 /// [`element_constraint_set`] reads off the model — in the order the clause states them.
 ///
 /// THE HOME for this sentence, under the same rule as [`element_set_requirement`]:
-/// `sagemaker-sagemaker`, `aiops-aiops` and `pipes-pipes` each carry their own inlined copy,
-/// written before this module had one, and are to be MIGRATED onto this one rather than
-/// copied again.
+/// `sagemaker-sagemaker` and `pipes-pipes` each carry their own inlined copy, written before
+/// this module had one, and are to be MIGRATED onto this one rather than copied again.
 #[must_use]
 pub fn map_value_set_requirement(requirements: &[String]) -> String {
     format!("{MAP_VALUE_SET_OPEN}{}]", requirements.join(", "))
+}
+
+/// What a clause opens the KEY shape's constraint set with, when the set is stated at the
+/// MAP member whose keys it is about — the key counterpart of [`MAP_VALUE_SET_OPEN`].
+const MAP_KEY_SET_OPEN: &str = "Map keys must satisfy constraint: [";
+
+/// The requirement a clause states at a MAP member for a constraint its KEYS broke: the key
+/// shape's whole declared set, nested inside `Map keys must satisfy constraint: [ … ]`.
+///
+/// THE HOME for this sentence, for the reason [`map_value_set_requirement`] is the home for
+/// the value one: [`map_key_requirements_refusal`] states a whole refusal around it, while a
+/// service that states its own clauses — one whose dialect this module's whole-refusal entry
+/// points do not cover — needs the requirement half on its own, and the two cannot be allowed
+/// to word one constraint set two ways. `requirements` are the key shape's requirement
+/// sentences ([`requirement`] over the constraints it declares), in the order the clause
+/// states them.
+#[must_use]
+pub fn map_key_set_requirement(requirements: &[String]) -> String {
+    format!("{MAP_KEY_SET_OPEN}{}]", requirements.join(", "))
 }
 
 /// The ONE body behind both grouped entry points: the framework's envelope over the

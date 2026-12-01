@@ -138,7 +138,11 @@ pub struct RegistryReference {
 impl RegistryReference {
     /// The `ImageIdentifier` this reference resolves through, which is the identifier
     /// `BatchGetImage` would carry for the same pull.
-    fn identifier(&self) -> ImageIdentifier {
+    ///
+    /// Reachable inside this store, so a sibling reading of a reference resolves it exactly
+    /// as the pull does ([`super::image_program`]) rather than assembling an identifier of
+    /// its own.
+    pub(in crate::state) fn identifier(&self) -> ImageIdentifier {
         ImageIdentifier {
             image_digest: self.digest.clone(),
             image_tag: self.tag.clone(),
@@ -233,6 +237,16 @@ impl PullPlane {
             registry: service_state(engine),
             identities: iam_store::service_state(engine),
         }
+    }
+
+    /// This registry's store, for a sibling reading that answers out of it
+    /// ([`super::image_program`]) — the SAME store a pull decided through this plane
+    /// resolves against, so the two cannot answer about different registries.
+    pub(in crate::state) fn registry_store(
+        &self,
+    ) -> Option<&::engine::ServiceState<ComAmazonawsEcrAmazonec2containerregistryV20150921State>>
+    {
+        self.registry.as_ref()
     }
 
     /// [`serve_reference_pull`], decided from these stores.

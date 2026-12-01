@@ -52,7 +52,11 @@
 //! you set BatchSize to a value greater than 10, you must set
 //! MaximumBatchingWindowInSeconds to at least 1" — is decided against the values in force
 //! after this update, so a mapping on a queue is never left with a batch it has no window to
-//! gather (see [`crate::state::queue_batch_window_refusal`]).
+//! gather (see [`crate::state::queue_batch_window_refusal`]). And the `KMSKeyArn` in force
+//! after the update is the customer managed key the criteria in force after it are sealed
+//! under, which Lambda opens again as its own service principal: a key whose policy withholds
+//! that use is refused with that same modelled 400 and the mapping keeps the key and criteria
+//! it had (see [`crate::state::filter_criteria_key_denial`]).
 //!
 //! A setting whose own documentation gives an EMPTY value a meaning is read that way rather
 //! than stored as it arrived: "To delete the filter criteria, specify an empty FilterCriteria
@@ -96,9 +100,12 @@
 //!
 //! An update is also what RESUMES polling, or re-targets it onto another queue, so it arms
 //! the mapping's own poller exactly as the create does
-//! ([`crate::state::drive_sqs_pollers`]); a poller reads only while its mapping reports
+//! ([`crate::state::drive_sqs_pollers`], [`crate::state::drive_mq_pollers`],
+//! [`crate::state::drive_kafka_pollers`]); a poller reads only while its mapping reports
 //! `Enabled` at the instant of each pass, so a mapping this call paused stops being polled
-//! when the clock settles it into `Disabled`, and its poller stands down.
+//! when the clock settles it into `Disabled`, and its poller stands down — and, for a mapping
+//! on an Amazon MSK cluster, leaves the consumer group it was reading as, keeping the offsets
+//! it committed so the resumed poller reads on from them.
 //!
 //! ## Shape of an operation
 //!
@@ -573,6 +580,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_parameter(message.to_string()));
         }
 
+        // And the KEY those criteria are sealed under is held to exactly what the create's is:
+        // Lambda opens an encrypted mapping's criteria under its own service principal, which
+        // holds no identity-based policies, so a key whose own policy withholds that use is
+        // refused rather than stored over the key the mapping had (see
+        // [`crate::state::filter_criteria_key_denial`]). Both halves are the values in force
+        // AFTER this update — what this request states for each, and the stored value for the
+        // half it leaves alone — because that pair is what the criteria would be sealed under.
+        if let Some(message) = store
+            .event_source_mappings
+            .get(&input.uuid)
+            .and_then(|record| {
+                crate::state::filter_criteria_key_denial(
+                    &*self.engine,
+                    &region,
+                    input
+                        .kms_key_arn
+                        .as_deref()
+                        .or(record.kms_key_arn.as_deref()),
+                    input
+                        .filter_criteria
+                        .as_ref()
+                        .or(record.filter_criteria.as_ref()),
+                    &record.arn,
+                )
+            })
+        {
+            return Err(invalid_parameter(message.to_string()));
+        }
+
         // And the pair `BatchSize`'s own related setting binds is held to the same rule a
         // create is, against the values in force AFTER this update: what this request states
         // for each half, and the stored value for the half it leaves alone (see
@@ -805,16 +841,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let reported = event_source_mapping_configuration(record.reported());
 
         // An update may be what ENABLES a mapping, or what re-targets it onto another queue
-        // or function, so it arms the pollers exactly as the create does — the queue loop,
-        // the reader of a broker's queue, and this mapping's own reader of a Kinesis data
-        // stream's shards, each of which decides for itself whether it has anything to do (a
-        // mapping that already had a reader keeps the one it has: the claim keeps a second
-        // from starting). The store's lock is released first, because each poller takes it
-        // itself.
+        // or function, so it arms the pollers exactly as the create does, through the one call
+        // that arms them ([`crate::state::arm_mapping_pollers`]): each reader decides for
+        // itself whether it has anything to do, and a mapping that already had a reader keeps
+        // the one it has (the claim keeps a second from starting). The store's lock is
+        // released first, because each poller takes it itself.
         drop(store);
-        crate::state::drive_sqs_pollers(ctx, &self.engine);
-        crate::state::drive_mq_pollers(ctx, &self.engine);
-        crate::state::event_source_poller::drive_mapping(ctx, &self.engine, &input.uuid);
+        crate::state::arm_mapping_pollers(ctx, &self.engine);
 
         Ok(reported)
     }

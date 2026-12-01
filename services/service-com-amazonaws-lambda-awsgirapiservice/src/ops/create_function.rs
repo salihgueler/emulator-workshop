@@ -352,51 +352,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
-        // IAM decides this call before the service looks at what it asks for: the action is
-        // this operation's own name under this service's prefix, and the resource is the
-        // function this create is ABOUT TO create, which is the resource such a call names
-        // (`crate::state::caller_authorization`). The request also publishes the condition keys
-        // the values ABOUT it carry: the configuration its own `CodeSigningConfigArn` member
-        // asks for, and the key's ABSENCE when it asks for none, since the member is optional
-        // and that absence is a fact about the request (see
-        // [`crate::state::code_signing_conditions`]); and the network placement its own
-        // `VpcConfig` asks for — the groups and subnets it names, and the VPC those subnets
-        // belong to (see [`crate::state::vpc_conditions`]). So a grant narrowed to an approved
-        // configuration, or to approved security groups, subnets or VPC, covers only the
-        // creates that ask for them. A caller the documents in force
-        // do not allow is refused 403 `AccessDeniedException` here, so nothing is created.
-        // Taken before this service's store is locked, which is the lock order the gate
-        // documents, and before the name is resolved, which is the order AWS decides in: the
-        // IAM layer sits in front of the service's own reading of the request, so a caller the
-        // documents do not allow learns nothing about what this account holds and nothing
-        // about whether the name it sent is one this service would have accepted. A value that
-        // addresses no function of this endpoint therefore has no ARN to be judged on and is
-        // decided against the any-resource wildcard, exactly as IAM writes the resource of
-        // such a request (`crate::state::invoke_authorization::ANY_RESOURCE`).
-        let mut request_conditions =
-            crate::state::code_signing_config_conditions(input.code_signing_config_arn.as_deref());
-        request_conditions.extend(crate::state::vpc_config_conditions(
-            &*self.engine,
-            input.vpc_config.as_ref(),
-        ));
-        let published_keys: Vec<&str> = crate::state::CODE_SIGNING_CONFIG_CONDITION_KEYS
-            .iter()
-            .chain(crate::state::VPC_CONFIG_CONDITION_KEYS)
-            .copied()
-            .collect();
-        crate::state::authorize_caller_with_conditions(
-            &*self.engine,
-            ctx,
-            Self::NAME,
-            &crate::state::invoke_authorization::addressed_resource(
-                &crate::state::request_region(ctx),
-                &input.function_name,
-                None,
-            ),
-            &request_conditions,
-            &published_keys,
-        )?;
-
+        // IAM has already decided this call: it is served behind this service's front-door
+        // gate (`crate::service::control_plane_authorization`), which judges it against the
+        // function this create is ABOUT TO create and the condition keys the values ABOUT the
+        // request carry — the configuration its `CodeSigningConfigArn` asks for and the
+        // placement its `VpcConfig` asks for — so a caller the documents in force do not allow
+        // never reaches this handler and nothing is created for it.
         let reference = crate::state::parse_function_reference(&input.function_name)
             .ok_or_else(|| invalid_parameter(format!(
                 "1 validation error detected: Value '{}' at 'functionName' failed to satisfy \
@@ -460,6 +421,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .iter()
                 .flat_map(|tags| tags.iter().map(|(key, value)| (key.as_str(), value.as_str()))),
         ) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
+        // "Environment variables that are accessible from function code during execution":
+        // the `@pattern` the key shape of that map declares is the one constraint of this
+        // request no walk ahead of this handler applies (see
+        // [`crate::state::environment_key_shape_refusal`]), so it is applied here, the way
+        // the tag keys above are — on the REQUEST, before anything is created, and answered
+        // the way the framework's own constraint walk answers a value outside a shape.
+        if let Some(message) =
+            crate::state::environment_key_shape_refusal(input.environment.as_ref())
+        {
             return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
@@ -703,6 +676,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // The references that configuration NAMES, resolved against the account's EC2
+        // inventory before anything is created: Lambda has to READ those resources from EC2
+        // to create an interface in them, so a reference EC2 refuses to read is a permanent
+        // input error and the refusal relays EC2's own answer — the same reading
+        // `UpdateFunctionConfiguration` makes of a configuration applied later (see
+        // [`crate::state::vpc_references`], including the case that resolves nothing and
+        // refuses nothing).
+        if let Some(vpc_config) = input.vpc_config.as_ref() {
+            if let Some(message) =
+                crate::state::unresolvable_vpc_config(&*self.engine, &region, vpc_config)
+            {
+                return Err(invalid_parameter(message));
+            }
+        }
+
         // "To connect a function to a VPC, Lambda creates an elastic network interface for
         // each subnet in your function's VPC configuration" (`VpcConfig`) — created by Lambda
         // acting as the function's OWN execution role, so a function whose role could never
@@ -871,7 +859,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The environment variables read above, answered HERE with every other refusal, so
         // that nothing below it can turn the request away.
+        //
+        // The configuration carries an environment exactly when the request STATED the
+        // member: a create that stated one naming no variable asks for a function configured
+        // with an environment of no variables, which is not the same configuration as a
+        // create that stated no environment at all, so the two are stored differently and
+        // read back differently.
         let environment = requested_environment.map_err(invalid_parameter)?;
+        let environment = input.environment.as_ref().map(|_| environment);
 
         // "To connect a function to a VPC, Lambda creates an elastic network interface for
         // each subnet in your function's VPC configuration": the attachment IS those
@@ -948,6 +943,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 input.durable_config.as_ref(),
             ),
             tenancy_config: input.tenancy_config.clone(),
+            // The customer-managed runtime and the accelerator the request asked the
+            // execution environment for, kept as the caller stated them: both are
+            // optional, so a request that named neither leaves the function with neither.
+            runtime_config: input.runtime_config.clone(),
+            accelerator_config: input.accelerator_config.clone(),
             signing_profile_version_arn: package_signature
                 .as_ref()
                 .map(|signature| signature.profile_version_arn.clone()),
@@ -1115,6 +1115,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (see `crate::state::concurrency_metering`).
         drop(store);
         crate::state::drive_concurrency_metering(&self.engine);
+        // The function is `Pending` until its provisioning is done, and what Lambda
+        // provisions in that window is the EXECUTION ENVIRONMENT its first invocation runs in
+        // — so one is stood up here rather than on that invocation's path
+        // (see `crate::state::execution::warm_pool::provision`). It is built on a thread of
+        // its own and this call waits for none of it.
+        crate::state::execution::warm_pool::provision(input.runtime.as_deref());
         Ok(created)
     }
 }

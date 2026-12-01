@@ -28,6 +28,13 @@ pub const FLEET_STATE_ACTIVE: &str = "active";
 /// first move, so the two cannot disagree about which fleets still owe it.
 pub const FLEET_STATE_SUBMITTED: &str = "submitted";
 
+/// The `termination` member of
+/// [`crate::ops::types::FLEET_EXCESS_CAPACITY_TERMINATION_POLICY_VALUES`]: running instances
+/// ARE terminated when the fleet's target capacity is decreased below its current size, which
+/// is the policy a fleet that asks for none is managed under — the effective policy the
+/// recorded `DescribeFleets` of a fleet created without one reports.
+pub const FLEET_EXCESS_CAPACITY_TERMINATION_POLICY_TERMINATION: &str = "termination";
+
 /// The `fulfilled` member of [`FLEET_ACTIVITY_STATUS_VALUES`]: "`fulfilled` when the fleet
 /// size meets or exceeds target capacity" (`FleetData$ActivityStatus`).
 pub const FLEET_ACTIVITY_STATUS_FULFILLED: &str = "fulfilled";
@@ -123,6 +130,11 @@ pub struct FleetRecord {
     /// [`ComAmazonawsEc2Amazonec2State::materialize_due_fleets`] is the one place a move is
     /// applied.
     pub pending: Option<FleetTransition>,
+    /// The events this fleet has been through, in the order they were recorded — what
+    /// `DescribeFleetHistory` reports. Each event ([`FleetHistoryEvent`]) is recorded at the
+    /// instant it happened, by the writer that made it happen, so a report of the history
+    /// derives nothing and writes nothing.
+    pub history: Vec<FleetHistoryEvent>,
 }
 
 /// The move the clock owes one EC2 Fleet: a [`ClockTransition`] to the `FleetStateCode`
@@ -147,8 +159,8 @@ impl FleetRecord {
         self.fleet.fleet_state.as_deref().unwrap_or_default()
     }
 
-    /// Apply what the clock owes this fleet: the state move that has fallen due, and the
-    /// activity status that move leaves the fleet reporting.
+    /// Apply what the clock owes this fleet: the state move that has fallen due, the event that
+    /// move is, and the activity status it leaves the fleet reporting.
     ///
     /// Owed to the CLOCK rather than to a caller — the move was due at this instant whether
     /// or not anybody called — so a reporting operation may apply it.
@@ -169,10 +181,15 @@ impl FleetRecord {
             .as_ref()
             .filter(|pending| now >= pending.due_at)
             .filter(|pending| pending.to != FLEET_STATE_DELETED || !running_instances)
-            .map(|pending| pending.to);
-        if let Some(to) = due {
+            .map(|pending| (pending.to, pending.at));
+        if let Some((to, at)) = due {
             self.fleet.fleet_state = Some(to.to_string());
             self.pending = None;
+            // A change in the status of the fleet is an event of its history, recorded at the
+            // instant the change FELL DUE rather than the instant somebody read it — the state
+            // changed when the move fell due. Its sub type is the state word the fleet entered,
+            // which is what `EventInformation$EventSubType` publishes for a fleet change.
+            self.history.push(fleet_change_event(to, at));
         }
         // "For fleets of type `instant`, the status is `fulfilled` after all requests are
         // placed, regardless of whether target capacity is met (this is the only possible
@@ -418,6 +435,22 @@ impl ComAmazonawsEc2Amazonec2State {
             return None;
         }
         self.add_stored_bytes(charge);
+        // The first event of every fleet's history is the state this write put it in, and the
+        // instances the write PLACED are a launch each: "instances are launched immediately if
+        // there is available capacity" (`CreateFleet`), so both happened at the instant the
+        // fleet was created. The state word is resolved back to the modelled catalog, so only a
+        // modelled word reaches the history.
+        let mut history: Vec<FleetHistoryEvent> = fleet_state_word(fleet.fleet_state.as_deref().unwrap_or_default())
+            .map(|state| fleet_change_event(state, spec.create_time))
+            .into_iter()
+            .collect();
+        history.extend(spec.instances.iter().map(|placed| {
+            fleet_instance_change_event(
+                EVENT_SUB_TYPE_LAUNCHED,
+                &placed.instance_id,
+                spec.create_time,
+            )
+        }));
         self.fleets.insert(
             fleet_id.clone(),
             FleetRecord {
@@ -430,6 +463,7 @@ impl ComAmazonawsEc2Amazonec2State {
                 fleet,
                 instances: spec.instances,
                 pools: spec.pools,
+                history,
             },
         );
         Some(fleet_id)
@@ -621,11 +655,23 @@ pub fn unsupported_operation<E>(message: impl Into<String>) -> Scaffolded<E> {
 /// answered with and nothing else uses it.
 pub const INVALID_PARAMETER_COMBINATION_EXCEPTION: &str = "InvalidParameterCombinationException";
 
-/// EC2's sentence for that override, which carries no variable part: it names the two members
-/// and what to do about them, whichever fleet API the override was sent to.
-pub const INSTANCE_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE: &str =
+/// The SPOT FLEET surface's sentence for that override, which carries no variable part: it
+/// names the two members and what to do about them.
+///
+/// The second mention of the instance-type member is spelled as the two words "Instance Type"
+/// here. That is not a typo of the member name: the recorded refusal of an override carrying
+/// both members differs per API in BOTH the code and this one spelling, so each surface keeps
+/// the sentence it is answered with ([`CREATE_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE`]
+/// is the EC2 Fleet surface's, where it is one word).
+pub const SPOT_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE: &str =
     "You can specify either InstanceRequirements or InstanceType, but not both. Remove either \
      InstanceRequirements or Instance Type, and try again.";
+
+/// The EC2 FLEET surface's sentence for that same override: the same refusal, worded with the
+/// instance-type member spelled as the API spells it.
+pub const CREATE_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE: &str =
+    "You can specify either InstanceRequirements or InstanceType, but not both. Remove either \
+     InstanceRequirements or InstanceType, and try again.";
 
 /// Refuse a launch template override that carries both an instance type and a set of instance
 /// requirements: HTTP 400 [`INVALID_PARAMETER_COMBINATION_EXCEPTION`].
@@ -634,13 +680,30 @@ pub const INSTANCE_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE: &str =
 /// (`LaunchTemplateOverrides$InstanceRequirements`, and the same note on
 /// `FleetLaunchTemplateOverridesRequest$InstanceRequirements`): the two members are two ways of
 /// saying which instance type a pool launches, so an override carrying both describes its pool
-/// twice. The ONE place that rule lives, so every fleet API that takes launch template
-/// overrides refuses it with one code and one sentence.
+/// twice. WHICH code and WHICH wording carry that refusal is a fact of the API the override was
+/// sent to, recorded per API — this is the Spot Fleet surface's, and
+/// [`create_fleet_requirements_with_instance_type`] is the EC2 Fleet surface's.
 pub fn instance_requirements_with_instance_type<E>() -> Scaffolded<E> {
     Scaffolded::service_error(
         INVALID_PARAMETER_COMBINATION_EXCEPTION,
         400,
-        INSTANCE_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE,
+        SPOT_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE,
+    )
+}
+
+/// Refuse that same override the way the EC2 FLEET surface answers it: HTTP 400
+/// [`INVALID_PARAMETER_VALUE`], with
+/// [`CREATE_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE`].
+///
+/// `CreateFleet`'s recorded refusal of an override carrying both members answers EC2's own
+/// parameter-value code rather than the `…Exception` spelling the Spot Fleet surface answers
+/// ([`instance_requirements_with_instance_type`]), so a client branching on
+/// `InvalidParameterValue` reads the EC2 Fleet refusal as the fixable request error it is.
+pub fn create_fleet_requirements_with_instance_type<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PARAMETER_VALUE,
+        400,
+        CREATE_FLEET_REQUIREMENTS_WITH_INSTANCE_TYPE_MESSAGE,
     )
 }
 

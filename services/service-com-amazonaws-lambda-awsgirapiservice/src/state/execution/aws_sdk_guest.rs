@@ -58,6 +58,15 @@
 //!   sends a request with `urllib3.PoolManager()` — which is how AWS's own documented
 //!   custom-resource response code answers CloudFormation — reaches this emulator over the
 //!   same seam the standard library's own client rides.
+//! * The SDK is an INSTALLATION rather than two packages, so the distributions that
+//!   installation requires are on the import path beside it — the HTTP client above and the
+//!   managed transfer library the SDK's own S3 customizations import ([`s3transfer`]) and the
+//!   query language its data-driven interfaces are written over ([`jmespath`]) and the date and
+//!   time library every timestamp of the wire is read with ([`dateutil`]). A
+//!   managed runtime preinstalls all of them, which is what lets a deployment package bundle
+//!   the SDK itself and still import: the package's own copy of `boto3` or `botocore` wins
+//!   over the runtime's, while a dependency it did not bundle resolves from the runtime behind
+//!   it.
 //! * The SDK reports the GENERATION it implements, under the names the SDK reports its own
 //!   version under (`boto3.__version__`, `botocore.__version__`), because a handler that logs
 //!   or branches on the SDK it was given reads them. No release of the published SDK is here
@@ -75,7 +84,13 @@
 //!   travels as the base64 text an AWS JSON protocol carries it
 //!   as, in both directions, and `bytes` a handler passes are encoded to it. A `datetime`
 //!   a handler passes for a timestamp member travels as the seconds since the epoch that
-//!   same protocol carries a timestamp as, whether or not it carries a zone of its own.
+//!   same protocol carries a timestamp as, whether or not it carries a zone of its own. A
+//!   member of an ANSWER the called service's model types as a timestamp is handed back the
+//!   other way: the SDK materialises the epoch seconds the protocol carried into a `datetime`
+//!   in UTC, because that is what a client gives a caller for one, so a handler formats,
+//!   compares and does date arithmetic on it. WHICH of
+//!   an answer's values those are is the called service's own model's to say
+//!   ([`super::blob_members`]), read by the host beside the blob members.
 //! * A client is built with the CONFIGURATION the SDK's own `botocore.config.Config`
 //!   carries, whose options and defaults are the SDK's: the Region it names is the one the
 //!   client's calls are made in, and an option name the SDK does not have is refused the way
@@ -88,6 +103,13 @@
 //!   as the SDK refuses it (`PartialCredentialsError`). The signature itself is still host
 //!   code's ([`super::aws_api`]): what the guest hands over is the key it holds, never the
 //!   invocation's own.
+//! * `session.get_credentials()` resolves the SDK's DEFAULT credential chain for a session
+//!   built with no credentials of its own, which in a Lambda execution environment is the
+//!   three reserved credential variables the runtime exported — the TEMPORARY credentials of
+//!   the session of the function's execution role, session token included
+//!   ([`BOTOCORE_CREDENTIALS_SOURCE`]). That is the credential the SDK signs with, so what a
+//!   handler reads back is the identity its own calls speak for; an environment holding none
+//!   resolves to no credential at all, which is what the SDK's own chain answers then.
 //! * A member of an ANSWER that carries an object's own bytes — `GetObject`'s `Body` — is
 //!   handed over as `botocore.response.StreamingBody`, the stream the SDK's own client
 //!   answers with, so a handler reads it with `read()`; which members those are is named by
@@ -104,6 +126,10 @@ use super::package::PackageModule;
 /// marshalling between a plain Python value and an attribute value.
 mod dynamodb;
 
+/// Amazon S3's resource interface: the service resource, its buckets, their objects and the
+/// collections those are reached through.
+mod s3_resource;
+
 /// The paginator a client answers with for a paginated operation.
 mod paginator;
 
@@ -112,6 +138,18 @@ mod waiter;
 
 /// The HTTP client the SDK is built on, which a managed runtime ships beside it.
 mod urllib3;
+
+/// The managed transfer library the SDK's own S3 customizations are built on, which the same
+/// installation carries.
+mod s3transfer;
+
+/// The query language the SDK's own data-driven interfaces are written over, which the same
+/// installation carries.
+mod jmespath;
+
+/// The date and time library every timestamp of the wire is read with, which the same
+/// installation carries.
+mod dateutil;
 
 /// The modules this runtime puts on a Python handler's import path, as the SDK it ships.
 ///
@@ -133,12 +171,18 @@ pub fn runtime_modules() -> Vec<PackageModule> {
         ("botocore/client.py", BOTOCORE_CLIENT_SOURCE),
         ("boto3/__init__.py", BOTO3_SOURCE),
         ("boto3/session.py", BOTO3_SESSION_SOURCE),
+        ("boto3/resources/__init__.py", BOTO3_RESOURCES_SOURCE),
+        ("boto3/resources/base.py", BOTO3_RESOURCES_BASE_SOURCE),
     ]
     .into_iter()
     .chain(paginator::modules())
     .chain(waiter::modules())
     .chain(dynamodb::modules())
+    .chain(s3_resource::modules())
     .chain(urllib3::modules())
+    .chain(s3transfer::modules())
+    .chain(jmespath::modules())
+    .chain(dateutil::modules())
     .map(|(path, source)| PackageModule {
         path: path.to_string(),
         source: source.to_string(),
@@ -592,33 +636,73 @@ class StreamingBody:
         return False
 "#;
 
-/// `botocore.credentials`: the handle on the invocation's credentials.
+/// `botocore.credentials`: the credentials the SDK's DEFAULT chain resolves inside a run.
 ///
-/// A handler that signs a request of its own asks the session for its credentials and hands
-/// them to [`BOTOCORE_AUTH_SOURCE`]'s signer. What it gets is a HANDLE and not a credential:
-/// the signature is put on by host code with a credential this runtime never hands the
-/// guest, so there is nothing secret here to read — and nothing is invented either, so a
-/// handler that reads `access_key` finds no key rather than one that signs nothing.
+/// An SDK's default credential chain reads the credentials of the environment it runs in, and
+/// in a Lambda execution environment those are the three reserved variables the runtime
+/// exported for the session of the function's execution role ([`super::runtime_environment`]).
+/// So a handler that asks the session for its credentials — to read its own identity, or to
+/// hand them to [`BOTOCORE_AUTH_SOURCE`]'s signer — is answered with exactly those three
+/// values, and an environment holding none resolves to no credential at all rather than to an
+/// empty one.
+///
+/// The signature of a CALL is still put on by host code ([`super::aws_api`]): what the chain
+/// answers here is the credential the run was given, not a second one minted for the guest.
 const BOTOCORE_CREDENTIALS_SOURCE: &str = r#"
-"""The invocation's credentials, which the handler holds no copy of."""
+"""The credentials the SDK's default chain resolves for this invocation."""
+
+# The provider name a credential resolved from the environment carries, and the one a
+# credential handed to the client itself carries.
+_ENVIRONMENT_METHOD = "env"
+_EXPLICIT_METHOD = "explicit"
+
+# The three reserved variables a managed runtime exports the invocation's own credentials in
+# (the Lambda Developer Guide's reserved runtime environment variables), which is where the
+# default chain reads them.
+_ACCESS_KEY_VARIABLE = "AWS_ACCESS_KEY_ID"
+_SECRET_KEY_VARIABLE = "AWS_SECRET_ACCESS_KEY"
+_SESSION_TOKEN_VARIABLE = "AWS_SESSION_TOKEN"
 
 
 class Credentials:
-    """A handle on the credentials this invocation's calls are signed with.
+    """One credential the SDK signs with: an access key, its secret and a session token.
 
-    The host signs those calls (see `botocore.auth`), so no access key, secret or session
-    token of the invocation is readable here.
+    A credential resolved from the environment is the TEMPORARY credential of the session of
+    the function's execution role, so it carries a session token; one a handler built itself
+    carries whatever it was given. The secret is never used to sign in this runtime — the host
+    signs every call (see `botocore.auth`) — so what is held here is only what the run was
+    already given in its own environment.
     """
 
-    method = "lambda-runtime"
-
-    def __init__(self, access_key=None, secret_key=None, token=None):
+    def __init__(self, access_key=None, secret_key=None, token=None, method=None):
         self.access_key = access_key
         self.secret_key = secret_key
         self.token = token
+        self.method = _EXPLICIT_METHOD if method is None else method
 
     def get_frozen_credentials(self):
         return self
+
+
+def resolve_environment_credentials():
+    """What the DEFAULT credential chain resolves in this execution environment.
+
+    The run's own environment, which is all a handler has: the three reserved variables the
+    runtime exported. `None` where it holds no credential — a key without its secret is not
+    one — which is what the chain answers when nothing resolves.
+    """
+    import os
+
+    access_key = os.environ.get(_ACCESS_KEY_VARIABLE)
+    secret_key = os.environ.get(_SECRET_KEY_VARIABLE)
+    if not access_key or not secret_key:
+        return None
+    return Credentials(
+        access_key=access_key,
+        secret_key=secret_key,
+        token=os.environ.get(_SESSION_TOKEN_VARIABLE) or None,
+        method=_ENVIRONMENT_METHOD,
+    )
 "#;
 
 /// `botocore.awsrequest`: the request a handler builds to sign and send itself.
@@ -714,14 +798,22 @@ class SigV4QueryAuth(SigV4Auth):
 const BOTOCORE_SESSION_SOURCE: &str = r#"
 """The botocore session a handler asks for its credentials or a client."""
 
-from botocore.credentials import Credentials
+from botocore.credentials import resolve_environment_credentials
 
 
 class Session:
     def __init__(self, **_ignored):
-        self._credentials = Credentials()
+        self._credentials = None
 
     def get_credentials(self):
+        """The credentials this session resolves, as the SDK's default chain resolves them.
+
+        A session built by a handler names none of its own, so what it answers is what the
+        execution environment holds: the session of the function's execution role. `None`
+        where nothing resolves, which is what the SDK's own chain answers then.
+        """
+        if self._credentials is None:
+            self._credentials = resolve_environment_credentials()
         return self._credentials
 
     def get_scoped_config(self):
@@ -971,30 +1063,77 @@ def _copy_source(value):
     return rendered
 
 
-def _materialise_bytes(document, path):
-    """Replace the value `path` reaches with the bytes its base64 text carries.
+def _materialise(document, path, convert):
+    """Replace the value `path` reaches with what `convert` makes of it.
 
     `path` is the object keys and list indices that reach one value from the root of the
-    answer's document, as the runtime read them out of the called operation's own model: a
-    JSON protocol carries a blob as base64 text, and what the SDK gives a caller is the
-    bytes. A path the document does not hold, or a value that is not that text, is left
-    exactly as it arrived.
+    answer's document, as the runtime read them out of the called operation's own model. A
+    path the document does not hold, and a value `convert` answers nothing for, are left
+    exactly as they arrived.
     """
+    if not path:
+        return
     held = document
     for step in path[:-1]:
         try:
             held = held[step]
         except (KeyError, IndexError, TypeError):
             return
-    if not path:
-        return
     last = path[-1]
     try:
         carried = held[last]
     except (KeyError, IndexError, TypeError):
         return
+    replaced = convert(carried)
+    if replaced is not None:
+        held[last] = replaced
+
+
+def _bytes_of(carried):
+    """The BYTES the base64 text of a blob carries, which is what the SDK gives a caller for a
+    blob member: a JSON protocol has no byte type, so one travels as that text. A value that is
+    not text is left as it arrived.
+    """
     if isinstance(carried, str):
-        held[last] = base64.b64decode(carried)
+        return base64.b64decode(carried)
+    return None
+
+
+def _instant_of(carried):
+    """The native `datetime` an SDK gives a caller for a member its service's model types as a
+    timestamp, which is what a handler reads `.isoformat()`, `.timestamp()` and the arithmetic
+    of a date off.
+
+    A JSON protocol carries a timestamp as the seconds since the epoch — whole or fractional —
+    and the SDK reports one in UTC, as this SDK's own date and time library spells that zone;
+    the fraction is kept to the microsecond a `datetime` holds. A member whose own trait states
+    the ISO text instead carries that text, which is parsed the way the SDK parses it. A value
+    in neither form — and a boolean, which is not a number here however Python types it — is
+    left exactly as it arrived rather than reported as an instant nothing answered. So is a
+    number no instant can be built from: an epoch beyond what a `datetime` holds is reported as
+    the number the answer carried rather than as a failure of the call that answered it.
+    """
+    import datetime
+
+    from dateutil.tz import tzutc
+
+    if isinstance(carried, bool):
+        return None
+    if isinstance(carried, (int, float)):
+        try:
+            return datetime.datetime(1970, 1, 1, tzinfo=tzutc()) + datetime.timedelta(
+                microseconds=round(carried * 1000000)
+            )
+        except (ValueError, OverflowError, OSError):
+            return None
+    if isinstance(carried, str):
+        from dateutil.parser import parse
+
+        try:
+            return parse(carried)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
 
 
 def _error_shape(error_type, document):
@@ -1283,16 +1422,39 @@ class Client:
     def close(self):
         return None
 
+    def _transfer_manager(self, Config):
+        """The manager one of this client's managed transfers is run by.
+
+        A transfer is not an operation: the SDK performs each of them through the managed
+        transfer library ([`boto3.s3.transfer`]), which is what decides the CALLS one makes —
+        one `PutObject` or `GetObject` for an object inside the configured threshold, and the
+        parts of a multipart upload for one over it. Imported here rather than at module
+        scope, like the paginator above: a handler that transfers nothing pays nothing for the
+        library.
+        """
+        from boto3.s3.transfer import create_transfer_manager
+
+        return create_transfer_manager(self, Config)
+
+    @staticmethod
+    def _transfer_subscribers(Callback):
+        """The subscribers a caller's own progress callback is told of a transfer through."""
+        if Callback is None:
+            return None
+        from boto3.s3.transfer import ProgressCallbackInvoker
+
+        return [ProgressCallbackInvoker(Callback)]
+
     def _transfer_upload_fileobj(
         self, Fileobj, Bucket, Key, ExtraArgs=None, Callback=None, Config=None
     ):
         """`upload_fileobj`: "Upload a file-like object to S3."
 
-        The object is read from where it stands ([`_file_like_bytes`]) and written with one
-        `PutObject`, carrying every member `ExtraArgs` names ("Extra arguments that may be
-        passed to the client operation") — which is how a transfer states the object's
-        `ContentType`, its metadata or its encryption. `Callback` is told how many bytes were
-        transferred, as a transfer's progress callback is.
+        The object is read from where it stands and sent through the managed transfer
+        ([`_transfer_manager`]), carrying every member `ExtraArgs` names ("Extra arguments
+        that may be passed to the client operation") — which is how a transfer states the
+        object's `ContentType`, its metadata or its encryption. `Callback` is told how many
+        bytes were transferred, as a transfer's progress callback is.
 
         "The file-like object must be in binary mode": the transfer itself checks that the
         value it was handed is one it can read, before it reads anything, and says which
@@ -1300,14 +1462,10 @@ class Client:
         """
         if not callable(getattr(Fileobj, "read", None)):
             raise ValueError("Fileobj must implement read")
-        carried = _file_like_bytes(Fileobj)
-        if carried is None:
-            raise ParamValidationError(report=_blob_type_report("Fileobj", Fileobj))
-        parameters = dict(ExtraArgs or {})
-        parameters.update(Bucket=Bucket, Key=Key, Body=carried)
-        self._call("PutObject", parameters)
-        if Callback is not None:
-            Callback(len(carried))
+        with self._transfer_manager(Config) as manager:
+            manager.upload(
+                Fileobj, Bucket, Key, ExtraArgs, self._transfer_subscribers(Callback)
+            ).result()
         return None
 
     def _transfer_download_fileobj(
@@ -1315,27 +1473,17 @@ class Client:
     ):
         """`download_fileobj`: "Download an object from S3 to a file-like object."
 
-        One `GetObject`, whose body is written to the object the caller handed in — which is
-        where a handler that reads an object it then parses in memory puts it. The value is
-        checked for the method it has to carry first, as the upload above is.
+        The object's bytes are written to the value the caller handed in — which is where a
+        handler that reads an object it then parses in memory puts it — through the same
+        managed transfer. The value is checked for the method it has to carry first, as the
+        upload above is.
         """
         if not callable(getattr(Fileobj, "write", None)):
             raise ValueError("Fileobj must implement write")
-        parameters = dict(ExtraArgs or {})
-        parameters.update(Bucket=Bucket, Key=Key)
-        answered = self._call("GetObject", parameters)
-        # The answer side hands a blob over as a stream or as its own bytes ([`_blob_bytes`]
-        # reads either), so a `Body` that is neither is no object this transfer can write:
-        # writing nothing and reporting success would be indistinguishable from an empty
-        # object, which is a different answer.
-        carried = _blob_bytes(answered.get("Body"))
-        if carried is None:
-            raise SdkCallNotMade(
-                detail="GetObject answered a Body this SDK cannot read as bytes"
-            )
-        Fileobj.write(carried)
-        if Callback is not None:
-            Callback(len(carried))
+        with self._transfer_manager(Config) as manager:
+            manager.download(
+                Bucket, Key, Fileobj, ExtraArgs, self._transfer_subscribers(Callback)
+            ).result()
         return None
 
     def _transfer_upload_file(
@@ -1344,32 +1492,25 @@ class Client:
         """`upload_file`: "Upload a file to an S3 object", named by its path.
 
         The path is the function's own — the ephemeral storage a handler writes its working
-        files to — and the upload is the one above over the file's own bytes. WHICH paths a
-        run can open at all is the runtime's own file layer's to decide, not this transfer's:
-        `open` dispatches there, so a path that layer does not serve is refused by it.
+        files to — and the transfer is the one above, over the file the manager opens. WHICH
+        paths a run can open at all is the runtime's own file layer's to decide, not this
+        transfer's: `open` dispatches there, so a path that layer does not serve is refused by
+        it.
         """
-        with open(Filename, "rb") as held:
-            return self._transfer_upload_fileobj(
-                held, Bucket, Key, ExtraArgs=ExtraArgs, Callback=Callback, Config=Config
-            )
+        with self._transfer_manager(Config) as manager:
+            manager.upload(
+                Filename, Bucket, Key, ExtraArgs, self._transfer_subscribers(Callback)
+            ).result()
+        return None
 
     def _transfer_download_file(
         self, Bucket, Key, Filename, ExtraArgs=None, Callback=None, Config=None
     ):
-        """`download_file`: "Download an S3 object to a file", named by its path.
-
-        The object is fetched BEFORE the path is opened, so a download the service refused
-        leaves whatever stood at that path untouched rather than truncated — the ordering a
-        transfer that stages its download has.
-        """
-        import io
-
-        buffered = io.BytesIO()
-        self._transfer_download_fileobj(
-            Bucket, Key, buffered, ExtraArgs=ExtraArgs, Callback=Callback, Config=Config
-        )
-        with open(Filename, "wb") as held:
-            held.write(buffered.getvalue())
+        """`download_file`: "Download an S3 object to a file", named by its path."""
+        with self._transfer_manager(Config) as manager:
+            manager.download(
+                Bucket, Key, Filename, ExtraArgs, self._transfer_subscribers(Callback)
+            ).result()
         return None
 
     def generate_presigned_url(
@@ -1462,7 +1603,14 @@ class Client:
             # protocol travels one as base64 text, so the text is decoded wherever the
             # answer places it — at whatever depth, inside a list or a map as well.
             for path in answered.get("blobs") or ():
-                _materialise_bytes(document, path)
+                _materialise(document, path, _bytes_of)
+            # Every value the answer says carries an INSTANT is handed over as the native
+            # date-time the SDK gives a caller for a member the service's model types as a
+            # timestamp: the protocol carries one as the seconds since the epoch, so a handler
+            # reads an instant it can format and compare rather than that number — at whatever
+            # depth the answer places it, inside a list or a map as well.
+            for path in answered.get("instants") or ():
+                _materialise(document, path, _instant_of)
             document["ResponseMetadata"] = metadata
             return document
         shape = _error_shape(answered.get("errorType"), document)
@@ -1547,6 +1695,42 @@ def setup_default_session(**kwargs):
     return None
 "#;
 
+/// `boto3.resources`: the package the resource interfaces' shared base lives under.
+const BOTO3_RESOURCES_SOURCE: &str = r#"
+"""The resource interfaces of the SDK, and what every resource of one carries."""
+"#;
+
+/// `boto3.resources.base`: what every resource reports about itself, which is where the SDK
+/// keeps it.
+///
+/// One class for every resource interface this runtime supplies ([`dynamodb`],
+/// [`s3_resource`]), so a handler reading `table.meta.client` and one reading
+/// `bucket.meta.client` read the same thing.
+const BOTO3_RESOURCES_BASE_SOURCE: &str = r#"
+"""What a resource was built for, and what the service has said about it."""
+
+
+class ResourceMeta:
+    """What a resource was built for, and what the service has said about it.
+
+    `client` is the client every call this resource makes is made through, `identifiers` are
+    the values that name this resource, and `data` is what the service answered about it —
+    `None` until something is asked for that only the service can say.
+    """
+
+    def __init__(self, service_name, client=None, identifiers=None, data=None):
+        self.service_name = service_name
+        self.client = client
+        self.identifiers = identifiers or []
+        self.data = data
+
+    def __repr__(self):
+        return "ResourceMeta('%s', identifiers=%s)" % (
+            self.service_name,
+            self.identifiers,
+        )
+"#;
+
 /// `boto3.session`: the session a client is built from.
 const BOTO3_SESSION_SOURCE: &str = r#"
 """The session a client is built from."""
@@ -1556,7 +1740,7 @@ from botocore.credentials import Credentials
 from botocore.exceptions import SdkCallNotMade
 
 # The services this runtime's SDK supplies resource classes for.
-_RESOURCE_SERVICES = ("dynamodb",)
+_RESOURCE_SERVICES = ("dynamodb", "s3")
 
 
 class Session:
@@ -1606,13 +1790,21 @@ class Session:
         return dict(kwargs, **self._credentials)
 
     def get_credentials(self):
-        """The handle on the credentials this session's clients are built with.
+        """The credentials this session's clients sign with, as the SDK resolves them.
 
-        A handler asks for these to sign a request of its own
-        (`botocore.auth.SigV4Auth`); the signature of a client's call is the runtime's, so
-        the handle carries only what the session itself was built with — nothing of the
-        invocation's own credential, which the runtime holds.
+        A session built with credentials of its own answers those; a session built with none
+        resolves the DEFAULT credential chain, which in a Lambda execution environment is the
+        three reserved variables the runtime exported — the temporary credentials of the
+        session of the function's execution role, session token included. `None` where
+        nothing resolves at all, which is what the SDK's own chain answers then.
         """
+        from botocore.credentials import resolve_environment_credentials
+
+        if (
+            self._credentials["aws_access_key_id"] is None
+            and self._credentials["aws_secret_access_key"] is None
+        ):
+            return resolve_environment_credentials()
         return Credentials(
             access_key=self._credentials["aws_access_key_id"],
             secret_key=self._credentials["aws_secret_access_key"],
@@ -1620,10 +1812,17 @@ class Session:
         )
 
     def resource(self, service_name, region_name=None, **kwargs):
-        if service_name in _RESOURCE_SERVICES:
-            # Imported here rather than at module scope: a handler that only builds
-            # clients pays nothing for the resource interface's own modules.
+        # Imported inside each arm rather than at module scope: a handler that only builds
+        # clients, or builds the resource of one service, pays nothing for the resource
+        # interface's other modules.
+        if service_name == "dynamodb":
             from boto3.dynamodb.table import service_resource
+
+            return service_resource(
+                self.client(service_name, region_name=region_name, **kwargs)
+            )
+        if service_name == "s3":
+            from boto3.s3.resource import service_resource
 
             return service_resource(
                 self.client(service_name, region_name=region_name, **kwargs)

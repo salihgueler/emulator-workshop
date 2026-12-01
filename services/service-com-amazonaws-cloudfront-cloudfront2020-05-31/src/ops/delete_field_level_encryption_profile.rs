@@ -181,22 +181,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // ([`crate::state::unresolved_field_level_encryption_profile`]).
         // Nothing is removed and the delete says so rather than reporting a removal it never
         // performed.
-        let Some(current_etag) = store
-            .field_level_encryption_profile(&input.id)
-            .map(|stored| stored.etag.clone())
-        else {
+        if store.field_level_encryption_profile(&input.id).is_none() {
             return Err(
                 DeleteFieldLevelEncryptionProfileErrorModeled::NoSuchFieldLevelEncryptionProfile(
                     crate::state::unresolved_field_level_encryption_profile(&input.id),
                 )
                 .into(),
             );
-        };
+        }
 
         // "The value of the ETag header that you received when retrieving the profile to
-        // delete": the precondition is checked first, the way HTTP evaluates one, so a caller
-        // holding a version that is no longer current is told that before anything about what
-        // the profile is used by.
+        // delete": the delete is gated on the profile's OWN version token, as every
+        // conditional request of this service is ([`crate::state::check_if_match`]) — a
+        // header that is absent or carries something that is no version token at all is
+        // "the If-Match version is missing or not valid", and a version token that is not
+        // the one this profile is currently at is a precondition that evaluated to false,
+        // so the caller has to read the profile back before deleting it.
+        let current_etag = store
+            .field_level_encryption_profile(&input.id)
+            .map(|profile| profile.etag.clone())
+            .unwrap_or_default();
         match crate::state::check_if_match(&current_etag, input.if_match.as_deref()) {
             crate::state::IfMatch::Current => {}
             crate::state::IfMatch::Invalid => {
@@ -205,7 +209,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         crate::state::invalid_if_match_version(),
                     )
                     .into(),
-                );
+                )
             }
             crate::state::IfMatch::Stale => {
                 return Err(
@@ -213,7 +217,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         crate::state::precondition_failed(),
                     )
                     .into(),
-                );
+                )
             }
         }
 

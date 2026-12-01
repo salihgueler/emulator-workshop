@@ -100,6 +100,12 @@
 //!   own API carries no feature-group definition, so a record's identifier feature and
 //!   its event-time feature, and whether the named group exists at all, are knowable
 //!   there only because the control plane recorded them;
+//! * [`training_session_usage`], the account one SageMaker training session's accounted
+//!   traffic is kept in — the sequence number of the last training operation it received
+//!   and the tokens billed for it — written by the SageMaker Training Session Runtime data
+//!   plane, which is the only service that serves those operations, and read by the
+//!   SageMaker control plane, which REPORTS both on its own describe of the session and
+//!   cannot see the data plane's store;
 //! * [`management_events`], the account's management-event (audit) log — written by the
 //!   service that SERVED an API call, which is the only one that knows the call
 //!   happened, and read by CloudTrail, which is the service that reports it
@@ -117,6 +123,9 @@
 //!   configuration sets those same two APIs publish, written by whichever surface records,
 //!   configures or deletes a set and read by both, so a set created with either API is
 //!   described, used on a send and deleted through the other;
+//! * [`ses_account`], the account's one email-sending switch — the flag those same two
+//!   APIs both write and read, so a pause made through either is reported by the other
+//!   and refuses a send made through either;
 //! * [`service_principal_calls`], the cross-service calls one service is making as its own
 //!   SERVICE PRINCIPAL on behalf of one of its resources — written by the calling service
 //!   while its call is in flight and read by the service that authorizes that call, which
@@ -323,6 +332,16 @@ pub mod ad_directories;
 /// of a reinforcement-fine-tuning category, and the AgenticRFT job runtime data plane
 /// reads to resolve the job ARN its callers carry.
 pub mod agentic_rft_jobs;
+/// The account one SageMaker training session's accounted traffic is kept in — what it has
+/// received and what it has consumed — written by the SageMaker Training Session Runtime
+/// data plane that serves its operations and read by the SageMaker control plane that
+/// reports the session.
+pub mod training_session_usage;
+/// Which SageMaker training sessions the control plane holds, written by the SageMaker
+/// control plane — which creates and deletes them — and read by the SageMaker Training
+/// Session Runtime data plane, which creates none and so cannot otherwise tell a session
+/// of this account from a name that was never created.
+pub mod training_sessions;
 /// The inventory of which AgentCore Memory containers and code interpreters the account
 /// holds, written by the Bedrock AgentCore CONTROL plane — which creates and deletes them —
 /// and read by the AgentCore DATA plane, which creates neither and so cannot tell a
@@ -332,6 +351,11 @@ pub mod agentcore_resources;
 /// the gate that decides which request names none, for every service whose authorization of
 /// a caller-supplied resource comes before the modelled walk.
 pub mod addressed_resource;
+/// The ONE claim a REST service makes on a request that names no service at all and
+/// addresses an operation its own model serves UNSIGNED — so an anonymous endpoint is
+/// reachable by its HTTP route, the way AWS dispatches a call that carries no credential to
+/// name its service by.
+pub mod anonymous_route_claim;
 /// The registry of which resources are registered with Amazon Application Recovery
 /// Controller for zonal shift, written by the service that OWNS the resource — ARC models
 /// no operation that registers one — and read by ARC, which reports a managed resource it
@@ -414,6 +438,11 @@ pub mod api_gateway_access_logs;
 /// query over such a table, so two of them cannot decode one table differently.
 #[cfg(not(target_family = "wasm"))] // WASM SPIKE: reads through `sql_wire_planes`; no service in the build uses it.
 pub mod catalog_table_rows;
+/// The renaming [`error_detail_member`] states, for a failure answered on a service's
+/// `rpcv2Cbor` protocol — the CBOR half of the rule, so a service whose model declares that
+/// protocol beside another reports an error's text in one member whichever wire carried the
+/// call.
+pub mod cbor_error_detail_member;
 /// The ONE clock an emulated service's clock-owed transitions are decided against — the due
 /// instants a transient status is recorded with and the comparisons that materialise them —
 /// for every service that reports one, so a caller can hold a span open or cross it instead
@@ -440,11 +469,22 @@ pub mod connect_instance_registry;
 /// cannot see a past window at all unless it was recorded as it happened.
 pub mod db_activity_samples;
 pub mod db_data_sources;
+/// The METRIC DATAPOINTS a publisher gave CloudWatch — written by the service a publish is
+/// stored in and read by the services whose own answers are computed from a metric's
+/// HISTORY, which they measure none of themselves and cannot see a past window of at all
+/// unless it was recorded as it happened.
+pub mod published_metric_data;
 /// What each GRAPH DB CLUSTER this emulator provisioned runs — its engine version and the
 /// feature configuration its create settled — written by the graph control plane that
 /// provisions a cluster and read by the graph DATA plane, which answers for a cluster it
 /// configures nothing about.
 pub mod graph_db_clusters;
+/// The Neptune BULK-LOAD DATA FORMATS — the two delimited load formats and the RDF
+/// syntaxes — read once for both services that load a graph from them: the Neptune data
+/// plane's loader endpoint and Neptune Analytics' import task. Each service keeps its own
+/// element model, ceilings and wording and takes what a reading yields through
+/// `graph_bulk_load::LoadSink`.
+pub mod graph_bulk_load;
 /// The ONE rendering of a DynamoDB STREAM RECORD as the envelope a consumer of that stream
 /// is handed one in, for every service that reads a table's stream and passes its records on
 /// — so two consumers of the same record are handed the same document.
@@ -459,6 +499,11 @@ pub mod data_plane_addressing;
 /// route an in-process client that was handed that address, which cannot read a service off
 /// an address the way it can off an endpoint host.
 pub mod published_data_planes;
+/// The ONE reading of WHICH SERVICE the credential a presigned URL carries in its own query
+/// names — the SigV4 scope's service field, through the front door's own reader of it, and
+/// the legacy query form, which is one service's own — for everything that has to attribute
+/// such a URL to a service, since neither its host nor its path addressing names one.
+pub mod presigned_url_credential;
 /// The `address:port` pairs a WORKLOAD this emulator runs is listening for HTTP at — recorded
 /// by the service that started the server and read by whatever has to serve a request addressed
 /// there, for the hand-offs where that service already reads the reader's own store and so
@@ -480,16 +525,40 @@ pub mod dialable_data_planes;
 /// owns the rule groups, and read by whatever ANSWERS such a query, so the decision is made
 /// over that service's own live records rather than over a copy of them.
 pub mod vpc_dns_firewall;
+/// The AUTHORITATIVE DNS of this emulator's public hosted zones — which addresses the name
+/// servers a zone is delegated to answer at, and what one of them answers a DNS message with —
+/// recorded by the service that owns hosted zones and read by whatever CARRIES a query to them,
+/// so the answer comes off that service's own live record sets rather than a copy of them.
+pub mod authoritative_dns;
+/// The WIRE form of a hosted zone's record sets: the record a DNS answer carries for one value a
+/// record set holds, for every resolver of this emulator that answers out of such a zone, so two
+/// answers of the same record set cannot carry different bytes.
+pub mod dns_record_wire;
 /// What the ROUTE 53 RESOLVER data plane of a VPC answers a query asked inside it — which
 /// addresses of the VPC answer DNS and whether the security groups on the addressed interface
 /// admit the query, and what the private hosted zones associated with the VPC hold for the name
 /// — recorded by the service that owns Resolver endpoints and read by whatever CARRIES such a
 /// query, so the answer comes off those services' own live records rather than a copy of them.
 pub mod vpc_private_dns;
+/// What a VPC ENDPOINT POLICY decides about an AWS API call made from inside a VPC — the one
+/// reading of that document, for every component that runs caller-supplied code in a machine of
+/// the account's own network, so a control the account wrote is enforced on the traffic rather
+/// than only stored.
+pub mod vpc_endpoint_calls;
 /// The ONE rendering of a `restJson1` timestamp whose model declares the `date-time` form,
 /// for every service of that class — which the generated member schemas drop, so without it
 /// such a member goes on the wire as the protocol's default epoch-seconds NUMBER.
 pub mod date_time_json;
+/// The ONE omission of a string member whose stored value is UNSET, for every service whose
+/// model declares such a member `@required` on the read side — the derive then forces it onto
+/// the wire, so without this a response reports the empty string where the member's own
+/// `@length` admits no empty value at all.
+pub mod unset_string_members;
+/// The ONE digest two caller-supplied JSON DOCUMENTS are told apart by, for every service
+/// that has to answer whether two calls carried the same opaque `document` — an idempotency
+/// token's payload, say — so two services asked that question of one pair of documents
+/// cannot answer differently.
+pub mod document_fingerprint;
 /// The ONE free-text search over a stored document's text — the terms a query names, which
 /// of them a text carries, the window of that text to report with the matches inside it, and
 /// the match of one whole document — for every service whose API answers a caller's query
@@ -541,6 +610,10 @@ pub mod front_door;
 /// `greengrass` — the 2017-06-07 and 2020-11-30 API versions of one product, which AWS
 /// serves from one endpoint and tells apart by the `restJson1` route a request addresses.
 pub mod greengrass;
+/// The PACKAGE QUERY a guest's package database is read with — the option grammar `rpm` takes
+/// a query in, the glob a query names a package by, and the format it renders one under — for
+/// every service that installs that program into a guest's session.
+pub mod guest_package_query;
 /// The ONE framing seam between an H.264 byte stream and the MP4 file that carries it —
 /// the length-prefixed samples a track holds, the parameter sets its configuration record
 /// states, and the Annex B form a decoder reads back — for every service that renders or
@@ -613,6 +686,10 @@ pub mod iso8601_span;
 /// The ONE minification of a JSON document a service takes as an opaque string member and
 /// reports back on every read, so no two services report one document's bytes differently.
 pub mod json_document;
+/// The SHARED reading of a JSON document whose objects keep the ORDER their members were
+/// declared in, for every service that answers something computed from the order a
+/// caller's own document states.
+pub mod ordered_json;
 /// The ONE reading of WHERE a value a caller submitted as a REGULAR EXPRESSION stopped
 /// parsing — what is wrong with it, the index into the caller's own expression it was found
 /// at, and the caret under that index — for every service whose refusal relays the statement
@@ -640,6 +717,10 @@ pub mod json_reference_path;
 /// caller-supplied string, for every service that has to decide whether a value is a token
 /// at all before it reads a claim out of it.
 pub mod jwt;
+/// The ONE translation of the JVM datetime-formatter PATTERN notation an AWS API takes from
+/// a caller (`yyyy-MM-dd'T'HH:mm:ss`) into the format the date library reads and writes a
+/// datetime under, so two services cannot read one pattern's letters differently.
+pub mod java_date_pattern;
 /// The SIGNING half of that reading, for every emulated service that IS an OIDC issuer:
 /// the key pair it signs with, the public JWK its key set publishes, and the compact
 /// serialization a signed token travels in — held once so that what one issuer signs and
@@ -666,6 +747,10 @@ pub mod posix_shell_arithmetic;
 /// ONE input (a digest, a count, a selection) — so what a pipeline of them comes to follows
 /// from the bytes that went in.
 pub mod posix_shell_text_filters;
+/// The CLOCK that session reads, and the one program it reads it with (`date`) — so a script
+/// that stamps the window its work happened in reads the same instant, in the same form,
+/// whichever session performs it.
+pub mod posix_shell_clock;
 /// The INSTANCE METADATA SERVICE an emulated node publishes to the programs inside it, and the
 /// HTTP client those programs read it with — one statement of that wire for every service that
 /// holds such a node.
@@ -680,6 +765,10 @@ pub mod posix_shell_files;
 /// program of a MACHINE the emulator holds — its files, its sealed values and its devices,
 /// all bounded, with no host path behind any of them.
 pub mod posix_shell_volume;
+/// The ONE reading of a `mount(8)` / `umount(8)` command line, for every service whose file
+/// system a machine of this emulator mounts — so two data planes cannot read the same
+/// invocation two ways or exit differently for it.
+pub mod posix_shell_mounts;
 pub mod lex;
 pub mod management_events;
 /// The ONE construction of the in-process EventBridge client a service publishing an event
@@ -709,9 +798,38 @@ pub mod aws_s3_cli;
 /// and the ONE performance of the call it names over that hop, for every service that runs
 /// such a line.
 pub mod aws_sns_cli;
+/// The parts of an AWS CLI command line that are the CLI's own rather than one command group's:
+/// how a line's named parameters are read, and the two options that decide what the answer to a
+/// call is printed as.
+pub mod aws_cli_options;
+/// The ONE reading of the AWS CLI's `aws cloudwatch put-metric-data` a caller-supplied command
+/// line asks for, and the ONE performance of the publish it names, for every service that runs
+/// such a line.
+pub mod aws_cloudwatch_cli;
+/// The ONE reading of the AWS CLI's `aws xray put-trace-segments` a caller-supplied command line
+/// asks for, and the ONE performance of the submission it names, for every service that runs
+/// such a line.
+pub mod aws_xray_cli;
+/// The ONE reading of the AWS CLI's `aws ssm get-parameter` a caller-supplied command line asks
+/// for, and the ONE performance of the read it names, for every service that runs such a line.
+pub mod aws_ssm_cli;
+/// The ONE reading of the AWS CLI's `aws sts get-caller-identity` a caller-supplied command line
+/// asks for, and the ONE performance of the report it names, for every service that runs such a
+/// line.
+pub mod aws_sts_cli;
+/// The ONE construction of the in-process Amazon CloudWatch client a service publishing an
+/// observation or reading a metric drives, so no two services configure that hop differently.
+pub mod cloudwatch_client;
 /// The ONE construction of the in-process Amazon SNS client a service publishing a
 /// notification drives, so no two services configure that hop differently.
 pub mod sns_client;
+/// The ONE construction of the in-process AWS Security Token Service client a service reporting
+/// which identity a call is made as drives, so no two services configure that hop differently.
+pub mod sts_client;
+/// The ONE provisioning and release of the Amazon SNS topic an assistant streams its chat
+/// messages through, so the services that report such a topic cannot name it, create it or
+/// reclaim it differently.
+pub mod assistant_streaming_topic;
 /// The ONE construction of the in-process Amazon SQS client a service delivering a message
 /// drives, so no two services configure that hop differently — and the ONE reading of the
 /// ARN of the queue a URL addresses.
@@ -798,6 +916,11 @@ pub mod relayed_refusal;
 /// The media type a service announces on a response, where the recorded wire differs from
 /// the one its protocol trait implies.
 pub mod response_media_type;
+/// The ONE reading of the response a Lambda handler's answer DESCRIBES, and of the
+/// announcement that carries that description ahead of an answer delivered as a stream — for
+/// the function-URL plane that serves such an answer and the API Gateway proxy integration
+/// that relays it.
+pub mod response_stream_prelude;
 /// The ONE plumbing for a service that answers a framework-rendered refusal in an envelope
 /// only the request and the whole rendered response can decide.
 pub mod restated_refusal;
@@ -805,6 +928,9 @@ pub mod restated_refusal;
 /// nothing else, for every service whose protocol names the shape in `x-amzn-errortype`.
 pub mod rest_json_error_body;
 pub mod rfc3339;
+/// The claim an `rpcv2Cbor` service makes on a request that names no service at all and
+/// addresses that protocol's own `/service/{Service}/operation/{Operation}` URI.
+pub mod rpc_v2_cbor_claim;
 pub mod rpc_target;
 /// The ONE reading of what an Amazon S3 BUCKET NAME has to be, for every service that
 /// takes one as a caller-supplied string and points a resource of its own at it.
@@ -813,6 +939,14 @@ pub mod s3_bucket_name;
 /// emulator's own Amazon S3 holds that object or bucket, for every service that is pointed
 /// at an S3 location and has to resolve it before it can accept the work.
 pub mod s3_uri;
+/// The ONE derivation of WHERE an asynchronous SageMaker inference reports — the response
+/// object's Amazon S3 URI and the failure object's beside it — for every SageMaker plane
+/// that accepts a submission and has to answer the caller the locations it will be able to
+/// read.
+pub mod sagemaker_async_inference_output;
+/// The ONE sentence the SageMaker family states a resource the account does not hold in, for
+/// every service that resolves a reference to one.
+pub mod sagemaker_resource_refusal;
 /// The account's EMAIL IDENTITY registry, shared by the two SES surfaces: the set of
 /// identities one account holds and the verification state of each, written by
 /// whichever surface records or deletes one and read by both.
@@ -821,6 +955,10 @@ pub mod ses_identities;
 /// configuration sets one account holds and the options of each that both APIs publish,
 /// written by whichever surface records, configures or deletes one and read by both.
 pub mod ses_configuration_sets;
+/// The account's SENDING SWITCH, shared by the two SES surfaces: the one account-wide
+/// email-sending flag, written by whichever surface pauses or resumes the account and read
+/// by both, which is also what gates every send.
+pub mod ses_account;
 /// The account's EMAIL TEMPLATE registry, shared by the two SES surfaces: the set of email
 /// templates one account holds and the content of each, written by whichever surface
 /// records, replaces or deletes one and read by both — and the continuation token of the
@@ -843,6 +981,11 @@ pub mod service_principal_calls;
 /// service's resources and so can only ask it for the rotation of a credential it manages.
 pub mod managed_secret_rotations;
 pub mod shared_path;
+/// The ONE derivation of an OpenSSH Ed25519 key pair's PUBLIC half from its private seed,
+/// for every service that hands out, records or re-reads Ed25519 key material in the
+/// OpenSSH key formats.
+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: aws-lc-rs; only EC2 (full build) uses it.
+pub mod ssh_ed25519;
 /// The ONE reading of the payload hash a SigV4-signed request declares, and of whether that
 /// hash covers the body that arrived — for every data plane whose own front end is handed a
 /// streamed push and has to judge what the signature it carries covers.
@@ -850,6 +993,11 @@ pub mod signed_payload_hash;
 /// How AWS Signer states a refusal of an input member a request supplied nothing for, for
 /// the two service crates that are two views of that one endpoint.
 pub mod signer_input_refusals;
+/// The refusal a request is answered with when the layer that READS it into an operation's
+/// input shape cannot — a member the shape requires that the request does not carry — which
+/// a service whose wire shows that layer separately from the one that WEIGHS the values it
+/// read answers with the reading layer's error type and no modelled payload.
+pub mod serialization_refusal;
 /// The ONE `pyspark` package this emulator puts on a caller-supplied Spark program's
 /// import path, for every service whose data plane RUNS one.
 pub mod spark_runtime;
@@ -864,6 +1012,10 @@ pub mod success_body_members;
 /// The ONE list of SQL functions caller SQL may call, for every data plane that runs it on
 /// the in-process SQLite engine.
 pub mod sqlite_confinement;
+/// The DATE AND TIME functions each SQL engine family defines, for every data plane that
+/// runs a client's statement on the in-process SQLite engine — so the surfaces of one DB
+/// cluster cannot disagree about which built-ins that cluster has.
+pub mod sql_dialect_time;
 /// The ONE backing database each database of a DB cluster is held in, for every surface of
 /// that cluster — the engine endpoints its clients dial and the HTTP front door its Data API
 /// calls arrive at, which address one cluster and therefore one database.
@@ -896,6 +1048,12 @@ pub mod unstated_members;
 /// apply — the ones carrying look-around, which its engine treats as satisfied — applied,
 /// for every service whose model declares one.
 pub mod unapplied_patterns;
+/// The APIs a UNIVERSAL target may name, per AWS SDK service — the operations a service
+/// has, which of them only READ, and the members an operation's input requires — for
+/// every service whose API takes a target naming an API OPERATION rather than a resource,
+/// so two of them validating the same `aws-sdk:<service>:<apiAction>` pair cannot
+/// disagree about whether it names a call.
+pub mod universal_target_apis;
 pub mod validation;
 pub mod validation_message;
 /// The web identity tokens this emulator itself issued: the registry a redeemer of one
@@ -911,6 +1069,10 @@ pub mod xray_segments;
 /// takes one as a caller-supplied string — so X-Ray and a service that merely carries a
 /// trace header cannot disagree about what counts as one.
 pub mod xray_trace;
+/// The ONE reading of an XML document a service is handed by something other than its own
+/// wire — the answer of a REST-XML or QUERY service it called, and the error document a
+/// refused call carries — as a tree of elements and as the JSON document that tree carries.
+pub mod xml_document;
 /// The ONE bound on how deeply a caller-supplied YAML document nests, taken before that
 /// document is handed to a parser — so how deeply a caller's text may nest is decided in
 /// one place rather than per service.
@@ -1309,6 +1471,46 @@ pub fn query_parameter<'q>(query: &'q str, name: &str) -> Option<&'q str> {
         .find_map(|(key, value)| (key == name).then_some(value))
 }
 
+/// The value a raw query string BINDS to the member named `member`, read the way the
+/// protocol's own query deserializer binds one: every pair's NAME and VALUE decoded as one
+/// `application/x-www-form-urlencoded` component, and the FIRST pair whose decoded name is
+/// the member's winning.
+///
+/// `None` only when no pair of the query binds that member at all. `Some("")` both for a
+/// pair bound with no value and for a bare key, which is what the deserializer binds for
+/// either — an empty value the member's own modelled expression is then held to, not an
+/// absent member.
+///
+/// This is the reader for a layer that reads a query-bound member off the REQUEST LINE —
+/// an authorization gate, a validating wrapper, the `Service::override_operation` /
+/// `override_refusal` seams — which sees the URI before any input is deserialized and so
+/// cannot ask the deserializer what the member was bound to. Because the name is compared
+/// DECODED, such a layer and the deserializer cannot disagree about which member a request
+/// bound, whatever spelling the client wrote that name in.
+///
+/// [`query_parameter`] is the reader for the other case, and keeps its raw-name comparison:
+/// a SigV4 field (`X-Amz-Credential`, a query-protocol `Action`) is a name a client spells
+/// literally, and its value is wanted as written.
+///
+/// # Readers still comparing the name as written
+///
+/// Several service crates read a query-bound member by comparing the name as written and
+/// then decoding only the value (`grep -rn 'query_parameter(query' services/*/src` is the
+/// authority); among them
+/// `services/service-com-amazonaws-chimesdkmediapipelines-chimesdkmediapipelinesservice/src/service/authorization.rs`
+/// and
+/// `services/service-com-amazonaws-athena-amazonathena/src/service/notebook_editor.rs`.
+/// Those are to be MIGRATED onto this function by the change that owns their service's
+/// issues; nothing new should inline the rule again.
+#[must_use]
+pub fn bound_query_parameter(query: &str, member: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (smithy_server_runtime::percent_decode(name) == member)
+            .then(|| smithy_server_runtime::percent_decode(value))
+    })
+}
+
 /// The claim rule for a service whose signing name is SHARED and whose peers' modelled
 /// path spaces OVERLAP: the request's resolved routing key names this endpoint, and this
 /// service's own model binds a route for the request.
@@ -1629,6 +1831,29 @@ pub fn request_path(uri: &str) -> &str {
         },
         None => path,
     }
+}
+
+/// The QUERY string of a request URI — everything after the first `?` — or `None` for a URI
+/// that carries none.
+///
+/// The other half of [`request_path`], for the same reason: the runtime-API request hands over
+/// whichever form arrived, and a service that reads a query parameter off it
+/// ([`query_parameter`]) needs the raw query rather than the whole target. The value is
+/// returned as written, since a parameter's own decoding is its reader's business.
+///
+/// # Services still carrying their own copy
+///
+/// The same split is inlined in the service crates that needed it before this existed —
+/// `grep -rn 'fn request_query' services/*/src` is the authority, and it includes
+/// `services/service-com-amazonaws-mediapackagev2-mediapackagev2/src/service.rs`,
+/// `services/service-com-amazonaws-s3-amazons3/src/service/wire.rs` and
+/// `services/service-com-amazonaws-directoryservicedata-directoryservicedata/src/service.rs`.
+/// Those copies are to be MIGRATED onto this function; they are left in place because this
+/// change does not own those services' issues. Nothing new should inline the split again —
+/// call this.
+#[must_use]
+pub fn request_query(uri: &str) -> Option<&str> {
+    uri.split_once('?').map(|(_target, query)| query)
 }
 
 /// The index, in `/endpoints/{EndpointName}/<operation>`, of the segment the two
@@ -2198,6 +2423,57 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "case {case:?}: segment {index} of {path:?} expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    /// A query-bound member is read the way the protocol's deserializer binds one: the
+    /// parameter NAME decoded before it is compared, the value decoded too, and the first
+    /// binding of that decoded name winning.
+    #[test]
+    fn a_query_bound_member_is_read_as_the_deserializer_binds_it() {
+        // (case, query string, expected value)
+        let rows: [(&str, &str, Option<&str>); 14] = [
+            ("the name as written", "channelArn=arn:aws:x", Some("arn:aws:x")),
+            (
+                "an escaped value, as an SDK writes one",
+                "channelArn=arn%3Aaws%3Ax%2Fy",
+                Some("arn:aws:x/y"),
+            ),
+            ("one letter of the name escaped", "channelAr%6E=arn:aws:x", Some("arn:aws:x")),
+            ("that escape in lower-case hex", "channelAr%6e=arn:aws:x", Some("arn:aws:x")),
+            ("the first letter escaped", "%63hannelArn=arn:aws:x", Some("arn:aws:x")),
+            (
+                "every letter of the name escaped",
+                "%63%68%61%6E%6E%65%6C%41%72%6E=arn:aws:x",
+                Some("arn:aws:x"),
+            ),
+            (
+                "among other parameters",
+                "externalId=x&channelAr%6E=arn:aws:x&other=y",
+                Some("arn:aws:x"),
+            ),
+            (
+                "the first binding of the decoded name wins",
+                "channelAr%6E=first&channelArn=second",
+                Some("first"),
+            ),
+            ("bound with no value", "channelArn=", Some("")),
+            ("bound as a bare key", "channelArn", Some("")),
+            ("an escaped bare key", "channelAr%6E", Some("")),
+            // The decoded name is another one, so such a query binds nothing for this member.
+            ("an escape decoding to another name", "channelAr%6D=arn:aws:x", None),
+            ("a malformed escape, left as written", "channelAr%6=arn:aws:x", None),
+            ("no parameter of that name", "externalId=x", None),
+        ];
+
+        for (case, query, expected) in rows {
+            let actual = bound_query_parameter(query, "channelArn");
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "case {case:?}: reading channelArn out of {query:?} expected {expected:?}, \
+                 got {actual:?}"
             );
         }
     }

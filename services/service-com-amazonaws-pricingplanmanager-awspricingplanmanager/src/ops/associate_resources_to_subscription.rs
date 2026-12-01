@@ -190,6 +190,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             client_token: _,
         } = input;
 
+        // The resources this request would add have to be the same kind of set
+        // `CreateSubscription` admits a subscription's own over: distinct resources, each
+        // written as the ARN of a resource. The member is the same one, so the same rules
+        // answer it — the set first, then each entry's form, both out of the request alone
+        // and before the record is weighed or anything is written. The plan whose resource
+        // kinds the forms belong to is the STORED subscription's here, not a member of this
+        // request, so nothing has to resolve before the forms are read
+        // ([`crate::state::requested_resources`]).
+        if let Some(refusal) = crate::state::duplicate_resource_refusal(&resource_arns)
+            .or_else(|| crate::state::malformed_resource_refusal(&resource_arns))
+        {
+            return Err(
+                AssociateResourcesToSubscriptionErrorModeled::ValidationException(refusal).into(),
+            );
+        }
+
         let now = crate::state::now();
         let region = crate::state::request_region(ctx);
 
@@ -238,7 +254,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is eligible when a web ACL the subscription already covers fronts it, exactly as
         // it would have been had the same resources been named at create time. Only the
         // resources THIS request names can be refused — what the subscription already
-        // covers was admitted when it joined.
+        // covers was admitted when it joined — and the refusal is worded for the question
+        // that refused them: the plan the subscription is on, or the resources themselves.
         let ineligible = crate::state::ineligible_resources(
             ctx,
             &region,
@@ -246,27 +263,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &plan_tier,
             &covering,
         )
-        .await;
-        let ineligible: Vec<String> = resource_arns
-            .iter()
-            .filter(|named| ineligible.contains(named))
-            .cloned()
-            .collect();
-        if !ineligible.is_empty() {
+        .await
+        .only_named(&resource_arns);
+        if let Some(refusal) = ineligible.refusal(&plan_tier) {
             return Err(
-                AssociateResourcesToSubscriptionErrorModeled::ValidationException(
-                    ValidationException {
-                        message: crate::state::ineligible_resources_message(&ineligible),
-                        // "The identifier of the resource that failed validation" — which
-                        // is a single resource only when exactly one failed; the message
-                        // carries the whole list either way.
-                        resource_id: match ineligible.as_slice() {
-                            [only] => Some(only.clone()),
-                            _ => None,
-                        },
-                    },
-                )
-                .into(),
+                AssociateResourcesToSubscriptionErrorModeled::ValidationException(refusal).into(),
             );
         }
 

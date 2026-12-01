@@ -369,12 +369,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             identifier: Some(stored.identifier.clone()),
             retention_period: Some(stored.retention_period.clone()),
             description: stored.description.clone(),
-            // `Tags` reports "the tags assigned to the retention rule": a rule carrying
-            // no tags has no tag assignment to report, so the OPTIONAL member is left
-            // unset rather than serialized as an empty list. (The resource-selection
-            // members below are reported either way — they are always part of a rule's
-            // record, empty or not.)
-            tags: (!stored.tags.is_empty()).then(|| stored.tags.clone()),
+            // `Tags` is the member this create ASSIGNS tags with, answered back as the tags
+            // it assigned: the stored assignments, and no member at all for a create that
+            // assigned none ([`crate::state::Rule::assigned_tags`]). The resource-selection
+            // members below are part of a rule's record empty or not, so they are reported
+            // either way.
+            tags: stored.assigned_tags(),
             resource_type: Some(stored.resource_type.clone()),
             resource_tags: Some(stored.resource_tags.clone()),
             status: Some(stored.status.clone()),

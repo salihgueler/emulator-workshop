@@ -362,6 +362,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // "Public suffixes aren't allowed. For example, you can't use gov.au or co.uk
+        // as token domains" (`TokenDomains`' own doc): the same judgement the create
+        // makes, so an update cannot put a domain into a stored web ACL that a create
+        // would have refused — nothing is stored and the lock token does not rotate.
+        if let Some(refused) =
+            crate::state::refused_token_domain(input.token_domains.as_deref().unwrap_or_default())
+        {
+            crate::state::audit(
+                "UpdateWebACL",
+                &input.scope,
+                &input.name,
+                &input.id,
+                "WAFInvalidParameterException",
+            );
+            return Err(UpdateWebACLErrorModeled::WAFInvalidParameterException(
+                crate::state::invalid_token_domain_exception(refused),
+            )
+            .into());
+        }
+
         // A rule group — managed or customer-owned — can only be run by a rule's own
         // top-level statement, which is judged before any reference is resolved.
         if let Some((field, reason)) = crate::state::misplaced_rule_group_statement(
@@ -385,22 +405,35 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(UpdateWebACLErrorModeled::WAFInvalidParameterException(refusal).into());
         }
 
+        let Some(state) = crate::state::service_state(&*self.engine) else {
+            return Err(UpdateWebACLErrorModeled::WAFInternalErrorException(
+                WAFInternalErrorException {
+                    message: Some("the wafv2 store is unavailable".to_string()),
+                },
+            )
+            .into());
+        };
+
         // Every precondition the monetization settings put on the document being
         // written: the namespace the feature is available in, the rules that may take
-        // its action, and the configuration those payments settle against. The same
+        // its action, the configuration those payments settle against, and the
+        // connected (Payments) account that configuration settles into. The same
         // judgements the create path makes, because a save is a save however the rules
         // got there — and all of them are made before anything is written, so a
         // refused update leaves the stored web ACL and its lock token as they were.
-        if let Some(refusal) = crate::state::monetization_save_refusal(
+        let monetization_refusal = crate::state::monetization_save_refusal(
             &input.scope,
             input.rules.as_deref().unwrap_or_default(),
             input.monetization_config.as_ref(),
             crate::state::MONETIZED_RESOURCE_WEB_ACL,
-        ) {
+            &state.lock().connected_accounts,
+        );
+        if let Some(refusal) = monetization_refusal {
             return Err(refusal
                 .refuse(
                     UpdateWebACLErrorModeled::WAFInvalidOperationException,
                     UpdateWebACLErrorModeled::WAFInvalidParameterException,
+                    UpdateWebACLErrorModeled::WAFNonexistentItemException,
                 )
                 .into());
         }
@@ -430,14 +463,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        let Some(state) = crate::state::service_state(&*self.engine) else {
-            return Err(UpdateWebACLErrorModeled::WAFInternalErrorException(
-                WAFInternalErrorException {
-                    message: Some("the wafv2 store is unavailable".to_string()),
-                },
-            )
-            .into());
-        };
         let mut state = state.lock();
         // The namespace this request addresses: a REGIONAL web ACL is resolved in the
         // region of the endpoint the call reached, the global namespace at the one
@@ -573,7 +598,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         entry.web_acl.on_source_d_do_s_protection_config = input.on_source_d_do_s_protection_config;
         entry.web_acl.application_config = input.application_config;
         entry.web_acl.monetization_config = input.monetization_config;
-        crate::state::apply_web_acl_defaults(&mut entry.web_acl, &rule_group_capacities);
+        entry.web_acl.analytics_config = input.analytics_config;
+        crate::state::apply_web_acl_defaults(&mut entry.web_acl, &input.scope, &rule_group_capacities);
 
         // The token rotates on every successful mutation, so the one the caller just
         // used stops working.

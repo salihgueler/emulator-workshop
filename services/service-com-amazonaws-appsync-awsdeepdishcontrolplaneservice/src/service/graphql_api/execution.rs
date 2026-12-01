@@ -47,22 +47,32 @@
 //! [`super::metrics`] publishes them).
 
 use ::std::collections::BTreeMap;
-use ::std::time::Duration;
+use ::std::time::{Duration, SystemTime};
 
 use ::serde_json::{json, Map as JsonMap, Value as Json};
 
+use super::api_cache::{self, ResolverEntry, Serving};
+use super::data_source_role;
 use super::enhanced_metrics::Enhanced;
 use super::lambda;
 use super::mapping_template::{self, Raised};
 use super::PlaneContext;
 use crate::ops::evaluate_code::appsync_js::{self, Outcome};
-use crate::ops::types::SyncConfig;
-use crate::state::{DataSourceRecord, GraphqlApiRecord, ResolverRecord};
+use crate::ops::types::{CachingConfig, SyncConfig};
+use crate::state::{DataSourceRecord, Definitions, ResolverRecord};
 
 /// The stage that validates one request's document against the schema the API SERVES,
 /// before any field of it is dispatched.
 mod schema_validation;
 use schema_validation::schema_validation_errors;
+
+/// WHERE in the request's own document a validation error is about.
+mod document_location;
+pub use document_location::DocumentLocation;
+
+/// The stage that checks one request's VARIABLES against the variable definitions the
+/// operation declares, which GraphQL coerces them against before execution.
+mod variable_values;
 
 /// The GraphQL request a client POSTs: "a JSON object with a `query`", with the operation to
 /// run and the variables its document is parameterised by.
@@ -122,6 +132,20 @@ pub struct Answer {
     /// ([`super::field_logs`]): empty for an API that captures no field-level logs, which is
     /// what the execution is told before it starts.
     pub traces: Vec<FieldTrace>,
+    /// What the API reports about the request BESIDE the result: the `extensions` a GraphQL
+    /// response may carry, which is where AppSync reports how many entries of its cache an
+    /// `extensions.evictFromApiCache` removed ([`super::api_cache`]). `None` for a request
+    /// that asked for no eviction, which is answered with no such member at all.
+    pub extensions: Option<Json>,
+    /// The sentence a body this endpoint could not turn into a GraphQL OPERATION at all is
+    /// refused with, and `None` for a request that became one.
+    ///
+    /// Such a body is refused by the HTTP FRONT DOOR rather than answered as a GraphQL
+    /// result ([`super::query`]): it reached no operation, so the answer carries the one
+    /// error naming that class and no `data` member at all — which is exactly what tells it
+    /// apart from a document that parsed and was refused BEFORE execution, whose `data` is
+    /// present and null ([`Answer::invalid`]).
+    pub malformed: Option<&'static str>,
 }
 
 /// What resolving ONE field came to, as the API's field-level logging reports it: where the
@@ -180,6 +204,40 @@ impl Answer {
             data: None,
             errors: vec![json!({"message": message})],
             traces: Vec::new(),
+            extensions: None,
+            malformed: None,
+        }
+    }
+
+    /// The answer a document that PARSES but fails GraphQL VALIDATION is given: the errors
+    /// that refused it, each at the position in the document it is about, and `data` present
+    /// and NULL.
+    ///
+    /// Validation happens before execution, so such a request resolved nothing at all: the
+    /// `data` member is reported as the null it resolved to, which is what tells a client the
+    /// request was refused as a whole rather than that it never became an operation
+    /// ([`Self::malformed`]).
+    fn invalid(errors: Vec<Json>) -> Self {
+        Self {
+            data: Some(Json::Null),
+            errors,
+            traces: Vec::new(),
+            extensions: None,
+            malformed: None,
+        }
+    }
+
+    /// The answer a body that is no GraphQL operation at all is given ([`Self::malformed`]).
+    fn malformed(message: &'static str) -> Self {
+        Self {
+            data: None,
+            errors: vec![json!({
+                "errorType": MALFORMED_REQUEST_ERROR_TYPE,
+                "message": message,
+            })],
+            traces: Vec::new(),
+            extensions: None,
+            malformed: Some(message),
         }
     }
 
@@ -193,6 +251,9 @@ impl Answer {
         if !self.errors.is_empty() {
             body.insert(ERRORS_MEMBER.to_string(), Json::Array(self.errors.clone()));
         }
+        if let Some(extensions) = &self.extensions {
+            body.insert(EXTENSIONS_MEMBER.to_string(), extensions.clone());
+        }
         Json::Object(body)
     }
 }
@@ -200,6 +261,12 @@ impl Answer {
 /// The members a GraphQL response carries.
 const DATA_MEMBER: &str = "data";
 const ERRORS_MEMBER: &str = "errors";
+const EXTENSIONS_MEMBER: &str = "extensions";
+
+/// The `errorType` AppSync refuses a body it could not turn into a GraphQL operation with:
+/// the class of its HTTP front door's own refusals, which is what a client reads when the
+/// answer carries no `data` member at all ([`Answer::malformed`]).
+pub const MALFORMED_REQUEST_ERROR_TYPE: &str = "MalformedHttpRequestException";
 
 /// What joins the type and the field in the RESOLVER NAME an enhanced resolver-level series
 /// is dimensioned on: resolver metrics are "recorded by API ID and resolver name", and a
@@ -425,6 +492,24 @@ const ITEM_ENVELOPE_MEMBERS: &[&str] = &[
 const REQUEST_FUNCTION: &str = "request";
 const RESPONSE_FUNCTION: &str = "response";
 
+/// Whether the API `context` serves holds NO type system at this instant, so there is no
+/// schema for a document to be executed against.
+///
+/// Read through the same settling an execution of the API begins with, so the question is
+/// answered against the schema the API serves NOW: a merge or a disassociation the clock
+/// already owes is materialised first, which is what leaves a Merged API whose last
+/// association has been withdrawn holding no type system at all. An API this service no
+/// longer holds is not an API without a schema — such a request names no API, which the
+/// execution reports itself.
+pub fn serves_no_schema(context: &PlaneContext) -> bool {
+    let mut store = context.state.lock();
+    store.settle_associations(SystemTime::now());
+    store
+        .graphql_apis
+        .get(&context.api_id)
+        .is_some_and(|api| api.types.is_empty())
+}
+
 /// Execute `request` against the API `context` serves.
 ///
 /// The store is read once per field, never across a run of the engine: a resolver's
@@ -440,14 +525,35 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
         &request.variables,
     ) {
         Ok(read) => read,
-        Err(refusal) => return Answer::refused(refusal),
+        // A body that never became a GraphQL operation is refused by the HTTP front door,
+        // and one the request itself is at fault for is reported as a request-level error of
+        // the result ([`Answer::malformed`]).
+        Err(Refusal::Malformed(message)) => return Answer::malformed(message),
+        Err(Refusal::Request(message)) => return Answer::refused(message),
     };
     let (kind, fields) = (read.kind, read.fields);
+    // The errors the request's VARIABLES carry against the variable definitions the operation
+    // declares, reported once the document's own selections have been validated below:
+    // GraphQL coerces the variable values of an operation it has already validated.
+    let invalid_variables = read.invalid_variables;
+    // The transitions the clock owes this API's ASSOCIATIONS are materialised as they are
+    // read here, exactly as the one it owes a cache instance is ([`api_cache::serving`]): a
+    // merge that came due carries a source API's types and the definitions that resolve them
+    // onto a Merged API, and a disassociation that came due withdraws them again. Each was
+    // owed at this instant whether or not anybody read the control plane, so a request
+    // arriving after either span is answered by the schema a reader of the control plane
+    // sees rather than by the one the last control-plane call left behind.
+    context
+        .state
+        .lock()
+        .settle_associations(SystemTime::now());
     // The type the operation's fields belong to: the type the API's schema binds as that
     // operation's root, which is what says WHICH resolvers the selection addresses — beside
     // the QUERY root, which is the type the introspection system's own two root fields are
-    // fields of ([`Execution::introspected`]).
-    let Some((root_type, query_root)) = context
+    // fields of, and WHETHER this API serves those two at all
+    // ([`Execution::introspected`]). All three read off ONE guard of the store, so one
+    // request is answered against one configuration of the API.
+    let Some((root_type, query_root, introspects)) = context
         .state
         .lock()
         .graphql_apis
@@ -458,7 +564,11 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
                 OperationKind::Mutation => api.mutation_root_type(),
                 OperationKind::Subscription => api.subscription_root_type(),
             };
-            (root_type, api.query_root_type())
+            (
+                root_type,
+                api.query_root_type(),
+                super::introspection::serves_introspection(api),
+            )
         })
     else {
         return Answer::refused(crate::state::API_NOT_FOUND_MESSAGE.to_string());
@@ -469,19 +579,23 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
     // The document is validated against the API's ACTIVE schema BEFORE any field of it is
     // dispatched, the way AppSync validates one: a selection the schema does not declare
     // is a validation failure of the request rather than a field that resolves to nothing,
-    // so the request is answered with those errors and no `data` at all.
+    // so the request is answered with those errors and nothing resolved. The variable values
+    // are coerced against the definitions the operation declares once the document itself has
+    // been validated, which is the order GraphQL states the two stages in, so a document that
+    // fails both is reported as the document it is.
     let invalid = schema_validation_errors(context, &root_type, &fields);
+    let invalid = match invalid.is_empty() {
+        true => invalid_variables,
+        false => invalid,
+    };
     if !invalid.is_empty() {
-        return Answer {
-            data: None,
-            errors: invalid,
-            traces: Vec::new(),
-        };
+        return Answer::invalid(invalid);
     }
     // Both read off ONE guard of the store, taken and released before the execution starts:
     // whether the API captures field-level logs, and which of its ENHANCED series this
     // request publishes ([`super::enhanced_metrics`]) — read ONCE here so every field of the
-    // request is reported under the configuration the request met.
+    // request is reported under the configuration the request met, and read AHEAD of the
+    // cache because a request the cache answers is still a request the API reports on.
     let (traced, enhanced) = {
         let store = context.state.lock();
         (
@@ -489,10 +603,46 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
             Enhanced::of_api(&store, &context.api_id),
         )
     };
+    // The API's own server-side cache, as it stands for this request ([`super::api_cache`]).
+    // Read ONCE here, ahead of dispatch, because that is where a cache decides a request: a
+    // key the cache already holds a live entry for is answered FROM it, and nothing of the
+    // resolution is performed. Only a QUERY is: a mutation changes what the API holds, so
+    // its response is neither served from an entry nor held as one.
+    let now = SystemTime::now();
+    let serving = api_cache::serving(context, now);
+    let cache = match kind {
+        OperationKind::Query => serving.clone(),
+        _ => None,
+    };
+    let response_key = cache
+        .as_ref()
+        .and_then(|serving| api_cache::response_key(serving, request));
+    if let Some(key) = &response_key {
+        if let Some(data) = api_cache::served(context, key, now) {
+            ::tracing::debug!(
+                api_id = %context.api_id,
+                "this API's cache answered a request from an entry it already held"
+            );
+            // A request answered from the cache is still "a specified GraphQL operation …
+            // called", so the operation's own series counts it like any other — with no
+            // error, because the entry holds an answer that reported none.
+            if enhanced.reports_operations() {
+                context.metrics.operation_executed(kind.root_operation_type(), 0);
+            }
+            return Answer {
+                data: Some(data),
+                errors: Vec::new(),
+                traces: Vec::new(),
+                extensions: None,
+                malformed: None,
+            };
+        }
+    }
     let mut execution = Execution {
         context,
         request,
         query_root,
+        introspects,
         introspected: None,
         introspected_bytes: MAX_INTROSPECTED_BYTES,
         answer_bytes: MAX_ANSWER_BYTES,
@@ -508,7 +658,10 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
         template_spent: ::std::time::Duration::ZERO,
         engine_spent: ::std::time::Duration::ZERO,
         extensions: Vec::new(),
+        cache,
+        now,
         enhanced,
+        withheld: BTreeMap::new(),
     };
     let data = execution
         .resolve_fields(&root_type, &Json::Null, &fields, Vec::new(), 0)
@@ -526,6 +679,31 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
         // this execution's runs stated ([`super::subscription_filters`]).
         super::subscription_filters::invalidated(context, &execution.extensions).await;
     }
+    // A resolver's response half may also EVICT an entry of the API's cache
+    // (`extensions.evictFromApiCache`), whichever operation it was reached through: the one
+    // entry each call names is removed, and its siblings are left
+    // ([`super::api_cache::evicted`]). Applied before this answer is held, so a request that
+    // evicts the key it is about holds what it just resolved rather than keeping what it
+    // evicted. HOW MANY entries that removed is what the response reports back, and only
+    // where it removed any: a call that named a field or a key no entry was held under
+    // deleted nothing, which is a response with no such member at all.
+    let deleted = match serving.is_some() {
+        true => api_cache::evicted(context, &execution.extensions, now),
+        false => 0,
+    };
+    // And what this request resolved becomes the entry the next request for its key is
+    // answered from — unless something did not resolve, which is no answer to replay.
+    if let (Some(key), Some(serving)) = (response_key, execution.cache.as_ref()) {
+        if execution.errors.is_empty() {
+            api_cache::hold(
+                context,
+                key,
+                data.clone(),
+                api_cache::response_ttl(serving),
+                now,
+            );
+        }
+    }
     // What the OPERATION came to, where the API asked for operation-level metrics: "the
     // number of times a specified GraphQL operation was called" and "the number of GraphQL
     // errors that occurred during" it, reported under the ROOT OPERATION TYPE the operation
@@ -541,6 +719,8 @@ pub async fn execute(context: &PlaneContext, request: &GraphqlRequest) -> Answer
         data: Some(data),
         errors: execution.errors,
         traces: execution.traces,
+        extensions: api_cache::reported_eviction(deleted),
+        malformed: None,
     }
 }
 
@@ -607,35 +787,66 @@ pub fn subscription_selection(
     }
 }
 
-/// One request's document as the execution reads it: which operation is being run, and the
-/// fields it selects.
+/// One request's document as the execution reads it: which operation is being run, the
+/// fields it selects, and what its VARIABLES do not satisfy.
 #[derive(Debug, Clone)]
 struct ReadOperation {
     kind: OperationKind,
     fields: Vec<SelectedField>,
+    /// The validation errors the request's variable values carry against the variable
+    /// definitions this operation declares ([`variable_values`]) — empty for a request whose
+    /// variables satisfy them, which is every request that is executed.
+    invalid_variables: Vec<Json>,
+}
+
+/// Why one request's document is not executed.
+#[derive(Debug, Clone)]
+enum Refusal {
+    /// The body is no GraphQL operation at all, so nothing of the GraphQL plane is reached:
+    /// AppSync's HTTP front door refuses it ([`Answer::malformed`]).
+    Malformed(&'static str),
+    /// The document became an operation, and the REQUEST is at fault for something about it
+    /// this endpoint reports as a request-level error of the result.
+    Request(String),
+}
+
+/// Lets the readers below keep stating their own refusals as the sentence they state, so only
+/// the two front-door classes name a class at all.
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self::Request(message)
+    }
 }
 
 /// Read one document: the operation to run and the fields it selects, owned, with the
 /// request's own variables already substituted.
+///
+/// A body AppSync cannot turn into a GraphQL operation is refused as MALFORMED rather than
+/// answered as a result: a document that does not parse, and an empty `query`, which carries
+/// no document to parse at all.
 ///
 /// Synchronous on purpose — nothing of the parser's tree escapes it.
 fn read_operation(
     query: &str,
     operation_name: Option<&str>,
     variables: &JsonMap<String, Json>,
-) -> Result<ReadOperation, String> {
+) -> Result<ReadOperation, Refusal> {
+    if query.trim().is_empty() {
+        return Err(Refusal::Malformed(QUERY_IS_EMPTY));
+    }
     let parsed = ::apollo_parser::Parser::new(query)
         .recursion_limit(crate::state::DEFINITION_RECURSION_LIMIT)
         .token_limit(crate::state::DEFINITION_TOKEN_LIMIT)
         .parse();
-    if let Some(error) = parsed.errors().next() {
-        return Err(format!("{NOT_A_DOCUMENT} {}", error.message()));
+    if parsed.errors().next().is_some() {
+        return Err(Refusal::Malformed(NOT_A_DOCUMENT));
     }
     let document = parsed.document();
     let operation = selected_operation(&document, operation_name)
-        .ok_or_else(|| no_such_operation(operation_name))?;
+        .ok_or_else(|| Refusal::Request(no_such_operation(operation_name)))?;
     let mut expansion = Expansion {
         document: &document,
+        source: query,
         variables,
         remaining: MAX_SELECTED_NODES,
         held: MAX_ARGUMENT_BYTES,
@@ -645,6 +856,11 @@ fn read_operation(
     Ok(ReadOperation {
         kind: operation.kind,
         fields,
+        invalid_variables: variable_values::invalid_variables(
+            query,
+            operation.variable_definitions.as_ref(),
+            variables,
+        ),
     })
 }
 
@@ -656,6 +872,12 @@ struct Execution<'a> {
     /// The type the API's schema binds as its QUERY root, which is the type the introspection
     /// system's own `__schema` and `__type` are fields of.
     query_root: String,
+    /// Whether the API serves GraphQL's INTROSPECTION SYSTEM at all
+    /// ([`super::introspection::serves_introspection`]): an API that disables it serves a
+    /// schema the introspection meta-types are no part of, so neither root meta-field reports
+    /// one ([`Execution::introspected`]). Read ONCE, before the first field is dispatched, so
+    /// one request cannot be answered half from a type system and half from none.
+    introspects: bool,
     /// The API's type system as introspection reports it, rendered at most ONCE per request
     /// ([`Execution::introspection_document`]) — `None` until a selected field needs it.
     introspected: Option<Json>,
@@ -698,12 +920,27 @@ struct Execution<'a> {
     engine_spent: ::std::time::Duration,
     /// The `extensions.*` calls this request's APPSYNC_JS runs STATED, in the order they
     /// were made: what each asks for belongs to the real-time plane
-    /// ([`super::subscription_filters`]), which reads them once the operation has been
+    /// ([`super::subscription_filters`]) or to the API's own cache
+    /// ([`super::api_cache::evicted`]), which read them once the operation has been
     /// executed.
     extensions: Vec<appsync_js::ExtensionCall>,
+    /// The API's server-side cache as it serves THIS request, or `None` where it serves it
+    /// from no cache — an API with no available cache, and any operation but a query
+    /// ([`super::api_cache`]).
+    cache: Option<Serving>,
+    /// The instant this request is being served at, which every entry of the cache it reads
+    /// or writes is dated by: read once, so one request cannot see an entry expire halfway
+    /// through its own fields.
+    now: SystemTime,
     /// Which of the API's ENHANCED series this request publishes, as its
     /// `enhancedMetricsConfig` asks for them ([`super::enhanced_metrics`]).
     enhanced: Enhanced,
+    /// What the Merged API's execution role withholds, per `(typeName, fieldName)`: the
+    /// refusal a field it may not execute is reported with, and `None` for a field there is
+    /// nothing against ([`Execution::withheld_merged_field`]). Decided once per field of the
+    /// request, so one act on a source API is weighed once however many parents the field is
+    /// resolved over.
+    withheld: BTreeMap<(String, String), Option<String>>,
 }
 
 impl Execution<'_> {
@@ -753,6 +990,14 @@ impl Execution<'_> {
         depth: usize,
     ) -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = Vec<Json>> + Send + 'f>> {
         Box::pin(async move {
+            // WHICH of these fields the Merged API's execution role may execute is decided
+            // before any of them is dispatched: a field a MERGE carried onto this API is run
+            // as that role, and one it may not run is reported as an error of its own path
+            // with no resolver of it invoked — including in an invocation gathered for its
+            // siblings below ([`Self::withheld_merged_field`]).
+            for field in fields {
+                self.withheld_merged_field(type_name, field).await;
+            }
             // The resolutions ONE invocation of a batched resolver carries are performed
             // BEFORE the walk, so each member of such a group takes its value from that one
             // answer rather than from an invocation of its own. Only the resolutions a group
@@ -873,7 +1118,53 @@ impl Execution<'_> {
                 .await;
         }
         let plan = self.plan(type_name, &field.name);
+        // And so does a field a MERGE carried onto this API that the Merged API's own
+        // execution role may not EXECUTE on the source API it came from: AppSync assumes that
+        // role "to validate access to source APIs at runtime", so a field it is not allowed
+        // `appsync:SourceGraphQL` on resolves to nothing and is reported with that refusal
+        // ([`super::merged_api`]). Decided ahead of the walk, so no resolver of it ran.
+        if plan.as_ref().is_some_and(|plan| plan.source.is_some()) {
+            if let Some(refusal) = self.merged_refusal(type_name, &field.name) {
+                self.fault(json!({
+                    "path": path.to_vec(),
+                    "errorType": super::field_auth::UNAUTHORIZED_FIELD_ERROR_TYPE,
+                    "message": refusal,
+                }));
+                return Json::Null;
+            }
+        }
         let resolver_arn = plan.as_ref().and_then(|plan| plan.arn.clone());
+        // The entry this API's cache holds THIS field's result as, where the behavior in
+        // force holds one for it ([`super::api_cache`]), and the key it is held under: the
+        // caching keys the resolver declares, resolved against the context this field is
+        // being resolved over.
+        let cached = match (
+            self.cache.as_ref(),
+            plan.as_ref().and_then(|plan| self.cached_entry(plan)),
+        ) {
+            (Some(serving), Some(entry)) => {
+                let key = api_cache::resolver_key(
+                    serving,
+                    &entry,
+                    type_name,
+                    &field.name,
+                    &Json::Object(field.arguments.clone()),
+                    source,
+                    &self.request.identity,
+                );
+                Some((entry, key))
+            }
+            _ => None,
+        };
+        // A key the cache already holds a live entry for IS this field's value: the resolver
+        // is not run and its data source is not called, which is what caching a resolver
+        // means.
+        let held = cached
+            .as_ref()
+            .and_then(|(_, key)| api_cache::served(self.context, key, self.now));
+        // Whether this field's value came from the cache rather than from a resolution,
+        // which is what says there is nothing new to hold.
+        let was_held = held.is_some();
         // WHETHER this field's resolver has its enhanced resolver-level series published, and
         // the value they are dimensioned on: resolver metrics are "recorded by API ID and
         // resolver name", which names the field the resolver is attached to. A field that
@@ -887,27 +1178,56 @@ impl Execution<'_> {
         let start_offset = self.started.elapsed();
         self.steps.clear();
         self.appended.clear();
+        // How many `extensions.*` calls had been stated before this field was resolved, so
+        // the ones THIS field's own steps state are the ones reported under its path.
+        let stated = self.extensions.len();
         let resolved: Result<Json, Failure> = match ready {
             // A resolution this field's own siblings performed WITH it: the value is already
             // what the resolver came to, so nothing of it is run again.
             Some(ready) => ready,
-            None => match plan {
-                // A field the API attaches no resolver to is the member of the object its
-                // parent resolved to, which is what a GraphQL object's own field is.
-                None => Ok(source.get(&field.name).cloned().unwrap_or(Json::Null)),
-                Some(plan) => {
-                    if self.runs >= MAX_RESOLVER_RUNS {
-                        self.fault(field_error(
-                            path,
-                            &format!("{TOO_MANY_RUNS} {MAX_RESOLVER_RUNS}."),
-                        ));
-                        return Json::Null;
+            None => match held {
+                Some(held) => Ok(held),
+                None => match plan {
+                    // A field the API attaches no resolver to is the member of the object its
+                    // parent resolved to, which is what a GraphQL object's own field is.
+                    None => Ok(self.member_of(type_name, source, &field.name, path)),
+                    Some(plan) => {
+                        if self.runs >= MAX_RESOLVER_RUNS {
+                            self.fault(field_error(
+                                path,
+                                &format!("{TOO_MANY_RUNS} {MAX_RESOLVER_RUNS}."),
+                            ));
+                            return Json::Null;
+                        }
+                        self.runs = self.runs.saturating_add(1);
+                        self.run(&plan, type_name, source, field).await
                     }
-                    self.runs = self.runs.saturating_add(1);
-                    self.run(&plan, type_name, source, field).await
-                }
+                },
             },
         };
+        // What the resolution came to becomes the entry the next request for its key is
+        // answered from. Only a resolution that was PERFORMED writes one: a value answered
+        // from an entry is already held, and re-holding it would extend a window the cache
+        // measures from the instant the entry was written.
+        if let (Some((entry, key)), Ok(value)) = (&cached, &resolved) {
+            if !was_held {
+                api_cache::hold(
+                    self.context,
+                    key.clone(),
+                    value.clone(),
+                    api_cache::entry_ttl(entry),
+                    self.now,
+                );
+            }
+        }
+        // An eviction this field's steps asked for, naming a key AppSync could not have
+        // keyed an entry on, is reported under this field's own path: the call named no
+        // entry, so nothing was evicted, and the caller is told which key it got wrong
+        // ([`super::api_cache::refused_evictions`]).
+        for refusal in api_cache::refused_evictions(self.extensions.get(stated..).unwrap_or(&[]))
+        {
+            self.fault(field_error(path, &refusal));
+        }
         // How long resolving this field took, which is the span both the field's own trace and
         // the resolver's own `Latency` series report.
         let duration = self.started.elapsed().saturating_sub(start_offset);
@@ -962,10 +1282,14 @@ impl Execution<'_> {
                 // A resolution that REFUSED the field — `util.unauthorized`, "throws
                 // Unauthorized for the field being resolved" — is reported as the error
                 // AppSync words that refusal with, whatever language the resolver is written
-                // in: the class is the resolver's own, and the sentence names the field and
-                // the type that declares it, which the code that refused cannot name itself.
+                // in: the class is the resolver's own, and the sentence names the field
+                // being resolved and the TYPE THE SCHEMA DECLARES FOR IT, neither of which
+                // the code that refused can name itself.
                 let reported = match failure.refuses_the_field() {
-                    true => unauthorized_field(path, type_name, &field.name),
+                    true => {
+                        let declared = self.refused_field_type(type_name, &field.name);
+                        unauthorized_field(path, &declared, &field.name)
+                    }
                     false => failure.document(path),
                 };
                 self.fault(reported);
@@ -1082,24 +1406,70 @@ impl Execution<'_> {
     /// Copied out under ONE read of the store, so a resolver, the data source it names and
     /// the functions it invokes cannot be read from records that changed in between — and
     /// so that no guard is held while the engine runs.
+    ///
+    /// A field the API holds no resolver of itself may still be one a MERGE carried onto it:
+    /// what a Merged API serves is the schema of its source APIs, and a merge carries the
+    /// definitions that answer those fields beside the types that declare them
+    /// ([`crate::state::MergedDefinitions`]). Such a field is resolved from the definitions
+    /// that merge carried — the source API's resolver, its functions and its data sources —
+    /// and the plan names the source API it came from, because executing it is an act on THAT
+    /// API ([`Self::withheld_merged_field`]).
     fn plan(&self, type_name: &str, field_name: &str) -> Option<ResolverPlan> {
         let store = self.context.state.lock();
         let api = store.graphql_apis.get(&self.context.api_id)?;
-        let resolver = api.resolver(type_name, field_name)?;
-        Some(ResolverPlan {
-            arn: Some(resolver.arn.clone()),
-            code: resolver.code.clone(),
-            templates: Templates::of(
-                resolver.request_mapping_template.as_deref(),
-                resolver.response_mapping_template.as_deref(),
-            ),
-            data_source: step_data_source(api, resolver.data_source_name.as_deref()),
-            functions: pipeline_steps(api, resolver),
-            sync_config: resolver.sync_config.clone(),
-            metrics_config: resolver.metrics_config.clone(),
-            is_pipeline: resolver.kind == crate::state::PIPELINE_KIND,
-            max_batch_size: resolver.max_batch_size,
-        })
+        if let Some(resolver) = api.resolver(type_name, field_name) {
+            return Some(planned(api.definitions(), resolver, None));
+        }
+        let merged = store.merged_field(&self.context.api_id, type_name, field_name)?;
+        let resolver = merged.definitions.resolver(type_name, field_name)?;
+        let source = super::merged_api::MergedSource {
+            source_api_arn: merged.source_api_arn.to_string(),
+            execution_role_arn: api.merged_api_execution_role_arn.clone(),
+        };
+        Some(planned(merged.definitions, resolver, Some(source)))
+    }
+
+    /// The refusal the Merged API's execution role withholds `field` with, decided ONCE per
+    /// `(typeName, fieldName)` of a request and remembered — a field resolved over many
+    /// parents is one act on the source API, not one per element — or `None` for a field
+    /// there is nothing against.
+    ///
+    /// Decided BEFORE anything of the field is dispatched, including the invocation its
+    /// siblings' resolutions are gathered into ([`Self::batch_groups`]), because a field the
+    /// role may not execute is a field no resolver of runs at all.
+    async fn withheld_merged_field(&mut self, type_name: &str, field: &SelectedField) {
+        let key = (type_name.to_string(), field.name.clone());
+        if self.withheld.contains_key(&key) {
+            return;
+        }
+        let source = self.plan(type_name, &field.name).and_then(|plan| plan.source);
+        let refusal = match source {
+            Some(source) => {
+                super::merged_api::withheld(self.context, &source, type_name, &field.name).await
+            }
+            // Nothing merged to authorize: a field of this API's own resolvers, or none at
+            // all.
+            None => None,
+        };
+        self.withheld.insert(key, refusal);
+    }
+
+    /// The refusal already decided for `field_name` of `type_name`, as the error of that
+    /// field: `None` for a field this request may execute.
+    fn merged_refusal(&self, type_name: &str, field_name: &str) -> Option<String> {
+        self.withheld
+            .get(&(type_name.to_string(), field_name.to_string()))
+            .cloned()
+            .flatten()
+    }
+
+    /// The entry this API's cache holds `plan`'s result as, or `None` where it holds none —
+    /// a request this cache does not serve at all, and a resolver the behavior in force
+    /// caches nothing of ([`super::api_cache::Serving::resolver_entry`]).
+    fn cached_entry(&self, plan: &ResolverPlan) -> Option<ResolverEntry> {
+        self.cache
+            .as_ref()?
+            .resolver_entry(plan.caching_config.as_ref())
     }
 
     /// What one of GraphQL's introspection fields answers for this field, as `(the
@@ -1108,9 +1478,11 @@ impl Execution<'_> {
     ///
     /// `__typename` is available on every object and names the type the selection is on;
     /// `__schema` and `__type(name:)` are fields of the QUERY ROOT and report the type system
-    /// itself, so they are answered only where the selection is on that root. All three are
-    /// read off the one type-system snapshot this request renders
-    /// ([`Self::introspection_document`]).
+    /// itself, so they are answered only where the selection is on that root AND the API
+    /// serves introspection at all ([`Self::introspects`]) — an API that disables it reports
+    /// no type system through either, while `__typename` is the TYPE system's own field and
+    /// is answered either way. All three are read off the one type-system snapshot this
+    /// request renders ([`Self::introspection_document`]).
     fn introspected(
         &mut self,
         type_name: &str,
@@ -1122,11 +1494,13 @@ impl Execution<'_> {
                 let named = introspection::type_name(self.introspection_document(), type_name);
                 Some(("", named))
             }
-            introspection::SCHEMA_FIELD if type_name == self.query_root => Some((
-                introspection::SCHEMA_TYPE,
-                self.introspection_document().clone(),
-            )),
-            introspection::TYPE_FIELD if type_name == self.query_root => {
+            introspection::SCHEMA_FIELD if self.introspects && type_name == self.query_root => {
+                Some((
+                    introspection::SCHEMA_TYPE,
+                    self.introspection_document().clone(),
+                ))
+            }
+            introspection::TYPE_FIELD if self.introspects && type_name == self.query_root => {
                 let name = field
                     .arguments
                     .get(introspection::TYPE_NAME_ARGUMENT)
@@ -1138,6 +1512,60 @@ impl Execution<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The member `field_name` of the object `source` a field of `type_name` is resolved from.
+    ///
+    /// A GraphQL object's own field IS the member of the value its parent resolved to, which
+    /// is every field this reads — except on a `__Type`, which the INTROSPECTION system's
+    /// report of a type system carries in two forms: in full, as the entry the report's own
+    /// list of types holds, and as a REFERENCE — the name and the kind — wherever one type
+    /// names another. Both ARE the type the schema holds under that name, so a selection on
+    /// either is answered from that type's own entry: the fields of `__Schema`'s three root
+    /// operation types, of an interface a type implements, of a union's members and of the
+    /// type a field resolves to are the fields the schema declares on them, not nothing.
+    ///
+    /// A `__Type` that names no type — the `LIST` and `NON_NULL` wrappers, whose own name is
+    /// null — holds only what it carries, which is what GraphQL reports for a wrapper.
+    ///
+    /// A member EXPANDED out of the request's type-system snapshot is introspection answer, so
+    /// it is counted down from what one request's introspection may hold, exactly as the root
+    /// meta-fields' own answers are: a document reaching one type through many references
+    /// chooses that amplification as much as one selecting `__schema` many times does
+    /// ([`MAX_INTROSPECTED_BYTES`]), and the field that meets the bound resolves to `null` and
+    /// is reported as having met it.
+    fn member_of(
+        &mut self,
+        type_name: &str,
+        source: &Json,
+        field_name: &str,
+        path: &[Json],
+    ) -> Json {
+        if let Some(member) = source.get(field_name) {
+            return member.clone();
+        }
+        if type_name != super::introspection::TYPE_TYPE {
+            return Json::Null;
+        }
+        let Some(named) = source
+            .get(super::introspection::NAME_MEMBER)
+            .and_then(Json::as_str)
+            .map(str::to_string)
+        else {
+            return Json::Null;
+        };
+        let expanded = super::introspection::named_type(self.introspection_document(), &named)
+            .get(field_name)
+            .cloned()
+            .unwrap_or(Json::Null);
+        if !self.affordable_introspection(&expanded) {
+            self.fault(field_error(
+                path,
+                &format!("{TOO_MUCH_INTROSPECTION} {MAX_INTROSPECTED_BYTES} bytes."),
+            ));
+            return Json::Null;
+        }
+        expanded
     }
 
     /// `value` where this request's result may still hold it, and `null` where it may not —
@@ -1225,6 +1653,26 @@ impl Execution<'_> {
             })
             .and_then(|field| field.value_type.as_ref().map(named_type))
             .unwrap_or_default()
+    }
+
+    /// The TYPE a refusal RAISED WHILE RESOLVING `field_name` of `type_name` names: the type
+    /// the served schema declares for that field, with everything it is wrapped in taken off
+    /// — a list of non-null `Post`s is a field of `Post`.
+    ///
+    /// A refusal a resolver raises is reported as the field being resolved did not resolve, so
+    /// what it names is THAT field and the type of the value it would have carried, which is
+    /// the type the schema declares for it. The refusals decided BEFORE any resolver runs name
+    /// the type that DECLARES the field instead — the coordinates they are addressed by
+    /// ([`Self::resolve_field`]) — so the two are read apart here.
+    ///
+    /// A field the schema declares no type for leaves nothing to name, so the type that
+    /// declares it is named: it is all that is known about the field being refused.
+    fn refused_field_type(&self, type_name: &str, field_name: &str) -> String {
+        let declared = self.field_type_name(type_name, field_name);
+        match declared.is_empty() {
+            true => type_name.to_string(),
+            false => declared,
+        }
     }
 
     /// The TYPE the API's schema declares for `field_name` of `type_name`, with everything it
@@ -1716,6 +2164,12 @@ impl Execution<'_> {
             *stash = left.clone();
         }
         self.appended.extend(evaluation.appended);
+        // A template that RAISED refused the field it is resolving — `$util.error`, or the
+        // refusal `$util.unauthorized` states — whatever it had rendered and left behind up to
+        // that point, which the two lines above keep.
+        if let Some(raised) = evaluation.raised {
+            return Err(Failure::Raised(raised));
+        }
         Ok(evaluation.text)
     }
 
@@ -1860,6 +2314,8 @@ impl Execution<'_> {
                     service_role_arn: data_source.service_role_arn.as_deref(),
                     versioned: data_source.versioned,
                     base_table_ttl: data_source.base_table_ttl,
+                    delta_sync_table: data_source.delta_sync_table.as_deref(),
+                    delta_sync_table_ttl: data_source.delta_sync_table_ttl,
                 },
                 // What the resolver asks of a conflict on such a data source, beside the two
                 // parts of the field's own context a LAMBDA conflict handler's event carries.
@@ -1999,6 +2455,25 @@ impl Execution<'_> {
         let Some(target) = lambda::function_target(configured) else {
             return Err(format!("{NOT_A_FUNCTION} {configured}").into());
         };
+        // WHICH role, and whether AppSync may take it on at all: the invocation is made as a
+        // SESSION of the data source's service role, so a role whose trust policy withholds the
+        // assume from this service invokes nothing — the same reading every other calling data
+        // source of this endpoint takes of its own role
+        // ([`data_source_role::unassumable`]).
+        if let Some(role_arn) = data_source
+            .service_role_arn
+            .as_deref()
+            .map(str::trim)
+            .filter(|role_arn| !role_arn.is_empty())
+        {
+            if let Some(refused) = data_source_role::unassumable(self.context, role_arn).await {
+                return Err(Failure::Raised(Box::new(Raised {
+                    message: refused,
+                    error_type: Some(data_source_role::UNAUTHORIZED_ERROR_TYPE.to_string()),
+                    ..Raised::default()
+                })));
+            }
+        }
         if let Some(refused) = lambda::role_refusal(
             &self.context.engine,
             data_source.service_role_arn.as_deref(),
@@ -2044,6 +2519,18 @@ impl Execution<'_> {
     /// `None` where each resolution is an invocation of its own ([`ResolverPlan::batch_size`]).
     fn batched_plan(&self, type_name: &str, field: &SelectedField) -> Option<ResolverPlan> {
         let plan = self.plan(type_name, &field.name)?;
+        // A field the Merged API's execution role may not execute is not gathered either:
+        // nothing of it is dispatched, so its siblings' invocation does not carry it.
+        if plan.source.is_some() && self.merged_refusal(type_name, &field.name).is_some() {
+            return None;
+        }
+        // A resolver whose result this API's cache holds is NOT batched: the cache is
+        // consulted per resolution, ahead of any invocation of a data source, so a
+        // resolution that may be answered from an entry cannot be merged into an invocation
+        // made for its siblings.
+        if self.cached_entry(&plan).is_some() {
+            return None;
+        }
         plan.batch_size().map(|_| plan)
     }
 
@@ -2463,6 +2950,10 @@ struct ResolverPlan {
     /// "The `SyncConfig` for a resolver attached to a versioned data source"
     /// (`Resolver$syncConfig`) the resolver carries, which its own step is made under.
     sync_config: Option<SyncConfig>,
+    /// "The caching configuration for the resolver" (`Resolver$cachingConfig`) it carries,
+    /// which says whether the API's cache holds this resolver's result and under which keys
+    /// ([`super::api_cache`]).
+    caching_config: Option<CachingConfig>,
     /// `Resolver$metricsConfig`: whether this resolver OPTED IN to the enhanced
     /// resolver-level series, which decides whether it is reported under an API whose
     /// behavior is `PER_RESOLVER_METRICS` ([`super::enhanced_metrics`]).
@@ -2473,6 +2964,10 @@ struct ResolverPlan {
     /// resolutions of this resolver one invocation of its data source may carry, and — since
     /// "the default is 0", which batches nothing — whether it batches at all.
     max_batch_size: i32,
+    /// The source API whose MERGE carried this resolver onto the API being served, for a
+    /// field of a Merged API, and `None` for a field the API holds a resolver of itself.
+    /// What executing the field is weighed against ([`super::merged_api`]).
+    source: Option<super::merged_api::MergedSource>,
 }
 
 impl ResolverPlan {
@@ -2830,6 +3325,12 @@ struct StepDataSource {
     /// versions.
     versioned: bool,
     base_table_ttl: i64,
+    /// `dynamodbConfig.deltaSyncConfig.deltaSyncTableName` and `deltaSyncTableTTL` beside it:
+    /// the table every accepted write of a versioned data source logs its change to, and how
+    /// long one such record is kept ([`super::dynamodb::delta_sync`]). `None` and `0` for every
+    /// other type, which logs nothing.
+    delta_sync_table: Option<String>,
+    delta_sync_table_ttl: i64,
     /// `httpConfig.endpoint` of an `HTTP` data source: the endpoint a step resolving against it
     /// sends its request to, and `None` for every other type — which configures none.
     endpoint: Option<String>,
@@ -2851,13 +3352,43 @@ struct StepDataSource {
     database_region: Option<String>,
 }
 
-/// The data source `name` of `api`, or `None` when the API holds none under that name.
+/// The plan `resolver` is resolved by, over the definitions it is resolved FROM — the API's
+/// own, or the ones a merge carried onto a Merged API, in which case `source` names the
+/// source API the field came from.
+///
+/// One construction for both, so a merged field is resolved by exactly what resolves a field
+/// of a standard API.
+fn planned(
+    definitions: Definitions<'_>,
+    resolver: &ResolverRecord,
+    source: Option<super::merged_api::MergedSource>,
+) -> ResolverPlan {
+    ResolverPlan {
+        arn: Some(resolver.arn.clone()),
+        code: resolver.code.clone(),
+        templates: Templates::of(
+            resolver.request_mapping_template.as_deref(),
+            resolver.response_mapping_template.as_deref(),
+        ),
+        data_source: step_data_source(definitions, resolver.data_source_name.as_deref()),
+        functions: pipeline_steps(definitions, resolver),
+        sync_config: resolver.sync_config.clone(),
+        caching_config: resolver.caching_config.clone(),
+        metrics_config: resolver.metrics_config.clone(),
+        is_pipeline: resolver.kind == crate::state::PIPELINE_KIND,
+        max_batch_size: resolver.max_batch_size,
+        source,
+    }
+}
+
+/// The data source `name` among `definitions`, or `None` when they hold none under that name.
 ///
 /// Copied out of the record as it stands NOW, so a data source an update REPOINTED is called
 /// with the configuration it carries at the moment the step runs.
-fn step_data_source(api: &GraphqlApiRecord, name: Option<&str>) -> Option<StepDataSource> {
+fn step_data_source(definitions: Definitions<'_>, name: Option<&str>) -> Option<StepDataSource> {
     let name = name?;
-    api.data_sources
+    definitions
+        .data_sources
         .get(name)
         .map(|record: &DataSourceRecord| StepDataSource {
             kind: record.r#type.clone(),
@@ -2893,6 +3424,16 @@ fn step_data_source(api: &GraphqlApiRecord, name: Option<&str>) -> Option<StepDa
                 .as_ref()
                 .and_then(|config| config.delta_sync_config.as_ref())
                 .map_or(0, |delta| delta.base_table_ttl),
+            delta_sync_table: record
+                .dynamodb_config
+                .as_ref()
+                .and_then(|config| config.delta_sync_config.as_ref())
+                .and_then(|delta| delta.delta_sync_table_name.clone()),
+            delta_sync_table_ttl: record
+                .dynamodb_config
+                .as_ref()
+                .and_then(|config| config.delta_sync_config.as_ref())
+                .map_or(0, |delta| delta.delta_sync_table_ttl),
             endpoint: record
                 .http_config
                 .as_ref()
@@ -2948,7 +3489,7 @@ fn rds_endpoint(record: &DataSourceRecord) -> Option<&crate::ops::types::RdsHttp
 /// At most one step past [`MAX_PIPELINE_STEPS`] is built, so a stored pipeline naming more of
 /// them than any AppSync pipeline holds costs nothing to read and is reported as the bound it
 /// met ([`Execution::run`]) rather than run with the steps that fit.
-fn pipeline_steps(api: &GraphqlApiRecord, resolver: &ResolverRecord) -> Vec<PipelineStep> {
+fn pipeline_steps(definitions: Definitions<'_>, resolver: &ResolverRecord) -> Vec<PipelineStep> {
     resolver
         .pipeline_config
         .as_ref()
@@ -2956,7 +3497,7 @@ fn pipeline_steps(api: &GraphqlApiRecord, resolver: &ResolverRecord) -> Vec<Pipe
         .unwrap_or_default()
         .iter()
         .take(MAX_PIPELINE_STEPS.saturating_add(1))
-        .map(|function_id| match api.functions.get(function_id) {
+        .map(|function_id| match definitions.functions.get(function_id) {
             Some(function) => PipelineStep {
                 name: function.name.clone(),
                 code: function.code.clone(),
@@ -2964,7 +3505,7 @@ fn pipeline_steps(api: &GraphqlApiRecord, resolver: &ResolverRecord) -> Vec<Pipe
                     function.request_mapping_template.as_deref(),
                     function.response_mapping_template.as_deref(),
                 ),
-                data_source: step_data_source(api, Some(&function.data_source_name)),
+                data_source: step_data_source(definitions, Some(&function.data_source_name)),
                 sync_config: function.sync_config.clone(),
                 max_batch_size: function.max_batch_size,
             },
@@ -3259,12 +3800,38 @@ async fn returned(
             message,
             error_type: Some(error_type),
             refused_the_field,
+            ..
         } => Err(Failure::Raised(Box::new(Raised {
             message,
             error_type: Some(error_type),
             refuses_the_field: refused_the_field,
             ..Raised::default()
         }))),
+        // A HELPER of the runtime REFUSING the call the code made to it: the helper worded
+        // that sentence about the argument the resolver handed it, so the step reports it as a
+        // fault of the resolver's own CODE
+        // ([`super::data_source_role::REQUEST_FAULT_ERROR_TYPE`]), stated where the code
+        // called the helper. The calls that position is placed against are read HERE, on the
+        // failing path alone, so a run that returned pays nothing for it.
+        Outcome::Raised {
+            message,
+            refused_by_a_helper: true,
+            thrown_at: Some(thrown_at),
+            ..
+        } => {
+            let sites = match crate::state::evaluable_code(code.to_string()).await {
+                crate::state::Evaluable::Read(sites) => sites,
+                _ => Vec::new(),
+            };
+            Err(Failure::Raised(Box::new(Raised {
+                message: format!(
+                    "{}: {message}",
+                    appsync_js::refused_at(&thrown_at, code, &sites)
+                ),
+                error_type: Some(super::data_source_role::REQUEST_FAULT_ERROR_TYPE.to_string()),
+                ..Raised::default()
+            })))
+        }
         Outcome::Raised { message, .. } | Outcome::Stopped(message) => {
             Err(Failure::Message(message))
         }
@@ -3284,10 +3851,15 @@ fn field_error(path: &[Json], message: &str) -> Json {
 }
 
 /// The error AppSync reports for a field the caller may not access: its own path, the
-/// `Unauthorized` error type and the sentence naming the field and the TYPE THAT DECLARES it
-/// — one wording for every way a field is refused, through the plane's one reading of it
+/// `Unauthorized` error type and the sentence naming the field and ONE type — one wording for
+/// every way a field is refused, through the plane's one reading of it
 /// ([`super::field_auth::unauthorized_field_message`]), which a template's own
 /// `$util.unauthorized` states as well.
+///
+/// `type_name` is the type that refusal is ABOUT: the type that declares the field for a
+/// refusal decided before any resolver of it runs, and the type the schema declares FOR the
+/// field for one a resolver raised while resolving it
+/// ([`Execution::refused_field_type`]).
 fn unauthorized_field(path: &[Json], type_name: &str, field_name: &str) -> Json {
     json!({
         "path": path.to_vec(),
@@ -3360,9 +3932,14 @@ impl OperationKind {
     }
 }
 
-/// One operation of a document: which kind it is, and the fields it selects.
+/// One operation of a document: which kind it is, the variables it is parameterised by, and
+/// the fields it selects.
 struct Operation {
     kind: OperationKind,
+    /// The variable definitions the operation declares, which the request's own `variables`
+    /// are coerced against ([`variable_values`]), and `None` for an operation that declares
+    /// none.
+    variable_definitions: Option<::apollo_parser::cst::VariableDefinitions>,
     selection_set: Option<::apollo_parser::cst::SelectionSet>,
 }
 
@@ -3405,6 +3982,7 @@ fn selected_operation(
     };
     Some(Operation {
         kind,
+        variable_definitions: chosen.variable_definitions(),
         selection_set: chosen.selection_set(),
     })
 }
@@ -3419,6 +3997,10 @@ pub struct SelectedField {
     pub name: String,
     pub arguments: JsonMap<String, Json>,
     pub selections: Vec<SelectedField>,
+    /// WHERE in the request's document this selection was written, which is the position a
+    /// validation error about it states ([`DocumentLocation`]), and `None` for a selection
+    /// the reading could not place in the document.
+    pub location: Option<DocumentLocation>,
 }
 
 /// Reading ONE request's document into the fields it selects: what the reading needs, and
@@ -3435,6 +4017,9 @@ pub struct SelectedField {
 /// memory reading it costs.
 struct Expansion<'a> {
     document: &'a ::apollo_parser::cst::Document,
+    /// The document's own TEXT, which the position of each selection it reads is counted in
+    /// ([`DocumentLocation::of`]).
+    source: &'a str,
     variables: &'a JsonMap<String, Json>,
     /// How many more fields this document may expand to, all levels together.
     remaining: usize,
@@ -3489,6 +4074,10 @@ impl Expansion<'_> {
                         name,
                         arguments,
                         selections,
+                        location: DocumentLocation::of(
+                            self.source,
+                            cst::CstNode::syntax(&selected),
+                        ),
                     });
                 }
                 // An inline fragment selects on the same object its parent does, so its own
@@ -3731,7 +4320,12 @@ fn no_such_operation(operation_name: Option<&str>) -> String {
 }
 
 /// The sentences this module's own refusals state.
-const NOT_A_DOCUMENT: &str = "The request's query is not a GraphQL document:";
+///
+/// The first two are the HTTP front door's own, for the two bodies that reach no operation at
+/// all ([`Answer::malformed`]): a `query` that is not a GraphQL document, and one that carries
+/// no document at all.
+const NOT_A_DOCUMENT: &str = "Unable to parse GraphQL query.";
+const QUERY_IS_EMPTY: &str = "Invalid request, `query` can't be empty.";
 const NO_SUCH_OPERATION: &str = "This document declares no operation named";
 const ONE_OPERATION: &str =
     "A request that names no operation must carry a document with exactly one operation.";
@@ -3797,6 +4391,7 @@ mod tests {
             name: name.to_string(),
             arguments: arguments.as_object().cloned().unwrap_or_default(),
             selections,
+            location: None,
         }
     }
 

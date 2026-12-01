@@ -42,6 +42,11 @@ aws-sdk-organizations = { version = "1", default-features = false }
 # resolving a parameter on a client's behalf drives, built once here for the same reason and
 # with the same features left out.
 aws-sdk-ssm = { version = "1", default-features = false }
+# `sts_client`: the in-process AWS Security Token Service client a service REPORTING which
+# identity a call of another principal is made as drives — a workload's own program asking
+# which role it is running as (`aws_sts_cli`) among them — built once here for every such
+# service, with the same features left out for the same reason.
+aws-sdk-sts = { version = "1", default-features = false }
 # `trail_log_files`: a CloudTrail log file IS a gzip stream, so it is written with the
 # maintained DEFLATE implementation this workspace already compresses with rather than by
 # laying out the framing here.
@@ -50,6 +55,11 @@ flate2 = "1"
 # month and day of its prefix and the minute in its name), from the maintained calendar
 # crate rather than by slicing a rendered timestamp.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# `sql_dialect_time`: the IANA time-zone calendar a session's own time zone is read against,
+# so the offset `now()` carries for a zone like `Asia/Karachi` — daylight saving included —
+# comes from the maintained zone database rather than from a table written here. The
+# `chrono` extension of that database, already in this workspace's lock file.
+chrono-tz = "0.10"
 # `xray_segments`: the in-process X-Ray client a service REPORTS its own segments through —
 # the API Gateway stage that served a traced request, the Lambda invocation it reached — built
 # once here for every producer. Only the generated client is needed: the emulator supplies the
@@ -122,6 +132,12 @@ serde_json = { workspace = true }
 # reader for that format rather than by a splitter written here — the separator, the
 # quoting and the line terminators come from the table's own SerDe.
 csv = "1.4"
+# `graph_bulk_load`: the RDF bulk-load syntaxes a Neptune load's statements are written in
+# (N-Triples, N-Quads and Turtle) are parsed by the maintained crate for them, and the
+# terms a statement carries (IRIs, blank nodes and typed literals) are read through its
+# term model, so the two services that load a graph read a statement the same way.
+oxttl = "0.2.5"
+oxrdf = "0.3.5"
 # `submitted_collections`: reads the ORDER a request's JSON object wrote a map member's
 # entries in, which the built input (a `HashMap`) does not keep. Only the deserializer
 # seam is used; no shape here derives `Serialize`.
@@ -169,7 +185,12 @@ http-body-util = "0.1"
 # library over data: it opens no listener (the core owns the socket), writes no host file
 # (every database is opened in memory, with its temp store in memory too) and spawns
 # nothing.
+# `backup` is SQLite's own online-backup API, which is what COPYING one database is: a
+# transaction of a database whose engine resolves two writers OPTIMISTICALLY
+# (`sql_wire_planes::optimistic_writers`) runs on a page-for-page copy of the database taken
+# when the transaction opened, so what it writes is in that copy until it commits.
 rusqlite = { version = "0.41", features = [
+    "backup",
     "bundled",
     "column_decltype",
     "functions",
@@ -196,6 +217,11 @@ ipnet = "2"
 # `iso8601_span`: the ISO 8601 duration grammar, parsed by the maintained crate rather
 # than by hand, for every service handed a span as a caller-supplied string.
 iso8601-duration = "0.2"
+# `dns_record_wire` and `authoritative_dns`: the DNS messages a zone of this emulator is asked
+# and answers with are read and written by the maintained crate, so what travels between a
+# client and a name server of this emulator is a real DNS exchange rather than a shape written
+# out here. Already in this workspace's lock file.
+simple-dns = "0.13"
 # `json_reference_path`: the maintained RFC 9535 JSONPath engine, which EVALUATES the
 # reference path that module accepts — so a caller-supplied path is not interpreted here.
 # The module bounds the path's length, its segment count and its selectors before the
@@ -219,6 +245,14 @@ ring = "0.17"
 # services among its users), which is why no capability class arrives with this
 # declaration. Not the pure-Rust `rsa` crate, whose two timing advisories this
 # repository's dependency audit blocks.
+# `ssh_ed25519`: the same library derives an Ed25519 key pair's public half from its seed —
+# the one Edwards25519 implementation the services that hold OpenSSH key material share,
+# rather than a second one beside it.
+# `ssh_ed25519`: the OpenSSH key TYPES that derivation is expressed in, so the services
+# that hold Ed25519 key material keep writing the key files, public-key lines and
+# fingerprints of this crate. `ed25519` is deliberately NOT enabled: the curve arithmetic
+# behind that feature is `aws-lc-rs`'s here.
+ssh-key = { version = "0.6", default-features = false, features = ["alloc"] }
 # ... and the PKCS#8 / PKCS#1 structures that library encodes a generated RSA key pair as,
 # which the PUBLIC modulus and exponent a JWK publishes are read out of (RFC 5958 §2),
 # rather than keeping a second copy of them beside the key.
@@ -315,11 +349,50 @@ fancy-regex = "0.16"
 # `deflate` alone — no other compression method is linked in — and never extracted to a host
 # path.
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# `xml_document`: the maintained XML pull parser the ONE reading of an XML document a
+# service was handed by another service's wire is built on — so the format itself is read
+# by that parser rather than by a reader written per service. The same version every other
+# crate in this workspace reads and writes XML with.
+quick-xml = "0.41"
 # `record_identicon`: the PNG encoder the image a service serves for a record whose own image
 # bytes it does not hold is written with — the maintained codec this workspace already encodes
 # PNGs with, so the one renderer every such service shares writes a real image rather than
 # hand-assembled bytes.
 png = "0.18"
+# `aws_cloudwatch_cli`: the in-process Amazon CloudWatch client a service PUBLISHING metric
+# data on another principal's behalf drives — a container's own program publishing as the task
+# role among them — built once here for every such service. Only the generated client is
+# needed: the emulator supplies the transport, so the SDK's own HTTPS stack is left out.
+aws-sdk-cloudwatch = { version = "1", default-features = false }
+# `event_stream`: the `vnd.amazon.eventstream` ENCODER one frame is written with, for an
+# event whose payload is already encoded (an `@eventPayload` blob, or a stream a model
+# declares as a streaming blob rather than as a union of event structures) — the maintained
+# encoder of that framing, the same one the framework's own protocols write a
+# protocol-serialized event frame with, rather than a second laying-out of the prelude, the
+# headers and their CRCs here.
+aws-smithy-eventstream = "0.60"
+# `cbor_error_detail_member`: the CBOR implementation the framework's own `rpcv2Cbor` codec is
+# built on, which reads an ALREADY ANSWERED error map back whatever members it carries and
+# writes the renamed one again. At the version that vendored codec uses, so no second CBOR
+# implementation enters this workspace.
+aws-smithy-cbor = "0.62.2"
+# `aws_cli_options`: the JMESPath engine the AWS CLI's `--query` option filters a response
+# document with ("a JMESPath query to use in filtering the response data"), from the maintained
+# implementation of that query language rather than an expression reader written here. It
+# EVALUATES an expression a caller wrote, so every bound that confines one evaluation is stated
+# where it is used (`aws_cli_options`): the text's own length, the SIZE OF THE SHAPE the engine
+# compiled it into — which is what bounds an expression written to duplicate what it selected at
+# every stage — and the values and the text ONE SELECTION may hold, weighed before the selection
+# is converted or printed. What it is evaluated over is ONE emulated service's own response
+# document inside this process, and the result is printed and nothing else: the language has no
+# filesystem, process, network, environment or native-import form at all, and this call site hands
+# it no path, no socket and no environment. `default-features = false`, since none of its optional
+# features (`specialized`, `sync`) is needed. What it pulls in beside the JSON crates this
+# workspace already builds is `slug`, which is a BUILD dependency of it
+# (`cargo info -v jmespath@0.5.0`), so that part runs on the BUILDER's machine at build time as
+# every macro in this workspace does — Cargo.lock lists a crate's build and normal dependencies
+# alike, which is why its entry sits beside the rest.
+jmespath = { version = "0.5", default-features = false }
 
 # WASM SPIKE: not in the browser build.
 [target.'cfg(not(all(target_family = "wasm", not(emulator_full))))'.dependencies]

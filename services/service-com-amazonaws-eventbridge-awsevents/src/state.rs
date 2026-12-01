@@ -908,16 +908,18 @@ pub const FAILED_TO_ASSUME_ROLE: &str = "FAILED_TO_ASSUME_ROLE";
 /// The condition EventBridge reports for an event whose target invocation that
 /// target's service answered with an AUTHORIZATION refusal: the resource is there
 /// and it would not let the call be made. That is the role's policies where the
-/// target names a role, and the TARGET's own resource policy where it names none —
-/// a queue, a topic, a function or a log group this service may not call — plus the
-/// key an encrypted target's payload is encrypted under.
+/// target names a role, and the TARGET's own resource policy where it names none
+/// and the service holding it answers such a refusal — a topic, a function or a
+/// log group this service may not call — plus the key an encrypted target's
+/// payload is encrypted under.
 ///
-/// Which class a refusal lands in follows the ANSWER the target's service gave
-/// ([`queue_access_refusal`] for a queue whose own document withheld the send), and
-/// a service that ANSWERED a refusal of the call answered about a target that IS
-/// there: the refusal of a document in force over an existing target is this class
-/// whichever service that target lives in, while [`NO_RESOURCE`] is the class of a
-/// target the delivery could not address at all.
+/// Which class a refusal lands in follows the ANSWER the target's service gave,
+/// not a verdict this service reaches: a service that answered its AUTHORIZATION
+/// code refused the call on a target that is there, which is this class, while
+/// [`NO_RESOURCE`] is the class of every answer given under a service's NOT-FOUND
+/// code — including Amazon SQS's refusal of a send the queue's own document
+/// withheld, which that service answers without disclosing the queue
+/// ([`SQS_QUEUE_UNDISCLOSED_CODE`]).
 pub const NO_PERMISSIONS: &str = "NO_PERMISSIONS";
 
 /// The condition EventBridge reports for a delivery that failed for a reason its
@@ -1334,10 +1336,17 @@ pub struct ConnectionRecord {
     /// ARN carries a unique id segment, so a connection deleted and recreated
     /// under one name has a different ARN.
     pub arn: String,
-    /// The secret the connection's credentials are held in, named after the
-    /// connection itself. The secret VALUE is never reported, and no caller can
-    /// read it through this service.
-    pub secret_arn: String,
+    /// The secret the connection's credentials are held in: the ARN AWS Secrets
+    /// Manager allocated for the secret this service owns for the connection
+    /// ([`connection_secret`]), kept exactly as that service answered it.
+    ///
+    /// `None` for a connection no such secret stands for — one holding no
+    /// credential at all, or one whose secret this emulator could not create
+    /// because no Secrets Manager is mounted beside this service — so a read
+    /// reports an ARN only when a secret really answers for it. The secret's
+    /// VALUE is never reported by this service: no operation of it hands a
+    /// connection's credentials back.
+    pub secret_arn: Option<String>,
     pub description: Option<String>,
     /// One of `ConnectionAuthorizationType`'s values.
     pub authorization_type: String,
@@ -1439,7 +1448,7 @@ impl ConnectionRecord {
             connection_state: Some(self.state.clone()),
             state_reason: self.state_reason.clone(),
             authorization_type: Some(self.authorization_type.clone()),
-            secret_arn: Some(self.secret_arn.clone()),
+            secret_arn: self.secret_arn.clone(),
             kms_key_identifier: self.kms_key_identifier.clone(),
             auth_parameters: Some(self.auth_parameters.clone()),
             creation_time: Some(to_wire_timestamp(self.created)),
@@ -1868,9 +1877,15 @@ pub fn api_destination_name_in_arn(arn: &str) -> Option<&str> {
 /// — so text that names no event bus is a bad request rather than a silent read
 /// of the default bus. The name is the whole remainder after the `event-bus/`
 /// segment, for the reason [`effective_bus_name`] gives.
+///
+/// The remainder has to be a name a bus can CARRY ([`is_event_bus_name`]): the
+/// modelled pattern constrains neither the resource type nor the text after it,
+/// so an ARN whose `event-bus/` segment is outside `EventBusName`'s grammar —
+/// 1600 characters of it, say — names no bus of any account and is no event-bus
+/// ARN, as [`arn_form`]'s rule states.
 pub fn event_bus_name_in_arn(arn: &str) -> Option<&str> {
     let (prefix, name) = arn.split_once(":event-bus/")?;
-    (prefix.starts_with("arn:") && !name.is_empty()).then_some(name)
+    (prefix.starts_with("arn:") && is_event_bus_name(name)).then_some(name)
 }
 
 /// The prefix every partner event source name carries.
@@ -2582,10 +2597,6 @@ pub fn rule_arn(region: &str, event_bus_name: &str, rule_name: &str) -> String {
     ::engine::emulator_arn(ARN_NAMESPACE, region, &resource)
 }
 
-/// The ARN namespace of AWS Secrets Manager, where a connection's credentials
-/// are held ([`connection_secret_arn`]).
-pub const SECRETS_MANAGER_ARN_NAMESPACE: &str = "secretsmanager";
-
 /// `arn:aws:events:<region>:<account>:connection/<name>/<id>`.
 ///
 /// `ConnectionArn`'s modelled pattern is
@@ -2595,131 +2606,6 @@ pub const SECRETS_MANAGER_ARN_NAMESPACE: &str = "secretsmanager";
 /// mints one).
 pub fn connection_arn(region: &str, name: &str, id: &str) -> String {
     ::engine::emulator_arn(ARN_NAMESPACE, region, &format!("connection/{name}/{id}"))
-}
-
-/// The ARN of the secret a connection's credentials are held in.
-///
-/// `DescribeConnection$SecretArn` is "the ARN of the secret created from the
-/// authorization parameters specified for the connection", and its modelled
-/// pattern is
-/// `^arn:aws([a-z]|\-)*:secretsmanager:([a-z]|\d|\-)*:([0-9]{12})?:secret:[\/_+=\.@\-A-Za-z0-9]+$`
-/// — so the secret is named after the connection it belongs to, under this
-/// service's own `events/connection/` prefix. The secret's VALUE is held on the
-/// connection record's behalf by this service and is never reported: no operation
-/// of this service hands a connection's credentials back.
-pub fn connection_secret_arn(region: &str, name: &str, id: &str) -> String {
-    ::engine::emulator_arn(
-        SECRETS_MANAGER_ARN_NAMESPACE,
-        region,
-        &format!("secret:events/connection/{name}/{id}"),
-    )
-}
-
-/// The IAM store a target's `RoleArn` is resolved against.
-///
-/// It is the IAM service's OWN state struct, reached through the SAME shared
-/// engine this service's store lives in, so EventBridge reads the very records
-/// `CreateRole`, `PutRolePolicy` and `AttachRolePolicy` wrote rather than a
-/// second copy of them.
-pub type IamState =
-    ::service_com_amazonaws_iam_awsidentitymanagementv20100508::ComAmazonawsIamAwsidentitymanagementv20100508State;
-
-/// The IAM store in the SAME shared engine, which is where the account's roles
-/// live. `None` means the engine carries no such store — a deployment with no
-/// IAM to ask, which is evidence of nothing.
-pub fn iam_state<Eng: Send + Sync + 'static>(
-    engine: &Eng,
-) -> Option<::engine::ServiceState<IamState>> {
-    ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::service_state(engine)
-}
-
-/// The CloudWatch store EventBridge's own metrics live in.
-///
-/// It is the CloudWatch service's OWN state struct, reached through the SAME
-/// shared engine this service's store lives in, so what EventBridge counts is
-/// what `ListMetrics` and `GetMetricStatistics` report.
-pub type CloudWatchState =
-    ::service_com_amazonaws_cloudwatch_graniteserviceversion20100801::ComAmazonawsCloudwatchGraniteserviceversion20100801State;
-
-/// The CloudWatch store in the SAME shared engine. `None` means the engine
-/// carries no such store — a deployment with no CloudWatch to count on.
-pub fn cloudwatch_state<Eng: Send + Sync + 'static>(
-    engine: &Eng,
-) -> Option<::engine::ServiceState<CloudWatchState>> {
-    ::service_com_amazonaws_cloudwatch_graniteserviceversion20100801::state::service_state(engine)
-}
-
-/// The identity of ONE CloudWatch series, as CloudWatch's own store keys it: the
-/// namespace, the metric name and the dimension set together.
-pub type MetricSeriesKey =
-    ::service_com_amazonaws_cloudwatch_graniteserviceversion20100801::state::MetricKey;
-
-/// The Glue store a rule's WORKFLOW target is delivered to.
-///
-/// It is the Glue service's OWN state struct, reached through the SAME shared
-/// engine this service's store lives in, so a delivery is counted against the
-/// very EVENT trigger `CreateTrigger` wrote and the run it starts is the one
-/// `GetWorkflowRuns` reports. Glue publishes no API for the ingress EventBridge
-/// uses — the action a target's role carries is `glue:notifyEvent`, which no
-/// operation of the Glue model serves — so the delivery reaches that store
-/// directly, the way this service's own metrics reach CloudWatch's
-/// ([`count_rule_metric`]).
-#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
-pub type GlueState = ::service_com_amazonaws_glue_awsglue::ComAmazonawsGlueAwsglueState;
-
-/// WASM SPIKE: a store type nothing can hold, standing in for Glue's.
-#[cfg(all(target_family = "wasm", not(emulator_full)))]
-pub enum GlueState {}
-
-/// WASM SPIKE: the browser build mounts no Glue.
-#[cfg(all(target_family = "wasm", not(emulator_full)))]
-pub fn glue_state<Eng: Send + Sync + 'static>(
-    _engine: &Eng,
-) -> Option<::engine::ServiceState<GlueState>> {
-    None
-}
-
-/// The Glue store in the SAME shared engine, which is where a workflow and its
-/// triggers live. `None` means the engine carries no such store — a deployment
-/// with no Glue to deliver to, which is evidence of nothing.
-#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
-pub fn glue_state<Eng: Send + Sync + 'static>(
-    engine: &Eng,
-) -> Option<::engine::ServiceState<GlueState>> {
-    ::service_com_amazonaws_glue_awsglue::state::service_state(engine)
-}
-
-/// The AppSync store, for the same reason the Glue one above is reached: a rule
-/// target that is a field of an AppSync GraphQL API is delivered to by EXECUTING
-/// the target's own GraphQL operation on that API, and the API's `GRAPHQL`
-/// endpoint is a socket that service serves per API rather than a route of this
-/// emulator's front door — so there is no address to make a request at, and the
-/// operation is handed to the very code that endpoint serves
-/// (`crate::ops::put_events::app_sync`), reading and writing the records that
-/// service's own operations do.
-#[cfg(not(target_family = "wasm"))] // WASM SPIKE
-pub type AppSyncState =
-    ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState;
-/// WASM SPIKE: the browser builds link no AppSync crate (it serves its data planes on
-/// listeners of its own, and links ACM, Cognito, WAF, Route 53 and EC2), so there is never an
-/// AppSync store to deliver to.
-#[cfg(target_family = "wasm")]
-pub enum AppSyncState {}
-
-/// The AppSync store in the SAME shared engine, which is where a GraphQL API, its
-/// resolvers and the endpoints it is served on live. `None` means the engine
-/// carries no such store — a deployment with no AppSync to deliver to, which is
-/// evidence of nothing.
-pub fn appsync_state<Eng: Send + Sync + 'static>(
-    engine: &Eng,
-) -> Option<::engine::ServiceState<AppSyncState>> {
-    #[cfg(target_family = "wasm")] // WASM SPIKE
-    {
-        let _ = engine;
-        None
-    }
-    #[cfg(not(target_family = "wasm"))]
-    ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::state::service_state(engine)
 }
 
 /// Count ONE undeliverable event on the rule's `FailedInvocations` metric.
@@ -3175,8 +3061,9 @@ fn target_invocation_condition_context(rule_arn: &str) -> Vec<(String, String)> 
 /// WHICH of the two refusals it was is deliberately not reported to the caller of
 /// a delivery: the target's service does not tell EventBridge either, and what
 /// EventBridge reports for a delivery it could not make is the answer that
-/// service gave it, which is one authorization refusal however the document
-/// withheld the call (see [`queue_access_refusal`]).
+/// service gave it, which is one refusal however the document withheld the call
+/// (see [`SQS_QUEUE_UNDISCLOSED_MESSAGE`], the sentence Amazon SQS answers both
+/// of them with).
 pub fn target_policy_decision(
     policy: &str,
     attempt: &DeliveryAttempt<'_>,
@@ -3191,20 +3078,25 @@ pub fn target_policy_decision(
     ::service_common::iam_authorization::resource_decision(policy, &request)
 }
 
-/// The condition EventBridge reports for a delivery whose target did not take the
-/// event because it could not be addressed: the target is not THERE.
+/// The condition EventBridge reports for a delivery the target's service answered
+/// under its NOT-FOUND code: as far as that answer went, the target was not THERE
+/// to take the event.
 ///
-/// Distinct from [`NO_PERMISSIONS`], which is about the call a target that IS
-/// there refused: this one is about the RESOURCE, and it is what a target service
-/// answering "no such resource" earns — the answer the delivery read from that
-/// service's own API, rather than a verdict this service reaches about a target it
-/// never addressed. So it covers the failures that answer is given for and no
-/// others: a send the queue's OWN document withheld is a send that queue answered,
-/// so it is the authorization class ([`queue_access_refusal`]). The two conditions
-/// are this service's OWN classification of a failed delivery and never the target
-/// service's error code, which the dead letter reports in its `ERROR_MESSAGE`
-/// beside the condition: one answer fills both, so the class and the sentence
-/// beside it can never name two different failures.
+/// Distinct from [`NO_PERMISSIONS`], which is the class of every answer a target's
+/// service gave under an AUTHORIZATION code. Which of the two a refused delivery
+/// lands in follows the ANSWER the delivery got, never a verdict this service
+/// reached about why that service refused: ONE answer fills the condition and the
+/// sentence beside it, so the two can never name two different failures.
+///
+/// So a send Amazon SQS refused because no document in force over the queue
+/// permits it is this class, not the permission one: that service does not
+/// disclose a queue it will not let the caller write to, and answers under its own
+/// not-found code ([`SQS_QUEUE_UNDISCLOSED_CODE`]) — which is what the delivery
+/// saw and so what the dead letter reports, both in the `ERROR_MESSAGE` carrying
+/// that answer and in the condition read off its code. A refusal THIS service
+/// decides instead of reading off an answer (a role's documents, an event bus's
+/// policy, an HTTP endpoint's status) names its own condition, which for a
+/// withheld call is the permission one.
 pub const NO_RESOURCE: &str = "NO_RESOURCE";
 
 /// The service name Amazon SQS's own error metadata carries. `pub(crate)`
@@ -3214,76 +3106,32 @@ pub const NO_RESOURCE: &str = "NO_RESOURCE";
 pub(crate) const SQS_SERVICE_NAME: &str = "AmazonSQS";
 
 /// The error code and the status Amazon SQS answers a caller whose send the
-/// documents in force over the queue do not permit.
+/// documents in force over the queue do not permit: its own not-found class.
 ///
-/// NOT from that service's model: `SendMessage` declares no authorization failure
-/// at all (`smithy_query(query="operation", operation="SendMessage",
-/// model_path="services/service-com-amazonaws-sqs-amazonsqs/smithy-model/com-amazonaws-sqs-amazonsqs.json")`),
-/// because an authorization refusal is answered AHEAD of the operation, under the
-/// code and the status AWS answers every unauthorized call with — the same reason
-/// a function target's refusal is in no model either
-/// (`crate::ops::put_events`'s Lambda branch). That is what a caller of the send
-/// reads, and so what a delivery this service could not make reports.
-const SQS_ACCESS_DENIED_CODE: &str = "AccessDenied";
-const SQS_ACCESS_DENIED_STATUS: u16 = 403;
+/// `SendMessage` models no authorization failure at all — its errors are
+/// `InvalidAddress`, `InvalidMessageContents`, `InvalidSecurity`, the `Kms*`
+/// family, `QueueDoesNotExist`, `RequestThrottled` and `UnsupportedOperation`
+/// (`smithy_query(query="operation", operation="SendMessage",
+/// model_path="services/service-com-amazonaws-sqs-amazonsqs/smithy-model/com-amazonaws-sqs-amazonsqs.json")`)
+/// — because that service does not disclose a queue it will not let the caller
+/// write to: it answers `QueueDoesNotExist` instead, HTTP 400 under the
+/// `awsQueryError` code below (`smithy_query(query="shape",
+/// shape="QueueDoesNotExist", model_path="...")`). That is what a caller of the
+/// send reads, and so what a delivery this service could not make reports.
+pub(crate) const SQS_QUEUE_UNDISCLOSED_CODE: &str = "AWS.SimpleQueueService.NonExistentQueue";
+pub(crate) const SQS_QUEUE_UNDISCLOSED_STATUS: u16 = 400;
 
-/// The answer a delivery READS from Amazon SQS when the queue target's own
-/// `Policy` grants this service nothing: that service's authorization refusal,
-/// inside the metadata block an AWS error carries.
+/// The sentence that answer carries for the class where the queue is there and
+/// the caller may not write to it: it states both facts without saying which
+/// holds, and it is fixed text in its entirety — nothing of the request, of the
+/// queue or of the account is interpolated into it.
 ///
-/// The queue's own policy is what governs the delivery
-/// ([`target_policy_decision`]) — the only document in force over a queue target
-/// that names no role, and the one whose explicit deny refuses the send even for
-/// a target that names one — and what the delivery SEES when it grants nothing is
-/// the refusal that service answers a sender it has not authorized: the sentence
-/// naming the principal the call was made as, the action it asked for and the
-/// queue it asked for, under [`SQS_ACCESS_DENIED_CODE`].
-///
-/// The CONDITION reported beside it is whatever this service's own classifier
-/// makes of that code (`crate::ops::put_events`), as it is for every other
-/// delivery, so the class a dead letter carries and the answer beside it cannot
-/// disagree: a code refusing the CALL on a target that answered it is
-/// [`NO_PERMISSIONS`] — the class every other target kind's own-document refusal
-/// earns, a topic's, a function's, a log group's and the key an encrypted queue's
-/// messages are encrypted under — while [`NO_RESOURCE`] stays the class of a
-/// target that is not there, which that service answers under its own not-found
-/// code.
-///
-/// `queue_arn` and `action` are the resource and the fully qualified action of the
-/// REFUSED call, as the delivery attempted them: an authorization refusal names
-/// what was asked for, and nothing else of the delivery reaches the sentence.
-///
-/// The request id is MINTED here and nowhere else: it identifies the one refused
-/// call, so it is drawn fresh rather than derived from the event or the target,
-/// which is what makes two refused deliveries distinguishable in a dead-letter
-/// queue. It comes from the tree's one mint of an AWS request id
-/// (`::service_common::query_error_envelope::new_request_id`), the sentence from
-/// the tree's one wording of a refusal no resource policy allowed
-/// (`::service_common::iam_authorization::not_authorized_by_resource_policy`), and
-/// the block around it from the tree's one rendering of a caught service exception
-/// (`::service_common::relayed_refusal::caught_exception_message`), so this service
-/// reports none of the three in a form no other service reports.
-pub fn queue_access_refusal(queue_arn: &str, action: &str) -> (&'static str, String) {
-    let request_id = ::service_common::query_error_envelope::new_request_id();
-    (
-        SQS_ACCESS_DENIED_CODE,
-        ::service_common::relayed_refusal::caught_exception_message(
-            "",
-            "",
-            &::service_common::iam_authorization::not_authorized_by_resource_policy(
-                SERVICE_PRINCIPAL,
-                action,
-                queue_arn,
-            ),
-            ::service_common::relayed_refusal::CaughtCall {
-                service: SQS_SERVICE_NAME,
-                status: SQS_ACCESS_DENIED_STATUS,
-                code: SQS_ACCESS_DENIED_CODE,
-                request_id: &request_id,
-            },
-        ),
-    )
-}
+/// Distinct from the sentence that service answers for a queue that is simply
+/// absent (`service_com_amazonaws_sqs_amazonsqs::state::QUEUE_DOES_NOT_EXIST_MESSAGE`,
+/// which a delivery to an absent queue reads from that service itself): the two
+/// classes of the one code word differently, so neither is used for the other.
+pub(crate) const SQS_QUEUE_UNDISCLOSED_MESSAGE: &str =
+    "The specified queue does not exist or you do not have access to it.";
 
 /// The IAM action publishing an event onto an event bus performs — the action an
 /// event bus's resource policy grants or denies a publisher, and the one
@@ -3496,6 +3344,21 @@ fn publication_principal(role_arn: Option<&str>, attempt: &DeliveryAttempt<'_>) 
     let Some(role_arn) = role_arn else {
         return SERVICE_PRINCIPAL.to_string();
     };
+    delivery_session_principal(role_arn, attempt)
+}
+
+/// The identity EventBridge makes a role-governed delivery AS, as a refusal of
+/// that delivery names it: the session of the target's role this invocation opened
+/// ([`assumed_role_principal`]).
+///
+/// A role is never acted as directly but through a session of it, so this is the
+/// spelling every refusal ABOUT such a call names — the one a delivery the role's
+/// own documents withhold carries ([`delivery_refusal`]), the one a bus's policy
+/// states ([`publication_principal`]) and the one a key the target's service
+/// encrypts with carries
+/// ([`target_encryption::role_generate_data_key_refusal`]) — so no two of them
+/// name the same identity differently.
+pub fn delivery_session_principal(role_arn: &str, attempt: &DeliveryAttempt<'_>) -> String {
     // The role's NAME comes from its ARN through the shared reading of one
     // (`::service_common::iam_role`), so the session principal is spelled the
     // same way whether or not this account holds a record of the role.
@@ -3693,31 +3556,38 @@ pub enum TaggedResource {
 /// everything between the resource type and it.
 ///
 /// `Arn` is modelled as a plain 1..1600 string, so the boundary validator
-/// passes any text: a value that is not an ARN, or names another service, or
-/// names a resource kind this service does not tag, is a bad request — not a
-/// missing resource. Whether the named resource EXISTS is a separate question,
+/// passes any text and every refusal below is this service's own. Which of its
+/// two sentences one takes follows the defect, as this API's two refusal
+/// templates do: a value whose FORM is wrong — text that is no ARN, or an ARN of
+/// this service whose resource segment carries a name outside the grammar that
+/// resource's name is written with ([`arn_form`]) — is no ARN of the correct
+/// format, so it states the family's ARN-format sentence with the submitted
+/// value echoed back ([`invalid_arn_violation`]); a WELL-FORMED ARN that simply
+/// addresses neither a rule nor an event bus — another service's resource, or
+/// another resource kind of this one — states what the MEMBER has to hold
+/// ([`not_a_tagged_resource`]). Neither is a missing resource.
+///
+/// Whether the named resource EXISTS is a separate question,
 /// answered by [`ComAmazonawsEventbridgeAwseventsState::tags_of`]; the Region
 /// the ARN carries IS part of the identity this store keys a bus and a rule on
 /// ([`BusKey`]), so it is read off the ARN here — and an ARN whose region
 /// segment is empty (the modelled pattern admits one) names a resource in
 /// `request_region`, the Region the call itself was signed for.
 pub fn parse_tagged_resource(arn: &str, request_region: &str) -> Result<TaggedResource, String> {
-    let invalid = || {
-        format!("Parameter ResourceARN is not valid. Reason: {arn:?} is not the ARN of an EventBridge rule or event bus.")
-    };
+    let malformed = || invalid_arn_violation(arn);
     if !is_arn(arn) {
-        return Err(invalid());
+        return Err(malformed());
     }
     let region = arn_region(arn).unwrap_or(request_region).to_string();
     let mut fields = arn.splitn(6, ':');
     let service = fields.nth(2).unwrap_or_default();
     let resource = fields.nth(2).unwrap_or_default();
     if service != ARN_NAMESPACE {
-        return Err(invalid());
+        return Err(not_a_tagged_resource(arn));
     }
     if let Some(name) = resource.strip_prefix("event-bus/") {
-        if name.is_empty() {
-            return Err(invalid());
+        if !is_event_bus_name(name) {
+            return Err(malformed());
         }
         return Ok(TaggedResource::EventBus {
             region,
@@ -3729,8 +3599,8 @@ pub fn parse_tagged_resource(arn: &str, request_region: &str) -> Result<TaggedRe
             Some((bus, name)) => (bus, name),
             None => (DEFAULT_EVENT_BUS_NAME, path),
         };
-        if event_bus_name.is_empty() || name.is_empty() {
-            return Err(invalid());
+        if !is_event_bus_name(event_bus_name) || !is_rule_name(name) {
+            return Err(malformed());
         }
         return Ok(TaggedResource::Rule {
             region,
@@ -3738,7 +3608,7 @@ pub fn parse_tagged_resource(arn: &str, request_region: &str) -> Result<TaggedRe
             name: name.to_string(),
         });
     }
-    Err(invalid())
+    Err(not_a_tagged_resource(arn))
 }
 
 /// Write `submitted` into the tag set `stored`, or `Err(reason)` when the
@@ -4166,32 +4036,30 @@ pub fn replay_not_cancellable(replay_name: &str) -> String {
 /// of which nothing decided.
 ///
 /// Each member is also a modelled enum — `IncludeDetail`
-/// (`INCLUDE_DETAIL_VALUES`) and `Level` (`LEVEL_VALUES`) — and the boundary
-/// validator does not narrow an enum-typed string to its values, so a value the
-/// enum does not admit is refused here rather than stored and later reported
-/// back as if EventBridge had accepted it. A value that was SUPPLIED is judged
-/// first, so a caller that sent one the enum does not admit reads that about the
-/// member it sent. Written once, so `CreateEventBus` and `UpdateEventBus` accept
+/// (`INCLUDE_DETAIL_VALUES`) and `Level` (`LEVEL_VALUES`) — and a value outside
+/// either of those sets is refused by the request boundary itself, in the counted
+/// clause it states for an enum, before a handler runs. The sets are read here
+/// beside the members they belong to so the configurations this service stores
+/// are decided in ONE place, and a value that reaches a handler outside them is
+/// refused rather than stored and later reported back as if EventBridge had
+/// accepted it. Written once, so `CreateEventBus` and `UpdateEventBus` accept
 /// exactly the same configurations.
+///
+/// The refusal names the MEMBER and stops there — its own name, not the path
+/// through the structure that carried it, and no reason clause: the service
+/// discloses nothing about what it would have accepted for a member of this
+/// configuration, neither the admissible set nor that the configuration needed
+/// the member at all ([`parameter_not_valid`]).
 pub fn log_config_violation(config: &LogConfig) -> Option<String> {
     let members = [
         ("IncludeDetail", config.include_detail.as_deref(), INCLUDE_DETAIL_VALUES),
         ("Level", config.level.as_deref(), LEVEL_VALUES),
     ];
-    for (member, value, admitted) in members {
-        if let Some(value) = value {
-            if !admitted.contains(&value) {
-                return Some(format!(
-                    "Parameter LogConfig.{member} is not valid. Reason: {value:?} is not one of {}.",
-                    admitted.join(" | ")
-                ));
-            }
-        }
-    }
     members
         .iter()
-        .find(|(_, value, _)| value.is_none())
-        .map(|(member, _, _)| required_member_violation(&format!("LogConfig.{member}")))
+        .find(|(_, value, admitted)| value.is_some_and(|value| !admitted.contains(&value)))
+        .or_else(|| members.iter().find(|(_, value, _)| value.is_none()))
+        .map(|(member, _, _)| parameter_not_valid(member))
 }
 
 /// Whether `value` is a well-formed ARN: the six colon-separated fields
@@ -4293,6 +4161,20 @@ pub fn target_arn_violation(target: &Target) -> Option<String> {
 pub fn invalid_arn_violation(value: &str) -> String {
     ::service_common::arn::not_an_arn_refusal(value)
 }
+
+/// The FORM every ARN-valued member of a request is held to before any lookup,
+/// and the resource-name grammars an ARN of this service's own resources carries
+/// — stated once there and reached from each member that holds one.
+mod arn_form;
+pub use arn_form::{
+    arn_form_violation, event_bus_arn_violation, is_event_bus_name, is_rule_name,
+    not_a_tagged_resource, MAX_EVENT_BUS_NAME_CHARS, MAX_RULE_NAME_CHARS,
+};
+
+/// The Region a request names, held to the set of Regions that EXIST before the
+/// resource it addresses is resolved.
+mod home_region;
+pub use home_region::{home_region_violation, is_aws_region};
 
 /// Why one published event entry names no event, or `None` when it names one.
 ///
@@ -5007,5 +4889,22 @@ pub mod graphql_handovers;
 /// published on — the attempt-series total beside
 /// [`SUCCESSFUL_INVOCATION_ATTEMPTS_METRIC`], which is the part of it the target
 /// accepted.
+/// The AWS Secrets Manager secret a connection's authorization credential is held
+/// in — the one `DescribeConnection$SecretArn` names, created and removed with the
+/// connection and re-versioned whenever an update supplies new credentials.
+pub mod connection_secret;
+
 mod invocation_attempts;
 pub use invocation_attempts::*;
+
+/// WHICH Amazon Web Services service is making the call that writes a rule, which is what
+/// `Rule$ManagedBy` reports and what makes a rule a managed one — read off the credential
+/// the call presents rather than off any member of the request.
+pub mod managed_rule_owner;
+
+/// The stores of the OTHER services in this same shared engine that this service
+/// reads or writes: the documents and records a delivery is decided by and
+/// counted in, each reached through that service's own state accessor rather than
+/// kept a second time here.
+mod other_service_stores;
+pub use other_service_stores::*;

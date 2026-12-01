@@ -151,6 +151,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // "The ARN or name of the secret to delete the attached resource-based policy for."
+        // (`DeleteResourcePolicyRequest$SecretId`, this service's Smithy model.) An
+        // identifier outside what a `SecretId` may be names nothing this service could hold,
+        // so it is refused for WHAT IT IS before anything is resolved — an over-long one as
+        // a parameter past the size limit stated for one, a shorter one that is neither an
+        // ARN nor a usable name with the one sentence stating what a name may be built from.
+        // Either is a permanent fault in the request, which a missing-resource answer would
+        // send a client to retry or to provision instead of to correct.
+        if let Some(unusable) = crate::state::unusable_secret_id(&input.secret_id) {
+            return Err(match unusable {
+                crate::state::UnusableSecretId::PastSizeLimit => {
+                    DeleteResourcePolicyErrorModeled::InvalidParameterException(
+                        InvalidParameterException {
+                            message: Some(crate::state::SECRET_ID_TOO_LONG_MESSAGE.to_string()),
+                        },
+                    )
+                    .into()
+                }
+                crate::state::UnusableSecretId::NotAName => {
+                    crate::scaffolded::Scaffolded::validation(
+                        crate::state::INVALID_SECRET_NAME_MESSAGE,
+                    )
+                }
+            });
+        }
         // IAM authorizes every call to this service against the policies in force —
         // the caller's identity-based ones and the secret's own resource-based policy —
         // BEFORE the operation reads or writes anything, so a caller no policy allows
@@ -161,6 +186,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             Self::NAME,
             Some(input.secret_id.as_str()),
         )?;
+        // "The name of the resource policy to delete. If you don't specify this
+        // field, Secrets Manager uses `default`. You can only delete the
+        // `default` policy; if you specify any other name, the operation returns
+        // an `InvalidParameterException`."
+        // (`DeleteResourcePolicyRequest$PolicyName`, this service's Smithy
+        // model.) A property of the request alone, so it is decided before
+        // anything is read or written.
+        if !crate::state::names_default_resource_policy(input.policy_name.as_deref()) {
+            return Err(DeleteResourcePolicyErrorModeled::InvalidParameterException(
+                InvalidParameterException {
+                    message: Some(
+                        crate::state::ONLY_DEFAULT_RESOURCE_POLICY_MESSAGE.to_string(),
+                    ),
+                },
+            )
+            .into());
+        }
         let state = crate::state::service_state(&*self.engine).ok_or_else(state_unavailable)?;
         let region = crate::state::request_region(ctx.parts());
         let mut store = state.lock();
@@ -205,6 +247,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         Ok(DeleteResourcePolicyOutput {
             arn: Some(secret.arn.clone()),
             name: Some(secret.name.clone()),
+            // "The name of the resource policy. If you didn't specify PolicyName
+            // in the request, this is `default`."
+            // (`DeleteResourcePolicyResponse$PolicyName`, this service's Smithy
+            // model.) The policy this call addressed, which is the only one a
+            // secret carries.
+            policy_name: Some(
+                crate::state::addressed_resource_policy_name(input.policy_name.as_deref())
+                    .to_string(),
+            ),
         })
     }
 }

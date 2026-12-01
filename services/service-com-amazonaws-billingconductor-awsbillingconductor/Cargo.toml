@@ -1,0 +1,40 @@
+[package]
+name = "service-com-amazonaws-billingconductor-awsbillingconductor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Hex codec for the opaque pagination tokens the paginated reads mint.
+hex = { workspace = true }
+# `page_tokens`: the per-store secret every `NextToken` this service hands out is
+# authenticated under, so a cursor a caller assembled is refused rather than served as a cut
+# point. One statement of that authenticator for every service that pages, rather than a
+# digest of this crate's own.
+service-common = { path = "../common" }
+# Which accounts a consolidated billing family holds, and the name and email each one
+# carries, is state the Organizations control plane owns: the account listing reads that
+# store through the one shared engine instead of reporting what this service was told.
+service-com-amazonaws-organizations-awsorganizationsv20161128 = { workspace = true }
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

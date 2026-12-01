@@ -1,0 +1,45 @@
+[package]
+name = "service-com-amazonaws-efs-magnolioapiservice-v20150201"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+engine = { workspace = true }
+smithy-macros = { workspace = true }
+aws-smithy-schema = { workspace = true }
+aws-smithy-schema-server = { workspace = true }
+smithy-server-runtime = { workspace = true }
+emulator-server = { workspace = true }
+emulator-telemetry = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+# The tree's one reading of the IAM JSON policy language and its one evaluation of a
+# resource policy against a request, for `PutFileSystemPolicy`'s document grammar and its
+# policy-lockout safety check.
+service-common = { path = "../common" }
+# The one regex engine in this tree that compiles the look-around this service's modelled
+# `Path` `@pattern` is written with.
+fancy-regex = "0.16"
+tracing = { workspace = true }
+# The AWS SDK for EC2, driven over the in-process callback
+# (`OperationContext::callback`): the subnet a `CreateMountTarget` places a mount target in
+# — and that subnet's VPC, Availability Zone and address range — are EC2's resources, so
+# `src/state/ec2_subnets.rs` asks EC2 what the account has rather than deciding it here.
+# Only the generated client is needed; the emulator supplies the transport and credentials.
+aws-sdk-ec2 = { version = "1", default-features = false }
+# `ipnet`: the ONE reading of a subnet's CIDR block — which addresses it can assign to a
+# mount target, and whether an address a request named lies inside it.
+ipnet = "2"
+
+[build-dependencies]
+emulator-core-build-support = { workspace = true }
+
+[lints]
+workspace = true

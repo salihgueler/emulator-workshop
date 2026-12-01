@@ -7,7 +7,10 @@
 //! a user that still has to change its password gets the
 //! `NEW_PASSWORD_REQUIRED` challenge with a persisted `Session`.
 //! `AuthFlow=REFRESH_TOKEN_AUTH` (and its `REFRESH_TOKEN` alias) exchanges a refresh
-//! token this pool issued for a fresh id and access token. Every other
+//! token this pool issued for a fresh id and access token. `USER_SRP_AUTH` sends no
+//! password at all: it answers with the `PASSWORD_VERIFIER` challenge of one
+//! secure-remote-password exchange, which the challenge response proves the stored
+//! password through ([`crate::state::user_srp_auth`]). Every other
 //! `AuthFlow` answers 501 until it is implemented.
 //!
 //! An app client that holds a client secret is a CONFIDENTIAL client, so the sign-in first
@@ -29,7 +32,10 @@
 //! A pool whose `LambdaConfig` names a `PreAuthentication` function has that function
 //! gate the sign-in, and one that names a pre-token-generation function has it gate the
 //! tokens a completed sign-in mints
-//! ([`crate::state::lambda_triggers`]).
+//! ([`crate::state::lambda_triggers`]). An app client that hides user existence answers a
+//! name the pool holds nobody under as a wrong credential rather than as a missing user,
+//! so that attempt is a sign-in event too and reaches the pre-authentication stage before
+//! it is refused.
 //!
 //!
 //! ## Shape of an operation
@@ -372,7 +378,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let signs_in = counter == crate::state::auth_metrics::Counter::SignIn
             && !matches!(answered, Err(crate::scaffolded::Scaffolded::NotImplemented(_)));
         if let Some(username) = attempted_for.as_deref().filter(|_| signs_in) {
-            crate::state::auth_events::record(
+            crate::state::auth_events::log_export::record_and_export(
+                ctx,
                 &*self.engine,
                 &crate::state::auth_events::Logged {
                     user_pool_id: Some(&user_pool_id),
@@ -389,13 +396,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     outstanding_session: answered
                         .as_ref()
                         .ok()
-                        .and_then(|output| output.session.clone()),
+                        .and_then(outstanding_continuation),
                 },
                 ::std::time::SystemTime::now(),
-            );
+            )
+            .await;
         }
         answered
     }
+}
+
+/// What the attempt this call logs is left WAITING ON, which is what identifies the
+/// attempt a later call CONTINUES: the `Session` of the challenge the sign-in
+/// answered with, or — for a challenge whose continuation is its own parameters
+/// rather than a session — the `SECRET_BLOCK` that continuation travels in, which
+/// the response answering it echoes for the same reason.
+///
+/// `None` for a response that leaves no challenge outstanding.
+fn outstanding_continuation(output: &AdminInitiateAuthOutput) -> Option<String> {
+    output.session.clone().or_else(|| {
+        output
+            .challenge_parameters
+            .as_ref()?
+            .get(crate::state::SECRET_BLOCK_PARAMETER)
+            .cloned()
+    })
 }
 
 /// The `ChallengeName` a sign-in in `auth_flow` CHECKED in this call, or `None` for a
@@ -464,6 +489,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
             return refresh_sign_in(&state, ctx, &input).await;
         }
 
+        // The secure-remote-password flow is one of the flows THIS operation's own
+        // `AuthFlow` documents — "`USER_SRP_AUTH` — Username-password authentication
+        // with the Secure Remote Password (SRP) protocol"
+        // (`AdminInitiateAuth.AuthFlow` in this service's model) — and it sends no
+        // password, so it is served before the password flows below.
+        if input.auth_flow == crate::state::USER_SRP_AUTH_FLOW {
+            return srp_sign_in(&state, &input);
+        }
+
         // Only the admin username-password flows are implemented besides it; the
         // rest say so rather than answering a sign-in nothing performed.
         if !matches!(
@@ -486,11 +520,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
         let caller = crate::state::lambda_triggers::Caller::of(ctx.parts(), None);
         let username = auth_parameters
             .get("USERNAME")
-            .ok_or_else(|| missing_auth_parameter("USERNAME", &input.auth_flow))?
+            .ok_or_else(|| missing_auth_parameter("USERNAME"))?
             .clone();
         let password = auth_parameters
             .get("PASSWORD")
-            .ok_or_else(|| missing_auth_parameter("PASSWORD", &input.auth_flow))?
+            .ok_or_else(|| missing_auth_parameter("PASSWORD"))?
             .clone();
 
         // The stored state decides this sign-in under ONE lock, which the block RELEASES
@@ -541,6 +575,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
             }
             match decided {
                 Decided::Outcome(outcome) => outcome,
+                // An app client that hides user existence reveals nothing about the name
+                // the request presented, so the attempt is a sign-in event of that name:
+                // the pre-authentication trigger "can evaluate and modify user sign-in
+                // events" (`LambdaConfigType$PreAuthentication`) and is reached here, with
+                // the event reporting that the pool holds no user under it, before the
+                // attempt is refused as a wrong credential.
+                Decided::AbsentUser => {
+                    crate::state::lambda_triggers::fire_pre_authentication(
+                        ctx,
+                        &state,
+                        &input.user_pool_id,
+                        &username,
+                        caller,
+                        client_metadata,
+                    )
+                    .await
+                    .map_err(trigger_failed)?;
+                    return Err(incorrect_credentials());
+                }
                 // The second pass asks for no migration, so this cannot be reached.
                 Decided::MigrateUser => return Err(user_not_found()),
             }
@@ -637,20 +690,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                         issued_by: crate::state::SessionIssuer::SignIn,
                     },
                 );
-                // A pool that routes a medium's messages to a custom sender
-                // delivers a one-time password it sent over that medium by
-                // handing it to the configured function instead of sending it,
-                // as the client-side sign-in does for the one-time password of
-                // its own challenge. Which sender receives it is decided by the
-                // attribute the challenge addressed its message to.
+                // Whatever this pool's `LambdaConfig` puts over the message a one-time
+                // password it sent travels in is fired here, as the client-side
+                // sign-in does for the one-time password of its own challenge: a
+                // custom sender for the medium is handed the code and delivers it,
+                // and a pool that delivers the message itself has its custom message
+                // function word it
+                // ([`crate::state::lambda_triggers::message_delivery`]). Which medium
+                // that is was decided by the attribute the challenge addressed its
+                // message to.
                 if let Some((delivered, attribute)) = delivered {
-                    crate::state::lambda_triggers::custom_sender::fire_over_attribute(
+                    crate::state::lambda_triggers::message_delivery::fire_over_attribute(
                         ctx,
                         &state,
                         &input.user_pool_id,
                         &username,
                         &attribute,
-                        crate::state::lambda_triggers::custom_sender::Stage::Authentication,
+                        crate::state::lambda_triggers::message_delivery::Stage::Authentication,
                         caller,
                         client_metadata,
                         &delivered,
@@ -784,26 +840,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
                 return Ok(Decided::MigrateUser);
             }
             // `PreventUserExistenceErrors=ENABLED` "suppresses messages that
-            // might indicate a valid user exists"; `LEGACY` answers
-            // `UserNotFoundException`.
-            return Err(if hides_user_existence {
-                incorrect_credentials()
-            } else {
-                user_not_found()
-            });
+            // might indicate a valid user exists", so the attempt is not answered
+            // as a missing user at all: it stays a sign-in attempt of the name
+            // presented, which the pre-authentication stage is reached for before
+            // it is refused as a wrong credential. `LEGACY` answers
+            // `UserNotFoundException` instead, and reaches no later stage.
+            if hides_user_existence {
+                return Ok(Decided::AbsentUser);
+            }
+            return Err(user_not_found());
         };
-        if !user.enabled {
-            return Err(not_authorized("User is disabled."));
-        }
-        match user.status {
-            crate::state::UserStatus::ResetRequired => {
-                return Err(password_reset_required());
-            }
-            crate::state::UserStatus::Unconfirmed => {
-                return Err(user_not_confirmed());
-            }
-            _ => {}
-        }
+        // The stored user's own state is read FIRST, as the client-side sign-in
+        // reads it, and read in ONE place for both flows of this operation
+        // ([`refuse_unusable_user`]).
+        refuse_unusable_user(user)?;
         // The stored credential, actually checked.
         if user.password.as_deref() != Some(password) {
             return Err(incorrect_credentials());
@@ -812,6 +862,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> AdminInitiateAuth
             return Err(not_authorized(
                 "Temporary password has expired and must be reset by an administrator.",
             ));
+        }
+        // The request has proved it holds this user's password, so the DEVICE it
+        // presented is read: a `DEVICE_KEY` names the device the sign-in comes
+        // from, and a key naming no device this pool registered to that user
+        // names a device that does not exist — one no sign-in minted, one
+        // minted for another user, or one a forget removed.
+        if pool.registers_no_presented_device(user, presented_device_key) {
+            return Err(device_not_found());
         }
 
         Ok(Decided::Outcome(
@@ -851,6 +909,11 @@ enum Decided {
     /// The pool holds no such user and names a migrate-user function, so the function
     /// decides whether this username names a user at all.
     MigrateUser,
+    /// The pool holds no user under the name the request presented, and the app client
+    /// HIDES user existence, so the attempt is not answered as a missing user: it is a
+    /// sign-in attempt that reaches the pre-authentication stage for that name and is then
+    /// refused as a wrong credential.
+    AbsentUser,
 }
 
 /// `AuthFlow=REFRESH_TOKEN_AUTH` and its `REFRESH_TOKEN` alias on the ADMINISTRATIVE
@@ -882,7 +945,7 @@ async fn refresh_sign_in(
     let auth_parameters = input.auth_parameters.clone().unwrap_or_default();
     let refresh_token = auth_parameters
         .get(REFRESH_TOKEN)
-        .ok_or_else(|| missing_auth_parameter(REFRESH_TOKEN, &input.auth_flow))?
+        .ok_or_else(|| missing_auth_parameter(REFRESH_TOKEN))?
         .clone();
     // An `Admin*` operation is authorized by IAM credentials rather than by an app
     // client, so the event a trigger receives names no caller client id.
@@ -971,6 +1034,130 @@ async fn refresh_sign_in(
         authentication_result: Some(authentication_result),
         available_challenges: None,
     })
+}
+
+/// `AuthFlow=USER_SRP_AUTH`: "Username-password authentication with the Secure Remote
+/// Password (SRP) protocol" (`AdminInitiateAuth.AuthFlow` in this service's model),
+/// whose `AuthParameters` are `USERNAME` and `SRP_A`.
+///
+/// The password is never sent, so this call checks no credential of the user: it
+/// answers with the `PASSWORD_VERIFIER` challenge the stored password is proved
+/// through ([`crate::state::serve_user_srp`]), and `AdminRespondToAuthChallenge` is
+/// what checks that claim — where the user's own state and the factors it owes are
+/// then decided, exactly as the administrative password flow decides them once the
+/// stored password matched. The one rule both sign-in operations serve this flow by,
+/// so the two cannot serve a different exchange — including the continuation, which
+/// travels in the `SECRET_BLOCK` the challenge parameters carry rather than in a
+/// `Session`: the response echoes that block, so the exchange its claim is checked
+/// against is the one the block names.
+fn srp_sign_in(
+    store: &::engine::ServiceState<
+        crate::state::ComAmazonawsCognitoidentityproviderAwscognitoidentityproviderserviceState,
+    >,
+    input: &AdminInitiateAuthInput,
+) -> Result<AdminInitiateAuthOutput, AdminInitiateAuthError> {
+    let now = ::std::time::SystemTime::now();
+    let auth_parameters = input.auth_parameters.clone().unwrap_or_default();
+    let username = auth_parameters
+        .get("USERNAME")
+        .ok_or_else(|| missing_auth_parameter("USERNAME"))?
+        .clone();
+    let presented_public_value = auth_parameters
+        .get(crate::state::SRP_A_PARAMETER)
+        .ok_or_else(|| missing_auth_parameter(crate::state::SRP_A_PARAMETER))?
+        .clone();
+
+    let guard = &mut *store.lock();
+    // Everything the challenge is built from is read under the lock and OWNED before
+    // the exchange it serves is held: the stored pool and user are borrowed from the
+    // same store that exchange is written to.
+    let served = {
+        let pool = guard
+            .pool(&input.user_pool_id)
+            .ok_or_else(|| user_pool_not_found(&input.user_pool_id))?;
+        // How an unresolved app-client lookup is worded depends on whether the
+        // `ClientId` names an app client of ANOTHER pool, a question about the whole
+        // store, asked only where the lookup has failed.
+        let Some(client) = pool.clients.get(&input.client_id) else {
+            return Err(client_not_found(guard.app_client_lookup_refusal(
+                &input.user_pool_id,
+                &input.client_id,
+                &crate::state::app_client_not_found_message(&input.client_id),
+            )));
+        };
+        if !client.allows_user_srp_auth() {
+            return Err(invalid_parameter(
+                crate::state::ADMIN_AUTH_FLOW_NOT_ENABLED_MESSAGE.to_string(),
+            ));
+        }
+        // A CONFIDENTIAL app client authenticates a caller acting as it by the secret
+        // it holds ([`SECRET_HASH`]), over the username this sign-in names plus the
+        // app client. Asked before the pool is searched for that username and before
+        // any exchange is served, so the sign-in of an app client whose secret the
+        // request does not hold starts no challenge.
+        if let Some(defect) = client.secret_hash_defect(
+            &username,
+            auth_parameters.get(SECRET_HASH).map(String::as_str),
+        ) {
+            return Err(not_authorized(&defect.message(&input.client_id)));
+        }
+        let hides_user_existence = client.hides_user_existence();
+        let session_validity = client.auth_session_validity();
+        let Some(user) = pool.user(&username) else {
+            // `PreventUserExistenceErrors=ENABLED` "suppresses messages that might
+            // indicate a valid user exists"; `LEGACY` answers `UserNotFoundException`,
+            // as the administrative password flow answers it.
+            return Err(if hides_user_existence {
+                incorrect_credentials()
+            } else {
+                user_not_found()
+            });
+        };
+        // The stored user's own state is read FIRST, as every other sign-in flow of
+        // this service reads it: a user that never confirmed its sign-up, one Amazon
+        // Cognito put in `RESET_REQUIRED` and a disabled one cannot sign in whatever
+        // credential the exchange would go on to prove, so each is reported for what
+        // it is rather than served an exchange that can never complete.
+        refuse_unusable_user(user)?;
+        // The challenge stands for the window this app client gives a challenge of
+        // its sign-ins, which is what `AuthSessionValidity` states.
+        crate::state::serve_user_srp(
+            pool,
+            user,
+            &input.client_id,
+            &presented_public_value,
+            now + session_validity,
+        )
+        .ok_or_else(|| invalid_parameter(crate::state::INVALID_SRP_A_MESSAGE.to_string()))?
+    };
+
+    // The claim is checked against the values THIS exchange served, and the block it
+    // served is what a response names it by.
+    guard.start_user_srp_exchange(now, served.exchange);
+    Ok(AdminInitiateAuthOutput {
+        challenge_name: Some(crate::state::PASSWORD_VERIFIER_CHALLENGE.to_string()),
+        // The continuation is in the challenge parameters, so this challenge carries
+        // no session for the caller to echo.
+        session: None,
+        challenge_parameters: Some(served.challenge_parameters),
+        authentication_result: None,
+        available_challenges: None,
+    })
+}
+
+/// The refusals a stored user's own state owes any sign-in flow, whatever the flow
+/// presented: a disabled user, one Amazon Cognito put in `RESET_REQUIRED`, and one
+/// that never confirmed its sign-up. Both flows of this operation read it here, so
+/// neither can report the same stored state differently.
+fn refuse_unusable_user(user: &crate::state::User) -> Result<(), AdminInitiateAuthError> {
+    if !user.enabled {
+        return Err(not_authorized("User is disabled."));
+    }
+    match user.status {
+        crate::state::UserStatus::ResetRequired => Err(password_reset_required()),
+        crate::state::UserStatus::Unconfirmed => Err(user_not_confirmed()),
+        _ => Ok(()),
+    }
 }
 
 /// The refusal a presented `REFRESH_TOKEN` earns, as the store's shared reading of a
@@ -1067,6 +1254,18 @@ fn client_not_found(message: String) -> AdminInitiateAuthError {
     .into()
 }
 
+/// This operation's `ResourceNotFoundException` for a presented [`DEVICE_KEY`]
+/// that names no device the pool has registered to the signing-in user
+/// ([`crate::state::UserPool::registers_no_presented_device`]). Carries the
+/// fixed sentence every device lookup of this service answers
+/// ([`crate::state::DEVICE_NOT_FOUND_MESSAGE`]), which quotes no key back.
+fn device_not_found() -> AdminInitiateAuthError {
+    AdminInitiateAuthErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
+        message: Some(crate::state::DEVICE_NOT_FOUND_MESSAGE.to_string()),
+    })
+    .into()
+}
+
 /// This operation's `UserNotFoundException` for an absent user. Carries the
 /// fixed message of [`crate::state::USER_NOT_FOUND_MESSAGE`], which names no
 /// username.
@@ -1147,10 +1346,13 @@ fn user_not_confirmed() -> AdminInitiateAuthError {
 
 /// The refusal for an `AuthParameters` entry this flow requires and the request
 /// did not carry.
-fn missing_auth_parameter(parameter: &str, auth_flow: &str) -> AdminInitiateAuthError {
-    invalid_parameter(format!(
-        "Missing required parameter {parameter} in AuthParameters for AuthFlow {auth_flow}"
-    ))
+///
+/// The sentence is fixed text whose only variable part is the ENTRY the request has
+/// to carry ([`crate::state::missing_required_parameter_message`]) — the same one
+/// `InitiateAuth` answers with, so one absent entry is not worded two ways by the
+/// two sign-in operations.
+fn missing_auth_parameter(parameter: &str) -> AdminInitiateAuthError {
+    invalid_parameter(crate::state::missing_required_parameter_message(parameter))
 }
 
 /// This operation's `InvalidParameterException`, carrying `message`.

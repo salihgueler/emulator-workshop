@@ -33,7 +33,7 @@ use crate::ops::types::{
     WAFFeatureNotIncludedInPricingPlanException, WAFInvalidOperationException,
     WAFInvalidParameterException, WAFInvalidPermissionPolicyException, WAFLimitsExceededException,
     WAFNonexistentItemException, WAFOptimisticLockException, WAFSubscriptionNotFoundException,
-    WAFTagOperationException,
+    WAFTagOperationException, WAFUnavailableEntityException,
     WAFUnsupportedAggregateKeyTypeException, WebACL, BLOCKCHAIN_CHAIN_VALUES,
     CURRENCY_MODE_VALUES, CURRENCY_VALUES, PLATFORM_VALUES, SETTLEMENT_STATUS_VALUES,
 };
@@ -57,6 +57,9 @@ mod ip_set_addresses;
 /// The managed PRODUCTS this service publishes: both vendor families of managed
 /// rule group, and what one of them is reported as.
 mod managed_products;
+/// The API SECURITY events WAF detected in the traffic a web ACL inspected, the
+/// clients that produced them, and how a listing selects, orders and pages over them.
+mod events;
 /// What a save that configures MONETIZATION has to satisfy: where the feature is
 /// available, which rules may take its action, and the setting those payments settle
 /// against.
@@ -64,6 +67,9 @@ mod monetization;
 /// The caller-supplied regular expressions a save carries, and the refusal one that
 /// is not something that matches draws.
 mod patterns;
+/// What a resource REFERENCE a request carries says about the resource it names, and
+/// whether the request can use it at all.
+mod references;
 /// What a saved rule list has to satisfy across the whole list.
 mod rule_set;
 /// The `Scope` every resource is namespaced by.
@@ -71,19 +77,28 @@ mod scope;
 /// What ONE rule statement has to satisfy on its own: where its kind may be
 /// written, and which values and components its own settings accept.
 mod statements;
+/// What a TOKEN DOMAIN has to be, for every member that takes one.
+mod token_domains;
+/// What the references a VENDOR's managed-rule-set publish carries have to satisfy,
+/// and in which order.
+mod vendor_references;
 pub use api_keys::*;
 pub use capacity::*;
 pub use catalog::*;
 pub use constraint_clauses::*;
 pub use description::*;
+pub use events::*;
 pub use identifier_refusals::*;
 pub use ip_set_addresses::*;
 pub use managed_products::*;
 pub use monetization::*;
 pub use patterns::*;
+pub use references::*;
 pub use rule_set::*;
 pub use scope::*;
 pub use statements::*;
+pub use token_domains::*;
+pub use vendor_references::*;
 
 // ---------------------------------------------------------------------------
 // The exception messages: ONE constant sentence per exception type.
@@ -133,6 +148,17 @@ pub const OPTIMISTIC_LOCK_MESSAGE: &str = "AWS WAF couldn’t save your changes 
 /// [`DUPLICATE_ITEM_MESSAGE`].
 pub const NONEXISTENT_ITEM_MESSAGE: &str =
     "AWS WAF couldn’t perform the operation because your resource doesn’t exist.";
+
+/// The sentence `WAFUnavailableEntityException` carries, whatever the request named.
+///
+/// The wire wording WAF answers with, as the recorded wafv2 responses show it: the
+/// shape's own documented sentence
+/// (`smithy_query(query="shape",shape="WAFUnavailableEntityException")`, its advice
+/// about just-created resources flattened to the retry it ends on) prefixed with the
+/// service name, the way every other exception of this family words it (see
+/// [`DUPLICATE_ITEM_MESSAGE`]).
+pub const UNAVAILABLE_ENTITY_MESSAGE: &str = "AWS WAF couldn’t retrieve the resource \
+     that you requested. Retry your request.";
 
 /// The sentence `WAFAssociatedItemException` carries, whatever the request named.
 ///
@@ -199,6 +225,14 @@ pub fn managed_rules_not_found_exception(
     }
 }
 
+/// `WAFUnavailableEntityException` as WAF returns it: nothing but
+/// [`UNAVAILABLE_ENTITY_MESSAGE`].
+pub fn unavailable_entity_exception() -> WAFUnavailableEntityException {
+    WAFUnavailableEntityException {
+        message: Some(UNAVAILABLE_ENTITY_MESSAGE.to_string()),
+    }
+}
+
 /// `WAFAssociatedItemException` as WAF returns it: nothing but
 /// [`ASSOCIATED_ITEM_MESSAGE`].
 pub fn associated_item_exception() -> WAFAssociatedItemException {
@@ -213,6 +247,36 @@ pub fn associated_item_exception() -> WAFAssociatedItemException {
 pub fn limits_exceeded_exception() -> WAFLimitsExceededException {
     WAFLimitsExceededException {
         message: Some(LIMITS_EXCEEDED_MESSAGE.to_string()),
+        source_type: None,
+    }
+}
+
+/// The sentence `WAFLimitsExceededException` carries when the quota the request
+/// exceeded is one WAF NAMES, as the recorded WAF responses word it: the
+/// resource-limit sentence, ending in the quota's own token and nothing else.
+///
+/// The generic form ([`LIMITS_EXCEEDED_MESSAGE`]) states the class and illustrates
+/// it; this one states WHICH quota was hit, and the token is the only variable part
+/// — no name, id or value from the request appears, because the quota is a property
+/// of the account's limits rather than of the call (see the note above
+/// [`DUPLICATE_ITEM_MESSAGE`]).
+pub fn named_limit_exceeded_message(quota: &str) -> String {
+    format!(
+        "AWS WAF couldn’t perform the operation because you exceeded your resource \
+         limit {quota}"
+    )
+}
+
+/// `WAFLimitsExceededException` as WAF returns it for a quota it names:
+/// [`named_limit_exceeded_message`] and no `SourceType`.
+///
+/// This is the LIMIT refusal and not [`invalid_parameter_exception`]: a request that
+/// asks for more of something than the account's quota allows is corrected by
+/// raising the quota or splitting the request, not by rewriting the member, so it
+/// carries no `Field` or `Parameter` naming one.
+pub fn named_limit_exceeded_exception(quota: &str) -> WAFLimitsExceededException {
+    WAFLimitsExceededException {
+        message: Some(named_limit_exceeded_message(quota)),
         source_type: None,
     }
 }
@@ -841,16 +905,48 @@ pub fn monetization_filter_values(name: &str) -> Option<&'static [&'static str]>
     }
 }
 
+/// How a refusal of a repeated filter name words its `Reason`: the name that was
+/// written twice, and the operation the `Filters` list was given to.
+///
+/// Both variable parts come from the call — the name from the request's own list, the
+/// operation from the call that is being refused — and the text around them is fixed,
+/// as the recorded WAF responses word it.
+pub fn duplicate_filter_name_reason(name: &str, operation: &str) -> String {
+    format!("Duplicate filter name '{name}' for {operation}.")
+}
+
 /// Refuse a `Filters` list that names a filter this service does not have, or
 /// gives an enum-restricted filter a value outside its vocabulary, or gives the
-/// ARN-validated filter something that is not a web ACL ARN.
+/// ARN-validated filter something that is not a web ACL ARN, or names one filter
+/// TWICE.
+///
+/// A filter list is a set of conditions, one per field, that a transaction has to
+/// satisfy ([`monetization_filters_select`]), so a name written twice asks two
+/// questions about one field and WAF refuses the query rather than dropping one of
+/// them or answering the intersection: a client that meant to widen a filter adds
+/// values to it instead. `operation` is the call being refused, which that refusal's
+/// own `Reason` names ([`duplicate_filter_name_reason`]).
 ///
 /// The refusal is the modelled `WAFInvalidParameterException`: `Parameter` carries
 /// the value that was rejected, so a client reads which filter to correct.
 pub fn validate_monetization_filters(
     filters: &[MonetizationFilter],
+    operation: &str,
 ) -> Result<(), WAFInvalidParameterException> {
-    for filter in filters {
+    for (position, filter) in filters.iter().enumerate() {
+        if filters[..position]
+            .iter()
+            .any(|earlier| earlier.name == filter.name)
+        {
+            // Recorded behaviour words this one with the scope field token, which is
+            // what WAF reports for a query member it namespaces by rather than one of
+            // the resource settings `ParameterExceptionField` otherwise names.
+            return Err(invalid_parameter_exception(
+                FIELD_SCOPE_VALUE,
+                &filter.name,
+                &duplicate_filter_name_reason(&filter.name, operation),
+            ));
+        }
         if !MONETIZATION_FILTER_NAMES.contains(&filter.name.as_str()) {
             return Err(invalid_parameter_exception_without_field(
                 &filter.name,
@@ -1228,8 +1324,20 @@ pub struct ComAmazonawsWafv2Awswaf20190729State {
     /// member of the record and a filter over it — so the ledger is keyed by scope
     /// alone. See [`SettlementRecordEntry`].
     pub settlement_records: HashMap<String, Vec<SettlementRecordEntry>>,
+    /// The connected accounts a monetization configuration's payments can settle
+    /// into, by ARN: the set a save naming one resolves against
+    /// ([`connected_account_refusal`]).
+    ///
+    /// A connected account is a PAYMENTS resource — it is created in the Payments
+    /// console and WAF only ever resolves it, which is why the refusal sends a
+    /// caller there for the current ARN. This emulator serves no Payments control
+    /// plane, so nothing inserts here and every reference a configuration carries
+    /// resolves to nothing, which is the answer WAF gives for an account that was
+    /// never created. The resolution is still the whole answer: a set that holds
+    /// an account resolves exactly that one.
+    pub connected_accounts: std::collections::BTreeSet<String>,
     /// The live web ACL association of every protected resource: the resource's
-    /// own ARN → the ARN of the web ACL that is in front of it.
+    /// own ARN → the web ACL that is in front of it ([`WebAclAssociation`]).
     ///
     /// Keyed by the RESOURCE, because a protected resource has at most one web
     /// ACL in front of it — `GetWebACLForResource` answers "the web ACL that is
@@ -1238,7 +1346,7 @@ pub struct ComAmazonawsWafv2Awswaf20190729State {
     /// `ListResourcesForWebACL` reports. A protected resource is NOT a wafv2
     /// resource: it belongs to another service (see [`PROTECTED_RESOURCE_FORMS`]),
     /// so it is held by ARN and is not in [`Self::arn_index`].
-    pub web_acl_associations: HashMap<String, String>,
+    pub web_acl_associations: HashMap<String, WebAclAssociation>,
     /// The requests each web ACL has EVALUATED at the edge, by `(Scope, Id)`: the
     /// population `GetSampledRequests` draws its sample from.
     ///
@@ -1262,6 +1370,40 @@ pub struct ComAmazonawsWafv2Awswaf20190729State {
     /// [`crate::service::edge::RateBucket`] for why the counts are kept per second.
     pub rate_based_counts:
         HashMap<crate::service::edge::RateInstanceKey, Vec<crate::service::edge::RateBucket>>,
+    /// What WAF's last rate CHECK of each rate-based aggregation instance arrived at.
+    ///
+    /// `RateBasedStatement$EvaluationWindowSec` — "this setting doesn't determine how
+    /// often WAF checks the rate, but how far back it looks each time it checks. WAF
+    /// checks the rate about every 10 seconds" — so an instance's rate is not recomputed
+    /// for every request: the data plane reads the last check's result here and acts on
+    /// it, replacing it when the next check is due
+    /// ([`crate::service::edge::checked_rate`]). An entry lives exactly as long as the
+    /// instance it belongs to in [`Self::rate_based_counts`].
+    pub rate_based_evaluations: HashMap<
+        crate::service::edge::RateInstanceKey,
+        crate::service::edge::RateEvaluation,
+    >,
+    /// What WAF's API security analysis has made of the traffic each web ACL inspected,
+    /// by `(Scope, web ACL Id, protected resource)`.
+    ///
+    /// One record per protected resource behind one web ACL — an event is reported
+    /// against the resource whose API the traffic addressed
+    /// (`EventDetailSummary$ResourceArn`) — written by the data plane
+    /// ([`crate::service::api_security::observe`]) for every request of a web ACL whose
+    /// security analytics is enabled, and bounded at
+    /// [`MAX_EVENT_RECORDS_PER_WEB_ACL`] records per web ACL. A web ACL that has
+    /// inspected no such request holds none, which is what an events listing over a
+    /// quiet account answers. See [`ApiSecurityEventRecord`].
+    pub api_security_events: HashMap<(String, String, String), ApiSecurityEventRecord>,
+    /// The clients the API security analysis has seen, by `(Scope, EventActorId)`: the
+    /// actors `ListEventActors` reports and `GetEventActor` resolves. See
+    /// [`EventActorRecord`].
+    pub event_actors: HashMap<(String, String), EventActorRecord>,
+    /// `(Scope, AuthFingerprint)` → `EventActorId`: how the data plane recognises a
+    /// client it has already seen, since the fingerprint of the credentials a client
+    /// offers is what identifies it across events
+    /// (`EventActorSummary$AuthFingerprint`).
+    pub event_actor_ids: HashMap<(String, String), String>,
 }
 
 impl ComAmazonawsWafv2Awswaf20190729State {
@@ -1931,15 +2073,29 @@ impl ComAmazonawsWafv2Awswaf20190729State {
     /// [`MAX_PROTECTED_RESOURCES_PER_WEB_ACL`] resources, which is the refusal a
     /// binding operation reports as its modelled `WAFLimitsExceededException`.
     pub fn associate_web_acl(&mut self, resource_arn: &str, web_acl_arn: &str) -> bool {
-        let already_bound =
-            self.web_acl_associations.get(resource_arn).map(String::as_str) == Some(web_acl_arn);
+        let already_bound = self
+            .web_acl_associations
+            .get(resource_arn)
+            .is_some_and(|association| association.web_acl_arn == web_acl_arn);
         if !already_bound
             && self.protected_resources(web_acl_arn).len() >= MAX_PROTECTED_RESOURCES_PER_WEB_ACL
         {
             return false;
         }
-        self.web_acl_associations
-            .insert(resource_arn.to_string(), web_acl_arn.to_string());
+        // Re-binding the web ACL the resource already carries changes nothing, the
+        // instant the association was made included: the association that is already
+        // in effect is not put back into propagation by a call that asked for what is
+        // already there.
+        if already_bound {
+            return true;
+        }
+        self.web_acl_associations.insert(
+            resource_arn.to_string(),
+            WebAclAssociation {
+                web_acl_arn: web_acl_arn.to_string(),
+                associated_at_millis: now_millis(),
+            },
+        );
         true
     }
 
@@ -1949,7 +2105,7 @@ impl ComAmazonawsWafv2Awswaf20190729State {
         let mut arns: Vec<&str> = self
             .web_acl_associations
             .iter()
-            .filter(|(_, bound)| bound.as_str() == web_acl_arn)
+            .filter(|(_, bound)| bound.web_acl_arn == web_acl_arn)
             .map(|(resource, _)| resource.as_str())
             .collect();
         arns.sort_unstable();
@@ -1959,8 +2115,19 @@ impl ComAmazonawsWafv2Awswaf20190729State {
     /// The web ACL in front of `resource_arn`, or `None` when the resource carries
     /// no association.
     pub fn web_acl_for_resource(&self, resource_arn: &str) -> Option<&WebAclEntry> {
-        let web_acl_arn = self.web_acl_associations.get(resource_arn)?;
-        self.web_acl_by_arn(web_acl_arn)
+        let association = self.web_acl_associations.get(resource_arn)?;
+        self.web_acl_by_arn(&association.web_acl_arn)
+    }
+
+    /// The association record `resource_arn` carries, or `None` when no web ACL is in
+    /// front of it.
+    ///
+    /// The same record [`Self::web_acl_for_resource`] resolves the web ACL out of, for
+    /// a reader that needs the binding itself — the protected resource's own service,
+    /// which reports the web ACL in front of it and how far that association has got
+    /// ([`WebAclAssociation`]).
+    pub fn web_acl_association(&self, resource_arn: &str) -> Option<&WebAclAssociation> {
+        self.web_acl_associations.get(resource_arn)
     }
 
     /// Take the web ACL away from `resource_arn`, and answer whether one was there
@@ -2389,6 +2556,14 @@ pub const MAX_API_KEYS_PER_SCOPE: usize = 10;
 /// refused rather than stored, because a key that carries them could not be used
 /// for all of them.
 pub const MAX_TOKEN_DOMAINS_PER_API_KEY: usize = 5;
+
+/// The token WAF names [`MAX_TOKEN_DOMAINS_PER_API_KEY`] by in its resource-limit
+/// sentence, as the recorded refusal of that quota carries it.
+///
+/// WAF names the quota a request hit rather than describing it, so a client reads
+/// WHICH limit to raise or split from the message
+/// ([`named_limit_exceeded_message`]).
+pub const NUM_TOKEN_DOMAINS_IN_API_KEY_QUOTA: &str = "NUM_TOKEN_DOMAINS_IN_API_KEY";
 
 /// The most addresses one IP set holds: WAF's published quota is 10,000 IP
 /// addresses or ranges per IP set. It bounds how large a single stored entry can
@@ -2964,44 +3139,8 @@ pub fn audit(operation: &str, scope: &str, name: &str, id: &str, outcome: &str) 
     );
 }
 
-/// `true` when `value` has the shape of a wafv2 resource ARN:
-/// `arn:<partition>:wafv2:<region>:<account>:<global|regional>/<kind>/<name>/<id>`.
-///
-/// `GetWebACL` separates the two ARN failures the model names: an ARN that is
-/// malformed is `WAFInvalidParameterException` ("Your request references an ARN
-/// that is malformed", from that error's own doc), while a well-formed ARN naming
-/// nothing stored is `WAFNonexistentItemException`.
-pub fn is_wafv2_resource_arn(value: &str) -> bool {
-    let mut segments = value.split(':');
-    let (
-        Some("arn"),
-        Some(partition),
-        Some("wafv2"),
-        Some(_region),
-        Some(_account),
-        Some(resource),
-        None,
-    ) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    )
-    else {
-        return false;
-    };
-    let resource_parts: Vec<&str> = resource.split('/').collect();
-    !partition.is_empty()
-        && resource_parts.len() == 4
-        && matches!(resource_parts[0], "global" | "regional")
-        && resource_parts[1..].iter().all(|part| !part.is_empty())
-}
-
-/// One form of protected-resource ARN a web ACL can be put in front of, and the
-/// `ResourceType` value that form names.
+/// One form of protected-resource ARN a web ACL can be put in front of, the
+/// `ResourceType` value that form names, and the `Scope` of the web ACL it takes.
 #[derive(Debug)]
 pub struct ProtectedResourceForm {
     /// The ARN's service-namespace segment (`elasticloadbalancing`, `appsync`, …).
@@ -3012,6 +3151,18 @@ pub struct ProtectedResourceForm {
     pub segments: &'static [Option<&'static str>],
     /// The `ResourceType` value this form names.
     pub resource_type: &'static str,
+    /// The `Scope` a web ACL must have been created in to be put in front of this
+    /// form.
+    ///
+    /// A resource whose traffic is served from the edge is protected by a web ACL of
+    /// the GLOBAL namespace — "specifies whether this is for a global resource type,
+    /// such as a Amazon CloudFront distribution. For an Amplify application, use
+    /// CLOUDFRONT" (`Scope`'s own doc,
+    /// `smithy_query(query="doc",shape="CreateWebACLRequest",member="Scope")`) —
+    /// while a resource that serves its traffic in ONE Region is protected by a
+    /// REGIONAL one, the scope that lives in that Region's namespace
+    /// ([`namespace_region`]).
+    pub scope: &'static str,
 }
 
 impl ProtectedResourceForm {
@@ -3051,6 +3202,7 @@ pub const PROTECTED_RESOURCE_FORMS: &[ProtectedResourceForm] = &[
         // balancer the list names.
         segments: &[Some("loadbalancer"), Some("app"), None, None],
         resource_type: "APPLICATION_LOAD_BALANCER",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "apigateway",
@@ -3058,42 +3210,52 @@ pub const PROTECTED_RESOURCE_FORMS: &[ProtectedResourceForm] = &[
         // before the parts are compared.
         segments: &[Some("restapis"), None, Some("stages"), None],
         resource_type: "API_GATEWAY",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "appsync",
         // `apis/<GraphQLApiId>`
         segments: &[Some("apis"), None],
         resource_type: "APPSYNC",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "cognito-idp",
         // `userpool/<user-pool-id>`
         segments: &[Some("userpool"), None],
         resource_type: "COGNITO_USER_POOL",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "apprunner",
         // `service/<apprunner-service-name>/<apprunner-service-id>`
         segments: &[Some("service"), None, None],
         resource_type: "APP_RUNNER_SERVICE",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "ec2",
         // `verified-access-instance/<instance-id>`
         segments: &[Some("verified-access-instance"), None],
         resource_type: "VERIFIED_ACCESS_INSTANCE",
+        scope: SCOPE_REGIONAL,
     },
     ProtectedResourceForm {
         service: "amplify",
         // `apps/<app-id>`
         segments: &[Some("apps"), None],
         resource_type: "AMPLIFY",
+        // An Amplify application is served from CloudFront's edge, so its firewall is
+        // a web ACL of the global namespace: "for an Amplify application, use
+        // CLOUDFRONT" (`Scope`'s own doc).
+        scope: SCOPE_CLOUDFRONT,
     },
     ProtectedResourceForm {
         service: "bedrock-agentcore",
         // `gateway/<gateway-id>`
         segments: &[Some("gateway"), None],
         resource_type: "AGENTCORE_GATEWAY",
+        scope: SCOPE_REGIONAL,
     },
 ];
 
@@ -3112,6 +3274,16 @@ pub const DEFAULT_RESOURCE_TYPE: &str = "APPLICATION_LOAD_BALANCER";
 /// well-formed ARN of a resource kind [`PROTECTED_RESOURCE_FORMS`] does not
 /// catalogue.
 pub fn protected_resource_type(arn: &str) -> Option<&'static str> {
+    protected_resource_form(arn).map(|form| form.resource_type)
+}
+
+/// The catalogued form of the resource `arn` names, or `None` when a web ACL cannot
+/// be put in front of it.
+///
+/// What [`protected_resource_type`] answers the kind out of, for a caller that needs
+/// the rest of the form as well — the `Scope` of the web ACL that kind takes
+/// ([`ProtectedResourceForm::scope`]).
+pub fn protected_resource_form(arn: &str) -> Option<&'static ProtectedResourceForm> {
     let mut segments = arn.split(':');
     let (
         Some("arn"),
@@ -3142,7 +3314,50 @@ pub fn protected_resource_type(arn: &str) -> Option<&'static str> {
     PROTECTED_RESOURCE_FORMS
         .iter()
         .find(|form| form.matches(service, &parts))
-        .map(|form| form.resource_type)
+}
+
+/// One live web ACL association: the web ACL in front of a protected resource, and
+/// when it was put there.
+///
+/// The instant is part of the record because WAF's own documentation makes the
+/// association take effect over a span rather than at once — "the changes take a
+/// small amount of time to propagate to all areas where the resources are stored"
+/// (`AssociateWebACL`'s own doc) — and the protected resource's service reports that
+/// span as the status of the association it carries. WAF's own reads
+/// (`GetWebACLForResource`, `ListResourcesForWebACL`) report the binding from the
+/// moment it is written, which is what that same doc describes.
+#[derive(Debug, Clone)]
+pub struct WebAclAssociation {
+    /// The ARN of the web ACL that is in front of the resource.
+    pub web_acl_arn: String,
+    /// When the web ACL was put in front of the resource, as [`now_millis`].
+    pub associated_at_millis: i64,
+}
+
+/// The `ErrorReason`-less message WAF answers when the protected resource the
+/// request names is not a resource kind the web ACL's `Scope` serves, as recorded.
+///
+/// The whole message is this one sentence — it carries nothing from the request,
+/// unlike the `Field`/`Parameter`/`Reason` envelope
+/// ([`invalid_parameter_exception`]) — so it is spelled out once here.
+pub const RESOURCE_NOT_SUPPORTED_IN_REGION_MESSAGE: &str =
+    "The resource is not supported in current region";
+
+/// `WAFInvalidParameterException` for a protected resource whose kind the named web
+/// ACL's `Scope` does not serve: an Amplify application, which is protected from the
+/// edge, against a REGIONAL web ACL, or a resource that serves its traffic in one
+/// Region against a CLOUDFRONT one.
+///
+/// Carries [`RESOURCE_NOT_SUPPORTED_IN_REGION_MESSAGE`] and none of the three
+/// structured members, because the recorded refusal's message is that sentence
+/// alone.
+pub fn resource_not_supported_in_region_exception() -> WAFInvalidParameterException {
+    WAFInvalidParameterException {
+        message: Some(RESOURCE_NOT_SUPPORTED_IN_REGION_MESSAGE.to_string()),
+        field: None,
+        parameter: None,
+        reason: None,
+    }
 }
 
 /// The region whose namespace holds a resource of `scope` created at, or addressed
@@ -3209,57 +3424,6 @@ pub fn label_namespace(kind: &str, name: &str) -> String {
         "awswaf:{}:{kind}:{name}:",
         ::engine::emulator_account_id()
     )
-}
-
-/// Check one `Addresses` entry against the set's declared `IPAddressVersion`.
-///
-/// `IPSet$Addresses` documents the rule: "All addresses must be specified using
-/// Classless Inter-Domain Routing (CIDR) notation. WAF supports all IPv4 and IPv6
-/// CIDR ranges except for `/0`", and `IPAddressVersion` fixes which family the
-/// entries belong to. `Err` carries the reason, for the refusal's message.
-///
-/// What the doc does NOT say is anything about the host bits below the prefix
-/// length, so `10.0.0.1/8` is deliberately accepted and stored verbatim: the
-/// documented rule is the notation, the family and the `/0` exclusion, and this
-/// check goes no further than the rule it can cite.
-pub fn validate_cidr(address: &str, ip_address_version: &str) -> Result<(), String> {
-    let Some((literal, prefix)) = address.split_once('/') else {
-        return Err(format!(
-            "{address:?} is not in CIDR notation; expected <address>/<prefix length>"
-        ));
-    };
-    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("{address:?} has a non-numeric CIDR prefix length"));
-    }
-    let Ok(prefix_len) = prefix.parse::<u32>() else {
-        return Err(format!("{address:?} has an out-of-range CIDR prefix length"));
-    };
-    // `/0` is the one range WAF documents as unsupported, for either family.
-    let (parsed, max_prefix) = match ip_address_version {
-        "IPV4" => (
-            literal.parse::<::std::net::Ipv4Addr>().is_ok(),
-            32_u32,
-        ),
-        "IPV6" => (
-            literal.parse::<::std::net::Ipv6Addr>().is_ok(),
-            128_u32,
-        ),
-        other => {
-            return Err(format!("{other:?} is not a known IPAddressVersion"));
-        }
-    };
-    if !parsed {
-        return Err(format!(
-            "{address:?} is not an {ip_address_version} address in CIDR notation"
-        ));
-    }
-    if prefix_len == 0 || prefix_len > max_prefix {
-        return Err(format!(
-            "{address:?} has prefix length /{prefix_len}; {ip_address_version} \
-             CIDR ranges must be between /1 and /{max_prefix}"
-        ));
-    }
-    Ok(())
 }
 
 /// The `Description` a WAFv2 entity reports when the save that created it supplied
@@ -3400,11 +3564,17 @@ pub fn apply_rule_defaults(rules: &mut [Rule]) {
 ///   web requests that you want to manage", and a web ACL with none has an empty
 ///   collection of them, not an unknown one.
 /// * `OnSourceDDoSProtectionConfig` — [`DEFAULT_ALB_LOW_REPUTATION_MODE`].
+/// * `AnalyticsConfig` — the documented default of the namespace the web ACL lives in,
+///   which is why the scope is passed in ([`default_analytics_config`]): "for regional
+///   web ACLs, security analytics is disabled by default when you omit this
+///   configuration. For web ACLs that protect CloudFront distributions (global web
+///   ACLs), security analytics is enabled by default."
 /// * `Capacity` — [`web_acl_capacity`] of the stored rules, which is why it is
 ///   computed AFTER the rule defaults are applied. `rule_group_capacities` prices
 ///   the rule-group references the tree carries; see [`web_acl_capacity`].
 pub fn apply_web_acl_defaults(
     web_acl: &mut WebACL,
+    scope: &str,
     rule_group_capacities: &HashMap<String, i64>,
 ) {
     web_acl.description = stored_description(web_acl.description.take());
@@ -3420,6 +3590,12 @@ pub fn apply_web_acl_defaults(
             .unwrap_or_else(|| OnSourceDDoSProtectionConfig {
                 alb_low_reputation_mode: DEFAULT_ALB_LOW_REPUTATION_MODE.to_string(),
             }),
+    );
+    web_acl.analytics_config = Some(
+        web_acl
+            .analytics_config
+            .take()
+            .unwrap_or_else(|| default_analytics_config(scope)),
     );
 }
 
@@ -3682,7 +3858,7 @@ pub fn invalid_arn_exception(arn: &str) -> WAFInvalidParameterException {
 pub const LOG_DESTINATION_NAME_PREFIX: &str = "aws-waf-logs-";
 
 /// The NAME of the logging destination `value` addresses, or `None` when `value` is
-/// not an ARN at all.
+/// not a well-formed ARN at all.
 ///
 /// Every destination kind a configuration can name — a CloudWatch Logs log group, an
 /// S3 bucket, a Firehose delivery stream — addresses the destination by its name in
@@ -3693,31 +3869,10 @@ pub const LOG_DESTINATION_NAME_PREFIX: &str = "aws-waf-logs-";
 /// the group still resolves to the group's name: the wildcard is not a name of its
 /// own.
 pub fn log_destination_name(value: &str) -> Option<&str> {
-    // An ARN's resource part is everything after the fifth colon and may itself
-    // contain colons, so the split stops there.
-    let mut segments = value.splitn(6, ':');
-    let (
-        Some("arn"),
-        Some(partition),
-        Some(service),
-        Some(_region),
-        Some(_account),
-        Some(resource),
-    ) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    )
-    else {
-        return None;
-    };
-    if partition.is_empty() || service.is_empty() {
-        return None;
-    }
-    let addressed = resource.strip_suffix(":*").unwrap_or(resource);
+    // The fields themselves come from the ONE parse this tree shares, which also holds
+    // every form to a non-empty partition, service and resource.
+    let arn = ::service_common::arn::parse(value)?;
+    let addressed = arn.resource.strip_suffix(":*").unwrap_or(arn.resource);
     let name = addressed.split([':', '/']).next_back()?;
     (!name.is_empty()).then_some(name)
 }
@@ -3735,6 +3890,50 @@ pub fn is_acceptable_log_destination(value: &str) -> bool {
 /// that is no ARN and a well-formed ARN WAF cannot use as a destination alike.
 pub fn invalid_log_destination_exception(destination: &str) -> WAFInvalidParameterException {
     invalid_parameter_exception(FIELD_LOG_DESTINATION, destination, ARN_NOT_VALID_REASON)
+}
+
+/// The ONE destination service whose ARN form carries neither a Region nor an
+/// account id: an Amazon S3 bucket is addressed in a global namespace
+/// (`arn:aws:s3:::<bucket>`), so those two segments of its ARN are empty, while a
+/// CloudWatch Logs log group and a Firehose delivery stream are each addressed in one
+/// account and one Region and carry both.
+pub const GLOBAL_NAMESPACE_DESTINATION_SERVICE: &str = "s3";
+
+/// `true` when `value` is a WELL-FORMED ARN for a logging destination: every segment
+/// the ARN form of the service it names requires is there.
+///
+/// An ARN is `arn:<partition>:<service>:<region>:<account-id>:<resource>`, and the
+/// fields themselves are read by the ONE parse this tree shares
+/// ([`::service_common::arn::parse`], which requires all six fields, the literal `arn`,
+/// and a non-empty partition, service and resource). What is left to WAF is which of
+/// the two optional fields the service that owns the destination requires: a
+/// destination in a global namespace carries neither a Region nor an account id
+/// ([`GLOBAL_NAMESPACE_DESTINATION_SERVICE`]), and every other destination is addressed
+/// in one account and one Region, so an ARN of one that leaves either out names no
+/// destination at all.
+///
+/// Separated from [`is_acceptable_log_destination`], which judges the destination's
+/// own NAME: the name is the requirement the API's own documentation states, so it is
+/// reported first, and a value whose name WAF accepted is then judged as the ARN it
+/// has to be ([`invalid_destination_arn_exception`] against
+/// [`invalid_log_destination_exception`]).
+pub fn is_well_formed_log_destination_arn(value: &str) -> bool {
+    let Some(arn) = ::service_common::arn::parse(value) else {
+        return false;
+    };
+    if arn.vendor == GLOBAL_NAMESPACE_DESTINATION_SERVICE {
+        return arn.region.is_empty() && arn.account.is_empty();
+    }
+    !arn.region.is_empty() && !arn.account.is_empty()
+}
+
+/// [`invalid_parameter_exception_without_field`] for a logging destination whose ARN
+/// is MALFORMED: `Parameter` the value as the request wrote it, `Reason`
+/// [`ARN_NOT_VALID_REASON`] and NO `Field` — recorded behaviour reports this one with
+/// the field member left out, which its message renders as `field: null`, because what
+/// is wrong is the ARN itself rather than the settings it was written in.
+pub fn invalid_destination_arn_exception(destination: &str) -> WAFInvalidParameterException {
+    invalid_parameter_exception_without_field(destination, ARN_NOT_VALID_REASON)
 }
 
 /// The `ErrorReason` WAF carries when a rule list costs more web ACL capacity
@@ -3852,54 +4051,6 @@ pub fn page_size(limit: Option<i32>, noun: &str) -> Result<usize, WAFInvalidPara
     // The match above leaves `requested` in `1..=MAX_PAGE_SIZE`, so this cannot
     // fail: the conversion is here to state that invariant, not to hide a case.
     Ok(usize::try_from(requested).expect("a page size in 1..=MAX_PAGE_SIZE fits a usize"))
-}
-
-/// The resource-kind segment of a wafv2 resource ARN (`webacl`, `ipset`,
-/// `rulegroup`, …), or `None` when `value` is not one at all.
-///
-/// The ARN layout is the one [`is_wafv2_resource_arn`] pins:
-/// `arn:<partition>:wafv2:<region>:<account>:<global|regional>/<kind>/<name>/<id>`,
-/// so the kind is the second slash-separated segment of the resource part.
-pub fn arn_resource_kind(value: &str) -> Option<&str> {
-    if !is_wafv2_resource_arn(value) {
-        return None;
-    }
-    value.split(':').nth(5)?.split('/').nth(1)
-}
-
-/// The REGION segment of a wafv2 resource ARN, or `None` when `value` is not one at all.
-///
-/// Same layout as [`arn_resource_kind`], so the region is the ARN's fourth
-/// colon-separated field. A resource is reached through the endpoint of the region its
-/// ARN names — [`resource_arn`] mints that segment from the scope and the endpoint the
-/// create arrived at — so this is what a request addressing a resource BY ARN is judged
-/// against: an endpoint cannot act on an ARN naming another region's namespace.
-pub fn arn_resource_region(value: &str) -> Option<&str> {
-    if !is_wafv2_resource_arn(value) {
-        return None;
-    }
-    value.split(':').nth(3)
-}
-
-/// The ACCOUNT segment of a wafv2 resource ARN, or `None` when `value` is not one at
-/// all.
-///
-/// Same layout as [`arn_resource_kind`], so the account is the ARN's fifth
-/// colon-separated field. A resource belongs to the account that created it, and WAF
-/// resolves an ARN for the CALLER's account: an ARN naming another account names an
-/// account WAF cannot resolve for this caller (see
-/// [`crate::scaffolded::UNRECOGNIZED_CLIENT_CODE`]).
-pub fn arn_account(value: &str) -> Option<&str> {
-    if !is_wafv2_resource_arn(value) {
-        return None;
-    }
-    value.split(':').nth(4)
-}
-
-/// `true` when `value` is a wafv2 resource ARN whose account segment is not the
-/// account this emulator serves — the account every call it answers is made for.
-pub fn arn_names_another_account(value: &str) -> bool {
-    arn_account(value).is_some_and(|account| account != ::engine::emulator_account_id())
 }
 
 /// This service's Smithy namespace, for the shadow member schemas below.
@@ -4160,33 +4311,40 @@ pub fn collection_constraint_envelope(
 /// The envelope WAF's request validator answers for MAP KEYS that fail the key
 /// shape's own constraints — or `None` when none of them do.
 ///
-/// The map-key counterpart of [`collection_constraint_envelope`]: a map's keys carry
-/// the key shape's constraints, and WAF reports a key that breaks one against the
-/// MAP member's path, with the KEY as the value and every constraint of the key
-/// shape listed in one bracketed set. One clause per offending key, since each key
-/// is its own value.
+/// The map-key counterpart of [`collection_constraint_envelope`], and it echoes the
+/// same thing that one does: a clause about a member reports the MEMBER's value,
+/// which for a map is the whole map ([`rendered_map`]), not the one key at fault.
+/// A map's keys carry the key shape's constraints, so WAF reports a key that breaks
+/// one against the MAP member's path, with every constraint of the key shape listed
+/// in one bracketed set — one clause per offending key, since each key breaks the
+/// key shape on its own.
 ///
 /// `member_path` is the map member's path as the envelope names it (use
-/// [`member_path`]), `keys` are the keys the request sent, `key_constraints` is the
-/// key shape's constraint set (e.g. [`VERSION_KEY_CONSTRAINTS`]) and `key_schema` is
-/// the shadow member schema carrying those constraints, over which the framework's
-/// own walk decides which keys are at fault.
+/// [`member_path`]), `rendered_map` is the member's value as the validator renders
+/// it (use [`rendered_map`]), `keys` are the keys the request sent,
+/// `key_constraints` is the key shape's constraint set (e.g.
+/// [`VERSION_KEY_CONSTRAINTS`]) and `key_schema` is the shadow member schema
+/// carrying those constraints, over which the framework's own walk decides which
+/// keys are at fault.
 pub fn map_key_constraint_envelope(
     member_path: &str,
+    rendered_map: &str,
     keys: &[String],
     key_constraints: &[&str],
     key_schema: &'static Schema,
 ) -> Option<String> {
+    // The value every clause about this member echoes: the map, the way WAF renders
+    // one.
+    let rendered = echoed(rendered_map);
     let clauses: Vec<String> = keys
         .iter()
         .filter(|key| {
             !validate_members(&[(key_schema, ConstrainedValue::Text(key.as_str()))]).is_empty()
         })
-        .map(|key| {
+        .map(|_key| {
             format!(
-                "Value '{}' at '{member_path}' failed to satisfy constraint: \
+                "Value '{rendered}' at '{member_path}' failed to satisfy constraint: \
                  Map keys must satisfy constraint: [{}]",
-                echoed(key),
                 key_constraints.join(", ")
             )
         })
@@ -4199,6 +4357,45 @@ pub fn map_key_constraint_envelope(
             clauses.join("; ")
         )),
     }
+}
+
+/// A MAP member's value as a validation clause renders one: `{<key>=<value>, …}`,
+/// and `{}` for a map with no entries.
+///
+/// A clause reports the value of the MEMBER it names, so a violation about a map —
+/// about one of its keys or about the map itself — echoes the whole map. The entries
+/// are rendered in KEY order, so a map that came off the wire unordered renders the
+/// same way on every call and a caller can act on what the clause quotes.
+pub fn rendered_map(entries: &[(String, String)]) -> String {
+    let mut entries: Vec<&(String, String)> = entries.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let rendered: Vec<String> = entries
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    format!("{{{}}}", rendered.join(", "))
+}
+
+/// A STRUCTURE as a validation clause renders one:
+/// `<ShapeName>(<member>=<value>, …)`, where a member the request left out renders
+/// as `null`.
+///
+/// `shape_name` is the structure shape's own name and `members` are its members in
+/// the order the MODEL declares them, each named as a clause names a member (see
+/// [`member_path`]) and each carrying the value the request sent, if any. Used to
+/// render the values of a map a clause echoes ([`rendered_map`]).
+pub fn rendered_structure(shape_name: &str, members: &[(&str, Option<String>)]) -> String {
+    let rendered: Vec<String> = members
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{}={}",
+                member_path(name),
+                value.as_deref().unwrap_or("null")
+            )
+        })
+        .collect();
+    format!("{shape_name}({})", rendered.join(", "))
 }
 
 /// A member's path as a validation clause names it: the Smithy member name in

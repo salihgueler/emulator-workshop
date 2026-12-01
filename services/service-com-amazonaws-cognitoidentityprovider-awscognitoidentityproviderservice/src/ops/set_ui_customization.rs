@@ -170,6 +170,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(internal_error());
         };
 
+        // The locators this answer publishes are URLs a browser then fetches, so
+        // they name the endpoint of this emulator this request reached
+        // (`crate::state::reached_endpoint_authority`), which is where this
+        // service serves the stored bytes. Read before the store is locked.
+        let reached_endpoint =
+            crate::state::reached_endpoint_authority(ctx.parts(), ctx.endpoint().as_str());
+
         // The level this call configures: the app client it names, or the
         // pool-level default, since "when this value isn't present, the
         // customization applies to all user pool app clients that don't have
@@ -180,9 +187,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .clone()
             .unwrap_or_else(|| crate::state::UI_CUSTOMIZATION_ALL_CLIENTS.to_string());
         let now = ::std::time::SystemTime::now();
-        // The endpoint this request arrived at, which is where the stored logo
-        // image is located for the caller.
-        let host = crate::state::request_host(ctx);
 
         let mut guard = state.lock();
         // Every refusal is decided on a SHARED borrow of the store, because the
@@ -227,7 +231,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .get(&client_id)
             .ok_or_else(internal_error)?;
         Ok(SetUICustomizationOutput {
-            ui_customization: pool.to_ui_customization_type(stored, host.as_deref()),
+            ui_customization: pool.to_ui_customization_type(stored, reached_endpoint.as_deref()),
         })
     }
 }

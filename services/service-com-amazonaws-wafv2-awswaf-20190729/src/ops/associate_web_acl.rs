@@ -15,13 +15,15 @@
 //!
 //! * `ResourceArn` must name a resource kind a web ACL can be put in front of —
 //!   [`crate::state::PROTECTED_RESOURCE_FORMS`], the catalogue of the ARN formats
-//!   this parameter documents. Whether that resource EXISTS is not decided here:
-//!   it belongs to another service and possibly another account, so this
-//!   deployment cannot show it absent.
+//!   this parameter documents — and that resource has to BE there: the service
+//!   that owns it is asked for it ([`crate::service::protected_resources`]), and an
+//!   ARN it holds nothing for is `WAFNonexistentItemException`, the same refusal
+//!   `DisassociateWebACL` and `GetWebACLForResource` make about such an ARN.
 //! * `WebACLArn` must name a web ACL this service holds, which it can show, so an
-//!   ARN naming none is `WAFNonexistentItemException`; and it must be a REGIONAL
-//!   one, because a CLOUDFRONT-scoped web ACL is bound through the distribution's
-//!   own configuration rather than through this API.
+//!   ARN naming none is `WAFNonexistentItemException`; and its `Scope` must be the
+//!   one the protected resource's KIND takes — the global namespace for a resource
+//!   served from the edge, a REGIONAL web ACL for one that serves its traffic in a
+//!   single Region ([`crate::state::ProtectedResourceForm::scope`]).
 //!
 //! ## Shape of an operation
 //!
@@ -201,9 +203,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // A mutation: it writes the binding the association reads report. `ctx`
-        // carries only request metadata, which this operation does not need.
-        let _ = ctx;
+        // A mutation: it writes the binding the association reads report. `ctx` carries
+        // the request's own metadata and the in-process channel the protected resource
+        // is resolved over.
 
         // "Your request references an ARN that is malformed, or corresponds to a
         // resource with which a web ACL can't be associated"
@@ -215,12 +217,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         }
-        let Some(resource_type) = crate::state::protected_resource_type(&input.resource_arn) else {
+        let Some(form) = crate::state::protected_resource_form(&input.resource_arn) else {
             return Err(AssociateWebACLErrorModeled::WAFInvalidParameterException(
                 crate::state::invalid_arn_exception(&input.resource_arn),
             )
             .into());
         };
+        let resource_type = form.resource_type;
+
+        // A protected resource belongs to another service, so WAF asks THAT service
+        // for it before it writes a binding against it
+        // (`crate::service::protected_resources`) — a web ACL cannot be put in front
+        // of a resource nobody holds. An ARN whose owner holds nothing names a
+        // resource that was never created, which is "WAF couldn't perform the
+        // operation because your resource doesn't exist"
+        // (`WAFNonexistentItemException`, recorded behaviour) and not the
+        // unavailable-entity class, which is WAF's answer for an entity that IS
+        // there and cannot be used yet — the same judgement `DisassociateWebACL` and
+        // `GetWebACLForResource` make about such an ARN. Asked with no store guard
+        // held, since the hop awaits.
+        if crate::service::protected_resources::retrieved(ctx, &input.resource_arn)
+            .await
+            .is_absent()
+        {
+            crate::state::audit(
+                "AssociateWebACL",
+                "",
+                "",
+                "",
+                "WAFNonexistentItemException",
+            );
+            return Err(AssociateWebACLErrorModeled::WAFNonexistentItemException(
+                crate::state::nonexistent_item_exception(),
+            )
+            .into());
+        }
 
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(AssociateWebACLErrorModeled::WAFInternalErrorException(
@@ -253,12 +284,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let name = entry.web_acl.name.clone();
         let id = entry.web_acl.id.clone();
 
-        // "Use this for all resource types except for Amazon CloudFront
-        // distributions. For Amazon CloudFront, call UpdateDistribution" (the
-        // operation's own doc): a CLOUDFRONT-scoped web ACL protects distributions,
-        // which carry their web ACL in their own configuration, so it is not what
-        // this call binds.
-        if scope == crate::state::SCOPE_CLOUDFRONT {
+        // A web ACL protects the resource kinds its own `Scope` serves: the global
+        // namespace is "for a global resource type, such as a Amazon CloudFront
+        // distribution. For an Amplify application, use CLOUDFRONT" (`Scope`'s own
+        // doc), while a resource that serves its traffic in one Region takes a
+        // REGIONAL web ACL. So the decision is about the KIND of resource
+        // `ResourceArn` names ([`crate::state::ProtectedResourceForm::scope`]) and
+        // not about the scope alone: a CloudFront DISTRIBUTION is the one resource
+        // this operation does not bind at all ("use this for all resource types
+        // except for Amazon CloudFront distributions"), and it is absent from the
+        // catalogue above, so it is already refused as a resource kind.
+        if scope != form.scope {
             crate::state::audit(
                 "AssociateWebACL",
                 &scope,
@@ -267,13 +303,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "WAFInvalidParameterException",
             );
             return Err(AssociateWebACLErrorModeled::WAFInvalidParameterException(
-                crate::state::invalid_parameter_exception(
-                    crate::state::FIELD_WEB_ACL,
-                    &input.web_acl_arn,
-                    "a CLOUDFRONT-scoped web ACL is put in front of a CloudFront \
-                     distribution through the distribution's own configuration, not \
-                     through this operation",
-                ),
+                crate::state::resource_not_supported_in_region_exception(),
             )
             .into());
         }

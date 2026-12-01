@@ -76,11 +76,12 @@
 //!
 //! The envelope is AWS's own — `N validation error(s) detected:` over one clause per
 //! violation, joined by `"; "` — and each clause names the INPUT POSITION that failed and
-//! the constraint it failed, and nothing of the value submitted there ([`SUBJECT`],
-//! [`requirement`]). Two parts of that clause are rules this service owns, and both are
-//! read off the recordings rather than copied from one of them:
+//! the constraint it failed ([`requirement`]). Three parts of that clause are rules this
+//! service owns, and all are read off the recordings rather than copied from one of them:
 //!
-//! * the subject is `Value at '<member path>'` whether a value reached the member or not:
+//! * the subject of a clause about a SCALAR member is `Value at '<member path>'` — the
+//!   position and nothing of the value submitted there ([`SUBJECT`]) — whether a value
+//!   reached the member or not:
 //!   the recorded refusal for an ABSENT `@required` member states
 //!   `Value at 'storageTier' failed to satisfy constraint: Member must not be null`,
 //!   with no `null` in the subject, exactly as a present-but-invalid value's clause reads.
@@ -90,12 +91,19 @@
 //!   `Value null at 'sourceType' failed to satisfy constraint: Member must not be null`,
 //!   so that absent-member subject is worded by [`absent_member_clause`] and belongs to
 //!   that surface alone;
-//! * an enum's admissible set is listed in the order AWS PUBLISHES for that enum
-//!   ([`PUBLISHED_ENUM_ORDERS`]) — the order its own documentation and its model
-//!   declaration state the values in — and, for an enum this service publishes no order
-//!   for, in ASCENDING ORDER of its values: the recorded refusals list `StorageTier` as
-//!   `[INTELLIGENT_TIERING, STANDARD]` where the model declares
-//!   `[STANDARD, INTELLIGENT_TIERING]`, and `ListAggregateLogGroupSummariesGroupBy` as
+//! * a clause about a COLLECTION member states the collection the request submitted —
+//!   `Value '[<element>, …]' at '<member path>'` ([`collection_clause_at`]) — because a
+//!   collection has no scalar rendering and the elements it held are the only report a
+//!   caller gets of what it sent there. A collection whose elements are not in hand when
+//!   the clause is worded, and one that carries no element at all, keep the subject above;
+//! * an enum's admissible set is listed as the SET AND ORDER AWS PUBLISHES for that enum
+//!   ([`PUBLISHED_ENUM_SETS`]) — the values its own validator states, in the order it
+//!   states them, which for most of this service's enums is neither the model's
+//!   declaration order nor the ascending order of the values — and, for an enum this
+//!   service publishes nothing of its own for, in ASCENDING ORDER of its values: the
+//!   recorded refusals list `StorageTier` as `[INTELLIGENT_TIERING, STANDARD]` where the
+//!   model declares `[STANDARD, INTELLIGENT_TIERING]`, and
+//!   `ListAggregateLogGroupSummariesGroupBy` as
 //!   `[DATA_SOURCE_NAME_AND_TYPE, DATA_SOURCE_NAME_TYPE_AND_FORMAT]` where the model
 //!   declares the format value first — two enums whose declaration order differs from the
 //!   recorded one, and in both the recorded order is the sorted set.
@@ -112,11 +120,29 @@
 //! also where the handler-side refusal in `crate::state` reads its wording from
 //! ([`one_violation_message`]), so both refusal paths read alike.
 //!
-//! One violation class is not worded as a clause at all: a LOG GROUP or LOG STREAM NAME
+//! A clause names the input position by the name the SERVED OPERATION states it under, which
+//! is the member's own spelling everywhere but the scheduled-query surface: the four
+//! operations that address a scheduled query by its `identifier` state that position as
+//! `scheduledQueryName` ([`STATED_MEMBER_NAMES`]), the name the surface holds a scheduled
+//! query's identifier under.
+//!
+//! Two violation classes are not worded as a clause at all. A LOG GROUP or LOG STREAM NAME
 //! longer than the 512 characters the model allows either of them is refused with the
 //! service's own sentence for that pair of names ([`log_name_length_message`]), which the
 //! service answers in place of the envelope because it holds both names to that one bound
-//! itself rather than reporting the member the name arrived on.
+//! itself rather than reporting the member the name arrived on. And an operation that
+//! ADDRESSES one resource of the delivery surface by its identifier pre-flights that
+//! identifier before the modelled walk is reported: a BLANK one names no resource to address,
+//! so it is refused with the fixed sentence that surface states for an identifier it will not
+//! look anything up under ([`BLANK_RESOURCE_ID_MESSAGE`], [`ADDRESSED_DELIVERY_RESOURCES`]),
+//! while an identifier that is there and outside a modelled constraint keeps its clause.
+//!
+//! A third class is worded one way by some operations and the other way by the rest, which is
+//! why WHICH sentence a refusal states is read off the SERVED OPERATION rather than off the
+//! violation: a `queryId` outside the bounds the model declares for one is refused with the
+//! sentence the query reads state that bound with ([`query_id_length_message`],
+//! [`QUERY_ID_SENTENCE_OPERATIONS`]) and with the modelled clause by the log-group listing of
+//! a query, as each one's recorded refusal states it.
 //!
 //! The subject rule is the half `services/common/src/validation.rs` names as "still to
 //! come", and ~26 service crates word it inline today. Migrating them onto one shared
@@ -177,6 +203,8 @@
 
 use service_common::event_stream::EventStreamRoute;
 use service_common::query_error_envelope::RequestIdEnvelopeDefinition;
+use service_common::validation::SubmittedEcho;
+use service_common::validation_message::quoting_the_submitted_collection;
 use smithy_server_runtime::{
     http, BoxFuture, ErasedOperation, ErasedServiceDefinition, OperationContext, Refusal, Refused,
     Service, Violation, ViolationKind,
@@ -199,6 +227,12 @@ pub mod stated_request_id;
 /// The HTTP ingestion endpoints: a bearer-token-authenticated POST of log records, which
 /// this service's model binds no operation for.
 pub mod http_ingestion;
+
+/// The two addresses a read of an integration ANNOUNCES — the OpenSearch Service application
+/// that hosts the vended logs dashboards and the collection those dashboards query — which
+/// this service's model binds no operation for either, and which this service serves on its
+/// own endpoint.
+pub mod integration_endpoints;
 
 /// This front door's AUDIT leg: the routing table every request is served from, with each
 /// control-plane call recorded in the account's event history where CloudTrail's
@@ -293,25 +327,200 @@ fn refusal_code(operation: &str) -> Option<&'static str> {
     Some(INVALID_PARAMETER_EXCEPTION)
 }
 
+/// What the operation the request is being served as decides about how a
+/// modelled-constraint refusal of it is WORDED, resolved once where the operation is known
+/// ([`refusal_wording`]) and read back where the refusal is answered.
+///
+/// The framework refuses such a request before any handler runs and hands
+/// [`Service::override_refusal`] the violations ALONE — no request, no operation — so every
+/// per-operation fact that refusal states has to travel there through
+/// [`SERVED_REFUSAL_WORDING`]. Each field is one of those facts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusalWording {
+    /// The error code the operation answers a modelled-constraint violation under
+    /// ([`refusal_code`]), or `None` where it declares no refusal error and the framework's
+    /// wording stands.
+    code: Option<&'static str>,
+    /// The input member whose value is the identifier of the one resource this call ADDRESSES,
+    /// for the surface that pre-flights it ([`ADDRESSED_DELIVERY_RESOURCES`]).
+    addressed_resource_member: Option<&'static str>,
+    /// The member this operation states a clause's position under by another name, as
+    /// `(the input member, the name stated)` ([`STATED_MEMBER_NAMES`]).
+    stated_member_name: Option<(&'static str, &'static str)>,
+    /// Whether this operation words a `queryId` outside the bounds the model declares for one
+    /// with the sentence it states that bound with, rather than with a clause
+    /// ([`QUERY_ID_SENTENCE_OPERATIONS`]).
+    words_query_id_bound: bool,
+}
+
+/// How a modelled-constraint refusal of `operation` is worded.
+fn refusal_wording(operation: &str) -> RefusalWording {
+    RefusalWording {
+        code: refusal_code(operation),
+        addressed_resource_member: addressed_resource_member(operation),
+        stated_member_name: stated_member_name(operation),
+        words_query_id_bound: QUERY_ID_SENTENCE_OPERATIONS.binary_search(&operation).is_ok(),
+    }
+}
+
+/// The operations of the DELIVERY surface that address ONE delivery resource by its
+/// identifier, each with the input member that identifier arrives on.
+///
+/// Source: the model, as the crate root's `OPERATIONS.md` lists these operations' inputs — the
+/// delivery reads, writes and deletes each carry exactly one member targeting a delivery
+/// resource identifier (`DeliveryId` as `id`, `DeliverySourceName` and
+/// `DeliveryDestinationName` as `name` or `deliveryDestinationName`). The surface pre-flights
+/// that identifier before it looks anything up, which is why a BLANK one is refused with
+/// [`BLANK_RESOURCE_ID_MESSAGE`] rather than with a clause.
+///
+/// The enumerations (`DescribeDeliveries` and its two siblings) address no resource by
+/// identifier, and `CreateDelivery`'s members name the source and the destination a NEW
+/// delivery connects rather than the resource the call addresses, so neither is here and both
+/// keep the clause.
+///
+/// Sorted by operation, which [`addressed_resource_member`] relies on for `binary_search` and
+/// `wording_tables_are_sorted` pins.
+const ADDRESSED_DELIVERY_RESOURCES: &[(&str, &str)] = &[
+    ("DeleteDelivery", "id"),
+    ("DeleteDeliveryDestination", "name"),
+    ("DeleteDeliveryDestinationPolicy", "deliveryDestinationName"),
+    ("DeleteDeliverySource", "name"),
+    ("GetDelivery", "id"),
+    ("GetDeliveryDestination", "name"),
+    ("GetDeliveryDestinationPolicy", "deliveryDestinationName"),
+    ("GetDeliverySource", "name"),
+    ("PutDeliveryDestination", "name"),
+    ("PutDeliveryDestinationPolicy", "deliveryDestinationName"),
+    ("PutDeliverySource", "name"),
+    ("UpdateDeliveryConfiguration", "id"),
+];
+
+/// The member `operation` addresses its resource by, where it is one of the surfaces that
+/// pre-flight that identifier.
+fn addressed_resource_member(operation: &str) -> Option<&'static str> {
+    ADDRESSED_DELIVERY_RESOURCES
+        .binary_search_by_key(&operation, |(served, _member)| *served)
+        .ok()
+        .and_then(|found| ADDRESSED_DELIVERY_RESOURCES.get(found))
+        .map(|(_served, member)| *member)
+}
+
+/// The fixed sentence the delivery surface refuses a BLANK resource identifier with: the
+/// identifier names no resource for the call to address, so the surface states that it needs a
+/// valid one instead of reporting which modelled constraint the empty value failed.
+///
+/// Fixed text for the class, TRAILING SPACE included: it carries nothing of the request — not
+/// the member the identifier arrived on, and not the value — so the same sentence answers
+/// every operation of that surface.
+const BLANK_RESOURCE_ID_MESSAGE: &str = "Must specify a valid resourceId. ";
+
+/// The `@length` minimum the model declares on every delivery resource identifier
+/// (`DeliveryId` 1..64, `DeliverySourceName` and `DeliveryDestinationName` 1..60): one
+/// character, so an identifier that fails this minimum holds none at all and is BLANK.
+const BLANK_IDENTIFIER_MIN_CHARS: i64 = 1;
+
+/// Whether one violation says the identifier at `member` is BLANK — the condition
+/// [`BLANK_RESOURCE_ID_MESSAGE`] words.
+///
+/// An identifier the request did not carry at all is a different violation class, which the
+/// walk reports at the same member as the absent `@required` member it is, and the clause for
+/// it stands ([`requirement`]).
+fn is_blank_identifier(violation: &Violation, member: &str) -> bool {
+    matches!(violation.kind, ViolationKind::MinLength(min) if min == BLANK_IDENTIFIER_MIN_CHARS)
+        && violation.path == member
+}
+
+/// The members whose POSITION one operation states under another name than the one the input
+/// carries it on, as `(operation, the input member, the name stated)`.
+///
+/// The scheduled-query surface addresses a scheduled query by `identifier` — "the name or ARN
+/// of the scheduled query" — and states that position as `scheduledQueryName`, the name it
+/// holds a scheduled query's identifier under, so a client can map the refusal back to the
+/// scheduled query it named. The entry is per OPERATION because the member name alone does not
+/// identify the surface: `identifier` is also how the S3-table-source operations carry their
+/// own integration-source identifier, and those state the member as it is spelled.
+///
+/// Sorted by operation, like [`ADDRESSED_DELIVERY_RESOURCES`].
+const STATED_MEMBER_NAMES: &[(&str, &str, &str)] = &[
+    ("DeleteScheduledQuery", "identifier", "scheduledQueryName"),
+    ("GetScheduledQuery", "identifier", "scheduledQueryName"),
+    (
+        "GetScheduledQueryHistory",
+        "identifier",
+        "scheduledQueryName",
+    ),
+    ("UpdateScheduledQuery", "identifier", "scheduledQueryName"),
+];
+
+/// The member `operation` states under another name, and the name it states it under.
+fn stated_member_name(operation: &str) -> Option<(&'static str, &'static str)> {
+    STATED_MEMBER_NAMES
+        .binary_search_by_key(&operation, |(served, _member, _stated)| *served)
+        .ok()
+        .and_then(|found| STATED_MEMBER_NAMES.get(found))
+        .map(|(_served, member, stated)| (*member, *stated))
+}
+
+/// `violations` with every clause about `member` stated at `stated` instead
+/// ([`STATED_MEMBER_NAMES`]). Only the POSITION is restated; the constraint each violation
+/// failed is untouched.
+fn restated_at(violations: &[Violation], member: &str, stated: &str) -> Vec<Violation> {
+    violations
+        .iter()
+        .cloned()
+        .map(|mut violation| {
+            if violation.path == member {
+                violation.path = stated.to_string();
+            }
+            violation
+        })
+        .collect()
+}
+
 tokio::task_local! {
-    /// The refusal code of the operation the current request is being served as, set by
-    /// [`OperationScopedRefusal::run`] around that operation's whole run and read back by
-    /// [`EmulatedService::override_refusal`], which the framework hands no request.
+    /// How a modelled-constraint refusal of the operation the current request is being served
+    /// as is worded ([`RefusalWording`]), set by [`OperationScopedRefusal::run`] around that
+    /// operation's whole run and read back by [`EmulatedService::override_refusal`], which the
+    /// framework hands no request.
     ///
-    /// `None` inside the scope means the operation declares no refusal error; absent
+    /// A wording whose code is `None` means the operation declares no refusal error; absent
     /// altogether means the refusal happened outside an operation's run (an
     /// authentication refusal, which the framework words), and both leave the framework's
     /// wording in place.
-    static SERVED_REFUSAL_CODE: Option<&'static str>;
+    static SERVED_REFUSAL_WORDING: RefusalWording;
 }
 
-/// The refusal code of the operation this task is serving, if any.
-fn served_refusal_code() -> Option<&'static str> {
-    SERVED_REFUSAL_CODE.try_with(|code| *code).ok().flatten()
+/// How the operation this task is serving words a refusal, if one is being served.
+fn served_refusal_wording() -> Option<RefusalWording> {
+    SERVED_REFUSAL_WORDING.try_with(|wording| *wording).ok()
+}
+
+/// The whole message a modelled-constraint refusal of the served operation states: the
+/// sentence the operation words that violation class with where it words one
+/// ([`BLANK_RESOURCE_ID_MESSAGE`], [`query_id_length_message`]), and otherwise the envelope of
+/// clauses, stated at the positions that operation names ([`restated_at`]).
+///
+/// `None` declines the refusal and keeps the framework's wording — see [`requirement`].
+fn served_refusal_message(wording: &RefusalWording, violations: &[Violation]) -> Option<String> {
+    if let Some(member) = wording.addressed_resource_member {
+        if violations
+            .iter()
+            .any(|violation| is_blank_identifier(violation, member))
+        {
+            return Some(BLANK_RESOURCE_ID_MESSAGE.to_string());
+        }
+    }
+    if wording.words_query_id_bound && violations.iter().any(is_query_id_length_breach) {
+        return Some(query_id_length_message());
+    }
+    match wording.stated_member_name {
+        Some((member, stated)) => constraint_envelope(&restated_at(violations, member, stated)),
+        None => constraint_envelope(violations),
+    }
 }
 
 /// Serves a request as the operation the generated routing table names, with that
-/// operation's refusal code ([`refusal_code`]) in scope for the whole run.
+/// operation's refusal wording ([`refusal_wording`]) in scope for the whole run.
 ///
 /// It adds nothing else: the request, the service and the context are handed to the
 /// modelled operation unchanged, so deserialization, validation, the handler and the
@@ -339,8 +548,8 @@ impl ErasedOperation for OperationScopedRefusal {
             let Some((operation, op)) = routed else {
                 return svc.definition().routing_error_response(req);
             };
-            SERVED_REFUSAL_CODE
-                .scope(refusal_code(operation), op.run(svc, req, ctx))
+            SERVED_REFUSAL_WORDING
+                .scope(refusal_wording(operation), op.run(svc, req, ctx))
                 .await
         })
     }
@@ -374,13 +583,14 @@ const SUBJECT: &str = "Value at";
 /// differs from the model's are named in that table and every other shape's expression is
 /// rendered as the model spells it.
 ///
-/// THE ENUM ORDERING RULE: an enum's admissible set is listed in the order AWS publishes
-/// for that enum where there is one ([`PUBLISHED_ENUM_ORDERS`]), and otherwise in ascending
-/// order of its VALUES rather than in the model's declaration order, which is what the
-/// recordings show for the two enums whose orders differ (see "How this service words a
-/// refusal"). Both halves are keyed on the enum's own values rather than on the member or
-/// the operation carrying it, so they hold for every enum this service declares rather
-/// than for the ones the recordings happen to cover ([`enum_value_set`]).
+/// THE ENUM VALUE SET RULE: an enum's admissible set is listed as the set and order AWS
+/// publishes for that enum where it publishes one ([`PUBLISHED_ENUM_SETS`]), and otherwise
+/// in ascending order of its VALUES rather than in the model's declaration order, which is
+/// what the recordings show for the enums this service publishes nothing of its own for
+/// (see "How this service words a refusal"). Both halves are keyed on the enum's own
+/// values rather than on the member or the operation carrying it, so they hold for every
+/// enum this service declares rather than for the ones the recordings happen to cover
+/// ([`enum_value_set`]).
 ///
 /// Returns `None` for a violation class this service has no wording for, which lets
 /// [`constraint_envelope`] decline the whole refusal and keep the framework's wording
@@ -407,9 +617,9 @@ fn requirement(kind: &ViolationKind) -> Option<String> {
                 published_pattern(pattern)
             )
         }
-        // A "value set" is just that: the requirement is WHICH values the model allows,
-        // listed in the one order this service states that enum's values in (the enum
-        // ordering rule above).
+        // A "value set" is just that: the requirement is WHICH values are admissible,
+        // stated as the one set and order this service states that enum's values in (the
+        // enum value set rule above).
         ViolationKind::EnumValue(allowed) => {
             let values = enum_value_set(allowed.iter().map(String::as_str));
             format!("Member must satisfy enum value set: [{}]", values.join(", "))
@@ -465,42 +675,133 @@ fn published_pattern(pattern: &str) -> &str {
         .map_or(pattern, |(_declared, published)| *published)
 }
 
-/// The order this service STATES an enum's admissible set in, for an enum AWS publishes an
-/// order for that is not the ascending order of its values ([`enum_value_set`]'s default).
+/// The admissible set this service STATES for an enum, for every enum AWS publishes a set
+/// of its own for — one that is not the ascending order of the model's values, which is
+/// [`enum_value_set`]'s default.
 ///
-/// One entry per enum, each a permutation of that enum's declared values — pinned against
-/// the generated value-set constants by `a_published_order_is_the_models_set_reordered`.
-const PUBLISHED_ENUM_ORDERS: &[&[&str]] = &[
+/// One entry per enum, as `(the values the model declares for it, the set AWS publishes, in
+/// AWS's own order)`. The KEY is the model's value set, taken from the generated
+/// `crate::ops::types::<ENUM>_VALUES` constant rather than written out, so an entry holds
+/// for every member of every operation that targets the enum and nothing here can drift
+/// from the model. The published list is that set reordered, except for the one enum AWS
+/// publishes a NARROWER set than the model declares (`EvaluationFrequency`, below) —
+/// `a_published_set_is_the_models_set_restated` pins both halves.
+///
+/// The published order is not derivable from the model: it is the order each enum's own
+/// validator states its values in, which for most of these is neither the declaration
+/// order nor the sorted one, so it is a per-enum fact this table carries.
+const PUBLISHED_ENUM_SETS: &[(&[&str], &[&str])] = &[
     // The grouping a subscription filter delivers log data under
-    // (`cloudwatchlogs#Distribution`), published with the random grouping first: the
-    // model's declaration and the documentation of the enum itself — "which can be either
-    // random or grouped by log stream" — state the values in that order.
-    &["Random", "ByLogStream"],
-    // How a log-stream listing is ordered (`cloudwatchlogs#OrderBy`), published with the
-    // stream-name value first: the model's declaration and the documentation of
-    // `DescribeLogStreams$orderBy` — "If the value is LogStreamName, the results are
-    // ordered by log stream name. If the value is LastEventTime, …" — state the values in
-    // that order.
-    &["LogStreamName", "LastEventTime"],
+    // (`smithy_query(query="shape", shape="Distribution")`), published with the random
+    // grouping first: the model's declaration and the documentation of the enum itself —
+    // "which can be either random or grouped by log stream" — state the values in that
+    // order.
+    (crate::ops::types::DISTRIBUTION_VALUES, &["Random", "ByLogStream"]),
+    // How a log-stream listing is ordered (`smithy_query(query="shape", shape="OrderBy")`),
+    // published with the stream-name value first: the model's declaration and the
+    // documentation of `DescribeLogStreams$orderBy` — "If the value is LogStreamName, the
+    // results are ordered by log stream name. If the value is LastEventTime, …" — state the
+    // values in that order.
+    (crate::ops::types::ORDER_BY_VALUES, &["LogStreamName", "LastEventTime"]),
+    // The status of an export task (`smithy_query(query="shape",
+    // shape="ExportTaskStatusCode")`), reached by `DescribeExportTasks$statusCode`.
+    (
+        crate::ops::types::EXPORT_TASK_STATUS_CODE_VALUES,
+        &[
+            "PENDING_CANCEL",
+            "COMPLETED",
+            "CANCELLED",
+            "PENDING",
+            "FAILED",
+            "RUNNING",
+        ],
+    ),
+    // The class a log group belongs to (`smithy_query(query="shape",
+    // shape="LogGroupClass")`), reached by `logGroupClass` of the create and of the
+    // log-group listings.
+    (
+        crate::ops::types::LOG_GROUP_CLASS_VALUES,
+        &["ESSENTIALS", "INFREQUENT_ACCESS", "DELIVERY", "STANDARD"],
+    ),
+    // Whether a scheduled query runs (`smithy_query(query="shape",
+    // shape="ScheduledQueryState")`), reached by `state` of the scheduled-query create and
+    // update.
+    (
+        crate::ops::types::SCHEDULED_QUERY_STATE_VALUES,
+        &["ENABLED", "DISABLED"],
+    ),
+    // The format delivered logs are written in (`smithy_query(query="shape",
+    // shape="OutputFormat")`), reached by `outputFormat` of the delivery-destination put and
+    // of the delivery configuration update.
+    (
+        crate::ops::types::OUTPUT_FORMAT_VALUES,
+        &["w3c", "raw", "json", "plain", "parquet"],
+    ),
+    // Whether an anomaly is suppressed (`smithy_query(query="shape",
+    // shape="SuppressionState")`), reached by `ListAnomalies$suppressionState`.
+    (
+        crate::ops::types::SUPPRESSION_STATE_VALUES,
+        &["UNSUPPRESSED", "SUPPRESSED"],
+    ),
+    // The OCSF schema version a parsing processor targets (`smithy_query(query="shape",
+    // shape="OCSFVersion")`), reached by the `parseToOCSF` processor of the transformer put
+    // and test.
+    (crate::ops::types::O_C_S_F_VERSION_VALUES, &["V1.5", "V1.1"]),
+    // How a field index came about (`smithy_query(query="shape", shape="IndexCategory")`),
+    // reached by `DescribeFieldIndexes$indexCategories`.
+    (
+        crate::ops::types::INDEX_CATEGORY_VALUES,
+        &["DEFAULT", "INACTIVE", "AUTO", "CUSTOM"],
+    ),
+    // How one run of a scheduled query ended (`smithy_query(query="shape",
+    // shape="ExecutionStatus")`), reached by `GetScheduledQueryHistory$executionStatuses`.
+    (
+        crate::ops::types::EXECUTION_STATUS_VALUES,
+        &["Timeout", "InvalidQuery", "Complete", "Failed", "Running"],
+    ),
+    // How an import or one of its batches ended (`smithy_query(query="shape",
+    // shape="ImportStatus")`), reached by `DescribeImportTaskBatches$batchImportStatus`.
+    (
+        crate::ops::types::IMPORT_STATUS_VALUES,
+        &["IN_PROGRESS", "COMPLETED", "CANCELLED", "FAILED"],
+    ),
+    // How often an anomaly detector runs (`smithy_query(query="shape",
+    // shape="EvaluationFrequency")`), reached by `evaluationFrequency` of the
+    // anomaly-detector create and update. The ONE enum whose published set is NARROWER than
+    // the model's declaration: AWS states five frequencies and not the one-minute value the
+    // model still declares. WHICH values this service ADMITS is not decided here — this
+    // table words the set, the modelled walk admits the model's — so an entry that drops a
+    // value changes the sentence alone.
+    (
+        crate::ops::types::EVALUATION_FREQUENCY_VALUES,
+        &["FIVE_MIN", "FIFTEEN_MIN", "TEN_MIN", "THIRTY_MIN", "ONE_HOUR"],
+    ),
 ];
 
-/// The order this service states the admissible set `allowed` in, or `None` when AWS
-/// publishes no order for that enum and the ascending order of the values stands.
+/// The set this service states for the admissible values `allowed`, or `None` when AWS
+/// publishes nothing of its own for that enum and the ascending order of the values stands.
 ///
 /// The match is on membership and size, never on position, so a model that reordered its
-/// own declaration of the same enum would still be stated in the published order.
+/// own declaration of the same enum would still be stated in the published order. An entry
+/// is found by EITHER side of it — the model's set or the published one — so an enum whose
+/// published set drops a declared value is still stated the same way once the values that
+/// reach the renderer are the published ones.
 fn published_enum_order<'a>(
     allowed: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'static [&'static str]> {
     let allowed: Vec<&str> = allowed.into_iter().collect();
-    PUBLISHED_ENUM_ORDERS.iter().copied().find(|published| {
-        published.len() == allowed.len() && published.iter().all(|value| allowed.contains(value))
-    })
+    let same_set = |values: &[&str]| {
+        values.len() == allowed.len() && values.iter().all(|value| allowed.contains(value))
+    };
+    PUBLISHED_ENUM_SETS
+        .iter()
+        .find(|(declared, published)| same_set(declared) || same_set(published))
+        .map(|(_declared, published)| *published)
 }
 
-/// An enum's admissible values in the one order this service lists them in: the order AWS
-/// publishes for that enum ([`published_enum_order`]), and otherwise the ascending order
-/// of the values.
+/// An enum's admissible values as this service states them: the set and order AWS publishes
+/// for that enum ([`published_enum_order`]), and otherwise the ascending order of the
+/// values.
 ///
 /// Shared with the handler-side refusals in `crate::state`, which list a policy-document
 /// attribute's admissible values in a sentence of their own, so one enum reads the same
@@ -514,11 +815,45 @@ pub(crate) fn enum_value_set<'a>(declared: impl IntoIterator<Item = &'a str>) ->
     values
 }
 
+/// The COLLECTIONS one request submitted, keyed by the member path a clause about one is
+/// stated at and rendered as the value AWS quotes there — a list as `[<element>, …]`.
+///
+/// Built by `service_common::validation::submitted_lists` from the already-deserialized
+/// input, which is why only a refusal worded with that input in hand carries one (see
+/// [`constraint_envelope_quoting`]).
+pub(crate) type SubmittedCollections = std::collections::HashMap<String, String>;
+
 /// Render one constraint violation the way this service states it: the input position and
-/// the constraint it failed, and NOTHING of the value that was rejected.
-fn constraint_clause(violation: &Violation) -> Option<String> {
+/// the constraint it failed, over the subject the member's own kind earns — the collection
+/// it held where one of `submitted` restores it ([`collection_clause_at`]), and otherwise
+/// nothing of the value that was rejected ([`clause_at`]).
+///
+/// WHETHER a violation's stored value is the walk's SUMMARY of a collection, and so whether
+/// the clause about it states the collection the request carried instead, is the shared
+/// restoring rule's decision (`service_common::validation_message::
+/// quoting_the_submitted_collection`, the home for it): this service states the clause, not
+/// what counts as a restorable collection, so it cannot read that summary differently from
+/// any other service. A value the walk WITHHELD — a `@sensitive` collection member's — is
+/// restored by nothing and keeps the value-less subject.
+fn constraint_clause(violation: &Violation, submitted: &SubmittedCollections) -> Option<String> {
     let requirement = requirement(&violation.kind)?;
-    Some(clause_at(&violation.path, &requirement))
+    // `submitted` is keyed by COLLECTION member paths only — it is built out of the
+    // positions a collection's elements were read at — so a scalar member, and a clause
+    // stated at one ELEMENT of a collection (`<list>.<position>.member`), are offered no
+    // collection at all and keep this service's value-less subject.
+    let restored = match submitted.get(&violation.path) {
+        Some(collection) => quoting_the_submitted_collection(
+            violation.clone(),
+            SubmittedEcho::Rendered(collection.clone()),
+        ),
+        None => violation.clone(),
+    };
+    Some(match &restored.value {
+        Some(collection) if restored.value != violation.value => {
+            collection_clause_at(&violation.path, collection, &requirement)
+        }
+        _ => clause_at(&violation.path, &requirement),
+    })
 }
 
 /// The clause a member at `path` is refused with: the position and the requirement, with
@@ -531,6 +866,28 @@ fn constraint_clause(violation: &Violation) -> Option<String> {
 pub(crate) fn clause_at(path: &str, requirement: &str) -> String {
     format!("{SUBJECT} '{path}' failed to satisfy constraint: {requirement}")
 }
+
+/// How this service names the subject of a clause about a COLLECTION member: the collection
+/// the request submitted, quoted at the member it was submitted at.
+///
+/// A collection has no scalar rendering, and the framework's validating walk has none of it
+/// beyond the element count it checked the `@length` against (`<n> items`,
+/// `vendor/smithy-schema-server/src/constraints.rs`), which is no value any caller sent. So
+/// a clause about one states the collection ITSELF — a list as `[<element>, …]`, the
+/// elements in the order the request sent them, rendered by the shared walk that collects
+/// them ([`SubmittedCollections`]) — which is the only report a caller gets of what it
+/// submitted there. Nothing else of the request is interpolated.
+///
+/// This is the one subject this service quotes a value in: a SCALAR member's clause states
+/// the position alone ([`SUBJECT`]), and so does a collection the shared rule restores
+/// nothing for — one whose elements that walk could not collect in full, one the walk
+/// withheld as `@sensitive`, and an empty one, which has no element to state.
+fn collection_clause_at(path: &str, collection: &str, requirement: &str) -> String {
+    format!("{COLLECTION_SUBJECT} '{collection}' at '{path}' failed to satisfy constraint: {requirement}")
+}
+
+/// The subject of a clause that quotes the value a member held ([`collection_clause_at`]).
+const COLLECTION_SUBJECT: &str = "Value";
 
 /// How the newer S3-table-source surface names the subject of a clause about a member the
 /// request did not carry: `Value null at '<member path>'`, the ONE place this service states
@@ -618,11 +975,12 @@ const QUERY_ID_MAX_CHARS: i64 = 256;
 /// match is on any segment of the path, like every other member rule here.
 const QUERY_ID_MEMBERS: &[&str] = &["queryId"];
 
-/// The whole message CloudWatch Logs refuses a `queryId` outside the length bounds
-/// [`QUERY_ID_MIN_CHARS`]..[`QUERY_ID_MAX_CHARS`] the model declares for it with.
+/// The whole message the operations that word a `queryId` outside the length bounds
+/// [`QUERY_ID_MIN_CHARS`]..[`QUERY_ID_MAX_CHARS`] with a sentence of their own refuse it with
+/// ([`QUERY_ID_SENTENCE_OPERATIONS`]).
 ///
-/// The service holds a query id to that ONE bound itself, so the refusal states the KIND of
-/// identifier and the bound rather than a clause naming the member the id arrived on — which
+/// Those operations hold a query id to that ONE bound themselves, so the refusal states the KIND
+/// of identifier and the bound rather than a clause naming the member the id arrived on — which
 /// is why this message carries no `N validation error(s) detected` envelope, the way the log
 /// name bound beside it carries none ([`log_name_length_message`]). One sentence covers both
 /// ends of the bound, because a value shorter than the minimum is a BLANK id. Only the bound
@@ -630,6 +988,25 @@ const QUERY_ID_MEMBERS: &[&str] = &["queryId"];
 fn query_id_length_message() -> String {
     format!("Query id is blank or exceeded max length {QUERY_ID_MAX_CHARS}")
 }
+
+/// The operations that word a `queryId` outside the model's bounds with the sentence above,
+/// rather than with the clause the modelled walk reports.
+///
+/// WHICH of the two an operation states is a property of the OPERATION and not of the member:
+/// the recorded refusals of the query reads that address a RUNNING query by its id state the
+/// sentence, while the recorded refusal of the log-group listing OF a query states the modelled
+/// clause at `queryId` — so `ListLogGroupsForQuery` is not here, and a `queryId` it refuses is
+/// reported the way every other member constraint of this service is. The two lookup-table
+/// writes, whose `queryId` names the query a table is built from, state the sentence the query
+/// reads beside them state.
+///
+/// Sorted, like [`ADDRESSED_DELIVERY_RESOURCES`].
+const QUERY_ID_SENTENCE_OPERATIONS: &[&str] = &[
+    "CreateLookupTable",
+    "GetQueryResults",
+    "StopQuery",
+    "UpdateLookupTable",
+];
 
 /// Whether one violation is a query id outside the bounds the model declares for one.
 fn is_query_id_length_breach(violation: &Violation) -> bool {
@@ -657,21 +1034,34 @@ fn is_query_id_length_breach(violation: &Violation) -> bool {
 /// request-to-response step itself), so it words the violations it finds through this
 /// one function and reads alike.
 pub(crate) fn constraint_envelope(violations: &[Violation]) -> Option<String> {
-    // The TWO violation classes this service words as a sentence of its own rather than as a
-    // clause. First: a log group or log stream name past the bound the service holds both to
-    // ([`log_name_length_message`]), which it answers whatever else the request also broke.
+    constraint_envelope_quoting(violations, &SubmittedCollections::new())
+}
+
+/// The same refusal message, with the COLLECTIONS the request submitted available to the
+/// clauses stated about them ([`collection_clause_at`]).
+///
+/// A caller that still holds the deserialized input — the hand-authored event-stream
+/// operations, which the framework's centralized walk does not deserialize or validate for —
+/// passes what the request carried, so a clause about a collection member states it. Every
+/// other refusal of this service is worded through [`Service::override_refusal`], which the
+/// framework hands the violations ALONE: there is no request there to read a collection out
+/// of, so those clauses state the position alone.
+pub(crate) fn constraint_envelope_quoting(
+    violations: &[Violation],
+    submitted: &SubmittedCollections,
+) -> Option<String> {
+    // The one violation class this service words as a sentence of its own rather than as a
+    // clause wherever it is raised: a log group or log stream name past the bound the service
+    // holds both to ([`log_name_length_message`]), which it answers whatever else the request
+    // also broke. The other such class belongs to the OPERATIONS that word it
+    // ([`query_id_length_message`]), so it is applied where the served operation is known
+    // ([`served_refusal_message`]).
     if violations.iter().any(is_log_name_length_breach) {
         return Some(log_name_length_message());
     }
-    // Second: a query id outside the bounds the model declares for one, which the service
-    // states as the one sentence it words that bound with ([`query_id_length_message`]), at
-    // either end.
-    if violations.iter().any(is_query_id_length_breach) {
-        return Some(query_id_length_message());
-    }
     let clauses: Vec<String> = violations
         .iter()
-        .map(constraint_clause)
+        .map(|violation| constraint_clause(violation, submitted))
         .collect::<Option<Vec<_>>>()?;
     match clauses.len() {
         0 => None,
@@ -732,6 +1122,22 @@ pub struct EmulatedService<Eng: Send + Sync + 'static> {
     /// there is no API this account's usage of it would be counted against
     /// ([`crate::state::api_usage`]).
     http_ingestion: http_ingestion::HttpIngestion<Eng>,
+    /// The ANNOUNCED INTEGRATION ENDPOINTS, which no routing table of the model names either:
+    /// a request to the address a read of an integration reports for one of its OpenSearch
+    /// Service resources.
+    ///
+    /// AUTHENTICATED by the front door, not served open: this plane declares no auth scheme of
+    /// its own, so the router's pre-dispatch authentication applies to a request claimed for it
+    /// — a credential a registered authenticator recognises, verified against the emulator's
+    /// minted keys, is required before this dispatch is reached, and a request carrying none is
+    /// refused there (`authenticate`/`authenticator_for` in
+    /// `vendor/smithy-server-runtime/src/multi_service_router.rs`). That is the opposite of the
+    /// ingestion plane above, which opts out of signing (`Some(&[])`) because its requests carry
+    /// a bearer credential instead, and verifies that credential itself.
+    ///
+    /// Unmetered, for the same reason as the ingestion above: such a request names no modelled
+    /// operation, so there is no API this account's usage of it would be counted against.
+    integration_endpoints: integration_endpoints::IntegrationEndpoints<Eng>,
 }
 
 /// One dispatch this service hands the router for an operation the audited table cannot
@@ -796,6 +1202,9 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
                 )),
             ),
             http_ingestion: http_ingestion::HttpIngestion::new(Arc::clone(&engine)),
+            integration_endpoints: integration_endpoints::IntegrationEndpoints::new(Arc::clone(
+                &engine,
+            )),
         }
     }
 }
@@ -825,6 +1234,11 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // addresses a path of its own, so the front door can resolve no target service for
         // it (`crate::service::http_ingestion`).
         http_ingestion::claims_parts(parts)
+            // And the addresses a read of an integration ANNOUNCES for its OpenSearch Service
+            // resources: this service published them, so a request to one is this service's to
+            // answer rather than the front door's to report no service for
+            // (`crate::service::integration_endpoints`).
+            || integration_endpoints::claims_parts(parts)
     }
 
     fn override_operation(
@@ -842,6 +1256,20 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // at all, and the endpoint owns the whole request-to-response step.
         if http_ingestion::claims_request(req) {
             return Some(&self.http_ingestion as &dyn ErasedOperation);
+        }
+        // And the announced integration endpoints, for the same reason: the address was
+        // published by this service and the plane owns the whole request-to-response step.
+        // It is NOT served unsigned: unlike the ingestion plane above, this plane declares no
+        // auth scheme of its own, which is what the router reads as "the request must
+        // authenticate" — with no scheme known for the route it requires a credential a
+        // registered authenticator recognises and verifies against the emulator's own minted
+        // keys, and refuses a request carrying none before this dispatch is reached
+        // (`authenticate`/`authenticator_for` in
+        // `vendor/smithy-server-runtime/src/multi_service_router.rs`). So the caller of an
+        // announced address is authenticated by the one front door every other request of this
+        // service passes through.
+        if integration_endpoints::claims_request(req) {
+            return Some(&self.integration_endpoints as &dyn ErasedOperation);
         }
         let operation = self.definition().protocol().routing_key(req).ok()?;
         // The event-stream operations first: the generated shim of an operation whose output
@@ -871,20 +1299,29 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // failure; see "The code a refusal carries".
         //
         // THE MESSAGE states a member-constraint failure against the INPUT POSITION that
-        // failed and the constraint it failed — never the value that was submitted there,
-        // so a delivery id, a source name or a page size a caller sent is not reflected
-        // back into a 400 body. A `@pattern` is stated as AWS publishes the expression for
-        // that shape and an enum's value set is listed in ascending order — both rules
-        // stated once on `requirement` above, and shared with the handler-side refusal
-        // through `one_violation_message`.
+        // failed and the constraint it failed. For a SCALAR member it states nothing of the
+        // value that was submitted there, so a delivery id, a source name or a page size a
+        // caller sent is not reflected back into a 400 body; a clause about a COLLECTION
+        // member states the collection, which this seam cannot — the framework hands it the
+        // violations alone, with no request to read one out of (see
+        // `constraint_envelope_quoting`). A `@pattern` is stated as AWS publishes the
+        // expression for that shape and an enum's value set is listed in ascending order —
+        // both rules stated once on `requirement` above, and shared with the handler-side
+        // refusal through `one_violation_message`. Two of its facts belong to the SERVED
+        // OPERATION rather than to the violation: which identifier member it addresses its
+        // resource by, whose blank value the delivery surface pre-flights, and which position
+        // it states a clause at — both read off the wording in scope (`RefusalWording`).
         //
         // An authentication refusal keeps the framework's wording: it is not an
         // input-constraint failure, and it is raised before any operation is served.
         match refusal {
-            Refusal::Invalid(violations) => Some(Refused {
-                code: served_refusal_code()?.to_string(),
-                message: constraint_envelope(violations)?,
-            }),
+            Refusal::Invalid(violations) => {
+                let wording = served_refusal_wording()?;
+                Some(Refused {
+                    code: wording.code?.to_string(),
+                    message: served_refusal_message(&wording, violations)?,
+                })
+            }
             _ => None,
         }
     }
@@ -922,9 +1359,12 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
 mod tests {
     use super::{
         constraint_clause, constraint_envelope, enum_value_set, published_enum_order,
-        published_pattern, refusal_code, served_refusal_code, INVALID_PARAMETER_EXCEPTION,
-        NO_REFUSAL_ERROR_OPERATIONS, PUBLISHED_ENUM_ORDERS, PUBLISHED_PATTERNS,
-        SERVED_REFUSAL_CODE, VALIDATION_EXCEPTION, VALIDATION_EXCEPTION_OPERATIONS,
+        published_pattern, refusal_code, refusal_wording, served_refusal_message,
+        served_refusal_wording, SubmittedCollections, ADDRESSED_DELIVERY_RESOURCES,
+        BLANK_RESOURCE_ID_MESSAGE, INVALID_PARAMETER_EXCEPTION, NO_REFUSAL_ERROR_OPERATIONS,
+        PUBLISHED_ENUM_SETS, PUBLISHED_PATTERNS, QUERY_ID_SENTENCE_OPERATIONS,
+        SERVED_REFUSAL_WORDING, STATED_MEMBER_NAMES, VALIDATION_EXCEPTION,
+        VALIDATION_EXCEPTION_OPERATIONS,
     };
     use smithy_server_runtime::{Violation, ViolationKind};
 
@@ -1014,19 +1454,19 @@ mod tests {
     }
 
     /// Outside an operation's run there is no served operation, so nothing is reworded;
-    /// inside one, the scoped code is what the refusal seam reads.
+    /// inside one, the scoped wording is what the refusal seam reads.
     #[tokio::test]
     async fn the_served_code_is_read_back_only_inside_the_scope() {
         assert_eq!(
-            served_refusal_code(),
+            served_refusal_wording(),
             None,
             "case outside a scope: no operation is being served"
         );
-        let inside = SERVED_REFUSAL_CODE
-            .scope(refusal_code("GetLogEvents"), async {
+        let inside = SERVED_REFUSAL_WORDING
+            .scope(refusal_wording("GetLogEvents"), async {
                 // An await point inside the scope: a task-local survives it.
                 tokio::task::yield_now().await;
-                served_refusal_code()
+                served_refusal_wording().and_then(|wording| wording.code)
             })
             .await;
         assert_eq!(
@@ -1034,9 +1474,9 @@ mod tests {
             Some(INVALID_PARAMETER_EXCEPTION),
             "case inside GetLogEvents' scope: the served operation's code is read back"
         );
-        let declined = SERVED_REFUSAL_CODE
-            .scope(refusal_code("UntagLogGroup"), async {
-                served_refusal_code()
+        let declined = SERVED_REFUSAL_WORDING
+            .scope(refusal_wording("UntagLogGroup"), async {
+                served_refusal_wording().and_then(|wording| wording.code)
             })
             .await;
         assert_eq!(
@@ -1045,48 +1485,268 @@ mod tests {
         );
     }
 
-    /// Every published order is the SAME SET the model declares, only reordered — a value
-    /// the model does not declare would otherwise be stated as admissible — and it is the
-    /// order the set is stated in whatever order the values reach the renderer in, while an
-    /// enum with no published order is stated in the ascending order of its values.
+    /// Both per-operation wording tables are searched with `binary_search`, so both must be
+    /// sorted by the operation they key on.
     #[test]
-    fn a_published_order_is_the_models_set_reordered() {
-        // The value sets the model declares, as the generated constants hold them (each
-        // sorted by the generator): `crate::ops::types::<ENUM>_VALUES`.
-        let declared: &[&[&str]] = &[
-            crate::ops::types::DISTRIBUTION_VALUES,
-            crate::ops::types::LOG_GROUP_CLASS_VALUES,
-            crate::ops::types::ORDER_BY_VALUES,
-            crate::ops::types::STORAGE_TIER_VALUES,
-        ];
+    fn wording_tables_are_sorted() {
+        assert!(
+            ADDRESSED_DELIVERY_RESOURCES
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0),
+            "case the addressed-resource table: it must be sorted and hold no duplicate, got \
+             {ADDRESSED_DELIVERY_RESOURCES:?}"
+        );
+        assert!(
+            STATED_MEMBER_NAMES
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0),
+            "case the stated-member table: it must be sorted and hold no duplicate, got \
+             {STATED_MEMBER_NAMES:?}"
+        );
+        assert!(
+            QUERY_ID_SENTENCE_OPERATIONS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "case the query-id sentence table: it must be sorted and hold no duplicate, got \
+             {QUERY_ID_SENTENCE_OPERATIONS:?}"
+        );
+    }
+
+    /// WHICH sentence a `queryId` outside the model's bounds is refused with is the SERVED
+    /// OPERATION's own: the sentence on the operations that state it, and the modelled clause
+    /// on every other operation carrying that member.
+    #[test]
+    fn the_query_id_bound_is_worded_by_the_served_operation() {
+        for (case, kind) in [
+            ("the blank id", ViolationKind::MinLength(1)),
+            ("an id past the maximum", ViolationKind::MaxLength(256)),
+        ] {
+            let violation = Violation {
+                path: "queryId".to_string(),
+                kind,
+                value: Some("257 characters".to_string()),
+                sensitive: false,
+            };
+            for operation in QUERY_ID_SENTENCE_OPERATIONS {
+                let stated = served_refusal_message(
+                    &refusal_wording(operation),
+                    std::slice::from_ref(&violation),
+                );
+                assert_eq!(
+                    stated,
+                    Some("Query id is blank or exceeded max length 256".to_string()),
+                    "case {operation} with {case}: expected the sentence, got {stated:?}"
+                );
+            }
+            let stated = served_refusal_message(
+                &refusal_wording("ListLogGroupsForQuery"),
+                std::slice::from_ref(&violation),
+            );
+            assert!(
+                stated
+                    .as_deref()
+                    .is_some_and(|said| said.starts_with(
+                        "1 validation error detected: Value at 'queryId' failed to satisfy \
+                         constraint: Member must have length"
+                    )),
+                "case the log-group listing with {case}: expected the clause, got {stated:?}"
+            );
+        }
+    }
+
+    /// The two per-operation wording rules: a BLANK identifier the served operation addresses
+    /// its resource by is refused with the surface's own sentence, whatever else the request
+    /// also broke, while an identifier that is there and outside a modelled constraint keeps
+    /// its clause; and a clause is stated at the position the served operation names.
+    #[test]
+    fn the_served_operation_words_its_own_identifier_refusals() {
+        let blank = |member: &str| Violation {
+            path: member.to_string(),
+            kind: ViolationKind::MinLength(1),
+            value: Some(String::new()),
+            sensitive: false,
+        };
+        let outside_pattern = Violation {
+            path: "id".to_string(),
+            kind: ViolationKind::Pattern("^[0-9A-Za-z]+$".to_string()),
+            value: Some(String::new()),
+            sensitive: false,
+        };
+        let absent = Violation {
+            path: "id".to_string(),
+            kind: ViolationKind::MissingRequiredMember,
+            value: None,
+            sensitive: false,
+        };
+
+        // Every operation of the surface, at the member it addresses its resource by: the
+        // fixed sentence, with nothing of the request in it.
+        for &(operation, member) in ADDRESSED_DELIVERY_RESOURCES {
+            let wording = refusal_wording(operation);
+            let stated = served_refusal_message(&wording, &[blank(member)]);
+            assert_eq!(
+                stated.as_deref(),
+                Some(BLANK_RESOURCE_ID_MESSAGE),
+                "case {operation} with a blank {member}: expected \
+                 {BLANK_RESOURCE_ID_MESSAGE:?}, got {stated:?}"
+            );
+        }
+
+        // A blank delivery id breaks its `@pattern` as well, and the sentence answers the
+        // whole refusal rather than one clause of it.
+        let both = [blank("id"), outside_pattern.clone()];
+        let stated = served_refusal_message(&refusal_wording("DeleteDelivery"), &both);
+        assert_eq!(
+            stated.as_deref(),
+            Some(BLANK_RESOURCE_ID_MESSAGE),
+            "case a blank id outside its pattern: expected the one sentence, got {stated:?}"
+        );
+
+        // The same member, NOT blank: the clause stands.
+        let stated = served_refusal_message(
+            &refusal_wording("DeleteDelivery"),
+            std::slice::from_ref(&outside_pattern),
+        );
+        assert_eq!(
+            stated.as_deref(),
+            Some(
+                "1 validation error detected: Value at 'id' failed to satisfy constraint: \
+                 Member must satisfy regular expression pattern: ^[0-9A-Za-z]+$"
+            ),
+            "case an id outside its pattern: expected the clause, got {stated:?}"
+        );
+
+        // An identifier the request did not carry at all keeps the absent-member clause.
+        let stated = served_refusal_message(
+            &refusal_wording("GetDelivery"),
+            std::slice::from_ref(&absent),
+        );
+        assert_eq!(
+            stated.as_deref(),
+            Some(
+                "1 validation error detected: Value at 'id' failed to satisfy constraint: \
+                 Member must not be null"
+            ),
+            "case an absent id: expected the absent-member clause, got {stated:?}"
+        );
+
+        // An operation that addresses no resource by identifier states the clause for the
+        // same violation at the same member.
+        let stated = served_refusal_message(&refusal_wording("CreateDelivery"), &[blank("id")]);
+        assert_eq!(
+            stated.as_deref(),
+            Some(
+                "1 validation error detected: Value at 'id' failed to satisfy constraint: \
+                 Member must have length greater than or equal to 1"
+            ),
+            "case an operation off the addressing surface: expected the clause, got {stated:?}"
+        );
+
+        // The stated position: the scheduled-query surface names its `identifier` member
+        // `scheduledQueryName`, and the S3-table-source surface states its own `identifier`
+        // as it is spelled.
+        let over_bound = Violation {
+            path: "identifier".to_string(),
+            kind: ViolationKind::MaxLength(300),
+            value: Some("301 characters".to_string()),
+            sensitive: false,
+        };
+        for &(operation, member, expected_member) in STATED_MEMBER_NAMES {
+            let stated = served_refusal_message(
+                &refusal_wording(operation),
+                std::slice::from_ref(&over_bound),
+            );
+            let expected = format!(
+                "1 validation error detected: Value at '{expected_member}' failed to satisfy \
+                 constraint: Member must have length less than or equal to 300"
+            );
+            assert_eq!(
+                stated.as_deref(),
+                Some(expected.as_str()),
+                "case {operation} at {member}: expected {expected:?}, got {stated:?}"
+            );
+        }
+        let stated = served_refusal_message(
+            &refusal_wording("DisassociateSourceFromS3TableIntegration"),
+            std::slice::from_ref(&over_bound),
+        );
+        assert_eq!(
+            stated.as_deref(),
+            Some(
+                "1 validation error detected: Value at 'identifier' failed to satisfy \
+                 constraint: Member must have length less than or equal to 300"
+            ),
+            "case an S3-table-source identifier: expected the member as spelled, got {stated:?}"
+        );
+    }
+
+    /// Every published set is the set the model declares, restated — reordered, and for the
+    /// one enum AWS publishes a narrower set for, with a declared value dropped and nothing
+    /// added — and it is the set the values are stated as whatever order they reach the
+    /// renderer in, while an enum with nothing published for it is stated in the ascending
+    /// order of its values.
+    #[test]
+    fn a_published_set_is_the_models_set_restated() {
         let as_set = |values: &[&'static str]| {
             let mut sorted = values.to_vec();
             sorted.sort_unstable();
             sorted
         };
-        for published in PUBLISHED_ENUM_ORDERS {
-            let set = as_set(published);
+        for (declared, published) in PUBLISHED_ENUM_SETS {
             assert!(
-                declared.iter().any(|values| as_set(values) == set),
-                "case {published:?}: a published order names a value set the model declares"
+                !published.is_empty()
+                    && published.iter().all(|value| declared.contains(value))
+                    && as_set(published).windows(2).all(|pair| pair[0] < pair[1]),
+                "case {published:?}: a published set names declared values, each once"
             );
+            // Whichever order the values arrive in — the published one, its reverse, or the
+            // model's whole declaration — the set is stated the published way.
             let reversed: Vec<&str> = published.iter().rev().copied().collect();
-            for arrival in [published.to_vec(), reversed] {
+            for arrival in [published.to_vec(), reversed, declared.to_vec()] {
                 let stated = enum_value_set(arrival.iter().copied());
                 assert_eq!(
                     stated,
                     published.to_vec(),
-                    "case {arrival:?}: expected the published order {published:?}, got {stated:?}"
+                    "case {arrival:?}: expected the published set {published:?}, got {stated:?}"
                 );
             }
         }
-        for values in declared {
-            let stated = enum_value_set(values.iter().copied());
-            let expected = published_enum_order(values.iter().copied())
-                .map_or_else(|| as_set(values), <[&str]>::to_vec);
+        // No two entries answer for the same arriving set, so the lookup cannot depend on
+        // which entry is consulted first.
+        for (index, (declared, published)) in PUBLISHED_ENUM_SETS.iter().enumerate() {
+            for arrival in [declared, published] {
+                let matching = PUBLISHED_ENUM_SETS
+                    .iter()
+                    .position(|(other_declared, other_published)| {
+                        as_set(other_declared) == as_set(arrival)
+                            || as_set(other_published) == as_set(arrival)
+                    });
+                assert_eq!(
+                    matching,
+                    Some(index),
+                    "case {arrival:?}: exactly one entry answers for a set, got {matching:?}"
+                );
+            }
+        }
+        // The value sets the model declares and this service publishes nothing for, as the
+        // generated constants hold them (each sorted by the generator):
+        // `crate::ops::types::<ENUM>_VALUES`.
+        let unpublished: &[&[&str]] = &[
+            crate::ops::types::STORAGE_TIER_VALUES,
+            crate::ops::types::LIST_AGGREGATE_LOG_GROUP_SUMMARIES_GROUP_BY_VALUES,
+            crate::ops::types::POLICY_TYPE_VALUES,
+        ];
+        for values in unpublished {
             assert_eq!(
-                stated, expected,
-                "case {values:?}: expected {expected:?}, got {stated:?}"
+                published_enum_order(values.iter().copied()),
+                None,
+                "case {values:?}: this service publishes no set of its own for the enum"
+            );
+            let stated = enum_value_set(values.iter().copied());
+            assert_eq!(
+                stated,
+                as_set(values),
+                "case {values:?}: expected the ascending order, got {stated:?}"
             );
         }
     }
@@ -1095,7 +1755,7 @@ mod tests {
     /// the one order this service lists its values in, a `@pattern` with the anchors the
     /// model writes, a bound, and an absent member with no `null` in the subject — and
     /// several violations take the plural envelope, counted and joined the way AWS counts
-    /// and joins them.
+    /// and joins them. A clause about a COLLECTION whose elements are in hand states them.
     #[test]
     fn a_clause_states_the_member_and_the_requirement_without_a_value() {
         let outside_enum = Violation {
@@ -1170,13 +1830,59 @@ mod tests {
             ),
         ];
         for (case, violation, expected) in cases {
-            let actual = constraint_clause(violation);
+            let actual = constraint_clause(violation, &SubmittedCollections::new());
             assert_eq!(
                 actual.as_deref(),
                 Some(expected),
                 "case {case}: expected {expected:?}, got {actual:?}"
             );
         }
+
+        // The collection subject: the same violation, worded with and without the elements
+        // the request submitted at that member.
+        let over_bound = Violation {
+            path: "logGroupIdentifiers".to_string(),
+            kind: ViolationKind::MaxLength(10),
+            // What the framework's walk renders for a collection: its size, not a value.
+            value: Some("11 items".to_string()),
+            sensitive: false,
+        };
+        let mut submitted = SubmittedCollections::new();
+        submitted.insert(
+            "logGroupIdentifiers".to_string(),
+            "[/one, /two]".to_string(),
+        );
+        assert_eq!(
+            constraint_clause(&over_bound, &submitted).as_deref(),
+            Some(
+                "Value '[/one, /two]' at 'logGroupIdentifiers' failed to satisfy constraint: \
+                 Member must have length less than or equal to 10"
+            ),
+            "a clause about a collection states the collection"
+        );
+        assert_eq!(
+            constraint_clause(&over_bound, &SubmittedCollections::new()).as_deref(),
+            Some(
+                "Value at 'logGroupIdentifiers' failed to satisfy constraint: Member must \
+                 have length less than or equal to 10"
+            ),
+            "with no elements in hand the position stands alone"
+        );
+        // A clause at one ELEMENT of that collection is not a clause about the collection.
+        let element = Violation {
+            path: "logGroupIdentifiers.1.member".to_string(),
+            kind: ViolationKind::Pattern("^[\\w#+=/:,.@-]*$".to_string()),
+            value: Some("nope:*".to_string()),
+            sensitive: false,
+        };
+        assert_eq!(
+            constraint_clause(&element, &submitted).as_deref(),
+            Some(
+                "Value at 'logGroupIdentifiers.1.member' failed to satisfy constraint: Member \
+                 must satisfy regular expression pattern: [\\w#+=/:,.@-]*"
+            ),
+            "an element's clause states its own position and no collection"
+        );
         assert_eq!(constraint_envelope(&[]), None, "nothing to state");
         assert_eq!(
             constraint_envelope(std::slice::from_ref(&above_bound)).as_deref(),

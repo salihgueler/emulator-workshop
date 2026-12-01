@@ -271,8 +271,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // applies, over the members this declaration carries.
         crate::state::check_on_demand_ceilings(&billing_mode, requested_on_demand_ceilings(parameters))
             .map_err(bad_request)?;
-        crate::state::check_on_demand_ceiling_values(parameters.on_demand_throughput.as_ref())
-            .map_err(bad_request)?;
+        for ceiling in requested_on_demand_ceilings(parameters) {
+            crate::state::check_on_demand_ceiling_values(Some(ceiling)).map_err(bad_request)?;
+        }
         let warm_throughput =
             crate::state::WarmThroughputSettings::tracking(provisioned_throughput.as_ref(), now);
         let global_secondary_indexes =
@@ -441,6 +442,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     message: crate::state::IMPORT_FAILURE_NO_SUCH_BUCKET_MESSAGE.to_string(),
                 })
             }
+            // A selection past what one call of this emulator reads is REFUSED rather than
+            // accepted and failed: it is this emulator's own ceiling on the request, which
+            // is what the limit error says ([`crate::state::import_too_large_message`]), and
+            // it is answered before the objects are held.
+            Err(crate::state::ImportSourceFault::TooLarge) => {
+                return Err(limit_exceeded(crate::state::import_too_large_message(
+                    &source_bucket,
+                )))
+            }
         };
         // The source read is the CALLER's: an import reads its source with the permissions
         // of the principal that asked for it, so the listing that selects the objects and
@@ -547,11 +557,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             deletion_protection_enabled: false,
             point_in_time_recovery: crate::state::PointInTimeRecovery::default(),
             tags: crate::state::ResourceTags::default(),
+            stream_tags: crate::state::ResourceTags::default(),
             creation_date_time: now,
             // The table becomes ACTIVE when the import that fills it finishes: its data
             // is the import's, so it is not ready before the task is.
             active_at: now + crate::state::STATUS_TRANSITION,
             updated_at: None,
+            capacity_moving_until: None,
             pay_per_request_at: (billing_mode == "PAY_PER_REQUEST").then_some(now),
             removed_at: None,
             resource_policy: crate::state::ResourcePolicySlot::default(),
@@ -559,6 +571,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             stream: None,
             items: ::std::collections::BTreeMap::new(),
             stored_bytes: 0,
+            // A new table has consumed none of the capacity it is provisioned for, so the
+            // whole burst allowance stands behind its first request
+            // ([`crate::state::CapacityBudget::new`]).
             write_budget: crate::state::CapacityBudget::new(now),
             read_budget: crate::state::CapacityBudget::new(now),
             key_write_budgets: crate::state::KeyWriteBudgets::default(),
@@ -569,6 +584,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // This table was imported into, not restored, so it has no `RestoreSummary`.
             restore: None,
             replicas: Vec::new(),
+            // An imported table is a regional table of its own, so it carries no
+            // multi-Region consistency configuration until `UpdateTable` establishes a
+            // group for it.
+            multi_region_consistency: None,
+            witnesses: Vec::new(),
             encryption,
             on_demand_throughput: crate::state::OnDemandCeilings::default()
                 .apply(parameters.on_demand_throughput.as_ref()),
@@ -671,9 +691,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         );
         let description = import.describe(now);
         let items = table.items.len();
+        let encryption = table.encryption.clone();
         audited(Self::NAME, ctx, &import, items);
         store.insert_table(table);
         store.insert_import(import);
+        // The imported table is encrypted exactly as a created one is, so it holds the same
+        // permission on its KMS key: the grant for this service, constrained to that table
+        // ([`crate::state::encryption_grant`]). Recorded with this store released, because
+        // the grant lives in the KMS service's own.
+        drop(store);
+        crate::state::encryption_grant::settle_table_grant(
+            &*self.engine,
+            &region,
+            &name,
+            encryption.as_ref(),
+        );
         Ok(ImportTableOutput {
             import_table_description: description,
         })

@@ -18,20 +18,23 @@ use bigdecimal::BigDecimal;
 
 use crate::ops::types::{
     AttributeDefinition, AttributeValue, AttributeValueUpdate, BackupDescription, BackupDetails,
-    BackupSummary, BillingModeSummary, BulkOperationDescription, BulkOperationSummary,
-    BulkPutInputS3Configuration, BulkPutOutputS3Configuration, CancellationReason, Capacity,
+    BackupSummary, BillingModeSummary, BulkOperationBytes, BulkOperationDescription,
+    BulkOperationSummary, BulkOperationTableDetail, BulkOperationUsage,
+    CancellationReason, Capacity,
     Condition,
     ConsumedCapacity, ContinuousBackupsDescription, ContributorInsightsSummary,
     CsvOptions,
     ExpectedAttributeValue,
     ExportDescription,
     ExportSummary,
+    FilterSpecification,
     GlobalSecondaryIndexDescription, GlobalSecondaryIndexInfo,
     GlobalSecondaryIndexWarmThroughputDescription,
-    ImportSummary, ImportTableDescription, InputFormatOptions,
+    ImportSummary, ImportTableDescription, InputFormatOptions, InputS3Configuration,
     ItemCollectionMetrics, KeySchemaElement, KinesisDataStreamDestination,
     LocalSecondaryIndexDescription,
     LocalSecondaryIndexInfo,
+    OutputS3Configuration,
     PointInTimeRecoveryDescription, Projection,
     ProvisionedThroughput, ProvisionedThroughputDescription, RestoreSummary, S3BucketSource,
     ProvisionedThroughputExceededException,
@@ -78,6 +81,19 @@ pub const STATUS_TRANSITION: Duration = Duration::from_secs(3);
 /// Amazon DynamoDB Developer Guide: "The maximum item size in DynamoDB is 400 KB").
 pub const MAX_ITEM_SIZE_BYTES: i64 = 400 * 1024;
 
+/// What ONE element of a stored LIST or MAP costs beside the element's own bytes, and
+/// beside the NAME a map entry is addressed by: one byte.
+///
+/// Documented behaviour: the Developer Guide's "Item sizes and formats" states the 3 bytes a
+/// document costs and that each of its elements costs one byte of overhead on top of the
+/// stored value — so a list of `n` elements is `3 + n` bytes beside the elements themselves,
+/// and a map of `n` entries is `3 + n` beside its entry names and values
+/// ([`attribute_value_size`] charges both that way). The recorded capacity of a write bears
+/// the same figure out: a 1500-element list of two-byte strings is billed 5 write capacity
+/// units and a 130,000-element one 381, each of which is the item's bytes under exactly one
+/// byte of overhead per element.
+pub const BYTES_PER_DOCUMENT_ELEMENT: i64 = 1;
+
 /// The most data ONE page of a read that pages carries, 1 MB — the documented
 /// dataset limit of a `Query` ("A single Query operation can retrieve a maximum of 1
 /// MB of data" — `Query$Limit` and "Paginating table query results") and of a `Scan`
@@ -108,12 +124,53 @@ pub fn page_budget_spent(page_bytes: i64) -> bool {
     page_bytes > MAX_PAGE_BYTES
 }
 
+/// The most the values ONE request binds to its substitution tokens may add up to, 2 MB.
+///
+/// MEASURED behaviour rather than a modelled or published figure: the Smithy model
+/// constrains neither `ExpressionAttributeValues` nor the values it carries, and the
+/// Developer Guide's quotas state no total for that member — the recorded refusal
+/// boundary is what pins it, a request whose bound values total under two binary
+/// megabytes being evaluated and applied while one past it is refused.
+///
+/// It is a cap on the SUBSTITUTION TABLE and not on the item: bound values are compared,
+/// subtracted or stored depending on the expression that dereferences them, and only the
+/// ones a change STORES reach the item ceiling ([`MAX_ITEM_SIZE_BYTES`]).
+pub const MAX_EXPRESSION_ATTRIBUTE_VALUES_BYTES: i64 = 2 * 1024 * 1024;
+
+/// How a request whose `ExpressionAttributeValues` carry more than
+/// [`MAX_EXPRESSION_ATTRIBUTE_VALUES_BYTES`] in total is refused: AWS's fixed clause for
+/// that cap, which names the member and nothing of the total the request came to, inside
+/// the same validation envelope every other clause about a member of the request is
+/// stated in.
+pub const EXPRESSION_ATTRIBUTE_VALUES_TOO_LARGE_MESSAGE: &str =
+    "ExpressionAttributeValues exceeds max size";
+
 /// How a write of an item past [`MAX_ITEM_SIZE_BYTES`] is refused: AWS's FIXED
 /// sentence for that quota ("Item size has exceeded the maximum allowed size" —
 /// the Developer Guide's "Error handling" entry for `ValidationException`), with
 /// neither the ceiling nor the offending size appended. Both figures are
 /// internal to the check; the caller is told which quota it crossed.
 pub const ITEM_SIZE_EXCEEDED_MESSAGE: &str = "Item size has exceeded the maximum allowed size";
+
+/// How a write of an item whose attributes nest deeper than [`MAX_ATTRIBUTE_DEPTH`] is
+/// refused: AWS's FIXED sentence for that quota, naming the quota and nothing of which
+/// attribute reached it. Stated here, beside the other quota sentences this store refuses
+/// with, rather than among the types rendered from the model: a wording is this emulator's
+/// own and a rendered file is rewritten by the next model update.
+pub const NESTING_LEVELS_EXCEEDED_MESSAGE: &str =
+    "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels \
+     beyond supported limit";
+
+/// The same quota as the STATEMENT surface states it: AWS's fixed sentence alone, with no
+/// clause after it.
+///
+/// A statement surface states its refusals bare — no validation envelope and no echoed
+/// value ([`check_statement_value`] is where that is applied) — so the sentence a statement
+/// carrying too deep a value earns is the quota's own sentence and nothing else. The
+/// sentence is entirely fixed text: neither the ceiling nor the depth the value reached is
+/// part of it.
+pub const STATEMENT_NESTING_LEVELS_EXCEEDED_MESSAGE: &str =
+    "Nesting Levels have exceeded supported limits";
 
 /// How a write that GROWS a stored item past [`MAX_ITEM_SIZE_BYTES`] is refused.
 ///
@@ -208,6 +265,12 @@ pub fn missing_item_key_message(attribute: &str) -> String {
 /// of them in another TYPE than the schema declares: a key element of another type is no key
 /// of that schema either, and the sentence reports neither which element it was nor what the
 /// schema declares for it.
+///
+/// A cursor read through a secondary INDEX tells that last case further, on the read that
+/// details it: the element is a key of the order that index holds its entries in, so the
+/// sentence names the index beside the attribute and the two types
+/// ([`Table::index_key_of_start_key`], and [`MistypedStartKeyElement`] is which read states
+/// which).
 pub const START_KEY_INVALID_MESSAGE: &str = "The provided starting key is invalid";
 
 /// Which request member a primary key is being read out of.
@@ -508,7 +571,7 @@ const MAX_EXPONENT: i32 = 125;
 /// The quota above bounds the SIGNIFICANT digits and the exponent, not the text: a run
 /// of zeros normalises to the value zero however long it is, so without this bound a
 /// caller could store an arbitrarily long numeric text whose accounted size
-/// ([`attribute_value_size`], which sizes a number from its significant digits) is one
+/// ([`attribute_value_size`], which sizes a number from its stored digit pairs) is one
 /// byte — growing what the process retains without moving the budgets measured against
 /// it. A text with more digits than 38 significant ones plus the whole exponent span
 /// denotes no value inside the documented range that a shorter text does not also
@@ -558,8 +621,10 @@ pub const DEFAULT_TABLE_MAX_WRITE_CAPACITY_UNITS: i64 = 40_000;
 /// How much unused capacity a provisioned table keeps for a burst: "DynamoDB currently
 /// retains up to 300 seconds (5 minutes) of unused read and write capacity" (DynamoDB
 /// Developer Guide, "Using burst capacity effectively"). It is the CEILING on what the
-/// budget in [`CapacityBudget`] can hold, so a table that has been idle admits a burst
-/// of this many seconds' worth of writes at once and no more.
+/// budget in [`CapacityBudget`] can hold, so a table that has consumed none of its
+/// capacity admits a burst of this many seconds' worth of requests at once and no more
+/// ([`CapacityBudget::new`]), and one that has spent part of it admits what has refilled
+/// since.
 pub const BURST_CAPACITY_WINDOW: Duration = Duration::from_secs(300);
 
 /// The write capacity ONE partition key value can consume per second: "a single
@@ -593,29 +658,18 @@ pub const PARTITION_BURST_WINDOW: Duration = Duration::from_secs(1);
 /// of the provisioning that pays for it. Borrowed units are charged and repay at the
 /// rate in force, so this bounds only the burst a progress allowance can add, never the
 /// sustained rate a table admits.
+///
+/// It is the allowance BOTH budgets a write is admitted from may lend, because it is the
+/// same promise in both: one call is served at most a partition-second ahead of the refill
+/// that pays for it. For the PER-PARTITION-KEY ceiling that is what holds a stream of
+/// writes aimed at one partition key to that key's own rate however much capacity its
+/// table has — the ceiling's own credit, plus this one partition-second, and throttled from
+/// then on — while the same rate spread over many keys draws on a budget per key and is
+/// admitted. An allowance measured instead over what one `BatchWriteItem` could ASK of a
+/// partition (twenty-five items of the maximum size) would be twenty-five partition-seconds
+/// of credit, which no partition-level rate sustains.
 fn progress_borrowing_allowance() -> f64 {
     burst_ceiling(PARTITION_WRITE_UNITS_PER_SECOND, PARTITION_BURST_WINDOW)
-}
-
-/// How far ahead of its own refill the PER-PARTITION-KEY ceiling may be drawn by ONE
-/// batch write ([`Table::admit_item_write_with_progress`]).
-///
-/// The most capacity one `BatchWriteItem` can ask of a single partition: its documented
-/// ceiling of operations ([`MAX_BATCH_WRITE_REQUESTS`]), each writing an item up to the
-/// documented maximum size ([`MAX_ITEM_SIZE_BYTES`]), charged a unit per KB. A batch is
-/// ONE call, and AWS serves a batch of writes aimed at one partition key whole rather
-/// than handing part of it back — "the failed operations are returned in the
-/// UnprocessedItems response parameter" is about the throughput a table RUNS OUT of, and
-/// a partition absorbs a call's worth of writes out of the credit it accumulates — so
-/// lending a call exactly what one call can ask for is what makes a batch inside the
-/// rate this ceiling sustains come back with an empty `UnprocessedItems`.
-///
-/// Borrowed units are charged in full and repay at [`PARTITION_WRITE_UNITS_PER_SECOND`],
-/// so the SUSTAINED rate one partition key admits is still that rate: a caller that keeps
-/// batching past it runs the allowance out and is throttled from then on.
-fn batch_partition_borrowing_allowance() -> f64 {
-    write_capacity_units(MAX_ITEM_SIZE_BYTES)
-        * f64::from(u32::try_from(MAX_BATCH_WRITE_REQUESTS).unwrap_or(u32::MAX))
 }
 
 /// How many partition key values one table keeps a write budget for at a time.
@@ -875,7 +929,14 @@ pub fn return_values_must_be_old_or_none() -> RequestError {
 /// `TransactItems` entry is a member of that entry ([`unenveloped`] is where each of
 /// those readers states it).
 pub fn nesting_levels_exceeded() -> RequestError {
-    refused(crate::ops::types::NESTING_LEVELS_EXCEEDED_MESSAGE.to_string())
+    refused(NESTING_LEVELS_EXCEEDED_MESSAGE.to_string())
+}
+
+/// The same refusal as the STATEMENT surface states it
+/// ([`STATEMENT_NESTING_LEVELS_EXCEEDED_MESSAGE`]): the quota's fixed sentence, stated
+/// bare the way every refusal about a statement is.
+pub fn statement_nesting_levels_exceeded() -> RequestError {
+    RequestError::Validation(STATEMENT_NESTING_LEVELS_EXCEEDED_MESSAGE.to_string())
 }
 
 /// How a write path states a refusal about a value a change would leave in the STORED
@@ -1042,6 +1103,7 @@ impl TableStatus {
 pub enum IndexStatus {
     Creating,
     Updating,
+    Deleting,
     Active,
 }
 
@@ -1051,6 +1113,7 @@ impl IndexStatus {
         match self {
             Self::Creating => "CREATING",
             Self::Updating => "UPDATING",
+            Self::Deleting => "DELETING",
             Self::Active => "ACTIVE",
         }
     }
@@ -1221,9 +1284,24 @@ pub struct GlobalSecondaryIndex {
     pub key_schema: Vec<KeySchemaElement>,
     pub projection: Projection,
     pub provisioned_throughput: Option<ProvisionedThroughput>,
-    /// The transient status this index is in until [`Self::active_at`] falls due.
+    /// The ON-DEMAND maximum request units in force for this index, which its description
+    /// reports as `OnDemandThroughput`: "the maximum number of read and write units for
+    /// the specified global secondary index. If you use this parameter, you must specify
+    /// MaxReadRequestUnits, MaxWriteRequestUnits, or both"
+    /// (`GlobalSecondaryIndex$OnDemandThroughput`).
+    ///
+    /// An index's capacity mode is its TABLE's — "you must use either OnDemandThroughput
+    /// or ProvisionedThroughput based on your table's capacity mode"
+    /// (`GlobalSecondaryIndex$ProvisionedThroughput`) — so this is the setting an index of
+    /// an ON-DEMAND table carries where a provisioned table's index carries
+    /// [`Self::provisioned_throughput`], moved and reported by the same rules the table's
+    /// own ceiling follows ([`OnDemandCeilings`]).
+    pub on_demand_throughput: OnDemandCeilings,
+    /// The transient status this index is in until [`Self::active_at`] falls due, which is
+    /// `DELETING` once a delete of it has been accepted ([`Self::begin_deletion`]).
     pub transient_status: IndexStatus,
-    /// When the clock owes this index its transient -> `ACTIVE` transition.
+    /// When the clock owes this index its transient -> `ACTIVE` transition — or, for an
+    /// index whose delete has been accepted, its REMOVAL from the table.
     pub active_at: SystemTime,
     /// When the last throughput increase and decrease were applied, and how many
     /// decreases have been applied today, as `ProvisionedThroughputDescription`
@@ -1249,12 +1327,51 @@ pub struct GlobalSecondaryIndex {
 
 impl GlobalSecondaryIndex {
     /// The status at `now`, derived from the stored instants.
+    ///
+    /// An index whose delete has been accepted reports `DELETING` — "the index is being
+    /// deleted" (`GlobalSecondaryIndexDescription$IndexStatus`) — for as long as the table
+    /// still carries it, whichever status it was in when the delete arrived: the removal is
+    /// the last thing that happens to it, so no build it had in flight can take it back to
+    /// `ACTIVE` ([`Self::begin_deletion`]).
     pub fn status(&self, now: SystemTime) -> IndexStatus {
-        if now >= self.active_at {
+        if self.being_deleted() {
+            IndexStatus::Deleting
+        } else if now >= self.active_at {
             IndexStatus::Active
         } else {
             self.transient_status
         }
+    }
+
+    /// Accept this index's DELETE, owing its removal at `due_at`.
+    ///
+    /// Removing an index is asynchronous work on the table: the call that asks for it
+    /// answers a description that still carries the index, in the `DELETING` status that
+    /// says what is happening to it, and the entry disappears only once the clock makes the
+    /// removal due ([`Table::apply_due_index_removals`]). A caller polling the index
+    /// therefore sees `DELETING` and then its absence, which is what tells "delete
+    /// requested" apart from "delete finished" — the same lifecycle a VECTOR index's delete
+    /// follows ([`VectorIndex::begin_deletion`]), because it is the one asynchronous removal
+    /// of an index whichever kind of index it is.
+    pub fn begin_deletion(&mut self, due_at: SystemTime) {
+        self.transient_status = IndexStatus::Deleting;
+        self.active_at = due_at;
+    }
+
+    /// Whether this index's delete has been accepted, so the table is only still carrying
+    /// it until the removal falls due.
+    ///
+    /// An index on its way out is no longer one of the indexes the TABLE is held to — it
+    /// takes no slot of the per-table quota and keeps no attribute definition alive — and it
+    /// is not addressable either: a read naming it is answered as a name no index of the
+    /// table has.
+    pub fn being_deleted(&self) -> bool {
+        self.transient_status == IndexStatus::Deleting
+    }
+
+    /// Whether the clock has already made this index's removal due at `now`.
+    pub fn removal_due(&self, now: SystemTime) -> bool {
+        self.being_deleted() && now >= self.active_at
     }
 }
 
@@ -1296,184 +1413,22 @@ pub struct VectorIndex {
     pub transient_status: IndexStatus,
     /// When the clock owes this index its transient -> `ACTIVE` transition.
     pub active_at: SystemTime,
+    /// When the clock owes this index's REMOVAL from the table, set by the call that
+    /// accepted its delete and `None` for an index nobody has asked to remove
+    /// ([`Self::begin_deletion`]).
+    pub deleting_at: Option<SystemTime>,
     /// The metered figures this index's `ItemCount` and `IndexSizeBytes` report,
     /// refreshed with the table's on the documented schedule.
     pub reported_counters: MeteredCounters,
     /// Whether this index still has the items its table already held to read, which is
     /// what its description reports as `Backfilling` ([`IndexBackfill`]).
     pub backfill: IndexBackfill,
-}
-
-impl VectorIndex {
-    /// The status at `now`, derived from the stored instants, by the same rule a
-    /// secondary index follows.
-    pub fn status(&self, now: SystemTime) -> IndexStatus {
-        if now >= self.active_at {
-            IndexStatus::Active
-        } else {
-            self.transient_status
-        }
-    }
-
-    /// Every attribute of the TABLE this index consumes: the vector attribute, and each
-    /// attribute its search schema names.
+    /// When the clock owes the END of this index's RESOURCE-ALLOCATION phase, which is
+    /// where a build starts: an index's resources are allocated first, and only then does
+    /// it read the items the table already held ([`IndexBackfill`]).
     ///
-    /// This is what makes an `AttributeDefinitions` entry used by a vector index, and what
-    /// the index stores for an item beside whatever its `Projection` adds.
-    pub fn consumed_attributes(&self) -> impl Iterator<Item = &str> {
-        ::std::iter::once(self.vector_attribute.attribute_name.as_str()).chain(
-            self.search_schema
-                .iter()
-                .map(|element| element.attribute_name.as_str()),
-        )
-    }
-
-    /// Whether `item` reaches this index: it must carry the vector attribute, and the
-    /// value of every attribute the search schema partitions the index by
-    /// ([`SEARCH_SCHEMA_PARTITION_KEY`]). An `INLINE_FILTER` attribute is optional, so an
-    /// item that leaves one out is still indexed.
-    pub fn covers(&self, item: &Item) -> bool {
-        item.contains_key(&self.vector_attribute.attribute_name)
-            && self
-                .search_schema
-                .iter()
-                .filter(|element| element.search_schema_element_type == SEARCH_SCHEMA_PARTITION_KEY)
-                .all(|element| item.contains_key(&element.attribute_name))
-    }
-
-    /// Which of a covered item's attributes this index STORES, or `None` when it stores
-    /// every one of them.
-    ///
-    /// An index holds "attributes that are copied (projected) from the table into the
-    /// vector index" (`VectorIndex$Projection`): the attributes it consumes (its vector
-    /// attribute and its search schema), the table's own key attributes, and whatever its
-    /// `Projection` adds by the same rule a secondary index is projected by
-    /// ([`index_projects`]). `ALL` stores the whole item, which is `None` here.
-    pub fn stored_attributes(
-        &self,
-        table_key_schema: &[KeySchemaElement],
-    ) -> Option<BTreeSet<String>> {
-        if projects_all(&self.projection) {
-            return None;
-        }
-        let mut names: BTreeSet<String> = self
-            .consumed_attributes()
-            .map(ToString::to_string)
-            .collect();
-        // Which of the TABLE's attributes a non-`ALL` projection adds is
-        // [`index_projects`]'s rule to state, so the candidates are filtered through it
-        // rather than re-derived here.
-        names.extend(
-            table_key_schema
-                .iter()
-                .map(|element| element.attribute_name.as_str())
-                .chain(
-                    self.projection
-                        .non_key_attributes
-                        .iter()
-                        .flatten()
-                        .map(String::as_str),
-                )
-                .filter(|name| index_projects(&[], &self.projection, table_key_schema, name))
-                .map(ToString::to_string),
-        );
-        Some(names)
-    }
-
-    /// The entry this index holds for one covered item: just the attributes it stores
-    /// ([`Self::stored_attributes`]), which is what a write of the entry meters and what
-    /// the search condition filters on.
-    ///
-    /// An index holds "attributes that are copied (projected) from the table into the vector
-    /// index" (`VectorIndex$Projection`) and, beside them, the vector attribute it finds an
-    /// item by and the attributes its search schema filters on
-    /// ([`Self::consumed_attributes`]) — so one entry serves every question about what the
-    /// index HOLDS for an item: what a write of it meters
-    /// ([`Table::vector_write_request_bytes`]) and what a condition reads. What a SEARCH
-    /// may hand back of it is narrower ([`Self::retrievable_entry`]).
-    ///
-    /// The vector itself is held as the index holds it rather than as the item does
-    /// ([`stored_vector`]): "each element is a 32-bit IEEE-754 floating point number"
-    /// (`SearchVectors$SearchVector`), so a coordinate no such float represents exactly is
-    /// held — and reported, and compared, and metered — as the float it rounds to.
-    pub fn index_entry(&self, item: &Item, table_key_schema: &[KeySchemaElement]) -> Item {
-        let mut entry: Item = match self.stored_attributes(table_key_schema) {
-            None => item.clone(),
-            Some(stored) => item
-                .iter()
-                .filter(|(name, _)| stored.contains(name.as_str()))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
-        };
-        if let Some(value) = entry.get_mut(&self.vector_attribute.attribute_name) {
-            if let Some(held) = stored_vector(value) {
-                *value = held;
-            }
-        }
-        entry
-    }
-
-    /// Whether a search of this index may hand back the attribute `name` of an entry it
-    /// holds.
-    ///
-    /// Every attribute but the VECTOR one: "only attributes projected into the vector index
-    /// can be retrieved" (`SearchVectors$ProjectionExpression`), and what is projected into
-    /// it is what its `Projection` copies there — "attributes that are copied (projected)
-    /// from the table into the vector index" (`VectorIndex$Projection`) — beside "the
-    /// primary key attributes and index key attributes, which are automatically projected"
-    /// (`Projection`): the table's own key and the attributes the search schema is keyed and
-    /// filtered by ("an attribute projected into the vector index for filtering at the
-    /// storage layer during search", `SearchSchemaElement$SearchSchemaElementType`).
-    ///
-    /// The vector attribute reaches the index through neither: it arrives in its own member
-    /// (`VectorIndex$VectorAttribute`) as the value the index is BUILT on, not as an
-    /// attribute copied into it, and a result "contains the projected attributes and a
-    /// similarity score" (`SearchVectors$SearchResults`) — so it is no part of what a search
-    /// hands back, whatever the `Projection` says, and the score computed from it is what a
-    /// result reports of it.
-    pub fn retrieves(&self, name: &str) -> bool {
-        name != self.vector_attribute.attribute_name
-    }
-
-    /// What a search of this index may hand back of one entry it holds: the entry without
-    /// the attributes [`Self::retrieves`] keeps out of a response.
-    pub fn retrievable_entry(&self, entry: Item) -> Item {
-        entry
-            .into_iter()
-            .filter(|(name, _)| self.retrieves(name))
-            .collect()
-    }
-
-    /// The bytes this index stores for one covered item: the size of the entry it holds
-    /// for it, so what the index is sized by and what a write of it meters are the same
-    /// projection.
-    fn projected_size(&self, item: &Item, table_key_schema: &[KeySchemaElement]) -> i64 {
-        item_size(&self.index_entry(item, table_key_schema))
-    }
-
-    /// Project this index into the `VectorIndexDescription` every table description
-    /// reports it as. `ItemCount` and `IndexSizeBytes` are the metered figures of the
-    /// last refresh, never the live projection.
-    fn describe(&self, now: SystemTime) -> VectorIndexDescription {
-        VectorIndexDescription {
-            index_name: Some(self.name.clone()),
-            index_arn: Some(self.arn.clone()),
-            vector_attribute: Some(self.vector_attribute.clone()),
-            search_schema: (!self.search_schema.is_empty()).then(|| self.search_schema.clone()),
-            projection: Some(self.projection.clone()),
-            dimensions: Some(self.dimensions),
-            distance_function: Some(self.distance_function.clone()),
-            index_status: Some(self.status(now).as_str().to_string()),
-            // "Specifies whether the index is currently backfilling. During backfill,
-            // SearchVectors operations might return incomplete results"
-            // (`VectorIndexDescription$Backfilling`): true while the items the table
-            // already held when this index was added are still being read
-            // ([`IndexBackfill`]), and absent for an index defined with the table.
-            backfilling: self.backfill.backfilling(now),
-            item_count: Some(self.reported_counters.item_count),
-            index_size_bytes: Some(self.reported_counters.size_bytes),
-        }
-    }
+    /// What tells the two phases of one build apart ([`Self::in_resource_allocation`]).
+    pub allocated_at: SystemTime,
 }
 
 /// One stored local secondary index: an index that shares the table's partition key
@@ -2060,253 +2015,6 @@ impl MeteredCounters {
     }
 }
 
-/// What is left of the capacity a PROVISIONED table is provisioned for, and when that
-/// figure was last advanced.
-///
-/// "Provisioned throughput is the maximum amount of capacity that an application can
-/// consume from a table or index" per second (DynamoDB Developer Guide, "Read/write
-/// capacity mode"), and "DynamoDB currently retains up to 300 seconds (5 minutes) of
-/// unused read and write capacity" for a burst — so the budget refills at the
-/// provisioned rate and never holds more than [`BURST_CAPACITY_WINDOW`] of it. The
-/// rate is PASSED IN rather than stored, because the capacity in force is the table's
-/// own and an `UpdateTable` moves it.
-///
-/// Only the figure and the instant are kept, so nothing runs on a timer: how much has
-/// refilled is derived from the clock when the next write asks for it.
-#[derive(Debug, Clone)]
-pub struct CapacityBudget {
-    /// What was left at [`Self::measured_at`], or `None` while nothing has been spent:
-    /// an untouched budget holds the whole ceiling, whatever rate is in force by the
-    /// time it is first spent from.
-    remaining: Option<f64>,
-    /// When `remaining` was measured.
-    measured_at: SystemTime,
-}
-
-impl CapacityBudget {
-    /// The budget a resource created at `now` starts life with: it has consumed
-    /// nothing, so the first write it is asked to admit has the whole burst ceiling
-    /// behind it.
-    pub fn new(now: SystemTime) -> Self {
-        Self {
-            remaining: None,
-            measured_at: now,
-        }
-    }
-
-    /// Take `units` from the budget a rate of `units_per_second` refills, reporting
-    /// whether the budget covered them.
-    ///
-    /// A request the budget cannot cover takes NOTHING from it: capacity is consumed by
-    /// the work that was done, so a throttled write leaves the budget where it was.
-    pub fn take(&mut self, units_per_second: i64, units: f64, now: SystemTime) -> bool {
-        self.take_within(units_per_second, BURST_CAPACITY_WINDOW, units, now)
-    }
-
-    /// The same, over a stated burst window — what the per-partition-key ceiling is
-    /// measured over ([`PARTITION_BURST_WINDOW`]), so one implementation serves both
-    /// budgets a write is admitted from.
-    pub fn take_within(
-        &mut self,
-        units_per_second: i64,
-        window: Duration,
-        units: f64,
-        now: SystemTime,
-    ) -> bool {
-        let available = self.available(units_per_second, window, now);
-        self.measured_at = now;
-        let covered = available >= units;
-        self.remaining = Some(if covered { available - units } else { available });
-        covered
-    }
-
-    /// Whether the budget would cover `units` at `now`, WITHOUT taking them: what lets a
-    /// write be held to two budgets at once and debit neither when either refuses it.
-    pub fn covers_within(
-        &self,
-        units_per_second: i64,
-        window: Duration,
-        units: f64,
-        now: SystemTime,
-    ) -> bool {
-        self.available(units_per_second, window, now) >= units
-    }
-
-    /// Whether the budget can serve `units` by BORROWING against its own refill: the
-    /// draw may leave the budget in deficit, but no deeper than `allowance`.
-    ///
-    /// Reports it without taking anything, so a write held to two budgets at once
-    /// debits neither when either of them refuses it.
-    pub fn covers_borrowing(
-        &self,
-        units_per_second: i64,
-        window: Duration,
-        units: f64,
-        now: SystemTime,
-        allowance: f64,
-    ) -> bool {
-        self.available(units_per_second, window, now) - units >= -allowance
-    }
-
-    /// Take `units` the budget may be SHORT of, leaving it in deficit by the shortfall.
-    ///
-    /// The units are charged in full, so nothing is served from capacity that is never
-    /// accounted: the deficit repays at the rate in force, which leaves the rate this
-    /// budget bounds exactly what it was. What borrowing changes is only how far ahead
-    /// of its own refill one draw may be served (see
-    /// [`Table::admit_item_write_with_progress`]), and
-    /// [`CapacityBudget::covers_borrowing`] is what bounds that.
-    pub fn take_borrowing(
-        &mut self,
-        units_per_second: i64,
-        window: Duration,
-        units: f64,
-        now: SystemTime,
-    ) {
-        let available = self.available(units_per_second, window, now);
-        self.measured_at = now;
-        self.remaining = Some(available - units);
-    }
-
-    /// What has refilled by `now`: the figure last measured plus the rate over the time
-    /// since, held at the ceiling the burst window allows.
-    fn available(&self, units_per_second: i64, window: Duration, now: SystemTime) -> f64 {
-        let rate = units_as_f64(units_per_second);
-        let ceiling = burst_ceiling(units_per_second, window);
-        let elapsed = now
-            .duration_since(self.measured_at)
-            .unwrap_or_default()
-            .as_secs_f64();
-        match self.remaining {
-            None => ceiling,
-            Some(remaining) => (remaining + elapsed * rate).min(ceiling),
-        }
-    }
-
-    /// Whether this budget has gone a whole `window` without being spent from, which
-    /// means it has refilled to the ceiling and holds no more information than a budget
-    /// that was never spent from at all.
-    fn refilled(&self, window: Duration, now: SystemTime) -> bool {
-        self.remaining.is_none()
-            || now
-                .duration_since(self.measured_at)
-                .is_ok_and(|idle| idle >= window)
-    }
-}
-
-/// The MOST a budget refilled at `units_per_second` can ever hold: the rate over the
-/// whole window it accumulates credit over.
-///
-/// It is the ceiling [`CapacityBudget::available`] holds a refill at, so it is also the
-/// largest single draw that budget can ever cover however long the caller waits — which
-/// is what tells a write that is merely waiting for capacity from one no amount of
-/// waiting admits.
-pub fn burst_ceiling(units_per_second: i64, window: Duration) -> f64 {
-    units_as_f64(units_per_second) * window.as_secs_f64()
-}
-
-/// What is left of the per-partition-key write capacity of one table: one budget per
-/// partition key value that has been written to recently.
-///
-/// Admission-control bookkeeping ONLY — no response reports it — and bounded: entries
-/// that have refilled are dropped once the map reaches [`MAX_TRACKED_WRITE_KEYS`], so a
-/// table that is written across many keys does not accumulate a budget per key it ever
-/// held.
-#[derive(Debug, Clone, Default)]
-pub struct KeyWriteBudgets {
-    budgets: BTreeMap<AttributeValueKey, CapacityBudget>,
-}
-
-impl KeyWriteBudgets {
-    /// Whether the key's own ceiling covers `units` at `now`, without taking them.
-    fn covers(&self, partition: &AttributeValueKey, units: f64, now: SystemTime) -> bool {
-        self.budgets.get(partition).is_none_or(|budget| {
-            budget.covers_within(
-                PARTITION_WRITE_UNITS_PER_SECOND,
-                PARTITION_BURST_WINDOW,
-                units,
-                now,
-            )
-        })
-    }
-
-    /// Take `units` from that key's budget, reporting whether it covered them.
-    ///
-    /// The map is held at [`MAX_TRACKED_WRITE_KEYS`] entries BEFORE a new one is added,
-    /// so the bookkeeping one table carries is a constant of this store and not a
-    /// function of how many keys have been written: the budgets that have refilled go
-    /// first (they hold no more than a key never written to), and if every entry is
-    /// still live the least recently spent from gives way, because it is the closest to
-    /// having refilled.
-    fn take(&mut self, partition: &AttributeValueKey, units: f64, now: SystemTime) -> bool {
-        self.make_room_for(partition, now);
-        self.budgets
-            .entry(partition.clone())
-            .or_insert_with(|| CapacityBudget::new(now))
-            .take_within(
-                PARTITION_WRITE_UNITS_PER_SECOND,
-                PARTITION_BURST_WINDOW,
-                units,
-                now,
-            )
-    }
-
-    /// Whether that key's budget can serve `units` by borrowing against its own refill,
-    /// no deeper than `allowance` ([`CapacityBudget::covers_borrowing`]).
-    fn covers_borrowing(
-        &self,
-        partition: &AttributeValueKey,
-        units: f64,
-        now: SystemTime,
-        allowance: f64,
-    ) -> bool {
-        self.budgets.get(partition).is_none_or(|budget| {
-            budget.covers_borrowing(
-                PARTITION_WRITE_UNITS_PER_SECOND,
-                PARTITION_BURST_WINDOW,
-                units,
-                now,
-                allowance,
-            )
-        })
-    }
-
-    /// Take `units` from that key's budget, leaving it in deficit by whatever it was
-    /// short of ([`CapacityBudget::take_borrowing`]).
-    fn take_borrowing(&mut self, partition: &AttributeValueKey, units: f64, now: SystemTime) {
-        self.make_room_for(partition, now);
-        self.budgets
-            .entry(partition.clone())
-            .or_insert_with(|| CapacityBudget::new(now))
-            .take_borrowing(
-                PARTITION_WRITE_UNITS_PER_SECOND,
-                PARTITION_BURST_WINDOW,
-                units,
-                now,
-            );
-    }
-
-    /// Hold the map at [`MAX_TRACKED_WRITE_KEYS`] entries before an entry for
-    /// `partition` is added to it.
-    fn make_room_for(&mut self, partition: &AttributeValueKey, now: SystemTime) {
-        if self.budgets.len() >= MAX_TRACKED_WRITE_KEYS && !self.budgets.contains_key(partition) {
-            self.budgets
-                .retain(|_, budget| !budget.refilled(PARTITION_BURST_WINDOW, now));
-            while self.budgets.len() >= MAX_TRACKED_WRITE_KEYS {
-                let Some(oldest) = self
-                    .budgets
-                    .iter()
-                    .min_by_key(|(_, budget)| budget.measured_at)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                self.budgets.remove(&oldest);
-            }
-        }
-    }
-}
-
 /// Which ceiling a batch's write may be served from BORROWED capacity, when the one it
 /// asks for is more than that ceiling has left
 /// ([`Table::admit_item_write_with_progress`] states why the two differ).
@@ -2812,13 +2520,19 @@ impl ResourceTags {
 /// Anything else addresses no table from this endpoint, so it is an INPUT failure rather
 /// than a lookup miss, stated over the member the request actually carries.
 pub fn check_table_arn(table_arn: &str, request_region: &str) -> Result<String, RequestError> {
-    resolve_resource_arn(table_arn, request_region)
-        .map(|resource| resource.table)
-        .map_err(|_| {
-            RequestError::Validation(format!(
-                "Invalid TableArn: Invalid TableArn provided as input {table_arn}"
-            ))
-        })
+    let invalid = || {
+        RequestError::Validation(format!(
+            "Invalid TableArn: Invalid TableArn provided as input {table_arn}"
+        ))
+    };
+    let resource = resolve_resource_arn(table_arn, request_region).map_err(|_| invalid())?;
+    // The member names the TABLE, so the one resource it accepts is the table itself: a
+    // stream's ARN, which the tagging surface does address, names something this member
+    // has no meaning for.
+    match resource.target {
+        PolicyTarget::Table => Ok(resource.table),
+        PolicyTarget::Stream => Err(invalid()),
+    }
 }
 
 /// One stored table: its configuration, its lifecycle instants, and its items.
@@ -2884,6 +2598,15 @@ pub struct Table {
     /// `TagResource`/`UntagResource` edited, together with the set the eventually
     /// consistent `ListTagsOfResource` can see yet (see [`ResourceTags`]).
     pub tags: ResourceTags,
+    /// The tags this table's STREAM carries, held beside the table's own and never merged
+    /// with them.
+    ///
+    /// A stream is a resource of its own — its ARN is
+    /// `arn:…:table/<name>/stream/<label>`, and the tagging surface takes "the Amazon
+    /// DynamoDB resource with tags to be listed" by that ARN — so tagging the stream
+    /// leaves the table's set exactly as it was and the other way round, exactly as the
+    /// two resources' policies are held apart ([`Table::stream_resource_policy`]).
+    pub stream_tags: ResourceTags,
     pub creation_date_time: SystemTime,
     /// When the clock owes this table its `CREATING` -> `ACTIVE` transition.
     pub active_at: SystemTime,
@@ -2891,6 +2614,16 @@ pub struct Table {
     /// `ACTIVE` transition. `None` once no update is in flight, which is also the case
     /// for an update the service applies with the call itself (see `UpdateTable`).
     pub updated_at: Option<SystemTime>,
+    /// When the clock owes the end of the CAPACITY MOVE an update in flight started, and
+    /// `None` for a table whose unsettled update moves no capacity at all.
+    ///
+    /// What the table is doing is part of the refusal a second change to it earns — AWS
+    /// states a capacity move as the table's IOPS being updated and every other change as
+    /// the table being updated ([`throughput_update_in_flight`]) — so the call that accepts
+    /// a move records that this is the work still running. Set beside
+    /// [`Self::updated_at`], at the same instant, and read by comparison against the clock
+    /// like every other transient fact of a table, so nothing has to clear it.
+    pub capacity_moving_until: Option<SystemTime>,
     /// When `PAY_PER_REQUEST` was LAST SET as this table's read/write capacity mode,
     /// which is what `BillingModeSummary.LastUpdateToPayPerRequestDateTime` reports:
     /// "Represents the time when `PAY_PER_REQUEST` was last set as the read/write
@@ -2972,6 +2705,18 @@ pub struct Table {
     /// regional tables its replication group spans beside this one ([`TableReplica`]).
     /// Empty for a table that is not replicated, which is what makes it no global table.
     pub replicas: Vec<TableReplica>,
+    /// The multi-Region consistency mode this table's replication group is configured for,
+    /// as the `UpdateTable` that established the group named it — "indicates one of the
+    /// following consistency modes for a global table"
+    /// (`TableDescription$MultiRegionConsistency`).
+    ///
+    /// `None` for a table no call has configured one for, which is what makes the member
+    /// absent from its description.
+    pub multi_region_consistency: Option<String>,
+    /// The WITNESS Regions of this table's replication group, in the order they were added
+    /// ([`TableWitness`]): the Regions that maintain the group's replicated change data
+    /// without holding a table of their own. Empty for every group that has none.
+    pub witnesses: Vec<TableWitness>,
     /// This table's server-side encryption with a KMS key, or `None` for a table
     /// encrypted with the Amazon Web Services owned key — the default, which has no
     /// `SSEDescription` of its own ([`TableEncryption`]).
@@ -3242,73 +2987,9 @@ pub fn cannot_delete_non_global_secondary_index(index: &str) -> RequestError {
     ))
 }
 
-/// The `ResourceNotFoundException` message an ARN-ADDRESSED operation answers with.
-///
-/// The tagging surface and the resource-policy surface carry no `TableName`: the
-/// caller's whole selector is the `ResourceArn` member, so the refusal names THAT
-/// member and echoes the value the request carried — the same construction the
-/// name-addressed [`not_found`] above makes for `Table`, over the identifier that was
-/// actually sent. Nothing derived from the ARN (the table name inside it) appears,
-/// because no member of the request holds it.
-pub fn resource_arn_not_found(resource_arn: &str) -> RequestError {
-    RequestError::NotFound(format!(
-        "Requested resource not found: ResourceArn: {resource_arn} not found"
-    ))
-}
-
-/// The `ValidationException` message an ARN-ADDRESSED operation answers a
-/// `ResourceArn` it cannot address with, in the form that states the rule the value
-/// broke.
-///
-/// This is an INPUT refusal, not a lookup miss: a value that is not an ARN this
-/// service can address names no resource whose existence could be checked. Two rules
-/// can be broken, and the message states the one that was:
-///
-/// * a value that is NOT AN ARN AT ALL — it does not begin with the `arn:` every ARN
-///   begins with — is refused by that rule, with the value the request carried, so a
-///   caller that sent a bare resource name is told what the member takes;
-/// * an ARN that is well formed but addresses no table of this endpoint (another
-///   service, partition, account or region, or a deeper sub-resource) is refused by the
-///   member it was sent in, because the value IS an ARN and the rule it broke is which
-///   resource it names.
-pub fn invalid_resource_arn(resource_arn: &str) -> RequestError {
-    RequestError::Validation(invalid_resource_arn_message(resource_arn))
-}
-
-/// The MESSAGE of that refusal, for the one caller that states it outside a handler: the
-/// member's own bounds are declared by the model, so the validating walk can reach the
-/// value before any handler does, and `src/service.rs` restates the refusal from here
-/// rather than letting the walk's clause stand (see its `SELF_CHECKED_MEMBER_OPERATIONS`).
-pub fn invalid_resource_arn_message(resource_arn: &str) -> String {
-    if resource_arn.starts_with(ARN_PREFIX) {
-        format!("{INVALID_TABLE_ARN}: Invalid ResourceArn provided as input {resource_arn}")
-    } else {
-        format!(
-            "One or more parameter values were invalid: ARNs must start with '{ARN_PREFIX}': \
-             {resource_arn}"
-        )
-    }
-}
-
 /// What every ARN begins with, which is the first thing an ARN-addressed member is held
 /// to ([`invalid_resource_arn`]).
 pub const ARN_PREFIX: &str = "arn:";
-
-/// The CLASS sentence a `ResourceArn` the TAGGING surface cannot read as a table ARN of
-/// this endpoint is refused by, and the WHOLE message when there is no value to name.
-///
-/// The refusal states the failure in two parts: this sentence, which is the rule that was
-/// broken, and — when the request carried a value — the detail clause naming it
-/// ([`invalid_resource_arn`]). A request that carries NO value for the member leaves
-/// nothing to detail, so the class sentence is the whole message: fixed text, no member
-/// path, nothing echoed. `src/service.rs` is where the member's absence reaches it, because
-/// the walk is what finds a member missing.
-pub const INVALID_TABLE_ARN: &str = "Invalid TableArn";
-
-/// The member path the validating walk reports an ARN-ADDRESSED operation's selector
-/// under: the lowerCamel spelling of `ResourceArn`, which is the path a clause about that
-/// member names it by.
-pub const RESOURCE_ARN_MEMBER_PATH: &str = "resourceArn";
 
 /// The `ValidationException` message for a request whose tag list repeats a key.
 ///
@@ -3369,7 +3050,8 @@ pub fn unknown_index_named(index_name: &str) -> RequestError {
 
 impl ComAmazonawsDynamodbDynamodb20120810State {
     /// Materialise the changes the clock has already made due: a table whose
-    /// `DeleteTable` span has elapsed is gone, an item whose TTL expiry has fallen due
+    /// `DeleteTable` span has elapsed is gone, an index whose removal an accepted delete
+    /// owed is dropped from its table, an item whose TTL expiry has fallen due
     /// is deleted, a table whose metering interval has elapsed reports freshly counted
     /// `ItemCount`/`TableSizeBytes` figures, a tag write whose propagation span has
     /// elapsed becomes visible to the tag reader, and a `ClientRequestToken` whose
@@ -3408,8 +3090,12 @@ impl ComAmazonawsDynamodbDynamodb20120810State {
                         });
                     }
                 }
+                table.apply_due_index_removals(now);
                 table.refresh_due_counters(now);
                 table.tags.apply_due_propagation(now);
+                // The stream's own tag set propagates on the same schedule the table's
+                // does: it is the same eventually consistent tag reader that sees it.
+                table.stream_tags.apply_due_propagation(now);
             }
         }
         for change in expired {
@@ -3988,76 +3674,6 @@ pub(crate) fn check_value_rules(value: &AttributeValue) -> Result<(), RequestErr
     canonicalize_attribute_value(&mut probe)
 }
 
-/// The DynamoDB resource an ARN-addressed operation's `ResourceArn` names: the region
-/// it lives in, the table it is, and the ARN as the request spelled it.
-///
-/// Such a call carries no `TableName`, so the ARN is the caller's whole selector — and
-/// it is also the only identifier the request holds, which is why it is kept here: a
-/// refusal about this resource echoes `arn`, never the `table` derived from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaggedResource {
-    pub region: String,
-    pub table: String,
-    pub arn: String,
-}
-
-/// Resolve an ARN-addressed operation's `ResourceArn` to the table it names, in the
-/// scope the request itself is made in.
-///
-/// The one place an ARN is classified for the tagging and resource-policy surfaces, so
-/// `TagResource`, `UntagResource`, `ListTagsOfResource` and the three `*ResourcePolicy`
-/// operations share a single rule, in two parts:
-///
-/// * SHAPE — the value must be an ARN of THIS service
-///   (`arn:<partition>:dynamodb:<region>:<account>:table/<name>`) naming a table and
-///   nothing deeper: a sub-resource ARN (`.../index/<i>`, `.../stream/<label>`) is not
-///   a resource this emulator keeps a tag set or a policy for, so it is refused rather
-///   than silently taken for its table;
-/// * SCOPE — the ARN must address a resource of the endpoint the request reached: the
-///   same partition, account and REGION this request is signed for, which is the one
-///   this service answers for. [`table_arn`] mints exactly that form for a table of
-///   this region, so the comparison against it is the whole scope check.
-///
-/// Either way the value names no resource whose existence could be looked up, so it is
-/// an INPUT failure ([`invalid_resource_arn`], 400 `ValidationException`) and not a
-/// missing resource — an out-of-scope ARN is not "absent here", it is unaddressable
-/// from here. Only a well-formed, in-scope ARN reaches the lookup, where a table that
-/// is not there is [`resource_arn_not_found`].
-pub fn resolve_resource_arn(
-    resource_arn: &str,
-    request_region: &str,
-) -> Result<TaggedResource, RequestError> {
-    let invalid = || invalid_resource_arn(resource_arn);
-    // `arn`, partition, service, region, account, resource — the resource field is
-    // the last one and may itself carry `/`, so the split stops at six.
-    let fields: Vec<&str> = resource_arn.splitn(6, ':').collect();
-    let (partition, service, region, resource) = match fields.as_slice() {
-        ["arn", partition, service, region, _account, resource] => {
-            (*partition, *service, *region, *resource)
-        }
-        _ => return Err(invalid()),
-    };
-    if partition.is_empty() || service != "dynamodb" || region.is_empty() {
-        return Err(invalid());
-    }
-    let path = resource.strip_prefix("table/").ok_or_else(invalid)?;
-    if path.contains('/') {
-        return Err(invalid());
-    }
-    let table = resolve_table_name(path).map_err(|_| invalid())?;
-    // The scope half of the rule: anything but this endpoint's own ARN form for that
-    // table — another partition, another account, another region — is unaddressable
-    // here, whatever this store happens to hold.
-    if resource_arn != table_arn(request_region, &table) {
-        return Err(invalid());
-    }
-    Ok(TaggedResource {
-        region: request_region.to_string(),
-        table,
-        arn: resource_arn.to_string(),
-    })
-}
-
 /// What a refused tagging write would have done to the resource, as
 /// [`being_deleted_message`] names it: the wording a tag WRITE states.
 pub const TAG_WRITE_ACTION: &str = "tagged";
@@ -4157,7 +3773,13 @@ pub fn attribute_value_type(value: &AttributeValue) -> &'static str {
 /// gives under "Item sizes and formats": a string or binary value is its raw byte
 /// length, a number is "approximately 1 byte per two significant digits + 1 byte", a
 /// boolean or null is 1 byte, and a list or map is "3 bytes of overhead, plus the
-/// size of each element or key-value pair" and 1 byte per element.
+/// size of each element or key-value pair" and one byte per element
+/// ([`BYTES_PER_DOCUMENT_ELEMENT`]).
+///
+/// What ADDRESSES an element is charged beside that byte: a map entry's name is the bytes
+/// that name it, while a list element's index is carried by the document itself and costs
+/// nothing of its own. So a one-entry map keyed by a one-character name is charged one byte
+/// more than a one-element list, which is the name it carries.
 /// The walk is ITERATIVE, over an explicit stack: nesting in a request is chosen by
 /// the caller, so recursing on it would make stack use a function of the request.
 /// Sizes accumulate saturatingly, so the arithmetic here cannot overflow either.
@@ -4174,16 +3796,18 @@ pub fn attribute_value_size(value: &AttributeValue) -> i64 {
             AttributeValue::Ns(values) => sum_of(values.iter().map(|text| number_size(text))),
             AttributeValue::Bs(values) => sum_of(values.iter().map(|bytes| byte_len(bytes.len()))),
             AttributeValue::L(values) => {
-                // One byte per element, plus the elements themselves, which the
-                // stack picks up rather than a recursive call.
+                // The byte every nested element costs, plus the elements themselves, which
+                // the stack picks up rather than a recursive call.
                 pending.extend(values.iter());
-                3i64.saturating_add(byte_len(values.len()))
+                3i64.saturating_add(
+                    byte_len(values.len()).saturating_mul(BYTES_PER_DOCUMENT_ELEMENT),
+                )
             }
             AttributeValue::M(entries) => {
                 let names = sum_of(
                     entries
                         .keys()
-                        .map(|name| byte_len(name.len()).saturating_add(1)),
+                        .map(|name| byte_len(name.len()).saturating_add(BYTES_PER_DOCUMENT_ELEMENT)),
                 );
                 pending.extend(entries.values());
                 3i64.saturating_add(names)
@@ -4215,12 +3839,19 @@ pub fn attribute_depth_exceeds(value: &AttributeValue, limit: usize) -> bool {
     false
 }
 
+/// The stored size of ONE attribute of an item: its name plus its value.
+///
+/// The one term every total over an item's bytes is built from, so a part of an item and the
+/// whole of it are weighed identically ([`item_size`], and the part an update leaves
+/// untouched, which is SUBTRACTED from that whole
+/// ([`UpdateRequestShape::untouched_bytes`])).
+pub fn attribute_size(name: &str, value: &AttributeValue) -> i64 {
+    byte_len(name.len()).saturating_add(attribute_value_size(value))
+}
+
 /// The stored size of one item: every attribute's name plus its value.
 pub fn item_size(item: &Item) -> i64 {
-    sum_of(
-        item.iter()
-            .map(|(name, value)| byte_len(name.len()).saturating_add(attribute_value_size(value))),
-    )
+    sum_of(item.iter().map(|(name, value)| attribute_size(name, value)))
 }
 
 /// The `ValidationException` a bad `N` value earns, naming the rule its text breaks.
@@ -4359,7 +3990,14 @@ fn duplicate_set_member(collection: String) -> RequestError {
     ))
 }
 
-/// The collection as the `SS` message echoes it: quoted members, `, `-separated.
+/// The collection as the `SS` message echoes it: quoted members, `, `-separated, in the
+/// order the request listed them.
+///
+/// The binary wording names the members in the order a BINARY set orders them rather than
+/// in the request's ([`binary_members_up_to_the_duplicate`]); a string set is echoed as it
+/// arrived, because that is what every recorded `SS` collection shows and none of them
+/// lists a repeat behind an out-of-order member, which is the only shape that would tell
+/// the two apart.
 fn echoed_strings(values: &[String]) -> String {
     format!(
         "[{}] ",
@@ -4368,6 +4006,29 @@ fn echoed_strings(values: &[String]) -> String {
             ", "
         )
     )
+}
+
+/// The members a duplicate-member refusal NAMES for a BINARY set, or `None` where the
+/// set lists every member once.
+///
+/// What the message reports is the collection DynamoDB had COLLECTED when it read the
+/// duplicate: the distinct members before it, in the order a binary set orders its
+/// members — ascending unsigned byte value, which is how DynamoDB compares binary
+/// ("For Binary, DynamoDB treats each byte of the binary data as unsigned" — the
+/// `AttributeValueList` doc) — and then the member that duplicated one of them. So the
+/// collection named is not the request's own listing order, and the duplicate is the
+/// one member that appears twice in it.
+fn binary_members_up_to_the_duplicate(members: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let mut collected: BTreeSet<&[u8]> = BTreeSet::new();
+    for member in members {
+        if collected.insert(member.as_slice()) {
+            continue;
+        }
+        let mut named: Vec<Vec<u8>> = collected.iter().map(|member| member.to_vec()).collect();
+        named.push(member.clone());
+        return Some(named);
+    }
+    None
 }
 
 /// The collection as the `BS` message echoes it: base64 members, `,`-separated, and the
@@ -4399,8 +4060,9 @@ fn joined(members: impl Iterator<Item = String>, separator: &str) -> String {
     rendered.join(separator)
 }
 
-/// Hold every SET one attribute value carries to the documented set rules — a set may
-/// not be empty, and may not list one member twice — at every depth.
+/// Hold every value one attribute value carries to the documented rules its TYPE states —
+/// a set may not be empty and may not list one member twice, and a `NULL` states the one
+/// value that type takes — at every depth.
 ///
 /// The rules and the clauses are the ones the canonicalizing walk states
 /// ([`canonicalize_attribute_value`]) and the same renderers word them, so the two
@@ -4443,16 +4105,21 @@ pub(crate) fn check_collection_rules(value: &AttributeValue) -> Result<(), Reque
             }
             AttributeValue::Bs(members) => {
                 check_set_not_empty(SetType::Binary, members.len())?;
-                if has_duplicate(members) {
-                    return Err(duplicate_set_member(echoed_blobs(members)));
+                if let Some(named) = binary_members_up_to_the_duplicate(members) {
+                    return Err(duplicate_set_member(echoed_blobs(&named)));
                 }
             }
             AttributeValue::L(members) => pending.extend(members.iter()),
             AttributeValue::M(entries) => pending.extend(entries.values()),
+            // "An attribute of type Null. For example: `\"NULL\": true`"
+            // (`AttributeValue$NULL`): the rule is about the TYPE the value states rather
+            // than about where the value sits, so a value a request is READ for is held to
+            // it exactly as one it writes is ([`check_null_is_true`], which the write path
+            // reaches through [`canonicalize_attribute_value`]).
+            AttributeValue::Null(stated) => check_null_is_true(*stated)?,
             AttributeValue::S(_)
             | AttributeValue::N(_)
             | AttributeValue::B(_)
-            | AttributeValue::Null(_)
             | AttributeValue::Bool(_) => {}
         }
     }
@@ -4460,7 +4127,7 @@ pub(crate) fn check_collection_rules(value: &AttributeValue) -> Result<(), Reque
 }
 
 /// Add up sizes without overflowing.
-fn sum_of(sizes: impl Iterator<Item = i64>) -> i64 {
+pub(crate) fn sum_of(sizes: impl Iterator<Item = i64>) -> i64 {
     sizes.fold(0i64, i64::saturating_add)
 }
 
@@ -4468,9 +4135,10 @@ fn byte_len(len: usize) -> i64 {
     i64::try_from(len).unwrap_or(i64::MAX)
 }
 
-/// A number's stored size: 1 byte per two significant digits (rounded up), plus 1 byte,
-/// plus one byte for a negative number ([`NumberKey::stored_bytes`]). An unparseable
-/// value is sized by its text, which is all there is to store.
+/// A number's stored size: 1 byte per PAIR of stored digits, the pairs aligned on the
+/// decimal point, plus 1 byte for the exponent, plus one byte for a negative number
+/// ([`NumberKey::stored_bytes`]). An unparseable value is sized by its text, which is all
+/// there is to store.
 fn number_size(text: &str) -> i64 {
     match NumberKey::parse(text) {
         Some(number) => number.stored_bytes(),
@@ -4533,8 +4201,8 @@ pub(crate) fn canonicalize_attribute_value(
             }
             AttributeValue::Bs(members) => {
                 check_set_not_empty(SetType::Binary, members.len())?;
-                if has_duplicate(members) {
-                    return Err(duplicate_set_member(echoed_blobs(members)));
+                if let Some(named) = binary_members_up_to_the_duplicate(members) {
+                    return Err(duplicate_set_member(echoed_blobs(&named)));
                 }
             }
             AttributeValue::L(members) => pending.extend(members.iter_mut()),
@@ -4617,7 +4285,8 @@ pub mod consumed_capacity_metrics;
 
 pub use consumed_capacity_metrics::{
     charge_refused_conditional_write, charge_refused_transactional_write,
-    charge_reported_capacity, charge_reported_ledger, publish_pending_consumed, Consumed,
+    charge_reported_capacity, charge_reported_ledger, charge_reported_read_ledger,
+    publish_pending_consumed, Consumed,
 };
 
 /// The CloudWatch series this service samples a table's PROVISIONED throughput into, in their
@@ -4777,6 +4446,18 @@ pub use export_objects::*;
 mod export_changes;
 pub use export_changes::*;
 
+/// The Amazon Ion rendering of the data an export writes, which is the second of the two
+/// formats `ExportFormat` declares. Re-exported below, so every caller still names them
+/// `crate::state::…`.
+mod export_ion;
+pub use export_ion::*;
+
+/// The criteria a FILTERED export is taken with — which items it writes and which of their
+/// attributes — in its own file beside the objects it writes. Re-exported below, so every
+/// caller still names them `crate::state::…`.
+mod export_filter;
+pub use export_filter::*;
+
 /// Whether the CALLING PRINCIPAL may make the Amazon S3 calls a table export or a table
 /// import performs for it, in its own file: it is one rule, read by both of the surfaces
 /// that move a table's data through that service. Re-exported below, so every caller still
@@ -4805,9 +4486,9 @@ mod vectors;
 pub use vectors::*;
 
 /// What an UPDATE's resulting item is charged against the documented item-size ceiling — the
-/// floor the key portion of an item carries — in its own file: it is one rule, read by every
-/// surface that applies a change to a stored item. Re-exported below, so every caller still
-/// names it `crate::state::…`.
+/// floor under the part of the item the change does not address — in its own file: it is one
+/// rule, read by every surface that applies a change to a stored item. Re-exported below, so
+/// every caller still names it `crate::state::…`.
 mod update_item_size;
 pub use update_item_size::*;
 
@@ -4823,11 +4504,22 @@ pub use ceilings::*;
 mod encryption;
 pub use encryption::*;
 
+/// The KMS grant a table encrypted with a KMS key holds on that key, in its own file: it is
+/// one rule, recorded in another service's store by every call that leaves a table encrypted
+/// or stops it being. Reached as `crate::state::encryption_grant::…`, like the other seams
+/// that write another service's store.
+pub mod encryption_grant;
+
 /// The replicas a global table spans — the regional tables of its replication group, the
 /// `ReplicaUpdates` actions that add, change and remove them, and the item replication
 /// between them. Re-exported below, so every caller still names them `crate::state::…`.
 mod replicas;
 pub use replicas::*;
+
+/// Whether a table's replication group runs under multi-Region STRONG consistency — the one
+/// reading of the group's mode that the rules hanging off it are decided by. It adds an
+/// inherent method to [`Table`], so there is nothing to re-export.
+mod witnesses;
 
 /// The auto scaling settings each replica's capacities are scaled by, in its own file: the
 /// capacity windows and target-tracking policies the replica auto scaling surface writes
@@ -4902,3 +4594,19 @@ pub use async_capacity::*;
 /// every caller still names them `crate::state::…`.
 mod vector_index_declarations;
 pub use vector_index_declarations::*;
+
+/// How the TAGGING surface reads the `ResourceArn` that is its whole selector — which of a
+/// table's resources it names, and the sentence each refusal states — in its own file,
+/// because it is about the IDENTIFIER a request carries rather than about what the store
+/// holds. Re-exported below, so every caller still names them `crate::state::…`.
+mod resource_tagging;
+/// The ADMISSION side of capacity — what is left of the throughput a provisioned table is
+/// provisioned for and the per-partition-key ceiling beneath it — beside the accounting of
+/// what a request CONSUMED. Re-exported below, so every caller still names them
+/// `crate::state::…`.
+mod capacity;
+pub use capacity::*;
+/// One vector index's own lifecycle — the status it reports at an instant, the phases of its
+/// build, and what accepting its deletion leaves behind — beside the declaration it is about.
+mod vector_index;
+pub use resource_tagging::*;

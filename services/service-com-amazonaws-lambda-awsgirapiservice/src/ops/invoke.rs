@@ -249,6 +249,11 @@
 //!   exist.
 //! * `ResourceNotReadyException` (HTTP 502) — The function is inactive and its VPC connection
 //!   is no longer available. Wait for the VPC connection to reestablish and try again.
+//! * `RuntimeAliasDeletedException` (HTTP 409) — The runtime alias for your function is no
+//!   longer available. Update your function to use an available runtime alias.
+//! * `RuntimeVersionDeletedException` (HTTP 409) — The runtime version used by your function
+//!   is no longer available. Update your function to use an available runtime version or
+//!   runtime alias.
 //! * `S3FilesMountConnectivityException` (HTTP 408) — The Lambda function couldn't make a
 //!   network connection to the configured S3 Files access point.
 //! * `S3FilesMountFailureException` (HTTP 403) — The Lambda function couldn't mount the
@@ -327,6 +332,8 @@ pub enum InvokeErrorModeled {
     ResourceConflictException(ResourceConflictException),
     ResourceNotFoundException(ResourceNotFoundException),
     ResourceNotReadyException(ResourceNotReadyException),
+    RuntimeAliasDeletedException(RuntimeAliasDeletedException),
+    RuntimeVersionDeletedException(RuntimeVersionDeletedException),
     S3FilesMountConnectivityException(S3FilesMountConnectivityException),
     S3FilesMountFailureException(S3FilesMountFailureException),
     S3FilesMountTimeoutException(S3FilesMountTimeoutException),
@@ -439,24 +446,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let log_type = input.log_type.clone();
         // "Up to 3,583 bytes of base64-encoded data about the invoking client to pass to
         // the function in the context object": the handler is given the DECODED document,
-        // which is what `context.client_context` is on the real runtime. A value that is
-        // not base64 is refused rather than passed on as itself.
+        // which is what `context.client_context` is on the real runtime. A value carrying no
+        // such document — one that is not base64, or whose base64 is no JSON object — is
+        // refused rather than passed on as itself
+        // (`crate::state::invocation_client_context`).
         let client_context = match input.client_context.as_deref() {
             None => None,
-            Some(encoded) => match ::base64::Engine::decode(
-                &::base64::engine::general_purpose::STANDARD,
-                encoded,
-            )
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            {
+            Some(encoded) => match crate::state::client_context_document(encoded) {
                 Some(decoded) => Some(decoded),
                 None => {
                     return Err(InvokeErrorModeled::InvalidRequestContentException(
                         InvalidRequestContentException {
                             r#type: None,
                             message: Some(
-                                "ClientContext is not valid base64-encoded data.".to_string(),
+                                crate::state::INVALID_CLIENT_CONTEXT_MESSAGE.to_string(),
                             ),
                         },
                     )
@@ -464,6 +467,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
             },
         };
+        // WHO this invocation is made by, as the runtime reports it to the handler in
+        // `context.identity`: the Amazon Cognito identity the CALLER's credential was vended
+        // to, resolved off the credential this request was signed with
+        // (`crate::state::caller_cognito_identity`). `None` for a credential no identity pool
+        // vended — an IAM user's key, an assumed-role session, the account's own — whose
+        // handler reads no identity off its context. Read once, off this request.
+        let cognito_identity =
+            crate::state::caller_cognito_identity(&*self.engine, ctx, now);
         // The tracing header the CALLER supplied, which is both what the recursive-loop
         // guardrail names this request's chain by and what the run's own trace context
         // continues (`crate::state::execution::trace_context`). Read once, off this
@@ -533,8 +544,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The model documents the provisioning window on `CreateFunction` ("During this
         // time, you can't invoke or modify the function") and on `StateReasonCode`
         // ("When the code is Creating, you can't invoke or modify the function"), so an
-        // invocation that arrives inside it is refused rather than served.
-        if record.state != crate::state::STATE_ACTIVE {
+        // invocation that RUNS the function for its caller and arrives inside it is refused
+        // rather than served.
+        //
+        // An ASYNCHRONOUS invocation is not one of those. "For asynchronous invocation,
+        // Lambda adds events to a queue before sending them to your function"
+        // (`smithy_query(query="operation",operation="Invoke")`), and what its answer
+        // promises is that queueing alone — "a success response (202 Accepted) indicates
+        // that the request is queued for invocation" — so nothing is run for the caller
+        // here and the window refuses nothing: the event is QUEUED like any other, and the
+        // function is sent it once it is invocable
+        // (`crate::state::FunctionRecord::queue_async_invocation`). Answering the window
+        // with a refusal instead would lose an event to a state the clock was already about
+        // to clear.
+        if invocation_type != INVOCATION_TYPE_EVENT && record.state != crate::state::STATE_ACTIVE
+        {
             return Err(InvokeErrorModeled::ResourceConflictException(
                 ResourceConflictException {
                     r#type: None,
@@ -604,9 +628,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // names no tenant is refused here — before the run, before an environment is chosen
         // and before the invocation is metered — rather than served with no tenant context.
         // The requirement is the FUNCTION's and conditional on its stored configuration,
-        // which no input constraint can state, so Lambda words it itself — the sentence this
-        // service words every other conditionally required member's refusal in — carried by
-        // the modelled 400 AWS answers this refusal with (see
+        // which no input constraint can state, so Lambda words the refusal itself, in its own
+        // text for this error class, carried by the modelled 400 AWS answers it with (see
         // [`crate::state::untenanted_invocation_refusal`]). The DRY RUN
         // returns below this point deliberately: it "validate[s] parameter values", and this
         // is one of them.
@@ -747,7 +770,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     handler: resolved_config.handler.clone(),
                     code_revision: record
                         .serving_revision_of(&executed_version, &resolved_config.revision_id),
-                    variables: resolved_config.environment.clone(),
+                    variables: resolved_config.environment.clone().unwrap_or_default(),
                     memory_size: resolved_config.memory_size,
                     ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
                     timeout: resolved_config.timeout,
@@ -764,6 +787,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     payload: payload.clone(),
                     client_context: client_context.clone(),
                     tenant_id: input.tenant_id.clone(),
+                    // The identity the CALLER of this accepting call was vended, which is
+                    // the identity the delivery's own run reports: the event is invoked on
+                    // behalf of the caller that queued it.
+                    cognito_identity: cognito_identity.clone(),
                     request_id: crate::service::request_id_header::starting_invocation(),
                     // The X-Ray trace context the queued invocation runs with: the chain
                     // its CALLER named, read off this request's own tracing header, under
@@ -797,6 +824,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         &function_name,
                         &record.vpc_network_interface_ids,
                     ),
+                    // The FILE SYSTEMS the run mounts: each Amazon EFS access point the
+                    // function's `FileSystemConfigs` name, resolved to the access point's own
+                    // root directory and the files behind it
+                    // (`crate::state::file_system_mounts`).
+                    file_systems: crate::state::mounted_file_systems(
+                        &*self.engine,
+                        &region,
+                        &resolved_config,
+                        now,
+                    ),
                     // Where the run's log is delivered, and what the function's execution
                     // role may do there (`crate::state::execution::log_delivery`).
                     logs: Some(crate::state::log_target(
@@ -811,6 +848,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         &*self.engine,
                         &metered,
                     )),
+                    // Whether the execution environment the delivery runs in is RESTORED
+                    // FROM A SNAPSHOT, which is what gives it a restore phase at all
+                    // (`crate::state::restores_from_a_snapshot`).
+                    restored_from_a_snapshot: crate::state::restores_from_a_snapshot(
+                        resolved_config.snap_start_apply_on.as_deref(),
+                        &executed_version,
+                    ),
                     // An event delivery is the BUFFERED delivery: nothing streams a queued
                     // event's answer anywhere, so the run answers under that quota.
                     streamed: false,
@@ -938,7 +982,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             runtime: resolved_config.runtime.clone(),
             handler: resolved_config.handler.clone(),
             code_revision,
-            variables: resolved_config.environment.clone(),
+            variables: resolved_config.environment.clone().unwrap_or_default(),
             memory_size: resolved_config.memory_size,
             ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
@@ -952,6 +996,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             payload,
             client_context: client_context.clone(),
             tenant_id: input.tenant_id.clone(),
+            // The Amazon Cognito identity this call was signed by, which the run reports to
+            // the handler as `context.identity`.
+            cognito_identity: cognito_identity.clone(),
             // The invocation this call runs is the one its answer names: the id the run
             // reports as `context.aws_request_id`, writes into its `START`/`END`/`REPORT`
             // lines and carries in the error document of a handler that raised (see
@@ -983,6 +1030,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &function_name,
                 &vpc_network_interface_ids,
             ),
+            // The FILE SYSTEMS the run mounts: each Amazon EFS access point the function's
+            // `FileSystemConfigs` name, resolved to the access point's own root directory and
+            // the files behind it (`crate::state::file_system_mounts`).
+            file_systems: crate::state::mounted_file_systems(
+                &*self.engine,
+                &region,
+                &resolved_config,
+                now,
+            ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`).
             logs: Some(crate::state::log_target(
@@ -996,6 +1052,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 &*self.engine,
                 &metered,
             )),
+            // Whether the execution environment this invocation runs in is RESTORED FROM A
+            // SNAPSHOT, which is what gives it a restore phase at all
+            // (`crate::state::restores_from_a_snapshot`).
+            restored_from_a_snapshot: crate::state::restores_from_a_snapshot(
+                resolved_config.snap_start_apply_on.as_deref(),
+                &executed_version,
+            ),
             // `Invoke` IS the buffered delivery — "BUFFERED … Invocation results are
             // available when the payload is complete" (`InvokeMode`) — so the run answers
             // under that quota and not the response-streaming one.
@@ -1011,7 +1074,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
         };
         // The slot this invocation holds, released when it goes out of scope — which is when
-        // this invocation is answered, however it ends.
+        // this invocation is answered, however it ends. "Keep the connection open until the
+        // function returns a response or times out": this caller's own call is what the
+        // execution's span is spent inside, so the answer is where its capacity goes back
+        // (`crate::state::execution_slot`).
         let _slot = slot;
         let executed_version = invocation.executed_version.clone();
         // The invocation is admitted to the function at this point, so it is metered before
@@ -1288,6 +1354,18 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeError {
             })
             .into()
         }
+        // "The Lambda function couldn't mount the configured file system due to a permission
+        // or configuration issue": the function's execution role is not granted the call a
+        // client mounts an Amazon EFS file system with, so the execution environment this
+        // invocation would have run in could not be built at all
+        // (`crate::state::file_system_mounts`).
+        crate::state::Unrunnable::FileSystemUnmountable { access_point_arn } => {
+            InvokeErrorModeled::EFSMountFailureException(EFSMountFailureException {
+                r#type: None,
+                message: Some(crate::state::mount_failure_message(&access_point_arn)),
+            })
+            .into()
+        }
         // "The request throughput limit was exceeded": the capacity that was full is the
         // host's pool of run slots, which stands in for the account's concurrent executions,
         // so the throttle names that limit the way the operation documents it.
@@ -1368,14 +1446,21 @@ fn start_durable_execution(
                 deduplicated: true,
             })
         }
-        crate::state::DurableExecutionStart::NameAlreadyStarted => Err(
+        crate::state::DurableExecutionStart::NameAlreadyStarted(existing) => Err(
             InvokeErrorModeled::DurableExecutionAlreadyStartedException(
                 DurableExecutionAlreadyStartedException {
                     r#type: None,
+                    // How this refusal is worded: the fixed sentence, then the execution
+                    // ALREADY STARTED under the name the request asked for — which is how a
+                    // client recovers the in-flight execution from the refusal, since the
+                    // ARN is the handle every read of a durable execution is addressed by.
+                    // A name another TENANT holds carries no ARN here, because nothing of
+                    // that tenant's execution is this caller's to be told
+                    // (`crate::state::DurableExecutionStart::NameAlreadyStarted`): the
+                    // refusal then names the execution the caller itself asked for.
                     message: Some(format!(
-                        "The durable execution {name} has already been started. Each durable \
-                         execution name must be unique within the function. Use a different \
-                         name or check the status of the existing execution."
+                        "{ALREADY_STARTED_PREFIX}{}",
+                        existing.as_deref().unwrap_or(&name)
                     )),
                 },
             )
@@ -1413,6 +1498,15 @@ struct StartedDurableExecution {
     /// creating a duplicate", which therefore performs nothing a second time.
     deduplicated: bool,
 }
+
+/// How a start under a `DurableExecutionName` the function already holds is worded: the
+/// fixed sentence AWS refuses one with, followed by the execution already started under
+/// that name.
+///
+/// Every word of it is fixed; the only variable part is the `DurableExecutionArn` that
+/// follows, which is read off the execution the function holds rather than from the request
+/// ([`start_durable_execution`]).
+const ALREADY_STARTED_PREFIX: &str = "Execution already started: ";
 
 /// `InvocationType` values, from the model's `InvocationType` enum
 /// (`Event | RequestResponse | DryRun`).

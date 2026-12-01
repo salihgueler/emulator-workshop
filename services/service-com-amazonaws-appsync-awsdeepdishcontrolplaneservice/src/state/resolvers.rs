@@ -124,6 +124,31 @@ impl GraphqlApiRecord {
             .get(&(type_name.to_string(), field_name.to_string()))
     }
 
+    /// The refusal a write of a resolver on `field_name` of `type_name` earns from this API's
+    /// ACTIVE SCHEMA, or `None` where that schema has nothing against it.
+    ///
+    /// A resolver is attached to a FIELD of a type of its API — `CreateResolver` "converts
+    /// incoming requests" for one field, and its URI names the type the field belongs to — so
+    /// a type the API's schema DECLARES decides which fields of it a resolver can be attached
+    /// to: a name that type declares no field under is a field no query can select, and the
+    /// write is refused with the modelled not-found error
+    /// ([`no_field_named_message`]) rather than leaving the API holding a resolver bound to
+    /// nothing.
+    ///
+    /// A type the schema declares NOTHING about is no judgement either way: this service
+    /// attaches a resolver to the `typeName` the request names without waiting for a schema to
+    /// declare it ([`Self::holds_type`]), so there is no declaration of its fields to weigh
+    /// the field against.
+    pub fn resolver_field_refusal(&self, type_name: &str, field_name: &str) -> Option<String> {
+        let declared = self.types.get(type_name)?;
+        declared
+            .parsed
+            .fields
+            .iter()
+            .all(|field| field.name != field_name)
+            .then(|| no_field_named_message(field_name, type_name))
+    }
+
     /// Every resolver attached to a field of `type_name`, in the order they were
     /// created.
     ///
@@ -187,6 +212,16 @@ pub fn no_data_source_named_message(name: &str) -> String {
     format!("No data source found named {name}")
 }
 
+/// The text a `NotFoundException` (HTTP 404) carries for a resolver addressed at a field the
+/// type does not declare: AppSync's sentence for an unresolvable FIELD reference, whose two
+/// variable parts are the field and the type the request named.
+///
+/// A resolver resolves one field of one type, so a field the type declares none of is the
+/// reference that resolves to nothing — the absence the sentence states.
+pub fn no_field_named_message(field_name: &str, type_name: &str) -> String {
+    format!("No field named {field_name} found on type {type_name}")
+}
+
 /// The text a `NotFoundException` (HTTP 404) carries for a field that carries no
 /// resolver: AppSync's fixed sentence, which names nothing of the request that asked for
 /// it. Shared by every operation that addresses a resolver by its type and field, so
@@ -218,6 +253,21 @@ pub const DATA_SOURCE_NAME_MISSING_MESSAGE: &str = "Data source name not specifi
 /// cannot grow the store without limit.
 pub const RESOLVERS_PER_API: usize = 10_000;
 
+/// How many functions ONE `PIPELINE` resolver is composed of at most.
+///
+/// `PipelineConfig$functions` targets a list with no modelled bound, so the ceiling is the
+/// service's: a pipeline of exactly this many functions is stored and one function more is
+/// refused with `BadRequestException` (HTTP 400), the client error every operation that
+/// writes a resolver models.
+pub const FUNCTIONS_PER_PIPELINE_RESOLVER: usize = 10;
+
+/// The text a `BadRequestException` (HTTP 400) carries for a pipeline longer than
+/// [`FUNCTIONS_PER_PIPELINE_RESOLVER`]: the ceiling is the sentence's one variable part,
+/// and nothing of the submitted list is echoed.
+pub fn pipeline_functions_limit_message() -> String {
+    format!("A resolver can only be composed of {FUNCTIONS_PER_PIPELINE_RESOLVER} functions.")
+}
+
 /// The refusal text for a resolver definition AppSync could not run, or `None` when the
 /// request describes one it could.
 ///
@@ -226,28 +276,43 @@ pub const RESOLVERS_PER_API: usize = 10_000;
 ///
 /// * a PIPELINE resolver is defined by the functions it invokes, which `pipelineConfig`
 ///   holds ("The pipeline configuration for a resolver of kind `PIPELINE`"), so it needs
-///   one;
+///   one, holding at most [`FUNCTIONS_PER_PIPELINE_RESOLVER`] of them
+///   ([`pipeline_functions_limit_message`]);
 /// * a UNIT resolver has no pipeline, so it must carry no `pipelineConfig`, and it
 ///   "run[s] a GraphQL query against a single data source" (`Resolver$kind`), so it must
 ///   name that data source;
 /// * `code` and `runtime` define each other — "When code is used, the `runtime` is
 ///   required" (`Resolver$code`) — which is the pair rule
-///   [`super::code_runtime_refusal`] states for every operation that takes the two.
+///   [`super::code_runtime_refusal`] states for every operation that takes the two;
+/// * a `runtime` and a mapping template are two definitions of one resolver, so they
+///   cannot both be supplied ([`super::runtime_templates_refusal`], the same rule the
+///   function writes carry), and that is decided before the pair rule above.
 pub fn resolver_definition_refusal(
     kind: &str,
     data_source_name: Option<&str>,
     pipeline_config: Option<&PipelineConfig>,
     code: Option<&str>,
     runtime: Option<&AppSyncRuntime>,
+    request_mapping_template: Option<&str>,
+    response_mapping_template: Option<&str>,
 ) -> Option<String> {
     if kind == PIPELINE_KIND {
-        if pipeline_config.is_none() {
+        let Some(pipeline_config) = pipeline_config else {
             return Some(PIPELINE_CONFIG_REQUIRED_MESSAGE.to_string());
+        };
+        let functions = pipeline_config.functions.as_deref().unwrap_or_default();
+        if functions.len() > FUNCTIONS_PER_PIPELINE_RESOLVER {
+            return Some(pipeline_functions_limit_message());
         }
     } else if pipeline_config.is_some() {
         return Some(PIPELINE_CONFIG_NOT_ALLOWED_MESSAGE.to_string());
     } else if data_source_name.is_none_or(str::is_empty) {
         return Some(DATA_SOURCE_NAME_MISSING_MESSAGE.to_string());
     }
-    super::code_runtime_refusal(code, runtime)
+    super::runtime_templates_refusal(
+        runtime,
+        request_mapping_template,
+        response_mapping_template,
+    )
+    .or_else(|| super::code_runtime_refusal(code, runtime))
 }

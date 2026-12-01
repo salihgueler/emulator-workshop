@@ -4,24 +4,34 @@
 //! Publishes versions of the managed rule set `(Scope, Name, Id)` names, once its
 //! `LockToken` still matches the stored one. An identity no managed rule set of this
 //! account carries is `WAFNonexistentItemException`, a stale token
-//! `WAFOptimisticLockException` and an `AssociatedRuleGroupArn` WAF will not accept
-//! `WAFInvalidParameterException` (all HTTP 400). This is the ONLY file to touch for
-//! this operation.
+//! `WAFOptimisticLockException`, and an `AssociatedRuleGroupArn` WAF will not accept —
+//! one naming another namespace included — `WAFInvalidParameterException` (all HTTP
+//! 400). This is the ONLY file to touch for this operation.
 //!
-//! An `AssociatedRuleGroupArn` that is not a well-formed rule-group ARN at all is a
-//! bad PARAMETER, judged from the request alone and refused before the store is read
-//! — including before the optimistic-lock token's own modelled constraint, which is
-//! why `LockToken` carries `skip_validation` on the input struct (see
-//! `super::types::put_managed_rule_set_versions_types`): the request boundary runs
-//! every modelled constraint BEFORE any handler, so a token left there is reported
-//! instead of the reference.
-//!
-//! Everything a judgement needs the STORE for is taken in the order WAF resolves
-//! it: the managed rule set the put TARGETS first, so an identity no managed rule
-//! set of this account carries is `WAFNonexistentItemException` whatever the body
-//! references, and only then whether a well-formed reference the body carries
-//! resolves to a rule group of this scope. Every other update in this crate resolves
-//! its target the same way before it judges the references its body carries.
+//! REQUEST VALIDATION comes before any state is read, and the RESOURCE THE PUT ADDRESSES
+//! before anything else the BODY carries is judged. A value the model constrains is
+//! judged against those constraints before the service resolves anything in its store,
+//! because the request boundary runs that walk ahead of every handler: the `Scope` says
+//! which endpoint's namespace anything would be resolved in at all, and then the
+//! `VersionsToPublish` KEYS, which are `VersionKeyString`s the boundary walk cannot reach
+//! (it visits a map's values), are refused in the validator's own envelope whatever the
+//! request targets — exactly as `Name` or `Id` outside their own form already are — and
+//! then an `AssociatedRuleGroupArn` naming a NAMESPACE other than the one this request
+//! addresses, a comparison between two values the request itself carries
+//! (`crate::state::reference_of_another_namespace`). Only
+//! then is the managed rule set `(Scope, Name, Id)` names resolved, so an identity no
+//! managed rule set of this account carries is `WAFNonexistentItemException` whatever
+//! references the body holds — a publisher cannot be told about the versions of a set that
+//! is not there, nor about the rule groups those versions would be defined by. The rest of
+//! the body is then judged in the order WAF reads it: a reference that is no rule-group ARN
+//! at all, then whether a reference that does identify a rule group resolves to one of this
+//! scope, and
+//! last the optimistic-lock token's own modelled constraint — which is why `LockToken`
+//! carries `skip_validation` on the input struct (see
+//! `super::types::put_managed_rule_set_versions_types`): the request boundary runs every
+//! modelled constraint BEFORE any handler, so a token left there would be reported instead
+//! of the missing set. Every other update in this crate resolves its target the same way
+//! before it judges the references its body carries.
 //!
 //! ## Shape of an operation
 //!
@@ -223,16 +233,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        // The version keys the request publishes under are `VersionKeyString`s, and a
-        // map's KEYS do not reach the request boundary's walk (it visits a map's
+        // Then the version keys the request publishes under, which are `VersionKeyString`s:
+        // a map's KEYS do not reach the request boundary's walk (it visits a map's
         // values), so a key that violates that shape's own constraints is checked
         // here against the same constraints, in the framework's own envelope — WAF
-        // reports it against the map member's path, with the key as the value and the
-        // key shape's whole constraint set in one bracketed clause. A request the
-        // service cannot even read a version key out of is refused before anything is
-        // resolved.
+        // reports it against the map member's path, with that member's whole value as
+        // the value a clause echoes and the key shape's constraint set in one bracketed
+        // clause. It is a judgement on the REQUEST, so it is answered before anything is
+        // resolved in the store, just as every member constraint the boundary itself
+        // walks is.
         if let Some(envelope) = crate::state::map_key_constraint_envelope(
             &crate::state::member_path("VersionsToPublish"),
+            &rendered_versions_to_publish(&input),
             &published_version_keys(&input),
             crate::state::VERSION_KEY_CONSTRAINTS,
             &crate::state::M_VERSIONS_TO_PUBLISH,
@@ -240,9 +252,75 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::scaffolded::Scaffolded::validation(envelope));
         }
 
+        // Then a reference the request CARRIES that belongs to another NAMESPACE. Each
+        // entry of `VersionsToPublish` names "the Amazon Resource Name (ARN) of the
+        // vendor's rule group that's used in the published managed rule group version"
+        // (`VersionToPublish$AssociatedRuleGroupArn`), and an ARN names the region and
+        // the namespace the resource it refers to lives in: a reference naming a
+        // namespace other than the one this request addresses is one this call cannot
+        // use, which is "your request references an ARN that is malformed, or
+        // corresponds to a resource with which [it] can't be [used]" from
+        // `WAFInvalidParameterException`'s own doc, carrying `Field` RESOURCE_ARN, the
+        // reference as `Parameter` ("the invalid parameter that resulted in the
+        // exception", so the value the request supplied) and
+        // `crate::state::ARN_NOT_VALID_REASON` as `Reason`. Both halves of that
+        // comparison are in the REQUEST
+        // (`crate::state::publish_reference_of_another_namespace`), so like the version
+        // keys above it is answered before anything is resolved — the same judgement
+        // `GetWebACL` makes about the ARN it addresses a web ACL by. A reference of the
+        // namespace this request does address is resolved in the order WAF resolves
+        // things: the target the call addresses first, then the body's references,
+        // both below.
+        if let Some(arn) = crate::state::publish_reference_of_another_namespace(
+            rule_group_references(&input).iter().map(String::as_str),
+            &input.scope,
+            &crate::service::requests::request_region(ctx.parts()),
+        ) {
+            return Err(
+                PutManagedRuleSetVersionsErrorModeled::WAFInvalidParameterException(
+                    crate::state::invalid_arn_exception(arn),
+                )
+                .into(),
+            );
+        }
+
+        let Some(store) = crate::state::service_state(&*self.engine) else {
+            return Err(PutManagedRuleSetVersionsErrorModeled::WAFInternalErrorException(
+                WAFInternalErrorException {
+                    message: Some("the wafv2 store is unavailable".to_string()),
+                },
+            )
+            .into());
+        };
+        let mut state = store.lock();
+
+        // The TARGET of the put is the managed rule set `(Scope, Name, Id)` names, and it is
+        // the FIRST thing resolved in the store: an identity no managed rule set of this
+        // account carries names a resource that doesn't exist, so that is what a request that
+        // validates is told about whatever else it carries — a publisher cannot be told about
+        // the versions of a set that is not there, nor about the rule groups those versions
+        // would be defined by. Nothing is published.
+        if state
+            .managed_rule_set(&input.scope, &input.name, &input.id)
+            .is_none()
+        {
+            crate::state::audit(
+                "PutManagedRuleSetVersions",
+                &input.scope,
+                &input.name,
+                &input.id,
+                "WAFNonexistentItemException",
+            );
+            return Err(
+                PutManagedRuleSetVersionsErrorModeled::WAFNonexistentItemException(
+                    crate::state::nonexistent_item_exception(),
+                )
+                .into(),
+            );
+        }
+
         // A value the request carries that WAF cannot even READ as a reference is
-        // judged from the request alone, before any member whose judgement needs the
-        // store. Each entry of `VersionsToPublish` names "the Amazon Resource Name
+        // judged next. Each entry of `VersionsToPublish` names "the Amazon Resource Name
         // (ARN) of the vendor's rule group that's used in the published managed rule
         // group version" (`VersionToPublish$AssociatedRuleGroupArn`), and a value that
         // is no rule-group ARN at all — not an ARN, another service's ARN, a wafv2 ARN
@@ -251,9 +329,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // malformed, or corresponds to a resource with which [it] can't be [used]",
         // from that error's own doc, carrying `Field` RESOURCE_ARN, the rejected ARN as
         // `Parameter` and `crate::state::ARN_NOT_VALID_REASON` as `Reason`, because the
-        // `Parameter` member already says which ARN. Whether a WELL-FORMED reference
-        // RESOLVES is a question about the store, so it waits until the target the put
-        // addresses has been resolved, below.
+        // `Parameter` member already says which ARN.
         if let Some(arn) = unacceptable_rule_group_reference(&input) {
             return Err(
                 PutManagedRuleSetVersionsErrorModeled::WAFInvalidParameterException(
@@ -263,23 +339,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        let Some(state) = crate::state::service_state(&*self.engine) else {
-            return Err(PutManagedRuleSetVersionsErrorModeled::WAFInternalErrorException(
-                WAFInternalErrorException {
-                    message: Some("the wafv2 store is unavailable".to_string()),
-                },
-            )
-            .into());
-        };
-        let mut state = state.lock();
-
-        // The REFERENCES the request carries are judged before the TARGET it addresses:
-        // every rule group a published version is defined by has to exist IN THIS SCOPE,
-        // because a version offered to customers runs the vendor's own rule group and a
-        // scope is a namespace. A reference that resolves to nothing is the same
-        // `WAFInvalidParameterException` a value that is no rule-group ARN at all is — the
-        // one refusal WAF answers for every ARN it cannot use for that member — so a put is
-        // told about the reference it cannot use whether or not the set it names exists.
+        // Then whether a well-formed reference RESOLVES: every rule group a published
+        // version is defined by has to exist IN THIS SCOPE, because a version offered to
+        // customers runs the vendor's own rule group and a scope is a namespace. A reference
+        // that resolves to nothing is the same `WAFInvalidParameterException` a value that is
+        // no rule-group ARN at all is — the one refusal WAF answers for every ARN it cannot
+        // use for that member.
         //
         // Priced here too, out of the entries read before the set is borrowed to write
         // through: `ManagedRuleSetVersion$Capacity` is "the web ACL capacity units
@@ -309,29 +374,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 );
             };
             published_capacities.insert(arn, entry.rule_group.capacity);
-        }
-
-        // The TARGET of the put is the managed rule set `(Scope, Name, Id)` names: an
-        // identity no managed rule set of this account carries names a resource that doesn't
-        // exist, so a publisher whose body WAF could use is told to create the set. Nothing
-        // is published either way.
-        if state
-            .managed_rule_set(&input.scope, &input.name, &input.id)
-            .is_none()
-        {
-            crate::state::audit(
-                "PutManagedRuleSetVersions",
-                &input.scope,
-                &input.name,
-                &input.id,
-                "WAFNonexistentItemException",
-            );
-            return Err(
-                PutManagedRuleSetVersionsErrorModeled::WAFNonexistentItemException(
-                    crate::state::nonexistent_item_exception(),
-                )
-                .into(),
-            );
         }
 
         // Only then the optimistic-lock token's own modelled constraints, which this
@@ -474,6 +516,43 @@ fn published_version_keys(input: &PutManagedRuleSetVersionsInput) -> Vec<String>
     keys
 }
 
+/// The `VersionsToPublish` map as the request validator renders that member's value:
+/// the map ([`crate::state::rendered_map`]) whose entries are the `VersionToPublish`
+/// structures the request sent ([`crate::state::rendered_structure`]), their members
+/// in the order the model declares them (`AssociatedRuleGroupArn` then
+/// `ForecastedLifetime`, from
+/// `smithy_query(query="shape",shape="VersionToPublish")`), each absent member
+/// rendered as null.
+///
+/// A validation clause about this member echoes the member's whole value, so this is
+/// what a clause about one of its KEYS quotes.
+fn rendered_versions_to_publish(input: &PutManagedRuleSetVersionsInput) -> String {
+    let entries: Vec<(String, String)> = input
+        .versions_to_publish
+        .iter()
+        .flatten()
+        .map(|(version, to_publish)| {
+            (
+                version.clone(),
+                crate::state::rendered_structure(
+                    "VersionToPublish",
+                    &[
+                        (
+                            "AssociatedRuleGroupArn",
+                            to_publish.associated_rule_group_arn.clone(),
+                        ),
+                        (
+                            "ForecastedLifetime",
+                            to_publish.forecasted_lifetime.map(|days| days.to_string()),
+                        ),
+                    ],
+                ),
+            )
+        })
+        .collect();
+    crate::state::rendered_map(&entries)
+}
+
 /// Every `AssociatedRuleGroupArn` the request publishes a version by, in version-key
 /// order.
 ///
@@ -501,12 +580,12 @@ fn rule_group_references(input: &PutManagedRuleSetVersionsInput) -> Vec<String> 
 /// at all, if any.
 ///
 /// A value WAF cannot read as a reference to one of the vendor's rule groups is a
-/// bad PARAMETER, judged from the request alone: it must be a well-formed wafv2
-/// resource ARN ([`crate::state::is_wafv2_resource_arn`]) whose resource kind is
-/// `rulegroup` ([`crate::state::RULE_GROUP_ARN_KIND`]). Whether such an ARN names a
+/// bad PARAMETER, judged from the request
+/// ([`crate::state::unacceptable_publish_reference`]). Whether such an ARN names a
 /// rule group that exists is a different question, answered against state.
 fn unacceptable_rule_group_reference(input: &PutManagedRuleSetVersionsInput) -> Option<String> {
-    rule_group_references(input).into_iter().find(|arn| {
-        crate::state::arn_resource_kind(arn) != Some(crate::state::RULE_GROUP_ARN_KIND)
-    })
+    crate::state::unacceptable_publish_reference(
+        rule_group_references(input).iter().map(String::as_str),
+    )
+    .map(str::to_string)
 }

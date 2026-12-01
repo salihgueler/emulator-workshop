@@ -1,5 +1,5 @@
 # AWS Emulator's SQS, EventBridge, S3 and DynamoDB, compiled to WebAssembly.
-# vendor/ and services/ are copies of github.com/aws/aws-emulator at v1.0.598 (fc05151cc, tag 078bb708d). Only the crates those services reach are copied; the WebAssembly
+# vendor/ and services/ are copies of github.com/aws/aws-emulator at v1.0.918 (8f8590f34, tag 2230ae81c). Only the crates those services reach are copied; the WebAssembly
 # changes are in wasm-port.patch.
 [workspace]
 members = [
@@ -54,7 +54,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(emulator_full)'] }
 [workspace.dependencies]
 service-com-amazonaws-account-account = { path = "services/service-com-amazonaws-account-account" }
 service-com-amazonaws-acm-certificatemanager = { path = "services/service-com-amazonaws-acm-certificatemanager" }
+service-com-amazonaws-acmpca-acmprivateca = { path = "services/service-com-amazonaws-acmpca-acmprivateca" }
 service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice = { path = "services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice" }
+service-com-amazonaws-billing-awsbilling = { path = "services/service-com-amazonaws-billing-awsbilling" }
+service-com-amazonaws-billingconductor-awsbillingconductor = { path = "services/service-com-amazonaws-billingconductor-awsbillingconductor" }
 service-com-amazonaws-cloudfront-cloudfront2020-05-31 = { path = "services/service-com-amazonaws-cloudfront-cloudfront2020-05-31" }
 service-com-amazonaws-cloudhsmv2-baldrapiservice = { path = "services/service-com-amazonaws-cloudhsmv2-baldrapiservice" }
 service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { path = "services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801" }
@@ -65,16 +68,21 @@ service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { path = "servi
 service-com-amazonaws-ebs-ebs = { path = "services/service-com-amazonaws-ebs-ebs" }
 service-com-amazonaws-ec2-amazonec2 = { path = "services/service-com-amazonaws-ec2-amazonec2" }
 service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 = { path = "services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921" }
+service-com-amazonaws-efs-magnolioapiservice-v20150201 = { path = "services/service-com-amazonaws-efs-magnolioapiservice-v20150201" }
 service-com-amazonaws-eventbridge-awsevents = { path = "services/service-com-amazonaws-eventbridge-awsevents" }
 service-com-amazonaws-glue-awsglue = { path = "services/service-com-amazonaws-glue-awsglue" }
 service-com-amazonaws-iam-awsidentitymanagementv20100508 = { path = "services/service-com-amazonaws-iam-awsidentitymanagementv20100508" }
 service-com-amazonaws-iamtoolbox-authrequestservice = { path = "services/service-com-amazonaws-iamtoolbox-authrequestservice" }
+service-com-amazonaws-kafka-kafka = { path = "services/service-com-amazonaws-kafka-kafka" }
 service-com-amazonaws-kinesis-kinesis-20131202 = { path = "services/service-com-amazonaws-kinesis-kinesis-20131202" }
 service-com-amazonaws-kms-trentservice = { path = "services/service-com-amazonaws-kms-trentservice" }
 service-com-amazonaws-lambda-awsgirapiservice = { path = "services/service-com-amazonaws-lambda-awsgirapiservice" }
 service-com-amazonaws-mq-mq = { path = "services/service-com-amazonaws-mq-mq" }
 service-com-amazonaws-observabilityadmin-observabilityadmin = { path = "services/service-com-amazonaws-observabilityadmin-observabilityadmin" }
+service-com-amazonaws-organizations-awsorganizationsv20161128 = { path = "services/service-com-amazonaws-organizations-awsorganizationsv20161128" }
+service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice = { path = "services/service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice" }
 service-com-amazonaws-pricingplanmanager-awspricingplanmanager = { path = "services/service-com-amazonaws-pricingplanmanager-awspricingplanmanager" }
+service-com-amazonaws-ram-amazonresourcesharing = { path = "services/service-com-amazonaws-ram-amazonresourcesharing" }
 service-com-amazonaws-rbin-amazonrecyclebin = { path = "services/service-com-amazonaws-rbin-amazonrecyclebin" }
 service-com-amazonaws-route53-awsdnsv20130401 = { path = "services/service-com-amazonaws-route53-awsdnsv20130401" }
 service-com-amazonaws-route53domains-route53domains-v20140515 = { path = "services/service-com-amazonaws-route53domains-route53domains-v20140515" }
@@ -86,6 +94,7 @@ service-com-amazonaws-signer-wallabyservice = { path = "services/service-com-ama
 service-com-amazonaws-sqs-amazonsqs = { path = "services/service-com-amazonaws-sqs-amazonsqs" }
 service-com-amazonaws-ssoadmin-swbexternalservice = { path = "services/service-com-amazonaws-ssoadmin-swbexternalservice" }
 service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { path = "services/service-com-amazonaws-sts-awssecuritytokenservicev20110615" }
+service-com-amazonaws-support-awssupport-20130415 = { path = "services/service-com-amazonaws-support-awssupport-20130415" }
 service-com-amazonaws-wafv2-awswaf-20190729 = { path = "services/service-com-amazonaws-wafv2-awswaf-20190729" }
 
 # The vendored framework (under vendor/, Apache-2.0, see vendor/README.md).

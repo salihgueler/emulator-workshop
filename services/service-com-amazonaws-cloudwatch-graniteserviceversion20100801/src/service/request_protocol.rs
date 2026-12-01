@@ -43,6 +43,10 @@
 //! ([`naming_the_request`], `service_common::query_error_envelope::named_request`), under ONE id
 //! per answer, wrapped around this definition for the failures no operation produced and around
 //! each operation ([`ReportingTheRequestId`]) for the ones a handler or the constraint walk did.
+//! For an operation the id is DECIDED as that wrapper is entered rather than as the answer is
+//! rendered, because one refusal of this service states it in its own words — the backend trailer
+//! CloudWatch closes a metric-math expression refusal with — and a handler can only state the id
+//! it is answering under if that id already exists.
 
 use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse};
 use aws_smithy_types::body::SdkBody;
@@ -105,8 +109,51 @@ fn names_the_query_protocol() -> RtRequest {
 
 /// The header that names the Smithy RPC v2 CBOR protocol, and the value it carries: "the
 /// `smithy-protocol` header… MUST be set to `rpc-v2-cbor`" (that protocol's specification).
-const SMITHY_PROTOCOL_HEADER: &str = "smithy-protocol";
-const RPC_V2_CBOR: &str = "rpc-v2-cbor";
+///
+/// `pub(super)` because the ERROR ENVELOPE of that route answers a refusal of its own — a
+/// request it cannot frame — and such an answer names the route it travels on exactly as every
+/// other answer of it does (`super::cbor_error_envelope`).
+pub(super) const SMITHY_PROTOCOL_HEADER: &str = "smithy-protocol";
+pub(super) const RPC_V2_CBOR: &str = "rpc-v2-cbor";
+
+/// Whether `req` is a call on the Smithy RPC v2 CBOR route: the one marker that protocol's
+/// specification names it by, read as the ONE reading of that header in this service
+/// ([`names_a_protocol`], which asks the same question of the same header).
+pub(super) fn is_a_cbor_call(req: &RtRequest) -> bool {
+    req.headers()
+        .get(SMITHY_PROTOCOL_HEADER)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(RPC_V2_CBOR))
+}
+
+/// The two path steps the CBOR route addresses a call with: "every request is
+/// `POST /service/{ServiceName}/operation/{OperationName}`" (that protocol's specification).
+const CBOR_ROUTE_SERVICE_STEP: &str = "/service/";
+const CBOR_ROUTE_OPERATION_STEP: &str = "/operation/";
+
+/// Whether `req` is a CBOR-route call addressed to a Smithy service OTHER than `shape_name`.
+///
+/// This route names the SERVICE in the path beside the operation, so the path addresses one
+/// service's surface: a request naming another service's shape names no operation of THIS
+/// service, whatever operation the rest of the path spells, and is as unrouted here as a
+/// request naming an operation this service does not have. The framework's own routing key is
+/// the operation step alone (`aws_smithy_schema_server::rpc::routing_key_from_path`), which is
+/// why the service step is read here.
+///
+/// `false` for a call in either of this service's other protocols, whose requests carry no such
+/// path, and for a path that does not spell the two steps at all — the framework's own key
+/// resolution already refuses that, and this answers only the question it does not ask.
+pub(super) fn names_another_service(req: &RtRequest, shape_name: &str) -> bool {
+    if !is_a_cbor_call(req) {
+        return false;
+    }
+    let path = req.uri().split('?').next().unwrap_or_default();
+    let Some(addressed) = path.strip_prefix(CBOR_ROUTE_SERVICE_STEP) else {
+        return false;
+    };
+    addressed
+        .split_once(CBOR_ROUTE_OPERATION_STEP)
+        .is_some_and(|(named, _)| named != shape_name)
+}
 
 /// The header an `awsJson` client names the operation in, which is what names that protocol on
 /// a request to this service, and the media-type prefix its body carries.
@@ -219,15 +266,34 @@ pub fn naming_the_request(answered: RtResponse) -> RtResponse {
     service_common::query_error_envelope::named_request(answered).0
 }
 
+/// The same report for an answer whose request id was decided BEFORE it was served: the
+/// `<RequestId>` of the `awsQuery` error envelope and the header, both stating `request_id`
+/// (`service_common::query_error_envelope::named_request_under`).
+///
+/// One answer of this service carries its request id in the WORDS of a refusal as well — the
+/// backend trailer CloudWatch closes a metric-math expression refusal with — so the id cannot
+/// be minted as that answer is rendered: it is decided before the walk begins
+/// ([`ReportingTheRequestId`]) and read by the handler that states it
+/// (`service_common::query_error_envelope::served_request_id`). This is what reports that same
+/// id, so the message, the envelope and the header of one answer can never name different ids.
+fn naming_the_request_under(answered: RtResponse, request_id: &str) -> RtResponse {
+    service_common::query_error_envelope::named_request_under(answered, request_id)
+}
+
 /// One operation, served so that whatever failure it answers names the request it answered —
 /// the `<RequestId>` of the `awsQuery` error envelope and the header AWS reports the same id
-/// in (`service_common::query_error_envelope::with_request_id`).
+/// in ([`naming_the_request_under`]).
 ///
 /// It re-implements nothing: the wrapped operation is the one this service would have served
 /// anyway, and only the rendered answer is completed on the way out. Wrapped around each
 /// operation because a MODELLED error and a constraint refusal are both rendered inside the
 /// framework's per-request sequence, which no definition-level renderer sees; the failures no
 /// operation produced are completed by the same writer wrapped around the definition.
+///
+/// The id itself is decided as this wrapper is entered rather than as the answer is rendered,
+/// because one refusal of this service states it in its own WORDS and so has to read it while
+/// the handler is building them
+/// (`service_common::query_error_envelope::served_request_id`).
 #[derive(Debug)]
 pub struct ReportingTheRequestId<O> {
     operation: O,
@@ -250,10 +316,13 @@ where
         req: &'r RtRequest,
         ctx: &'r OperationContext<'r>,
     ) -> BoxFuture<'r, RtResponse> {
-        Box::pin(async move {
-            let answered = self.operation.run(svc, req, ctx).await;
-            naming_the_request(answered)
-        })
+        // The id is decided HERE, before the wrapped operation runs, rather than as its answer
+        // is rendered: a refusal whose own words state the request id has to be able to read
+        // it while they are being built, and the answer is then reported under that very id.
+        Box::pin(service_common::query_error_envelope::answered_under_one_request_id(
+            self.operation.run(svc, req, ctx),
+            naming_the_request_under,
+        ))
     }
 
     /// The wrapped operation's modelled auth schemes: wrapping an operation must not change

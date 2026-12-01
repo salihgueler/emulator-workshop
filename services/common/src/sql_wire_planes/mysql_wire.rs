@@ -251,7 +251,8 @@ async fn serve_login(
         login.user.clone(),
         database,
         connection_id,
-    );
+    )
+    .with_optimistic(context.optimistic());
     let deprecate_eof = capabilities & CLIENT_DEPRECATE_EOF != 0;
     write_ok(&mut conn, sequence.wrapping_add(1), &session, 0, 0).await?;
 
@@ -646,8 +647,14 @@ fn statement_error(kind: EngineErrorKind) -> (u16, &'static str) {
     match kind {
         EngineErrorKind::Syntax => (1064, "42000"),
         EngineErrorKind::UndefinedObject => (1146, "42S02"),
+        // `ER_PARSE_ERROR`: a type this server does not have is a declaration it
+        // cannot read, which is how MySQL reports one.
+        EngineErrorKind::UndefinedType => (1064, "42000"),
         // `ER_TABLE_EXISTS_ERROR`: an object of that name is already there.
         EngineErrorKind::DuplicateObject => (1050, "42S01"),
+        // `ER_CANNOT_USER`: the account the statement named is not one this
+        // server holds.
+        EngineErrorKind::UndefinedPrincipal => (1396, "HY000"),
         EngineErrorKind::UniqueViolation => (1062, "23000"),
         EngineErrorKind::NotNullViolation => (1048, "23000"),
         EngineErrorKind::CheckViolation => (3819, "HY000"),
@@ -661,6 +668,10 @@ fn statement_error(kind: EngineErrorKind) -> (u16, &'static str) {
         // `ER_NOT_SUPPORTED_YET`.
         EngineErrorKind::FeatureNotSupported => (1235, "42000"),
         EngineErrorKind::InsufficientPrivilege => (1227, "42000"),
+        // `ER_LOCK_DEADLOCK`, whose SQLSTATE is the standard's serialization
+        // failure: the condition a transaction that cannot stand beside the ones
+        // that already have is rolled back under, and the one a client retries.
+        EngineErrorKind::SerializationFailure => (1213, "40001"),
     }
 }
 
@@ -741,7 +752,12 @@ fn status_flags(session: &Session) -> u16 {
     flags
 }
 
-/// Write one packet: its length, its sequence id and its payload.
+/// Write one packet: its length, its sequence id and its payload — as ONE write.
+///
+/// A client reads a packet's four-byte header before it reads the payload, so a write
+/// that carries only the header leaves it waiting for a second segment the kernel holds
+/// back until the first is acknowledged (Nagle against the client's delayed
+/// acknowledgement), which adds tens of milliseconds to every packet.
 async fn write_packet(
     conn: &mut ::emulator_server::ListenerConn,
     sequence: u8,
@@ -754,9 +770,11 @@ async fn write_packet(
         ));
     }
     let length = u32::try_from(length).unwrap_or_default().to_le_bytes();
-    conn.write_all(length.get(..3).unwrap_or_default()).await?;
-    conn.write_all(&[sequence]).await?;
-    conn.write_all(payload).await
+    let mut packet = Vec::with_capacity(payload.len() + 4);
+    packet.extend_from_slice(length.get(..3).unwrap_or_default());
+    packet.push(sequence);
+    packet.extend_from_slice(payload);
+    conn.write_all(&packet).await
 }
 
 /// Read one packet: its sequence id and its payload, or `None` at end of

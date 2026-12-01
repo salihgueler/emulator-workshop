@@ -315,6 +315,15 @@ pub struct IntegrationRecord {
     /// ([`IntegrationRecord::materialize_due_transitions`]). `None` once it is in a status
     /// the clock owes nothing after.
     pub status_due_ms: Option<i64>,
+    /// The `host[:port]` this emulator answers on, as the create that minted this integration
+    /// resolved it ([`emulator_authority`]), and `None` for an emulator that is served on no
+    /// address of its own.
+    ///
+    /// The two endpoints a read reports are addresses a CLIENT DIALS, so they have to lead
+    /// back to this process ([`opensearch_resource_endpoint`]). The address is resolved ONCE,
+    /// by the create, and stored: an endpoint a client keeps does not move between two reads
+    /// of one integration.
+    pub announced_authority: Option<String>,
 }
 
 impl IntegrationRecord {
@@ -329,6 +338,7 @@ impl IntegrationRecord {
         config: &crate::ops::types::OpenSearchResourceConfig,
         created_at_ms: i64,
         creation_seq: u64,
+        announced_authority: Option<String>,
     ) -> Self {
         Self {
             name: name.to_string(),
@@ -343,6 +353,7 @@ impl IntegrationRecord {
             created_at_ms,
             creation_seq,
             status_due_ms: Some(created_at_ms.saturating_add(INTEGRATION_PROVISIONING_DELAY_MS)),
+            announced_authority,
         }
     }
 
@@ -418,8 +429,87 @@ impl IntegrationRecord {
         ::engine::emulator_arn(
             OPENSEARCH_SERVERLESS_SERVICE,
             &self.region,
-            &format!("collection/{}{}", self.name, COLLECTION_SUFFIX),
+            &self.collection_resource(),
         )
+    }
+
+    /// The RESOURCE part of this integration's collection ARN: `collection/{name}`, the form
+    /// OpenSearch Serverless names a collection by, over the collection's own name
+    /// ([`Self::collection_name`]).
+    fn collection_resource(&self) -> String {
+        format!("collection/{}", self.collection_name())
+    }
+
+    /// The name of the serverless collection this integration's setup created, after the
+    /// integration it belongs to. The ONE derivation of it, read by the ARN and by the
+    /// endpoint, so neither can name a second collection.
+    fn collection_name(&self) -> String {
+        format!("{}{}", self.name, COLLECTION_SUFFIX)
+    }
+
+    /// `OpenSearchCollection$collectionEndpoint` — "The endpoint of the collection", which is
+    /// where a client queries the indexes the integration's dashboards read.
+    ///
+    /// The collection the setup created lives in the Region the integration was created in, so
+    /// its endpoint is its own name in that Region's OpenSearch Serverless endpoint zone
+    /// ([`opensearch_resource_endpoint`]).
+    pub fn collection_endpoint(&self) -> String {
+        opensearch_resource_endpoint(
+            COLLECTION_RESOURCE,
+            &self.published_resource_host(COLLECTION_RESOURCE),
+            self.announced_authority.as_deref(),
+        )
+    }
+
+    /// `OpenSearchApplication$applicationEndpoint` — "The endpoint of the application": the
+    /// address a viewer opens the vended logs dashboards this integration's application hosts
+    /// at.
+    ///
+    /// The application is the one the create named or the one the setup created for it
+    /// ([`Self::application_id`]), so the endpoint is that application's own id in the Region
+    /// the application lives in — the Region an existing application's ARN names, and the
+    /// integration's own for one the setup created ([`Self::application_region`]).
+    pub fn application_endpoint(&self) -> String {
+        opensearch_resource_endpoint(
+            APPLICATION_RESOURCE,
+            &self.published_resource_host(APPLICATION_RESOURCE),
+            self.announced_authority.as_deref(),
+        )
+    }
+
+    /// The host AWS itself publishes the resource of kind `kind` of this integration at: the
+    /// resource's own name in its service's regional endpoint zone
+    /// ([`aws_resource_endpoint_host`]).
+    ///
+    /// It is what the announced endpoint carries and what the plane serving that endpoint reads
+    /// a request's resource back from ([`integration_resource_path`]), so one derivation names
+    /// the resource on both sides. A kind this family publishes no endpoint for names the
+    /// APPLICATION's host, because the application is the resource an integration is addressed
+    /// through — but no caller reaches that branch: the only kinds addressed are the two a read
+    /// reports ([`addressed_integration_resource`]).
+    pub fn published_resource_host(&self, kind: &str) -> String {
+        if kind == COLLECTION_RESOURCE {
+            return aws_resource_endpoint_host(
+                &self.collection_name(),
+                &self.region,
+                OPENSEARCH_SERVERLESS_SERVICE,
+            );
+        }
+        aws_resource_endpoint_host(
+            &self.application_id(),
+            self.application_region(),
+            OPENSEARCH_SERVICE,
+        )
+    }
+
+    /// The Region this integration's OpenSearch Service application lives in: the one the ARN
+    /// of an existing application names, and the integration's own Region for an application
+    /// the setup created there.
+    fn application_region(&self) -> &str {
+        self.existing_application_arn
+            .as_deref()
+            .and_then(arn_region)
+            .unwrap_or(&self.region)
     }
 
     /// `OpenSearchWorkspace$workspaceId` — the workspace the setup created for this
@@ -438,7 +528,7 @@ impl IntegrationRecord {
     /// a resource whose status says everything there is to say about it has none to add — so
     /// the member is reported EMPTY rather than omitted, which is what the service answers
     /// for every resource of an integration it set up.
-    pub(super) fn resource_status(&self) -> crate::ops::types::OpenSearchResourceStatus {
+    pub fn resource_status(&self) -> crate::ops::types::OpenSearchResourceStatus {
         let status = match self.status.as_str() {
             INTEGRATION_STATUS_ACTIVE => OPENSEARCH_RESOURCE_STATUS_ACTIVE,
             INTEGRATION_STATUS_PROVISIONING => OPENSEARCH_RESOURCE_STATUS_NOT_FOUND,
@@ -454,12 +544,13 @@ impl IntegrationRecord {
     /// OpenSearch Service resources such as the collection, the workspace, and policies" —
     /// which is what `GetIntegration` reports.
     ///
-    /// Every name, id and ARN here is derived from the integration itself, so two reads of
-    /// one integration report the same resources. No endpoint is reported: this emulator
-    /// stands up no OpenSearch Service collection or application, so there is no host a
-    /// client could reach, and `applicationEndpoint` / `collectionEndpoint` are left absent
-    /// rather than filled with one nothing answers on. The status MESSAGE is reported on
-    /// every one of them ([`Self::resource_status`]).
+    /// Every name, id, ARN and ENDPOINT here is derived from the integration itself, so two
+    /// reads of one integration report the same resources. The endpoints of the two resources
+    /// a client addresses — the application that hosts the dashboards and the collection they
+    /// query — are reported beside those resources' ARNs and ids, because an endpoint is part
+    /// of the identity the setup assigns a resource; whether the resource is there YET is what
+    /// its `status` says ([`Self::resource_status`]), and that status is also where the status
+    /// MESSAGE is reported.
     pub fn details(&self) -> crate::ops::types::IntegrationDetails {
         let status = self.resource_status();
         crate::ops::types::IntegrationDetails::openSearchIntegrationDetails(
@@ -469,13 +560,13 @@ impl IntegrationRecord {
                     status: Some(status.clone()),
                 }),
                 application: Some(crate::ops::types::OpenSearchApplication {
-                    application_endpoint: None,
+                    application_endpoint: Some(self.application_endpoint()),
                     application_arn: Some(self.application_arn()),
                     application_id: Some(self.application_id()),
                     status: Some(status.clone()),
                 }),
                 collection: Some(crate::ops::types::OpenSearchCollection {
-                    collection_endpoint: None,
+                    collection_endpoint: Some(self.collection_endpoint()),
                     collection_arn: Some(self.collection_arn()),
                     status: Some(status.clone()),
                 }),
@@ -504,6 +595,166 @@ impl IntegrationRecord {
     }
 }
 
+/// Where a client reaches the OpenSearch Service resource of kind `kind` that an integration's
+/// setup created, published at `published_host` ([`aws_resource_endpoint_host`]).
+///
+/// An endpoint is not a label a caller reads back: it is an address the caller then DIALS —
+/// "the documented next step after the integration is created" — so it has to lead back to
+/// THIS process. The address is therefore the `host[:port]` this emulator answers on
+/// (`announced_authority`, resolved by the create through [`emulator_authority`]) followed by
+/// the path this service SERVES that resource at ([`integration_resource_path`]), which is
+/// where a client on the machine this emulator runs on can carry what it cannot carry in the
+/// host.
+///
+/// THE FORM is the one both endpoint members' `@pattern` admits — `^https://[\.\-_/#:A-Za-z0-9]+\.com$`
+/// (`smithy_query(query="shape",shape="OpenSearchCollectionEndpoint")`), which is also what
+/// `OpenSearchApplicationEndpoint` carries: the expression ends the whole value in the endpoint
+/// zone AWS publishes its own endpoints in ([`aws_endpoint_zone`]), so the resource's published
+/// host stands at the END of the value — as the path segment naming the resource when there is
+/// an address of this emulator's to put in front of it, and as the host itself for an emulator
+/// with no address the member can carry ([`endpoint_member_admits`]), which has none to
+/// announce.
+fn opensearch_resource_endpoint(
+    kind: &str,
+    published_host: &str,
+    announced_authority: Option<&str>,
+) -> String {
+    match announced_authority.filter(|authority| endpoint_member_admits(authority)) {
+        Some(authority) => format!(
+            "https://{authority}{}",
+            integration_resource_path(kind, published_host)
+        ),
+        None => format!("https://{published_host}"),
+    }
+}
+
+/// The path segment naming THIS service's integration-resource plane, under the reserved
+/// namespace every plane this emulator serves on its own endpoint sits beneath
+/// (`::service_common::data_plane_addressing::EMULATOR_PATH_NAMESPACE`): this service's own
+/// name and the service whose resources it addresses, so neither OpenSearch Service's own
+/// application plane nor OpenSearch Serverless's own collection plane can claim a path of this
+/// one, however a resource is named.
+pub const INTEGRATION_PLANE_SEGMENT: &str = "logs-opensearch";
+
+/// The two resources of an integration a client ADDRESSES, spelled as the members a read
+/// reports them under (`OpenSearchIntegrationDetails$application` and `$collection`).
+pub const APPLICATION_RESOURCE: &str = "application";
+/// See [`APPLICATION_RESOURCE`].
+pub const COLLECTION_RESOURCE: &str = "collection";
+
+/// The path the resource of kind `kind` published at `published_host` is SERVED at on this
+/// emulator's own endpoint: `/_aws/logs-opensearch/<kind>/<published host>`.
+///
+/// Shared by the endpoint a read announces ([`opensearch_resource_endpoint`]) and by the plane
+/// that answers it ([`crate::service::integration_endpoints`]), so the address this service
+/// publishes is the address it serves. The published host is ONE path segment: it is a host
+/// name, which carries no `/`.
+pub fn integration_resource_path(kind: &str, published_host: &str) -> String {
+    format!(
+        "/{}/{INTEGRATION_PLANE_SEGMENT}/{kind}/{published_host}",
+        ::service_common::data_plane_addressing::EMULATOR_PATH_NAMESPACE
+    )
+}
+
+/// What an announced path ADDRESSES: the kind of resource, the published host naming it, and
+/// the route beneath that resource's endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressedIntegrationResource {
+    /// [`APPLICATION_RESOURCE`] or [`COLLECTION_RESOURCE`].
+    pub kind: String,
+    /// The host the resource is published at, which is the segment that names it.
+    pub published_host: String,
+    /// The route the request asked for beneath the endpoint; `/` for the endpoint itself.
+    pub route: String,
+}
+
+/// The resource `path` addresses, and `None` for a path that is no endpoint this service
+/// announces.
+///
+/// The inverse of [`integration_resource_path`], read through the shared addressing module, so
+/// a URL this service published resolves back to the resource behind it. Only the two kinds a
+/// read reports an endpoint for are addressed here; a path naming anything else is this
+/// plane's for no resource at all.
+pub fn addressed_integration_resource(path: &str) -> Option<AddressedIntegrationResource> {
+    use ::service_common::data_plane_addressing::{first_segment, EMULATOR_PATH_NAMESPACE};
+    let (namespace, rest) = first_segment(path)?;
+    if namespace != EMULATOR_PATH_NAMESPACE {
+        return None;
+    }
+    let (plane, rest) = first_segment(rest)?;
+    if plane != INTEGRATION_PLANE_SEGMENT {
+        return None;
+    }
+    let (kind, rest) = first_segment(rest)?;
+    if kind != APPLICATION_RESOURCE && kind != COLLECTION_RESOURCE {
+        return None;
+    }
+    let (published_host, route) = first_segment(rest)?;
+    (!published_host.is_empty()).then(|| AddressedIntegrationResource {
+        kind: kind.to_string(),
+        published_host: published_host.to_string(),
+        route: route.to_string(),
+    })
+}
+
+/// Whether `authority` is a value these endpoint members can CARRY: every character of it is one
+/// their `@pattern` admits (`[\.\-_/#:A-Za-z0-9]`).
+///
+/// A bracketed IPv6 authority is not — `[` and `]` are outside that class — so an emulator
+/// reached at one has no address it can announce HERE, and the resource's published host stands
+/// instead ([`opensearch_resource_endpoint`]), exactly as it does for an emulator served on no
+/// address at all. A value outside the member's own constraint is not an address a client could
+/// use either: a validating SDK rejects it before it ever dials.
+fn endpoint_member_admits(authority: &str) -> bool {
+    !authority.is_empty()
+        && authority
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".-_/#:".contains(character))
+}
+
+/// The host AWS itself publishes the resource `resource` of `service` at in `region`: the
+/// resource's own name as the first label of its service's regional endpoint host. It names
+/// the resource and the Region the resource lives in, and it is what the announced endpoint
+/// carries ([`opensearch_resource_endpoint`]).
+///
+/// The name is folded to ONE DNS label through the shared reading of that
+/// ([`::service_common::data_plane_addressing::dns_label`]), because an integration's name may
+/// carry characters a host label does not (`IntegrationName`'s pattern admits `/` and `#`) and
+/// a resource name is what distinguishes one integration's endpoints from another's.
+fn aws_resource_endpoint_host(resource: &str, region: &str, service: &str) -> String {
+    format!(
+        "{}.{region}.{service}.{}",
+        ::service_common::data_plane_addressing::dns_label(resource),
+        aws_endpoint_zone()
+    )
+}
+
+/// The address this emulator answers on for the client that made this request: the emulator's
+/// own endpoint the request reached, else the address this process is served on, and `None` for
+/// a request that addressed one of AWS's own hosts on an emulator served on no address at all
+/// — which has none of its own to announce.
+///
+/// The tree's one reading of that question
+/// (`::service_common::data_plane_addressing::reached_emulator_endpoint` /
+/// `served_endpoint_authority`), so what this service announces is the address every other
+/// service announces.
+pub fn emulator_authority(
+    parts: &::http::request::Parts,
+    served_base: &str,
+) -> Option<String> {
+    ::service_common::data_plane_addressing::reached_emulator_endpoint_of_parts(parts).or_else(
+        || ::service_common::data_plane_addressing::served_endpoint_authority(served_base),
+    )
+}
+
+/// The DNS zone AWS publishes its own endpoints in, without the leading dot the shared list of
+/// those zones carries: its first entry, the commercial partition's `dnsSuffix` — the
+/// partition every ARN this emulator mints names. Read off that list rather than spelled again
+/// here, so this service states one zone with every other reader of it.
+fn aws_endpoint_zone() -> &'static str {
+    ::service_common::data_plane_addressing::AWS_ENDPOINT_DNS_SUFFIXES[0].trim_start_matches('.')
+}
+
 /// The `OpenSearchResourceStatus$statusMessage` of a resource whose status needs nothing
 /// added to it: the member is "a message with additional information about the status", and
 /// there is none for a resource the setup simply created, so the message is EMPTY. It is
@@ -517,14 +768,89 @@ pub const NO_STATUS_MESSAGE: &str = "";
 /// ([`short_arn_message`]) rather than a complaint about parsing.
 pub const MIN_ARN_CHARS: usize = 20;
 
+/// The characters an ARN may be long at most, the second half of the length bound an
+/// `Arn`-typed member is held to. RECORDED behavior, like the minimum beside it: the Smithy
+/// model carries no constraint trait on `Arn`, and the constraint set this service's refusals
+/// state for one names this maximum ([`arn_constraint_set`]).
+pub const MAX_ARN_CHARS: usize = 2048;
+
+/// The expression an `Arn`-typed member must satisfy, as the SERVICE publishes it in a
+/// refusal: the characters an ARN is written in, with the trailing `*` a wildcard ARN ends
+/// with.
+///
+/// Stated UNANCHORED, which is the form this service's pattern-rendering rule states for a
+/// published expression (see `requirement` in `crate::service`), and the ONE definition the
+/// refusal's text and the check itself both read — so the constraint a request is held to
+/// cannot drift from the constraint the refusal states. RECORDED behavior: the model declares
+/// no `@pattern` on `Arn`.
+pub const ARN_PATTERN: &str = r"[\w#+=/:,.@-]*\*?";
+
+/// [`ARN_PATTERN`] compiled once, ANCHORED: a `@pattern` is a requirement of the whole value,
+/// so what the published expression admits is a value it matches end to end.
+static ARN_EXPRESSION: std::sync::LazyLock<::regex::Regex> = std::sync::LazyLock::new(|| {
+    ::regex::Regex::new(&format!("^(?:{ARN_PATTERN})$"))
+        .expect("the published Arn expression compiles")
+});
+
+/// The whole constraint set this service holds an `Arn`-typed member to, as the requirement
+/// sentences a clause states them in: the maximum length, the minimum length and the
+/// expression, in that order.
+///
+/// THE ORDER is AWS's own for this member's set, and the sentences are the shared ones every
+/// constraint of that class is worded with
+/// ([`::service_common::validation_message::requirement`]), so a clause here cannot word a
+/// bound differently from one the validating walk raised. The SET is what a clause at a
+/// COLLECTION of ARNs states ([`arn_element_set`]) — a collection's clause states what its
+/// elements have to satisfy, not what one element happened to break — while a clause at a
+/// single ARN states the one constraint that value failed ([`arn_requirement`]).
+pub fn arn_constraint_set() -> Vec<String> {
+    use ::aws_smithy_schema_server::constraints::ViolationKind;
+    use ::service_common::validation_message::requirement;
+    vec![
+        requirement(ViolationKind::MaxLength(as_bound(MAX_ARN_CHARS))),
+        requirement(ViolationKind::MinLength(as_bound(MIN_ARN_CHARS))),
+        requirement(ViolationKind::Pattern(ARN_PATTERN.to_string())),
+    ]
+}
+
+/// A character count as a `@length` bound is stated, which is how the sentence for it is
+/// rendered.
+fn as_bound(characters: usize) -> i64 {
+    i64::try_from(characters).unwrap_or(i64::MAX)
+}
+
+/// The requirement the value of an `Arn`-typed member FAILED — the first one of
+/// [`arn_constraint_set`] it breaks, which is the single requirement a clause at that member
+/// states — or `None` for a value inside every constraint of the set.
+pub fn arn_requirement(value: &str) -> Option<String> {
+    use ::aws_smithy_schema_server::constraints::ViolationKind;
+    use ::service_common::validation_message::requirement;
+    let characters = value.chars().count();
+    if characters > MAX_ARN_CHARS {
+        return Some(requirement(ViolationKind::MaxLength(as_bound(
+            MAX_ARN_CHARS,
+        ))));
+    }
+    if characters < MIN_ARN_CHARS {
+        return Some(requirement(ViolationKind::MinLength(as_bound(
+            MIN_ARN_CHARS,
+        ))));
+    }
+    (!ARN_EXPRESSION.is_match(value))
+        .then(|| requirement(ViolationKind::Pattern(ARN_PATTERN.to_string())))
+}
+
 /// The refusal for an ARN-typed member shorter than the [`MIN_ARN_CHARS`] an ARN takes:
 /// the one-violation constraint clause naming the member and that minimum, which is what
 /// tooling reading a refusal parses out of it. `None` for a value long enough to be an ARN.
 pub fn short_arn_message(member: &str, value: &str) -> Option<String> {
+    use ::aws_smithy_schema_server::constraints::ViolationKind;
     (value.chars().count() < MIN_ARN_CHARS).then(|| {
         validation_message(
             member,
-            &format!("Member must have length greater than or equal to {MIN_ARN_CHARS}"),
+            &::service_common::validation_message::requirement(ViolationKind::MinLength(
+                as_bound(MIN_ARN_CHARS),
+            )),
         )
     })
 }
@@ -633,36 +959,146 @@ pub fn integration_not_found_arn_message(arn: &str) -> String {
     format!("Integration not found: {arn}")
 }
 
-/// The refusal an operation of this family answers for an `integrationArn` it cannot resolve
-/// an S3 Table Integration from, or `None` when the account holds the one it names.
+/// The resource an INTEGRATION OF THIS SERVICE carries in its ARN:
+/// `integration:{integrationName}` — the resource `PutIntegration` establishes, `GetIntegration`
+/// reads and `DeleteIntegration` removes — under this service's own ARN vendor.
+const LOGS_INTEGRATION_RESOURCE_PREFIX: &str = "integration:";
+/// See [`LOGS_INTEGRATION_RESOURCE_PREFIX`].
+const LOGS_ARN_VENDOR: &str = "logs";
+
+/// The name of the integration OF THIS SERVICE that `arn` names, or `None` for an ARN of any
+/// other resource.
+fn logs_integration_name(arn: &str) -> Option<&str> {
+    let (service, resource) = arn_service_and_resource(arn)?;
+    if service != LOGS_ARN_VENDOR {
+        return None;
+    }
+    resource
+        .strip_prefix(LOGS_INTEGRATION_RESOURCE_PREFIX)
+        .filter(|name| !name.is_empty())
+}
+
+/// The refusal for an `integrationArn` that names an integration OF THIS SERVICE the account
+/// does not hold, or `None` for an ARN of another resource and for one naming an integration
+/// the account does hold.
 ///
-/// ONE ladder, shared by the associate and the reader so the two cannot disagree about which
-/// ARN names which integration, each rung worded as this service words it: a resource that
-/// is not an integration's is told the form one carries, another account's integration is
-/// told that access is not given across accounts, an ARN of another service, partition or
-/// Region is told it names no integration, and a handle the account holds nothing under is
-/// told the integration is not there.
+/// An ARN of this form names an INTEGRATION — the resource this service's own integration
+/// operations establish — so addressing one that was never created, or one that has been
+/// deleted, is being asked about a resource that does not exist rather than stating the member
+/// incorrectly: the NOT-FOUND class, worded as this service words a missing integration
+/// ([`integration_not_found_arn_message`]). An integration the account DOES hold under that
+/// name is a real resource of the wrong KIND for this family, which the resource-form rung
+/// states ([`not_an_s3_table_integration_arn_message`]).
+fn unheld_logs_integration_message<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
+    engine: &Eng,
+    arn: &str,
+) -> Option<String> {
+    let name = logs_integration_name(arn)?;
+    let held = super::service_state(engine)
+        .is_some_and(|state| state.lock().integrations.contains_key(name));
+    (!held).then(|| integration_not_found_arn_message(arn))
+}
+
+/// WHY an `integrationArn` resolved to no S3 Table Integration, which is what decides the
+/// CLASS the refusal travels under: an ARN that names no integration of this account is a
+/// parameter stated incorrectly, while one that IS such a handle and names an integration the
+/// account does not hold is a resource that does not exist ([`unresolved_integration`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnresolvedIntegration {
+    /// The ARN could name no integration this caller holds: another resource type, another
+    /// account, or another service, partition or Region.
+    Invalid(String),
+    /// The ARN is the handle of an integration this caller could hold, and the account holds
+    /// none under it.
+    NotFound(String),
+}
+
+impl UnresolvedIntegration {
+    /// The sentence this refusal states.
+    #[must_use]
+    pub fn message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::NotFound(message) => message,
+        }
+    }
+}
+
+/// The refusal for an `integrationArn` that could name NO S3 Table Integration of this
+/// account, whatever the account holds: a resource that is not an integration's is told the
+/// form one carries, another account's integration is told that access is not given across
+/// accounts, and an ARN of another service, partition or Region is told it names no
+/// integration. `None` for an ARN that IS such a handle — whether or not the account holds
+/// the integration it names.
 ///
-/// The value has already been read as an ARN by the caller
+/// The rungs that judge the VALUE, in one place, so every operation of this family reads an
+/// `integrationArn` the same way. The value has already been read as an ARN by the caller
 /// ([`malformed_arn_message`]), which is what the length and the parse are stated by.
-pub fn unresolved_integration_message<
+pub fn invalid_s3_table_integration_arn_message(region: &str, arn: &str) -> Option<String> {
+    not_an_s3_table_integration_arn_message(arn)
+        .or_else(|| cross_account_integration_message(arn))
+        .or_else(|| invalid_integration_arn_message(region, arn))
+}
+
+/// The refusal `ListSourcesForS3TableIntegration` answers for an `integrationArn` it cannot
+/// resolve an S3 Table Integration from, or `None` when the account holds the one it names.
+///
+/// This reader resolves ONE family — the S3 Table Integrations of the service that owns them,
+/// which is what its `integrationArn` names — so an ARN of any other resource is told the
+/// form an integration's carries ([`invalid_s3_table_integration_arn_message`]), including an
+/// ARN naming an integration of THIS service, which is a different resource and not a
+/// coarser-grained one. A handle of the right form the account holds nothing under is told the
+/// integration is not there.
+///
+/// Every rung of this reader's ladder travels under ONE class, the modelled
+/// `ValidationException`, which is RECORDED for this operation rather than derived from the
+/// rung: fixture `logs-b2-lookup-tables-and-integrations` step `task#6` answers an ARN of this
+/// service's own `integration:` resource `400 ValidationException` with the resource-form
+/// sentence, and fixture `logs-s3table-integration-not-found-workflow` step `task#2` answers a
+/// well-formed handle the account holds nothing under `400 ValidationException` with
+/// [`integration_not_found_arn_message`]. The associate words its own classes
+/// ([`unresolved_integration`]).
+pub fn unresolved_s3_table_integration_message<
     Eng: ::std::marker::Send + ::std::marker::Sync + 'static,
 >(
     engine: &Eng,
     region: &str,
     arn: &str,
 ) -> Option<String> {
-    if let Some(message) = not_an_s3_table_integration_arn_message(arn) {
-        return Some(message);
+    invalid_s3_table_integration_arn_message(region, arn).or_else(|| {
+        (!holds_s3_table_integration(engine, region, arn))
+            .then(|| integration_not_found_arn_message(arn))
+    })
+}
+
+/// The refusal `AssociateSourceToS3TableIntegration` answers for an `integrationArn` it cannot
+/// resolve an S3 Table Integration from, or `None` when the account holds the one it names.
+///
+/// The rungs are the reader's ([`unresolved_s3_table_integration_message`]) plus the one the
+/// associate has of its own: an integration of THIS service's own that the account does not
+/// hold is told the integration is not there. Each rung is worded as this service words it.
+///
+/// The rungs that say an INTEGRATION is not there are the NOT-FOUND class and the rest are the
+/// parameter-validity one: an ARN that names an integration — of either family this service
+/// resolves one from — is addressing a resource, and an account that holds none under it is
+/// being asked about one that does not exist, which is the class `ResourceNotFoundException`
+/// ("the specified resource does not exist") carries and which every operation of this family
+/// models. An ARN that could name no integration at all states the member incorrectly.
+///
+/// The value has already been read as an ARN by the caller
+/// ([`malformed_arn_message`]), which is what the length and the parse are stated by.
+pub fn unresolved_integration<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
+    engine: &Eng,
+    region: &str,
+    arn: &str,
+) -> Option<UnresolvedIntegration> {
+    if let Some(message) = unheld_logs_integration_message(engine, arn) {
+        return Some(UnresolvedIntegration::NotFound(message));
     }
-    if let Some(message) = cross_account_integration_message(arn) {
-        return Some(message);
-    }
-    if let Some(message) = invalid_integration_arn_message(region, arn) {
-        return Some(message);
+    if let Some(message) = invalid_s3_table_integration_arn_message(region, arn) {
+        return Some(UnresolvedIntegration::Invalid(message));
     }
     (!holds_s3_table_integration(engine, region, arn))
-        .then(|| integration_not_found_arn_message(arn))
+        .then(|| UnresolvedIntegration::NotFound(integration_not_found_arn_message(arn)))
 }
 
 /// The fixed sentences CloudWatch Logs refuses a data source whose NAME or whose TYPE
@@ -670,17 +1106,34 @@ pub fn unresolved_integration_message<
 /// variable part — nothing of the submitted value is reflected back.
 pub const DATA_SOURCE_NAME_MESSAGE: &str =
     "Source name must only contain letters, numbers, and underscores";
-/// See [`DATA_SOURCE_NAME_MESSAGE`].
+/// See [`DATA_SOURCE_NAME_MESSAGE`]. A data source TYPE is held to the LOWER-CASE spelling
+/// ([`is_data_source_type`]), which is what "letters" means for a type: the service states
+/// this one sentence for either fault.
 pub const DATA_SOURCE_TYPE_MESSAGE: &str =
     "Source type must only contain letters, numbers, and underscores";
 
-/// Whether `value` is spelled in the characters a data source's name and type are spelled
-/// in: letters, digits and underscores — the character set the names of this service's own
-/// data sources use (`amazon_vpc`, `aws_cloudtrail`).
+/// Whether `value` is spelled in the characters a data source's NAME is spelled in: letters,
+/// digits and underscores — the character set the names of this service's own data sources use
+/// (`amazon_vpc`, `aws_cloudtrail`).
 fn is_data_source_word(value: &str) -> bool {
     value
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Whether `value` is a data source TYPE: the same word characters, spelled in LOWER CASE.
+///
+/// A type is not a free label a caller picks the way a name is — it "categorizes logs by
+/// originating service and log type" (`DataSource`), and the types this service states for its
+/// own data sources are lower-case words (`flow`, beside the source names `amazon_vpc` and
+/// `aws_cloudtrail`). Recorded: one and the same type is associated when it is spelled in
+/// lower case and refused when the identical word is spelled in capitals — which is the
+/// spelling a vended-log `logType` uses (`APPLICATION_LOGS`), a different catalogue from this
+/// one.
+fn is_data_source_type(value: &str) -> bool {
+    value.chars().all(|character| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+    })
 }
 
 /// The refusal for a `dataSource` whose NAME carries anything but those characters
@@ -689,13 +1142,13 @@ pub fn invalid_data_source_name_message(name: &str) -> Option<&'static str> {
     (!is_data_source_word(name)).then_some(DATA_SOURCE_NAME_MESSAGE)
 }
 
-/// The refusal for a `dataSource` whose TYPE carries anything but those characters
-/// ([`DATA_SOURCE_TYPE_MESSAGE`]) — the same rule the name is held to, stated for the type.
-/// `None` for a type inside that set, and for a request that names no type at all
-/// ([`missing_data_source_type_message`] is what states that).
+/// The refusal for a `dataSource` whose TYPE is not spelled the way a data source type is
+/// ([`is_data_source_type`], [`DATA_SOURCE_TYPE_MESSAGE`]). `None` for a type that is, and for
+/// a request that names no type at all ([`missing_data_source_type_message`] is what states
+/// that).
 pub fn invalid_data_source_type_message(source_type: Option<&str>) -> Option<&'static str> {
     source_type
-        .filter(|source_type| !is_data_source_word(source_type))
+        .filter(|source_type| !is_data_source_type(source_type))
         .map(|_| DATA_SOURCE_TYPE_MESSAGE)
 }
 
@@ -750,20 +1203,18 @@ fn config_member_path(member: &str) -> String {
 
 /// The constraint set a clause states for the ELEMENTS of a list of ARNs: a collection's
 /// clause states what its elements have to satisfy rather than what one element happened to
-/// break, so the requirement is nested inside the element-set wrapper every service words
-/// one with.
+/// break, so the whole set is nested inside the element-set wrapper every service words one
+/// with.
 ///
-/// The set is the bound this service is KNOWN to hold an ARN member to — the characters an
-/// ARN takes at least ([`MIN_ARN_CHARS`]), which its recorded refusals state. No further
-/// requirement is stated: a bound nothing records is a bound this service would be inventing.
+/// The set is the one this service holds every `Arn`-typed member to ([`arn_constraint_set`]),
+/// in the order that function states it, so the requirements a list member's clause lists are
+/// the requirements a single ARN member is judged by one at a time.
 fn arn_element_set() -> String {
-    ::service_common::validation_message::element_set_requirement(&[format!(
-        "Member must have length greater than or equal to {MIN_ARN_CHARS}"
-    )])
+    ::service_common::validation_message::element_set_requirement(&arn_constraint_set())
 }
 
 /// The refusal for a `PutIntegration` configuration whose members break the constraints the
-/// SERVICE holds them to: the length an ARN takes on every `Arn`-typed member — an ARN
+/// SERVICE holds them to: the constraint set of an ARN on every `Arn`-typed member — an ARN
 /// member is a constrained string before it is a reference to a resource — and the retention
 /// bounds on `retentionDays`.
 ///
@@ -775,15 +1226,13 @@ fn arn_element_set() -> String {
 pub fn config_constraint_envelope(
     config: &crate::ops::types::OpenSearchResourceConfig,
 ) -> Option<String> {
-    let arn_length = format!("Member must have length greater than or equal to {MIN_ARN_CHARS}");
-    let short = |value: &str| value.chars().count() < MIN_ARN_CHARS;
     let mut refused: Vec<(&str, String)> = Vec::new();
     // `dashboardViewerPrincipals` is a LIST of ARNs: its clause states its ELEMENTS'
-    // constraint set, once however many of them failed it.
+    // constraint set, once however many of them failed however many of its constraints.
     if config
         .dashboard_viewer_principals
         .iter()
-        .any(|principal| short(principal))
+        .any(|principal| arn_requirement(principal).is_some())
     {
         refused.push(("dashboardViewerPrincipals", arn_element_set()));
     }
@@ -795,8 +1244,8 @@ pub fn config_constraint_envelope(
         ),
         ("kmsKeyArn", config.kms_key_arn.as_deref()),
     ] {
-        if value.is_some_and(short) {
-            refused.push((member, arn_length.clone()));
+        if let Some(requirement) = value.and_then(arn_requirement) {
+            refused.push((member, requirement));
         }
     }
     if let Some(requirement) = retention_days_requirement(config.retention_days) {

@@ -169,9 +169,24 @@ pub const MAX_RETAINED_STREAM_BYTES: i64 = 64 * 1024 * 1024;
 pub const EVENT_VERSION: &str = "1.1";
 
 /// `SequenceNumber` is a decimal string of 21..40 characters ("String contains
-/// numeric characters only"), so the monotonic counter is offset into the 21-digit
-/// range: every generated sequence number is exactly 21 digits.
-const SEQUENCE_NUMBER_BASE: u128 = 100_000_000_000_000_000_000;
+/// numeric characters only"), so every number this service issues is a 21-digit
+/// decimal: the FLOOR of that space is the smallest 21-digit number, and a value below
+/// it is not a number any stream of this service could have handed out.
+const SEQUENCE_NUMBER_SPACE_FLOOR: u128 = 100_000_000_000_000_000_000;
+
+/// How far above the floor of that space the monotonic counter starts.
+///
+/// A stream's numbering does not begin at the very bottom of the space it is drawn
+/// from, so the space keeps room BELOW the first number the service ever issues: a
+/// consumer that resumes a little earlier than a position it holds — one below a
+/// shard's own `StartingSequenceNumber`, say — still names a number of the issued form
+/// rather than falling out of the numbering altogether. Every issued number stays
+/// exactly 21 digits, since the headroom is orders of magnitude smaller than the space.
+const SEQUENCE_NUMBER_HEADROOM: u128 = 1_000_000_000;
+
+/// The number the counter's zeroth position renders as: offset into the 21-digit
+/// space, so every generated sequence number is exactly 21 digits.
+const SEQUENCE_NUMBER_BASE: u128 = SEQUENCE_NUMBER_SPACE_FLOOR + SEQUENCE_NUMBER_HEADROOM;
 
 /// The format version a shard-iterator token carries between its stream ARN and its
 /// opaque blob, as a DynamoDB Streams iterator does. It is the token FORMAT's
@@ -1147,25 +1162,37 @@ const STREAM_RESOURCE_STEP: &str = "/stream/";
 pub fn is_stream_arn(value: &str) -> bool {
     // `parse_of` is the one reader a service judges its OWN resource ARNs with: a
     // well-formed ARN whose vendor field is this namespace, in one call.
-    let Some(arn) = ::service_common::arn::parse_of(value, DYNAMODB_ARN_NAMESPACE) else {
-        return false;
-    };
-    let Some(resource) = arn
-        .resource
+    ::service_common::arn::parse_of(value, DYNAMODB_ARN_NAMESPACE)
+        .is_some_and(|arn| table_stream_resource(arn.resource).is_some())
+}
+
+/// The TABLE and the stream LABEL a stream ARN's RESOURCE FIELD names, and `None` for a
+/// resource field that names no one stream of one table.
+///
+/// A stream of a table is addressed by both halves of `table/<name>/stream/<label>`
+/// ([`STREAM_RESOURCE_STEP`]) — the label identifies one stream of that table, "the
+/// combination of … table name, StreamLabel is guaranteed to be unique"
+/// (`StreamDescription$StreamLabel`) — so a resource field that stops at the table, or
+/// carries a further `/` in either half, addresses something other than one stream of
+/// one table.
+///
+/// The reading [`is_stream_arn`] is written on, and the one THIS service's own
+/// identifiers are judged by, so another service holding a caller-supplied value to
+/// what it names reads it from here rather than keeping a second copy of the rule
+/// (`service-com-amazonaws-lambda-awsgirapiservice`'s `EventSourceArn` is held to it).
+#[must_use]
+pub fn table_stream_resource(resource: &str) -> Option<(&str, &str)> {
+    let named = resource
         .strip_prefix(TABLE_RESOURCE_TYPE)
-        .and_then(|rest| rest.strip_prefix('/'))
-    else {
-        return false;
-    };
-    let Some((table_name, stream_label)) = resource.split_once(STREAM_RESOURCE_STEP) else {
-        return false;
-    };
+        .and_then(|rest| rest.strip_prefix('/'))?;
+    let (table_name, stream_label) = named.split_once(STREAM_RESOURCE_STEP)?;
     // Both halves name one thing each: a resource field carrying a further `/` in
     // either of them addresses something other than a stream of a table.
-    !table_name.is_empty()
+    let names_one_each = !table_name.is_empty()
         && !table_name.contains('/')
         && !stream_label.is_empty()
-        && !stream_label.contains('/')
+        && !stream_label.contains('/');
+    names_one_each.then_some((table_name, stream_label))
 }
 
 /// What a request is refused with when a member that carries a stream ARN was given
@@ -1176,6 +1203,15 @@ pub fn is_stream_arn(value: &str) -> bool {
 /// identifier was expected, and echoes neither the value submitted nor the member it
 /// arrived in.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
+
+/// What a request is refused with when the member that carries a shard iterator does
+/// not name a position this service can read from — a token it never minted, or no
+/// token at all.
+///
+/// The same wholly fixed form as [`INVALID_STREAM_ARN`], naming the SHAPE the member
+/// targets (`ShardIterator`): an iterator is opaque, so there is nothing of the value
+/// to report and nothing about the position it would have named to disclose.
+pub const INVALID_SHARD_ITERATOR: &str = "Invalid ShardIterator";
 
 /// The ARN a stream of this table registered at `at` carries.
 fn stream_arn_at(registration: &StreamRegistration, at: SystemTime) -> String {
@@ -1224,6 +1260,23 @@ pub fn iso8601_label(at: SystemTime) -> String {
 #[must_use]
 pub fn format_sequence_number(n: u64) -> String {
     (SEQUENCE_NUMBER_BASE + u128::from(n)).to_string()
+}
+
+/// Whether `value` names a position in the numbering this service issues from.
+///
+/// Every sequence number it hands out is a 21-digit decimal
+/// ([`format_sequence_number`]), so a value whose magnitude is BELOW that space —
+/// fewer significant digits than the smallest number the numbering can produce — names
+/// no position in any shard of any stream, however it is padded. Leading zeros are not
+/// part of the value: the comparison is numeric.
+///
+/// A value INSIDE the space is a position, even one no record ever took and one earlier
+/// than the shard it is asked on still holds: where it lands is
+/// [`compare_sequence_numbers`]' business, not this predicate's.
+#[must_use]
+pub fn in_sequence_number_space(value: &str) -> bool {
+    compare_sequence_numbers(value, &SEQUENCE_NUMBER_SPACE_FLOOR.to_string())
+        != std::cmp::Ordering::Less
 }
 
 /// Compare two decimal sequence-number strings NUMERICALLY.

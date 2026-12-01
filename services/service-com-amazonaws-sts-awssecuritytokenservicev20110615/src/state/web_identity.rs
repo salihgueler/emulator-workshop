@@ -13,10 +13,11 @@
 //! Two kinds of issuer are resolvable without leaving this process, and they are the only
 //! kinds whose tokens can be federated:
 //!
-//! * a token this emulator ITSELF issued (the Amazon Cognito Identity
-//!   `GetOpenIdToken` / `GetOpenIdTokenForDeveloperIdentity` registry,
-//!   [`::service_common::web_identity_tokens`]), which is evidence of the issuance in place
-//!   of a signature; and
+//! * a token this emulator ITSELF issued ([`::service_common::web_identity_tokens`], the
+//!   registry every service that mints one records it in — the Amazon Cognito Identity
+//!   `GetOpenIdToken` / `GetOpenIdTokenForDeveloperIdentity` issuance, and the projected
+//!   service account token an Amazon EKS cluster's Kubernetes API server issues), which is
+//!   evidence of the issuance in place of a signature; and
 //! * a token signed by an issuer this emulator HOSTS — an Amazon Cognito user pool, which
 //!   publishes its key set in this same process ([`published_key_set`]) at the location the
 //!   token's own `iss` claim leads a verifier to — whose signature is therefore checked
@@ -24,12 +25,18 @@
 //!
 //! Every OTHER issuer publishes its key set at a URL outside the emulator, and the emulator
 //! makes no outbound connection to fetch one, so for such a token there is no verification
-//! key to be had — the one class AWS answers with the key-retrieval message.
+//! key to be had — the one class AWS answers with the key-retrieval message, whether or not
+//! the account registered a provider for that issuer: registering one does not make the key
+//! readable.
 //!
 //! Each class is refused with the fixed text AWS words for THAT class
 //! ([`TokenDefect::message`]), so a caller can tell a token nothing signed (never
 //! retryable, a security event) from a token whose signature did not check out from a
-//! provider whose keys could not be read (operational, retryable).
+//! provider whose keys could not be read (operational, retryable). What a refusal names is
+//! what the verification could establish about the TOKEN; the account's inventory of
+//! identity providers is not something this exchange reports back, so an issuer the account
+//! resolves no provider for is refused as a token the exchange could not validate rather
+//! than by naming that absence.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,10 +91,13 @@ const UNREADABLE_TOKEN_MESSAGE: &str =
 /// class is the token's own form, so the sentence names nothing of the request.
 const UNSIGNED_TOKEN_MESSAGE: &str = "We don't accept unsigned JWTs";
 
-/// How AWS words the refusal of a signed token whose signature does not check out against
-/// the key set its issuer publishes. Fixed text: a verifier that rejected a signature says
-/// no more than that it did, so the sentence names neither the key nor the claim that
-/// failed.
+/// How AWS words the refusal of a token verification material WAS available for and that it
+/// could not validate as a trusted issuance: a signature that does not check out against the
+/// key set its issuer publishes, and a token of an issuer the account resolves no identity
+/// provider for — which is the same answer, because an issuance no registered provider
+/// vouches for is not one the exchange validated. Fixed text: a verifier that refused a token
+/// says no more than that it did, so the sentence names neither the key nor the claim nor the
+/// issuer that failed.
 const UNVALIDATED_TOKEN_MESSAGE: &str =
     "The web identity token provided could not be validated. See the \
      AssumeRoleWithWebIdentity documentation for requirements.";
@@ -130,12 +140,11 @@ pub enum TokenDefect {
     /// The `iss` names a web identity issuer of the caller's OWN partition — the account's
     /// outbound federation issuer — whose tokens this exchange does not serve.
     StsIssued,
-    /// The `iss` names a provider the ACCOUNT has not registered, so there is no provider
-    /// whose keys or condition keys the token could be read against. Carries the issuer the
-    /// token claims.
-    UnregisteredIssuer(String),
-    /// The issuer's published key set was read, and the signature over the token's own bytes
-    /// does not check out against it.
+    /// Verification material for the token was available — the key set its issuer publishes
+    /// in this process, or this emulator's own record of having issued it — and it did not
+    /// establish a trusted issuance: the signature does not check out against that key set,
+    /// or the account resolves no identity provider for the issuer the token names, so
+    /// nothing vouches for the issuance.
     NotValidated,
     /// The verification key could not be retrieved, so whether the issuer signed the token
     /// is UNDECIDED — the issuer publishes its key set outside this emulator, or the key it
@@ -156,9 +165,6 @@ impl TokenDefect {
             ),
             Self::Unsigned => UNSIGNED_TOKEN_MESSAGE.to_string(),
             Self::StsIssued => STS_ISSUED_TOKEN_MESSAGE.to_string(),
-            Self::UnregisteredIssuer(issuer) => {
-                format!("No OpenIDConnect provider found in your account for {issuer}")
-            }
             Self::NotValidated => UNVALIDATED_TOKEN_MESSAGE.to_string(),
             Self::KeyUnretrievable => UNVERIFIABLE_TOKEN_MESSAGE.to_string(),
         }
@@ -265,6 +271,56 @@ pub fn condition_context(web_identity: &WebIdentity) -> Vec<(String, String)> {
     context
 }
 
+/// The WEB IDENTITY FEDERATION a record of a call made with the session this token mints
+/// names: the provider that issued the token, and the identity that token established.
+///
+/// The provider is the identifier that provider is KNOWN BY
+/// ([`super::web_identity_provider_name`]), the same spelling the condition keys are named
+/// after, and the attributes are the facts CloudTrail reports a federated session's identity
+/// by — the audience the token was issued for, the identity it names and the authentication
+/// methods it was issued under — each under the `<provider>:<claim>` key the exchange
+/// published it as ([`condition_context`]), so what an auditor reads off a record is what the
+/// trust-policy decision was taken over. The authentication methods are a LIST claim, so they
+/// are one attribute holding their JSON array, there being one string per key; a claim the
+/// token carried no value for contributes no attribute at all.
+#[must_use]
+pub fn recorded_federation(
+    web_identity: &WebIdentity,
+) -> ::service_common::management_events::RecordedWebIdentityFederation {
+    let provider = super::web_identity_provider_name(&web_identity.identity.issuer);
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    for (claim, value) in [
+        (AUDIENCE_CLAIM, web_identity.identity.audience.clone()),
+        (SUBJECT_CLAIM, web_identity.identity.subject.clone()),
+    ] {
+        if !value.is_empty() {
+            attributes.push((format!("{provider}:{claim}"), value));
+        }
+    }
+    if !web_identity.identity.authentication_methods.is_empty() {
+        attributes.push((
+            format!("{provider}:{AUTHENTICATION_METHODS_CLAIM}"),
+            json_array(&web_identity.identity.authentication_methods),
+        ));
+    }
+    ::service_common::management_events::RecordedWebIdentityFederation {
+        federated_provider: provider.to_string(),
+        attributes,
+    }
+}
+
+/// `values` as the text of a JSON array of strings, which is how a multi-valued claim is
+/// carried by a member that holds one string per key.
+fn json_array(values: &[String]) -> String {
+    ::serde_json::Value::Array(
+        values
+            .iter()
+            .map(|value| ::serde_json::Value::String(value.clone()))
+            .collect(),
+    )
+    .to_string()
+}
+
 /// The keys [`condition_context`] publishes, as the policy evaluator needs them: the keys
 /// whose absence from the context means the token carried no such value rather than this
 /// emulator not knowing the key.
@@ -302,10 +358,15 @@ fn scalar_values(value: &::serde_json::Value) -> Vec<String> {
 /// The identity `presented` stands for at `now`, or the class it is refused as.
 ///
 /// The order is the one a verifier applies, and each step is decided from what the step
-/// before it established:
+/// before it established. What a refusal NAMES is what the verification could establish
+/// about the token — never the account's inventory of providers, which is not something this
+/// exchange reports back:
 ///
 /// 1. a token THIS emulator issued resolves to the issuance it recorded — the evidence it
-///    holds in place of a signature, because it publishes no verification key of its own;
+///    holds in place of a signature, because it publishes no verification key of its own —
+///    and it is federated only while the ACCOUNT resolves an identity provider for the
+///    issuer it names, since an issuance no provider vouches for is not a validated one
+///    ([`TokenDefect::NotValidated`], step 6's rule);
 /// 2. a value that is not a compact JSON Web Token, or that carries no readable `exp` or
 ///    `iss`, is [`TokenDefect::Unreadable`];
 /// 3. a token whose `exp` has passed is [`TokenDefect::Expired`] — an expired token is
@@ -314,15 +375,18 @@ fn scalar_values(value: &::serde_json::Value) -> Vec<String> {
 ///    alone and so needs no provider;
 /// 5. a token the caller's OWN partition minted — one vended against the account's outbound
 ///    web identity issuer — is [`TokenDefect::StsIssued`], which this exchange does not
-///    serve, decided before the account's providers are consulted because no provider for
-///    that issuer can be registered;
-/// 6. a token whose issuer the account registered no provider for is
-///    [`TokenDefect::UnregisteredIssuer`]; and
-/// 7. a token of a registered issuer is verified against the key set that issuer publishes
-///    in this process, accepted when the signature checks out and otherwise refused as the
-///    signature having failed ([`TokenDefect::NotValidated`]) or as the key not being
-///    readable at all ([`TokenDefect::KeyUnretrievable`]), which are different answers to
-///    the caller.
+///    serve, decided before any key set is read because no provider for that issuer can be
+///    registered at all;
+/// 6. a token whose issuer publishes no key set in this process is
+///    [`TokenDefect::KeyUnretrievable`]: that key lives at the issuer's own endpoint, which
+///    nothing here reaches, so NOTHING was decided about the token — and that is the answer
+///    whether or not the account registered a provider for it, because registering one does
+///    not make the key readable; and
+/// 7. a token of an issuer this emulator hosts is verified against the key set that issuer
+///    publishes and accepted when the signature checks out AND the account resolves a
+///    provider for the issuer; a signature that does not check out and an issuer the account
+///    resolves no provider for are both [`TokenDefect::NotValidated`], the class of a token
+///    verification material was available for that did not establish a trusted issuance.
 pub fn resolve<Eng: Send + Sync + 'static>(
     engine: &Eng,
     presented: &str,
@@ -331,6 +395,18 @@ pub fn resolve<Eng: Send + Sync + 'static>(
     if let Some(issued) = super::issued_web_identity_tokens(engine)
         .and_then(|registry| registry.lock().issued(presented, now).cloned())
     {
+        // WHICH providers the account can federate is the account's own record, not the
+        // token's: an issuance this emulator made is exchanged only while the issuer it
+        // names is one the account resolves — the provider it registered for that issuer,
+        // or Amazon Cognito Identity's own, which every account resolves. So a token
+        // minted by an issuer this emulator hosts (an Amazon EKS cluster's Kubernetes API
+        // server) is federated once `iam:CreateOpenIDConnectProvider` registered that
+        // cluster's issuer, and refused as a token this exchange could not validate until it
+        // was — an issuance no registered provider vouches for is not a validated one, and
+        // the refusal says that rather than reporting the account's provider inventory.
+        if !registered_issuer(engine, &issued.issuer) {
+            return Err(TokenDefect::NotValidated);
+        }
         return Ok(WebIdentity {
             identity: issued,
             claims: ::serde_json::Map::new(),
@@ -361,24 +437,33 @@ pub fn resolve<Eng: Send + Sync + 'static>(
     }
     // A token the caller's OWN partition minted: web identity federation hosted inside the
     // partition is outbound only, so a JWT vended against the account's own issuer is not
-    // exchanged back here — and the caller is told that class rather than that the issuer is
-    // unregistered, which it cannot act on, because no provider for that issuer can be
-    // registered in the partition at all.
+    // exchanged back here — and the caller is told that class rather than that its token
+    // could not be validated, which it cannot act on, because no provider for that issuer
+    // can be registered in the partition at all.
     if partition_issued(engine, issuer) {
         return Err(TokenDefect::StsIssued);
-    }
-    if !registered_issuer(engine, issuer) {
-        return Err(TokenDefect::UnregisteredIssuer(issuer.to_string()));
     }
     let Some(key_set) = published_key_set(engine, issuer) else {
         // The issuer publishes its key set at its own endpoint, outside this emulator, and
         // nothing here can fetch it: the signature is unchecked, so the token must not be
         // federated — and the caller is told the key could not be retrieved rather than that
-        // its token was bad.
+        // its token was bad. Registering a provider for such an issuer does not make the key
+        // readable, so this is the answer whether or not the account registered one: the
+        // refusal reports what the verifier could establish, not the account's inventory.
         return Err(TokenDefect::KeyUnretrievable);
     };
     match jwt::verify(presented, &key_set) {
-        Ok(verified) => Ok(identity_of(&verified, expiry)),
+        Ok(verified) => {
+            // The signature checks out. What remains is whether the ACCOUNT trusts the
+            // issuer that made it: an issuer it resolves no identity provider for vouches
+            // for nothing here, so the token stands for no web identity — the same answer a
+            // signature that did not check out earns, because in both cases the material was
+            // read and did not establish a trusted issuance.
+            if !registered_issuer(engine, issuer) {
+                return Err(TokenDefect::NotValidated);
+            }
+            Ok(identity_of(&verified, expiry))
+        }
         // Both say the same thing to a caller: no key this issuer publishes signed this
         // token.
         Err(jwt::SignatureDefect::Invalid | jwt::SignatureDefect::UnknownKey) => {

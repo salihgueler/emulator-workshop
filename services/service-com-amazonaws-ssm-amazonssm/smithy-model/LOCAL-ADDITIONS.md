@@ -1,0 +1,117 @@
+# Local additions to the Smithy model snapshot
+
+`com-amazonaws-ssm-amazonssm.json` in this directory is a snapshot of the
+published Systems Manager model and is kept EXACTLY as shipped: it is a
+third-party artefact consumed at build time by `#[smithy_macros::smithy]`, so an
+edit there would be invisible to a reader of the crate's source and lost on the
+next refresh.
+
+What the live service enforces for some members is not what the snapshot
+declares: the `Filters` of the two Run Command history reads, and the attribute
+a node summary groups its counts by. Those shapes are declared in this crate's
+own source instead, from the small overlay model `local-additions.json` beside
+the snapshot, so the declaration is generated the same way every modelled shape
+is — one member list, one set of constraint traits, no hand-written schema or
+serializer. The same mechanism is used by
+`services/service-com-amazonaws-xray-awsxray`
+(`smithy-model/local-additions.json` +
+`src/ops/types/update_trace_segment_destination_types.rs`), by
+`services/service-com-amazonaws-ecrpublic-spencerfrontendservice` and by
+`services/service-com-amazonaws-connectcampaigns-amazonconnectcampaignservice`,
+whose overlay restates an operation input whose enforced constraint is not the
+published one.
+
+## `CommandFilter$key` — the value set the service accepts
+
+- **What AWS does**: `ListCommands` and `ListCommandInvocations` accept a filter
+  key naming the command itself or the managed node beside the five that name a
+  property of a command, and a request naming a key outside the type is refused
+  with the constraint clause `Member must satisfy enum value set: [CommandId,
+  DocumentName, ExecutionStage, InvokedBefore, InstanceId, InvokedAfter,
+  Status]` — the service's own statement of the values its filter-key type
+  admits.
+- **What the snapshot declares**: `com.amazonaws.ssm#CommandFilterKey` with
+  `InvokedAfter`, `InvokedBefore`, `Status`, `ExecutionStage` and `DocumentName`
+  only, so a request naming either identity would be refused as a value outside
+  the type — reported as a second validation error beside the fault the request
+  actually had — and the refusal of any other value would state a set short of
+  what the service admits.
+- **Where it is declared**: `src/ops/types/shared_types.rs` (`CommandFilter`,
+  the structure both listings carry, whose `key` targets the type) and
+  `src/ops/types/list_commands_types.rs` /
+  `src/ops/types/list_command_invocations_types.rs` (the two inputs that carry
+  the filter list, declared from the same overlay so the two reads can never
+  admit two different sets). What each key NARROWS BY is the store's own
+  (`src/state/commands.rs`: `CommandRecord::matches_filter` and
+  `matches_invocation_filter`); the ORDER a refusal states the set in is not a
+  property of the model and lives where every other value-set order of this
+  service does, in `src/service/refusal.rs`.
+
+## `CommandFilterList` — the length the service admits
+
+- **What AWS does**: a listing narrowed by one filter per key the type declares
+  is served, and the same key named twice is refused
+  `Cannot specify duplicate filter <key>` — so the longest filter list the
+  service takes is one entry per key, seven of them.
+- **What the snapshot declares**: `smithy.api#length` `1..5`, which refuses a
+  list the service serves.
+- **Where it is declared**: the two inputs above, through the overlay's
+  `CommandFilterList`. The one-filter-per-key rule the ceiling follows from is
+  the handlers' own (`src/state/node_filters.rs`'s
+  `duplicate_filter_key_rejection`, the service's one statement of that refusal,
+  applied in
+  both listings).
+
+## `NodeAggregator$AttributeName` — the value set the service accepts
+
+- **What AWS does**: `ListNodesSummary` groups its counts by a node attribute,
+  and the attributes it admits include the three a node's EXTENSIONS are
+  described by — `ExtensionStatus`, `ExtensionVersion` and `ExtensionId` —
+  beside the eight the snapshot declares. A request naming a value outside the
+  type is refused with the constraint clause
+  `Member must satisfy enum value set: [PlatformVersion, AvailabilityZone,
+  ResourceType, PlatformType, ExtensionStatus, AgentVersion, Region, SourceType,
+  ExtensionVersion, ExtensionId, PlatformName]`, which is the service's own
+  statement of the eleven values its attribute type admits. RECORDED BEHAVIOUR:
+  corpus `simparity-behavioral-aws-v1`, unit
+  `ssm.list-nodes-summary-invalid-aggregator-rejected`, where an `AttributeName`
+  outside the set is refused with that eleven-value set.
+- **What the snapshot declares**: `com.amazonaws.ssm#NodeAttributeName` with the
+  eight attributes only, so a request naming one of the three extension
+  attributes was refused as a value outside the type and the refusal of any
+  other value stated a set short of what the service admits.
+- **Where it is declared**: `src/ops/types/list_nodes_summary_types.rs` (the
+  `NodeAggregator` the summary's input carries, at every nesting depth, since an
+  aggregator refines another one with an aggregator of the same shape). The
+  value catalogue the aggregation path reads the attribute from is
+  `ADMITTED_NODE_ATTRIBUTE_NAMES`, beside it. Which attributes a node RECORDS a
+  value for is the store's own (`src/state/node_summary.rs`'s
+  `UNRECORDED_ATTRIBUTES`, beside the node listing's one reading of a node's
+  attributes); the ORDER a refusal states the set in is not a property of the
+  model and lives where every other value-set order of this service does, in
+  `src/service/refusal.rs`.
+
+A nested struct is validated against its OWN schema (a list element is written
+with the struct's own `SCHEMA`), so restating that one structure is what moves
+both halves of the member's behaviour: which values it admits, and which values
+a refusal of it states.
+
+## What else is in the overlay
+
+Only the shapes those inputs' and that structure's members target, and only as
+much of each as codegen reads — the filter structure and its two members, the
+filter value's length bound, the command id's, the node id's expression, the
+page size's range, the continuation token, the boolean the invocation listing's
+`Details` targets, the two other enumerated types an aggregator's members target
+and the list a nested aggregator sits in with its length bound and its element's
+element name, all restated exactly as the snapshot spells them.
+
+`tests/all/command_filter_local_additions.rs` and
+`tests/all/node_attribute_local_addition.rs` pin both halves of each: the
+overlay against the snapshot, declaration for declaration, so a restatement that
+drops a member, a bound or a value fails and only the divergences above are
+allowed; and the wire, where every accepted value is used and a value outside
+the set is refused stating the whole set. If the snapshot is ever refreshed with
+those keys, that wider list or the three extension attributes, the suite that
+pins it fails — and the local declaration should then give way to the modelled
+shape.

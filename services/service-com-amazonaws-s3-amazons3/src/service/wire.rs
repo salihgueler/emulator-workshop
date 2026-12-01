@@ -94,6 +94,13 @@
 //! published spelling ([`filter_rule_names_folded`]) rather than withheld, because S3 accepts
 //! it: it is the spelling a reader of a stored configuration gets back.
 //!
+//! So is the BLOCK PUBLIC ACCESS document
+//! (`crate::state::public_access_block_document_is_malformed`), whose every member is optional:
+//! a document that misspells, misnests or invents an element would otherwise be served as the
+//! weaker posture the codec salvaged from it, so `PutPublicAccessBlock` is handed
+//! [`EMPTY_PUBLIC_ACCESS_BLOCK_CONFIGURATION`] and answers S3's own code for a document that
+//! does not validate.
+//!
 //! ## The TEXT of an element: what the codec trims, and what a boolean may be spelled
 //!
 //! Two more things the codec reads differently from the schema S3 publishes, both about an
@@ -104,14 +111,15 @@
 //! §3.2.2) — the codec reads the two words only, so a document spelling one the numeric way is
 //! refused where the published schema admits it. [`XML_BOOLEAN_DOCUMENT_ELEMENTS`] is the
 //! catalog of the elements a request document binds a boolean from and
-//! [`xsd_boolean_spellings_folded`] re-spells those two values onto the words; text in neither
+//! [`document_booleans_folded`] re-spells those two values onto the words; text in neither
 //! spelling is left exactly as it arrived, for the codec to refuse.
 //!
-//! One kind of boolean element is not refused for such text, because it states no value the
-//! service keeps: one whose published rule is that ADDING it with the value `true` turns a MODE
-//! on ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]). The only thing it can state is whether the mode
-//! is on, so text stating no `true` leaves it off — the reading the element's own absence has —
-//! and [`mode_switch_booleans_folded`] re-spells it onto the word that says so.
+//! A boolean element whose published rule is that ADDING it with the value `true` turns a
+//! SWITCH on is not refused for such text, because it states nothing beyond whether that switch
+//! is on ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]): text stating no `true` — which is read in any
+//! case, the spelling the published documentation of such a member uses — leaves it off, the
+//! reading the element's own absence has, and [`mode_switch_booleans_folded`] re-spells it onto
+//! the word that says so.
 //!
 //! And the codec reads every element's text TRIMMED, which is right for a value whose own
 //! lexical space ignores surrounding whitespace and wrong for one the caller CHOSE: an object
@@ -789,6 +797,49 @@ fn xml_charset_violation(request: &Request, input_schema: &Schema) -> Option<Vio
 pub(crate) const XML_CHARACTER_SET: &str =
     "#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]";
 
+/// The violation to refuse `request` with when the DOCUMENT its operation requires in the
+/// body did not arrive at all — the body carries no bytes — or `None` for a request whose
+/// body is not a required document, or one that carries something.
+///
+/// A request whose body is empty sent no document, which S3 answers with the code its
+/// error-responses list publishes for a request carrying none where one is required
+/// (`crate::state::MISSING_REQUEST_BODY_CODE`), and not with the schema refusal a document
+/// that DID arrive and did not validate earns. Refusing it here, before the codec reads the
+/// body, is what keeps the two apart: the codec reads an empty body as a container with no
+/// members in it, so every such request would otherwise be answered about a member of a
+/// document nobody sent — and for the few containers whose members are all optional it would
+/// be SERVED as if the caller had sent an empty one.
+///
+/// Scoped by the member the codec would bind: only a STRUCTURED `@httpPayload` the model
+/// marks `@required` (`crate::service::REQUIRED_XML_DOCUMENT_PAYLOAD_MEMBERS`), so an
+/// operation whose document is optional, one whose body is an object's bytes, and one that
+/// binds no body at all are all left exactly as they were.
+///
+/// A body this service is handed is always available AS BYTES — the framework buffers a
+/// request before any operation is reached, which is what lets the document normalization
+/// below read and rewrite it — so an empty one is `Some` of no bytes rather than `None`; a
+/// body that somehow is not readable is left to that normalization, which reports it as the
+/// body it could not read.
+fn missing_request_body_violation(request: &Request, input_schema: &Schema) -> Option<Violation> {
+    let payload = input_schema
+        .members()
+        .iter()
+        .find(|member| is_xml_document_payload(member))?;
+    let member = path::member(payload.member_name()?);
+    if !crate::service::REQUIRED_XML_DOCUMENT_PAYLOAD_MEMBERS.contains(&member.as_str()) {
+        return None;
+    }
+    if !request.body().bytes().is_some_and(<[u8]>::is_empty) {
+        return None;
+    }
+    Some(Violation {
+        path: member,
+        kind: ViolationKind::MissingRequiredMember,
+        value: None,
+        sensitive: false,
+    })
+}
+
 /// Whether the input's XML document payload is a `WebsiteConfiguration` — the one document
 /// whose own refusals `PutBucketWebsite` is the place that states them, so the rewrite above
 /// is scoped to it by the member the codec would bind rather than by anything the
@@ -840,6 +891,32 @@ const ANALYTICS_CONFIGURATION_MEMBER: &str = "AnalyticsConfiguration";
 const EMPTY_ANALYTICS_CONFIGURATION: &[u8] =
     b"<AnalyticsConfiguration><Id></Id><StorageClassAnalysis></StorageClassAnalysis>\
       </AnalyticsConfiguration>";
+
+/// Whether the input's XML document payload is a `PublicAccessBlockConfiguration` — the one
+/// document whose published schema `PutPublicAccessBlock` is the place that states the refusal
+/// for, so the withholding below is scoped to it by the member the codec would bind rather than
+/// by anything the document happens to spell.
+fn carries_public_access_block_document(input_schema: &Schema) -> bool {
+    input_schema
+        .members()
+        .iter()
+        .find(|member| is_xml_document_payload(member))
+        .and_then(|payload| payload.member_name())
+        == Some(PUBLIC_ACCESS_BLOCK_CONFIGURATION_MEMBER)
+}
+
+/// The input member `PutPublicAccessBlock` binds its document as
+/// (`smithy_query(query="operation",operation="PutPublicAccessBlock")` reports
+/// `PublicAccessBlockConfiguration` as the `@httpPayload`).
+const PUBLIC_ACCESS_BLOCK_CONFIGURATION_MEMBER: &str = "PublicAccessBlockConfiguration";
+
+/// The Block Public Access document handed to the codec in place of one the published schema
+/// rejects: the container with no switch in it, which parses to a configuration a refused
+/// request never records anything from. `PutPublicAccessBlock` reads the document the request
+/// actually carried ([`request_document`]) and refuses it from that, so nothing is read from
+/// this stand-in.
+const EMPTY_PUBLIC_ACCESS_BLOCK_CONFIGURATION: &[u8] =
+    b"<PublicAccessBlockConfiguration></PublicAccessBlockConfiguration>";
 
 /// Whether the input's XML document payload is a `NotificationConfiguration` — the one
 /// document whose events and filter rule names Amazon S3 judges itself, so the two rewrites
@@ -1350,19 +1427,6 @@ fn renamed_start(start: &BytesStart<'_>, name: &'static str) -> BytesStart<'stat
     renamed
 }
 
-/// The two values an XML boolean may be spelled with that the framework's codec does not read,
-/// and the value each of them means.
-///
-/// A request document is validated against the schema S3 publishes for it, where a boolean
-/// element is an `xsd:boolean` — whose lexical space is `true`, `false`, `1` and `0` (W3C XML
-/// Schema Part 2, §3.2.2), the last two being the numeric spellings of the first two. The
-/// codec reads the words alone, so a document spelling a boolean the numeric way is refused
-/// where the published schema admits it; [`xsd_boolean_spellings_folded`] re-spells those two
-/// into the words before the codec reads the document, which leaves the value the client
-/// stated unchanged. Any other text is in neither spelling and is left exactly as it arrived,
-/// for the codec to refuse.
-const XSD_BOOLEAN_SPELLINGS: [(&str, &str); 2] = [("1", "true"), ("0", "false")];
-
 /// Every ELEMENT a request document of this service binds a BOOLEAN member from, under the
 /// name restXml writes it with (the member's `@xmlName`, else its own name).
 ///
@@ -1385,54 +1449,70 @@ pub const XML_BOOLEAN_DOCUMENT_ELEMENTS: &[&str] = &[
     "RestrictPublicBuckets",
 ];
 
-/// `document` with every boolean element spelled `1` or `0` re-spelled as `true` or `false`,
-/// or `None` when it spells none that way (in which case nothing is rewritten and the original
-/// bytes are used).
+/// `document` with every boolean element spelled the numeric way re-spelled as the WORD that
+/// spelling states, or `None` when none of them is spelled that way (in which case nothing is
+/// rewritten and the original bytes are used).
+///
+/// The framework's codec reads the two words alone, while the published space a request
+/// document states a boolean in carries the numeric spelling of each as well
+/// (`crate::state::document_boolean`), so each is folded onto the word it states before the
+/// codec reads the document, which leaves the VALUE the client stated unchanged.
 ///
 /// Only the TEXT of an element the model declares a boolean changes
-/// ([`XML_BOOLEAN_DOCUMENT_ELEMENTS`]), and only when that text is one of the two numeric
-/// spellings: every other element, every attribute and every other value is written back
-/// exactly as it arrived.
-fn xsd_boolean_spellings_folded(document: &[u8]) -> Option<Vec<u8>> {
+/// ([`XML_BOOLEAN_DOCUMENT_ELEMENTS`]), and only when that text states a boolean at all: text
+/// in no spelling of one is left exactly as it arrived, every other element, every attribute
+/// and every other value with it.
+fn document_booleans_folded(document: &[u8]) -> Option<Vec<u8>> {
     fold_element_text(document, XML_BOOLEAN_DOCUMENT_ELEMENTS, &|raw| {
         let spelled = ::std::str::from_utf8(raw).ok()?;
-        XSD_BOOLEAN_SPELLINGS
-            .iter()
-            .find(|(numeric, _)| *numeric == spelled.trim())
-            .map(|(_, word)| (*word).to_string())
+        let word = match crate::state::document_boolean(spelled)? {
+            true => crate::state::DOCUMENT_BOOLEAN_TRUE,
+            false => crate::state::DOCUMENT_BOOLEAN_FALSE,
+        };
+        (word != spelled).then(|| word.to_string())
     })
 }
 
 /// Every ELEMENT a request document of this service turns a MODE ON with, under the name
 /// restXml writes it with.
 ///
-/// Such an element states no value the service keeps: its published rule is that ADDING it with
-/// the value `true` turns the mode on, so the only thing it can state is whether the mode is on.
-/// `Delete$Quiet` is the one this service publishes — "Element to enable quiet mode for the
-/// request. When you add this element, you must set its value to `true`"
+/// Such an element states no value the service keeps BEYOND whether it is on: its published
+/// rule is that ADDING it with the value `true` turns the switch on, so the only thing it can
+/// state is that. `Delete$Quiet` is one — "Element to enable quiet mode for the request. When
+/// you add this element, you must set its value to `true`"
 /// (`smithy_query(query="doc",shape="Delete",member="Quiet")`), the mode being the one
 /// `DeleteObjects` documents as "the operation supports two modes for the response: verbose and
-/// quiet. By default, the operation uses verbose mode". Text that states no `true` therefore
-/// leaves the mode OFF — the reading the member's own absence has — rather than making the
+/// quiet. By default, the operation uses verbose mode" — and so is each of the four switches of
+/// a `PublicAccessBlockConfiguration`, every one of which is published as "specifies whether
+/// Amazon S3 should … Setting this element to TRUE causes the following behavior"
+/// (`smithy_query(query="shape",shape="PublicAccessBlockConfiguration")`), with no third state
+/// a reader could report. Text that states no `true` therefore
+/// leaves the switch OFF — the reading the member's own absence has — rather than making the
 /// document one that does not validate, which is why such an element is folded onto a word the
 /// codec reads instead of being left for it to refuse.
 ///
 /// Every entry is also one of [`XML_BOOLEAN_DOCUMENT_ELEMENTS`], the model-derived catalog of
 /// the elements a request document binds a boolean from; `tests/all/zzz_batch_probe.rs`
 /// re-checks that, so an element named here cannot drift away from the member it belongs to.
-pub const XML_MODE_SWITCH_DOCUMENT_ELEMENTS: &[&str] = &["Quiet"];
+pub const XML_MODE_SWITCH_DOCUMENT_ELEMENTS: &[&str] = &[
+    "BlockPublicAcls",
+    "BlockPublicPolicy",
+    "IgnorePublicAcls",
+    "Quiet",
+    "RestrictPublicBuckets",
+];
 
 /// The two words a mode-switch element is folded onto: the mode on, and the mode off.
 ///
-/// The words rather than the numeric spellings, because the codec reads those two alone
-/// ([`XSD_BOOLEAN_SPELLINGS`]).
+/// The words rather than any other spelling of a boolean, because the codec reads those two
+/// alone (`crate::state::DOCUMENT_BOOLEAN_TRUE`).
 const MODE_ON: &str = "true";
 /// The mode off — see [`MODE_ON`].
 const MODE_OFF: &str = "false";
 
 /// `document` with the text of every mode-switch element
-/// ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]) re-spelled as the state it puts the mode in —
-/// [`MODE_ON`] where its text states true in the published lexical space, [`MODE_OFF`] for text
+/// ([`XML_MODE_SWITCH_DOCUMENT_ELEMENTS`]) re-spelled as the state it puts that switch in —
+/// [`MODE_ON`] where its text states true in any case, [`MODE_OFF`] for text
 /// that states no true at all, an element carrying no text included — or `None` when it carries
 /// no such element whose text is not already that word (in which case nothing is rewritten and
 /// the original bytes are used).
@@ -1485,14 +1565,13 @@ fn mode_switch_booleans_folded(document: &[u8]) -> Option<Vec<u8>> {
             }
             Ok(Event::End(end)) if reading.is_some() => {
                 let (start, carried) = reading.take()?;
-                let stated = match XSD_BOOLEAN_SPELLINGS
-                    .iter()
-                    .find(|(numeric, _)| *numeric == carried.trim())
-                    .map(|(_, word)| *word)
-                    .unwrap_or(carried.trim())
-                {
-                    MODE_ON => MODE_ON,
-                    _ => MODE_OFF,
+                // The state the text puts the switch in: ON only where it states the boolean
+                // true, which is read in any case
+                // (`crate::state::document_switch_is_on`) — text stating no true leaves the
+                // switch off, the reading the element's own absence has.
+                let stated = match crate::state::document_switch_is_on(&carried) {
+                    true => MODE_ON,
+                    false => MODE_OFF,
                 };
                 changed |= carried != stated;
                 writer.write_event(Event::Start(start)).ok()?;
@@ -1823,14 +1902,14 @@ const HEADERS_JUDGED_BY_THE_HANDLER: [&str; 3] = [
     crate::service::object_write::STORAGE_CLASS_HEADER,
 ];
 
-/// The `x-amz-acl` value `parts` carried that is outside the set `input_schema`'s own `ACL`
-/// member publishes, or `None` for a request carrying a published value or no such header at
-/// all.
+/// The `x-amz-acl` value `parts` carried that is outside the set this operation accepts, or
+/// `None` for a request carrying an accepted value or no such header at all.
 ///
 /// The judgement the boundary would have made, made where the refusal can carry S3's own
 /// envelope — see [`HEADERS_JUDGED_BY_THE_HANDLER`], which is what withholds the value from
-/// the codec, and note that the set comes from the operation's OWN member, so a bucket's
-/// canned ACLs and an object's are each judged against their own published values.
+/// the codec, and note that the set comes from the operation's OWN member
+/// ([`accepted_header_value`]), so a bucket's canned ACLs and an object's are each judged
+/// against their own values.
 pub(crate) fn rejected_canned_acl<'p>(
     parts: &'p ::http::request::Parts,
     input_schema: &Schema,
@@ -1839,11 +1918,67 @@ pub(crate) fn rejected_canned_acl<'p>(
         .headers
         .get(crate::state::CANNED_ACL_ARGUMENT)
         .and_then(|value| value.to_str().ok())?;
-    let permitted = permitted_values(header_member(
-        input_schema,
+    let member = header_member(input_schema, crate::state::CANNED_ACL_ARGUMENT)?;
+    (!accepted_header_value(
         crate::state::CANNED_ACL_ARGUMENT,
-    )?)?;
-    (!permitted.contains(&value)).then_some(value)
+        member,
+        value,
+    ))
+    .then_some(value)
+}
+
+/// Whether `value` is one the header `name` of this operation accepts: a value the
+/// member's own enum publishes, plus — for a BUCKET's `x-amz-acl` — the canned ACL the
+/// published *Canned ACL* table lists for a bucket and the enum omits
+/// ([`crate::state::is_bucket_canned_acl`]).
+///
+/// The ONE reading of an accepted value for the headers the OPERATION judges, so the
+/// refusal of an unaccepted value ([`rejected_canned_acl`]) and the handing of an accepted
+/// one the codec did not bind ([`withheld_canned_acl`]) never disagree about which values a
+/// request may carry. A member whose target publishes no value set bounds nothing here, so
+/// every value of it is accepted.
+fn accepted_header_value(name: &str, member: &Schema, value: &str) -> bool {
+    let Some(permitted) = permitted_values(member) else {
+        return true;
+    };
+    if permitted.contains(&value) {
+        return true;
+    }
+    // The bucket canned ACLs are the set `BucketCannedACL` publishes and the table's own
+    // bucket row the enum leaves out; an OBJECT's `x-amz-acl`, whose member publishes the
+    // object rows, accepts only what that member publishes. WHICH of the two sets the member
+    // publishes is read as a set, because the order a schema lists its values in is the
+    // model's, not this module's.
+    name.eq_ignore_ascii_case(crate::state::CANNED_ACL_ARGUMENT)
+        && permitted.len() == crate::state::BUCKET_CANNED_A_C_L_VALUES.len()
+        && crate::state::BUCKET_CANNED_A_C_L_VALUES
+            .iter()
+            .all(|published| permitted.contains(published))
+        && crate::state::is_bucket_canned_acl(value)
+}
+
+/// The `x-amz-acl` value this request carries that the CODEC did not bind, and the operation
+/// accepts: the canned ACL the published table lists for a BUCKET that `BucketCannedACL`
+/// omits ([`crate::state::LOG_DELIVERY_WRITE_ACL`]).
+///
+/// A value outside the member's own enum is withheld from the codec
+/// ([`HEADERS_JUDGED_BY_THE_HANDLER`]) and the validating walk never sees it, which is what
+/// lets the operation answer for it — so an operation that accepts a value the enum does not
+/// publish puts it back on the member it belongs to and goes on reading its input as the
+/// framework filled it. `None` for a request whose header the codec DID bind, for one
+/// carrying no such header, and for an operation that accepts only what its member publishes.
+pub(crate) fn withheld_canned_acl<'p>(
+    parts: &'p ::http::request::Parts,
+    input_schema: &Schema,
+) -> Option<&'p str> {
+    let value = parts
+        .headers
+        .get(crate::state::CANNED_ACL_ARGUMENT)
+        .and_then(|value| value.to_str().ok())?;
+    let member = header_member(input_schema, crate::state::CANNED_ACL_ARGUMENT)?;
+    let withheld = permitted_values(member).is_some_and(|permitted| !permitted.contains(&value));
+    (withheld && accepted_header_value(crate::state::CANNED_ACL_ARGUMENT, member, value))
+        .then_some(value)
 }
 
 /// The `x-amz-object-ownership` value `parts` carried that is outside the set
@@ -2009,6 +2144,66 @@ pub(crate) fn selects_both_range_and_part_number(
         && parts.headers.contains_key(RANGE_HEADER)
 }
 
+/// The header `header` `parts` carried for an operation whose input binds NO member to it —
+/// the value as the request spelled it — or `None` for a request carrying none and for an
+/// operation that really does take that header as input.
+///
+/// WHICH operations those are is the MODEL's answer: an object read binds `Range`
+/// (`smithy_query(query="operation",operation="GetObject,HeadObject")` reports
+/// `Range: {httpHeader: "Range"}`) and a part copy binds `x-amz-copy-source-range`
+/// (`CopySourceRange` on `UploadPartCopy`), while a whole-object copy binds neither — so each
+/// of those headers asks a copy for a byte range it has no form for. Read here, over the
+/// request's own headers, because the codec drops a header no member binds — the copy would be
+/// performed WHOLE under a destination the caller believes holds a slice — and because the
+/// refusal echoes the value in its envelope (`crate::state::RANGE_IN_COPY_MESSAGE` and
+/// [`crate::state::ILLEGAL_COPY_HEADER_MESSAGE`] are the sentences S3 words them with).
+pub(crate) fn unbound_header(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+    header: &str,
+) -> Option<String> {
+    if header_member(input_schema, header).is_some() {
+        return None;
+    }
+    parts
+        .headers
+        .get(header)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// Whether `parts` states a `partNumber` an operation that binds no member for it must refuse
+/// — `false` for every operation whose input really does bind that query parameter, which are
+/// the reads a part number selects a span of.
+///
+/// WHICH operations those are is the MODEL's answer, exactly as it is for [`unbound_header`]:
+/// an object read binds `PartNumber` (`smithy_query(query="operation",operation="GetObject")`
+/// reports `PartNumber: {httpQuery: "partNumber"}`) and judges the value it carried
+/// ([`rejected_part_number`]), while `GetObjectAttributes` binds nothing to it.
+///
+/// For an operation that binds none, the parameter is read off the request's own QUERY TEXT: a
+/// parameter no member binds never reaches the codec, so this is the only place a request that
+/// states one can be told from one that does not. STATED is what counts, however its value is
+/// spelled — with a value, with an empty value, or as a bare flag with no `=` at all: the
+/// parameter is there, and no value of it is one such an operation can scope its answer to. The
+/// NAME is compared exactly, because a query parameter's name is signed and matched verbatim,
+/// so a differently-cased one is a parameter S3 knows nothing about.
+pub(crate) fn unaccepted_part_number(
+    parts: &::http::request::Parts,
+    input_schema: &Schema,
+) -> bool {
+    if query_member(input_schema, crate::state::PART_NUMBER_ARGUMENT).is_some() {
+        return false;
+    }
+    parts
+        .uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .map(|pair| pair.split('=').next().unwrap_or(pair))
+        .any(|name| super::sigv4::percent_decoded(name) == crate::state::PART_NUMBER_ARGUMENT)
+}
+
 /// The `response-`-prefixed query parameter `parts` carried that overrides no response header
 /// — the parameter name as the request spelled it — or `None` for a request whose overrides
 /// are all in the set.
@@ -2084,6 +2279,27 @@ pub(crate) fn response_expires_as_sent(parts: &::http::request::Parts) -> Option
     )
     .filter(|value| !value.is_empty())
 }
+
+/// The `If-Range` validator `parts` carried, or `None` for a read that carried none — and for
+/// one that carried it empty, which states no validator at all.
+///
+/// No operation of this model binds a member to that header
+/// (`smithy_query(query="operation",operation="GetObject")` lists `IfMatch`,
+/// `IfNoneMatch`, `IfModifiedSince` and `IfUnmodifiedSince` and no `If-Range`), so the one
+/// place it is read is here, off the request itself — and what it DECIDES is whether the
+/// request's `Range` applies to the version the read resolved
+/// ([`crate::state::range_applies`] carries that rule).
+pub(crate) fn if_range_as_sent(parts: &::http::request::Parts) -> Option<String> {
+    parts
+        .headers
+        .get(IF_RANGE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The header a conditional ranged read states its validator in (RFC 9110 §13.1.5).
+const IF_RANGE_HEADER: &str = "if-range";
 
 /// The value `query` states for the parameter `name`, for an operation whose input really
 /// binds that parameter — `None` for one that binds nothing from it, so no reading is ever
@@ -2760,6 +2976,59 @@ fn with_allow_header(mut response: Response, methods: Option<String>) -> Respons
     response
 }
 
+::std::thread_local! {
+    /// The SSE-KMS encryption context the answer now being built reports about the object it
+    /// is about, or `None`.
+    ///
+    /// A request-scoped note, held under the same discipline as the notes above: the handler
+    /// records it as the last thing it does, the serializer TAKES it before anything that can
+    /// fail, and every request this service deserializes clears whatever this thread may
+    /// still hold. It exists because the answers that report this context on a STORED object
+    /// — a read and a metadata read — bind no member for it: `GetObjectOutput` and
+    /// `HeadObjectOutput` declare no `SSEKMSEncryptionContext`
+    /// (`smithy_query(query="operation",operation="GetObject,HeadObject")`), while the WRITES
+    /// that answer the same value do ([`crate::state::sse_kms::reported_encryption_context`]),
+    /// so the handler cannot hand this one to the serializer as output.
+    static REPORTED_ENCRYPTION_CONTEXT: ::std::cell::RefCell<Option<String>> =
+        const { ::std::cell::RefCell::new(None) };
+}
+
+/// Record the encryption context the answer to this request reports about the object it is
+/// about — the whole context that object's data key is bound to
+/// ([`crate::state::sse_kms::reported_encryption_context`]), or `None` for an object whose
+/// write supplied none, which reports no context at all.
+pub fn note_reported_encryption_context(context: Option<String>) {
+    REPORTED_ENCRYPTION_CONTEXT.with(|slot| slot.replace(context));
+}
+
+/// The note for the response now being serialized, TAKEN rather than read, so a note one
+/// response left behind can never describe a later one.
+fn reported_encryption_context() -> Option<String> {
+    REPORTED_ENCRYPTION_CONTEXT.with(|slot| slot.take())
+}
+
+/// Drop whatever note this thread may still hold, called at the START of every request this
+/// service deserializes.
+fn forget_any_unanswered_encryption_context() {
+    let _ = reported_encryption_context();
+}
+
+/// `response` with the encryption context the answer reports about its object
+/// ([`crate::state::sse_kms::ENCRYPTION_CONTEXT_HEADER`]), for a response whose handler
+/// recorded one, and unchanged for every other.
+fn with_encryption_context_header(mut response: Response, context: Option<String>) -> Response {
+    let Some(context) = context else {
+        return response;
+    };
+    // A value a header map refuses is dropped rather than turning a served response into a
+    // transport failure; Base64 text never is.
+    let _ = response.headers_mut().try_insert(
+        crate::state::sse_kms::ENCRYPTION_CONTEXT_HEADER,
+        context,
+    );
+    response
+}
+
 /// `response` re-sent with `status`, keeping every header the serializer wrote, or unchanged
 /// for a status no HTTP response can carry (neither of this module's two ever is) or a
 /// response whose status is not the 200 the promotion is from.
@@ -3388,6 +3657,9 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // and the methods a 405 advertises (see [`ALLOW_HEADER`]).
         forget_any_unanswered_representation();
         forget_any_unanswered_allowed_methods();
+        // And the encryption context an answer about a stored object reports, under the same
+        // discipline (see [`REPORTED_ENCRYPTION_CONTEXT`]).
+        forget_any_unanswered_encryption_context();
         // The ACCESS POINT this request was addressed THROUGH, when its address reaches one
         // ([`Self::addressed_access_point`]), recorded for the decision taken on the path it
         // names: an access point has a policy of its own, and that policy governs the
@@ -3470,6 +3742,12 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         remember_object_attributes_header(
             request.headers().get(crate::state::OBJECT_ATTRIBUTES_HEADER),
         );
+        // A request whose body IS an XML document is refused here when the document the
+        // operation REQUIRES did not arrive at all. See
+        // [`missing_request_body_violation`].
+        if let Some(violation) = missing_request_body_violation(request, input_schema) {
+            return Err(ProtocolError::Invalid(vec![violation]));
+        }
         // A request whose body IS an XML document is refused here when that document
         // carries a character XML cannot hold, before any codec reads it. See
         // [`xml_charset_violation`].
@@ -3554,17 +3832,17 @@ impl ServerProtocol for UnwrappedXmlRestXml {
                     normalized = Some(document);
                 }
             }
-            // And a THIRD, for a BOOLEAN the document spells the numeric way: the published
-            // schema admits `1` and `0` for one, and the codec reads only the words, so those
-            // two spellings are folded onto the words the codec binds
-            // ([`xsd_boolean_spellings_folded`]). The byte scan comes first, so only a
-            // document that carries a boolean element at all is walked.
+            // And a THIRD, for a BOOLEAN the document spells in any of the forms this service
+            // reads one in — the numeric forms, the affirmative and negative words, any of
+            // them in any case — where the codec reads the two words alone: each is folded
+            // onto the word it states ([`document_booleans_folded`]). The byte scan comes
+            // first, so only a document that carries a boolean element at all is walked.
             let current: &[u8] = normalized.as_deref().unwrap_or(body);
             if XML_BOOLEAN_DOCUMENT_ELEMENTS
                 .iter()
                 .any(|element| holds(current, format!("<{element}>").as_bytes()))
             {
-                if let Some(document) = xsd_boolean_spellings_folded(current) {
+                if let Some(document) = document_booleans_folded(current) {
                     normalized = Some(document);
                 }
             }
@@ -3656,6 +3934,24 @@ impl ServerProtocol for UnwrappedXmlRestXml {
             if withheld_analytics_document {
                 normalized = Some(EMPTY_ANALYTICS_CONFIGURATION.to_vec());
             }
+            // And a TENTH, for the Block Public Access document, whose own refusal
+            // `PutPublicAccessBlock` is the one place that states it: a document the published
+            // schema rejects — an element it does not declare where it arrived, or bytes no XML
+            // reader can walk — is withheld from the codec in full, replaced by
+            // [`EMPTY_PUBLIC_ACCESS_BLOCK_CONFIGURATION`], so that operation answers S3's own
+            // code for a document that does not validate rather than the boundary reporting it
+            // as a document nobody sent. Every member of that container is OPTIONAL, so the
+            // stand-in parses to a configuration; nothing is read from it, because the operation
+            // refuses the request from the bytes it actually carried ([`request_document`])
+            // before it reads the configuration at all. Judged on the body AS IT ARRIVED, which
+            // is those same bytes, so the two cannot disagree about which documents that
+            // operation is the one to refuse. See
+            // `crate::state::public_access_block_document_is_malformed`.
+            if carries_public_access_block_document(input_schema)
+                && crate::state::public_access_block_document_is_malformed(body)
+            {
+                normalized = Some(EMPTY_PUBLIC_ACCESS_BLOCK_CONFIGURATION.to_vec());
+            }
             if let Some(document) = normalized {
                 let uri = request.uri();
                 let binding = HttpBindingDeserializer::new(
@@ -3735,6 +4031,9 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // The same for the two notes only a refusal carries.
         let _ = not_modified_representation();
         let _ = allowed_methods();
+        // And the encryption context this answer reports about the object it is about, which
+        // a SUCCESS is what carries (see [`REPORTED_ENCRYPTION_CONTEXT`]).
+        let encryption_context = reported_encryption_context();
         if UNWRAPPED_XML_OUTPUT_OPERATIONS.contains(&operation_name) {
             if let Some(body) =
                 unwrapped_document(output, output_schema).map_err(ProtocolError::Serde)?
@@ -3769,21 +4068,19 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // retrieval one operation INITIATED is the 202 its documentation states. A
         // timestamp header the model binds in the `date-time` format is re-rendered in it.
         // An output that binds nothing to the body answers with no body at all.
-        Ok(with_request_correlation(
-            without_unbound_body(
-                with_date_time_timestamp_headers(with_accepted_status(
-                    with_partial_content_status(with_second_resolution_timestamps(
-                        with_served_root_element(
-                            with_attribute_members(response),
-                            operation_name,
-                        ),
-                        output_schema,
-                    )),
-                    operation_name,
-                    accepted,
+        let served = without_unbound_body(
+            with_date_time_timestamp_headers(with_accepted_status(
+                with_partial_content_status(with_second_resolution_timestamps(
+                    with_served_root_element(with_attribute_members(response), operation_name),
+                    output_schema,
                 )),
-                output_schema,
-            ),
+                operation_name,
+                accepted,
+            )),
+            output_schema,
+        );
+        Ok(with_request_correlation(
+            with_encryption_context_header(served, encryption_context),
             correlation,
         ))
     }
@@ -3802,6 +4099,10 @@ impl ServerProtocol for UnwrappedXmlRestXml {
         // The same for the two notes a refusal of its own carries.
         let representation = not_modified_representation();
         let allowed = allowed_methods();
+        // And for the one only a served answer carries: a refusal reports nothing about an
+        // object's encryption, so the note is taken and dropped here rather than left to
+        // describe a later response (see [`REPORTED_ENCRYPTION_CONTEXT`]).
+        let _ = reported_encryption_context();
         // A read whose caller already holds the current representation is answered with the
         // bare status, the validators of that representation and the version it is held as,
         // and NO document: see [`NOT_MODIFIED_STATUS`].

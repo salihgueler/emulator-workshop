@@ -160,6 +160,26 @@ fn nonexistent_instance_types(
 /// ([`crate::state::traffic_mirror_network_service_refusal_message`]), which is the sentence the
 /// handler that resolves those members answers with, so the two cannot disagree.
 ///
+/// A value outside one of the catalogs a network-performance metric SUBSCRIPTION names itself
+/// by — its metric or its statistic — is refused by the request-parameter layer that surface
+/// validates its members through: EC2's own `InvalidParameter`
+/// ([`crate::state::is_subscription_parameter_catalog`]) with that layer's own sentence for a
+/// value outside a published value set ([`crate::state::unpublished_enum_value_message`]),
+/// so a client branching on EC2's parameter-error codes matches the refusal and the handler
+/// that resolves the same member answers it identically.
+///
+/// A value outside the `IpamPolicyResourceType` catalog an IPAM policy's allocation rules are
+/// stated for is EC2's own `InvalidParameterValue` in the sentence it words for that parameter
+/// type ([`crate::state::ipam_policy_resource_type_refusal_message`]), keyed on that catalog
+/// the same way ([`crate::state::is_ipam_policy_resource_type_catalog`]) — so the boundary and
+/// the handler that resolves the member answer one code and one wording for it.
+///
+/// An account outside the `PayerResponsibilityType` catalog a VPC endpoint's usage is charged
+/// to is the next: EC2 answers its own `InvalidParameter` — the code for a parameter error,
+/// rather than the framework's model-constraint code — with the sentence it words for that
+/// parameter type ([`crate::state::invalid_payer_responsibility_message`]), keyed on that
+/// catalog the same way ([`crate::state::is_payer_responsibility_type_catalog`]).
+///
 /// A `MaxResults` below the smallest page the operation publishes is the other refusal this
 /// service states: EC2 answers its own code and sentence for it, naming the value and the
 /// bound ([`crate::state::max_results_refusal`]). It is keyed on the member the constraint
@@ -375,6 +395,62 @@ pub(super) fn ec2_value_refusal(violation: &aws_smithy_schema_server::Violation)
                 ),
             })
         }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_subscription_parameter_catalog(allowed) =>
+        {
+            // A value outside the catalog a network-performance metric subscription names
+            // its metric or its statistic by is refused by the request-PARAMETER layer that
+            // surface validates its members through — EC2's own `InvalidParameter`, the code
+            // that layer answers, with the sentence it words for a value outside a published
+            // value set ([`crate::state::unpublished_enum_value_message`], which the handlers
+            // that resolve those members answer with too, so a caller reads one code and one
+            // wording whichever side of dispatch refused the value). The value it names is
+            // bounded the way every echoed value of this crate is, and the member is named as
+            // the API spells it, read off the path the walk reports.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER.to_string(),
+                message: crate::state::unpublished_enum_value_message(
+                    &crate::state::parameter_member_name(&violation.path),
+                    violation.value.as_deref().unwrap_or_default(),
+                    &allowed.iter().map(String::as_str).collect::<Vec<&str>>(),
+                ),
+            })
+        }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_payer_responsibility_type_catalog(allowed) =>
+        {
+            // An account outside the `PayerResponsibilityType` catalog is EC2's own
+            // `InvalidParameter` — the code an EC2 client branches on for a parameter error —
+            // rather than the framework's model-constraint code, in the sentence EC2 words for
+            // that parameter type
+            // ([`crate::state::invalid_payer_responsibility_message`], which the handler that
+            // resolves the member answers with too, so a caller reads one code and one wording
+            // whichever side of dispatch refused the value). That sentence states the accounts
+            // AWS names and echoes no part of the request at all.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER.to_string(),
+                message: crate::state::invalid_payer_responsibility_message(),
+            })
+        }
+        ViolationKind::EnumValue(allowed)
+            if crate::state::is_ipam_policy_resource_type_catalog(allowed) =>
+        {
+            // A resource type outside the `IpamPolicyResourceType` catalog is EC2's own
+            // `InvalidParameterValue` rather than a validation clause, in the sentence EC2
+            // words for that parameter type
+            // ([`crate::state::ipam_policy_resource_type_refusal_message`], which the handlers
+            // that resolve those members answer with too, so a caller reads one code and one
+            // wording whichever side of dispatch refused the value). The value it names is
+            // already elided to the framework's `MAX_ECHOED_VALUE`, so echoing it cannot
+            // amplify a request into an arbitrarily long response, and the catalog itself is
+            // not stated back.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER_VALUE.to_string(),
+                message: crate::state::ipam_policy_resource_type_refusal_message(
+                    violation.value.as_deref().unwrap_or_default(),
+                ),
+            })
+        }
         ViolationKind::MinValue(minimum)
             if violation.path == crate::state::MAX_RESULTS_MEMBER_PATH =>
         {
@@ -439,6 +515,19 @@ pub(super) fn ec2_value_refusal(violation: &aws_smithy_schema_server::Violation)
                 message: crate::state::fleet_instance_match_criteria_refusal_message(
                     violation.value.as_deref().unwrap_or_default(),
                 ),
+            })
+        }
+        ViolationKind::EnumValue(allowed) if crate::state::is_ek_pub_key_catalog(allowed) => {
+            // A value outside the catalog the FORM or the TYPE of a NitroTPM endorsement key
+            // is named by ("the required public endorsement key format" / "… key type",
+            // `GetInstanceTpmEkPubRequest$KeyFormat` / `$KeyType`) is a parameter carrying a
+            // value the service cannot use, which EC2 answers its own `InvalidParameterValue`
+            // for rather than as a validation clause — in the one sentence it words for this
+            // error class ([`crate::state::EK_PUB_KEY_REFUSAL_MESSAGE`]), which is fixed text,
+            // so nothing of the request is echoed into it.
+            Some(Refused {
+                code: crate::state::INVALID_PARAMETER_VALUE.to_string(),
+                message: crate::state::EK_PUB_KEY_REFUSAL_MESSAGE.to_string(),
             })
         }
         ViolationKind::MinValue(_) | ViolationKind::MaxValue(_)

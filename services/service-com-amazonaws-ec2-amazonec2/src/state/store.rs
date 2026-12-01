@@ -497,12 +497,24 @@ impl PendingTransition {
     /// wholly elapsed leaves the move due at once, and an instant in the future is treated
     /// as now.
     pub fn starting_at(to: InstanceStateName, started_at: SystemTime) -> Self {
+        Self::due_after(to, started_at, TRANSITION_DELAY)
+    }
+
+    /// The same move, read the same way, but due `span` after `started_at` rather than one
+    /// [`TRANSITION_DELAY`] after it.
+    ///
+    /// For an instance another service of this emulator launches as PART of work of its own
+    /// (an Auto Scaling group's member coming into service): that service owes the whole
+    /// move, so the instance reaches `running` at the instant that service reports its own
+    /// work settled rather than at a span of this one's, and the two can never disagree about
+    /// an instance one of them already reports in service.
+    pub fn due_after(to: InstanceStateName, started_at: SystemTime, span: Duration) -> Self {
         let elapsed = SystemTime::now()
             .duration_since(started_at)
             .unwrap_or_default();
         Self {
             to,
-            due_at: due_instant(TRANSITION_DELAY.saturating_sub(elapsed)),
+            due_at: due_instant(span.saturating_sub(elapsed)),
             reason: None,
         }
     }
@@ -611,6 +623,12 @@ pub struct InstanceRecord {
     /// another service reaches a workload of this instance through
     /// ([`crate::state::guest_services`]), written only by the programs that guest runs.
     pub guest_runtime: crate::state::guest_services::GuestRuntime,
+    /// The SSH public keys PUSHED AT this instance for its guest to be served, oldest push
+    /// first: what EC2 Instance Connect's `SendSSHPublicKey` put on the machine, each under
+    /// the OS user it authenticates and with the instant it stops being usable
+    /// ([`crate::state::guest_managed_ssh_keys`]). Empty for an instance nothing was pushed a
+    /// key at, whose metadata service publishes no such category at all.
+    pub managed_ssh_keys: Vec<crate::state::guest_managed_ssh_keys::ManagedSshKey>,
     /// When the guest is owed its next BOOT, or `None` when it is owed none: the instant a
     /// launch, a start or a queued reboot made the operating system due to come up. Spent by
     /// [`ComAmazonawsEc2Amazonec2State::boot_due_instance_guests`], exactly as
@@ -673,6 +691,20 @@ pub struct InstanceRecord {
     /// the AMI the instance was launched from.
     pub ena_support: Option<bool>,
     pub hibernation_configured: bool,
+    /// Whether this instance's MEMORY IMAGE is on its root volume: a stop asked to hibernate
+    /// ("hibernates the instance if the instance was enabled for hibernation" —
+    /// `StopInstancesRequest$Hibernate`) wrote the contents of the instance's RAM there instead
+    /// of discarding them, so the start that follows RELOADS that image rather than bringing a
+    /// fresh operating system up ([`crate::state::instance_hibernation`]).
+    ///
+    /// What makes the difference observable is [`InstanceRecord::guest_runtime`], which is this
+    /// instance's memory: a start that boots replaces it with what the init system brings up
+    /// again ([`crate::state::guest_services::GuestRuntime::restarted`]), so a process a
+    /// caller started by hand is gone, while a start that reloads the image leaves it exactly
+    /// as the stop found it, processes and all. Spent by that start, so an instance is resumed
+    /// from one image once; `false` for every instance whose last stop was a plain shutdown,
+    /// whose memory that shutdown discarded.
+    pub hibernated: bool,
     /// The root block device this instance's LAUNCH resolved for it, where its launch path
     /// resolves one: the AMI's own root device mapping with the launch's
     /// `BlockDeviceMappings` entry for that device overlaid, read by
@@ -1046,16 +1078,19 @@ pub const CALLER_NOT_ALLOWED_MESSAGE: &str = "Caller is not allowed to call this
 pub const INVALID_VPC_ID_NOT_FOUND: &str = "InvalidVpcID.NotFound";
 
 /// EC2's error code for a value that is no VPC id at all: the `.Malformed` half of the pair
-/// [`INVALID_VPC_ID_NOT_FOUND`] is the not-found half of, spelled `ID` as that code is.
+/// [`INVALID_VPC_ID_NOT_FOUND`] is the not-found half of.
+///
+/// The resource token is spelled `Id` here and `ID` in the not-found code, which is EC2's own
+/// spelling of the two halves rather than a typo: every refusal of a VPC id's FORM carries
+/// `InvalidVpcId.Malformed`, and the capital-`ID` spelling belongs to the EXISTENCE half
+/// alone. So the one code below is what every surface of this crate answers a value it cannot
+/// read as a VPC id with, whichever sentence that surface words it in
+/// ([`invalid_vpc_id_malformed`], [`vpc_id_is_not_valid`]).
 ///
 /// A surface answers this one BEFORE it looks an id up, so a caller can tell "not an id of
 /// this kind" from "no such VPC" ([`require_well_formed_id`], the one place that ordering
-/// lives). [`INVALID_VPC_ID_MALFORMED_ONE_CODE`] is the RECORDED EXCEPTION: the
-/// surfaces recorded answering that spelling (`InvalidVpcId.Malformed`, with an `Id`) ask ONE
-/// question of the member and keep their own wording, so a surface that draws the
-/// malformed/not-found distinction reaches for this constant and the ones recorded otherwise
-/// keep theirs.
-pub const INVALID_VPC_ID_MALFORMED: &str = "InvalidVpcID.Malformed";
+/// lives).
+pub const INVALID_VPC_ID_MALFORMED: &str = "InvalidVpcId.Malformed";
 
 /// EC2's error code for a request that named a subnet id no subnet of the account has.
 pub const INVALID_SUBNET_ID_NOT_FOUND: &str = "InvalidSubnetID.NotFound";
@@ -1532,6 +1567,11 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// Traffic Mirror session until `CreateTrafficMirrorSession` mints one, and
     /// `DeleteTrafficMirrorSession` takes one back out. See [`traffic_mirror_sessions`].
     pub traffic_mirror_sessions: BTreeMap<String, crate::ops::types::TrafficMirrorSession>,
+    /// A `CreateTrafficMirrorSession` `ClientToken` and the Traffic Mirror session id it
+    /// minted, so a repeat of the same request answers with that session instead of creating
+    /// a second one — the same seam [`Self::traffic_mirror_filter_client_tokens`] is for a
+    /// filter.
+    pub traffic_mirror_session_client_tokens: HashMap<String, String>,
     /// Every Traffic Mirror target the account holds, by `TrafficMirrorTargetId`, as the
     /// modelled [`crate::ops::types::TrafficMirrorTarget`] shape itself — so a member a
     /// writer sets round-trips through a describe without a field-by-field copy that can
@@ -1553,6 +1593,20 @@ pub struct ComAmazonawsEc2Amazonec2State {
     pub reservation_order: Vec<String>,
     /// Instances by `InstanceId`.
     pub instances: HashMap<String, InstanceRecord>,
+    /// The instance state moves this store's CLOCK has applied and nothing has reported yet,
+    /// oldest first.
+    ///
+    /// A state an instance ENTERED is a fact of that instance's history, and the event that
+    /// move is published as reports that fact ([`InstanceStateNotification`]): the publication
+    /// is made once the move falls due, and by then a caller may already have moved the
+    /// instance on, so what it asks this store is whether the move HAPPENED rather than where
+    /// the instance is now. Each entry is written by [`Self::materialize_due_transitions`] as
+    /// it applies the move — the one place an owed instance move is made — and taken again by
+    /// the publication that reports it ([`Self::take_applied_instance_move`]), so one move is
+    /// reported exactly once. Bounded by [`MAX_RECORDED_INSTANCE_MOVES`], which is what keeps
+    /// a move nothing reports from growing this store. Starts EMPTY: a fresh account holds no
+    /// instance, so this clock has moved none.
+    pub applied_instance_moves: VecDeque<AppliedInstanceMove>,
     /// The ClassicLink link of each LINKED EC2-Classic instance, by the `InstanceId` it is
     /// a link of: only what the link itself adds (the VPC and the security groups), since
     /// the tags and group names `ClassicLinkInstance` also reports belong to the instance
@@ -1585,16 +1639,36 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// through [`Self::set_vpc_classic_link_dns_enabled`] and reported through
     /// [`Self::classic_link_dns_support_view`]; see [`classic_link`].
     pub classic_link_dns_enabled_vpcs: BTreeSet<String>,
-    /// A `RunInstances` `ClientToken` and the reservation it minted, so a repeat
-    /// of the same request returns that reservation instead of launching again.
-    pub client_tokens: HashMap<String, String>,
+    /// A `RunInstances` `ClientToken` and the launch it claimed — the reservation it minted
+    /// and the digest of the parameters it was spent with — so a repeat of the same request
+    /// returns that reservation instead of launching again, and a request reusing the token
+    /// with other parameters is refused ([`launch_idempotency`]).
+    pub client_tokens: HashMap<String, LaunchClaim>,
     /// Every primary private address in use, so allocating the next one is a
     /// constant-time check rather than a scan of every stored instance.
     pub(super) assigned_private_ips: ::std::collections::HashSet<String>,
     /// The caller-chosen bytes the stored instances hold, bounded by
     /// [`MAX_STORED_BYTES`].
     pub(super) stored_bytes: usize,
-    pub(super) next_instance: u64,
+    /// Every identifier this service has ALLOCATED to an instance of the account
+    /// ([`ComAmazonawsEc2Amazonec2State::mint_instance_id`]), whatever became of the
+    /// instance that holds it.
+    ///
+    /// An instance id is EC2's long id form, which the service hands out as an OBFUSCATED
+    /// identifier and decodes before it looks anything up: a value merely SPELLED in that
+    /// form names no instance and is answered as one the service cannot read
+    /// ([`instance_id_decodes_as_one`]). The identifiers are DRAWN from the whole 64-bit
+    /// space rather than counted, so what the service has issued is this SET — a counter's
+    /// range would claim every value below the highest id it handed out, which is nearly
+    /// every value a caller can write down. Ordered, so the next draw climbs from the
+    /// highest one issued and launch order stays id order. Starts EMPTY: a fresh account
+    /// has been allocated no instance identifier.
+    ///
+    /// BOUNDED by the instances this store holds at all ([`MAX_STORED_INSTANCES`]): an
+    /// identifier is drawn for an instance the same call stores, and every launch path
+    /// refuses a launch that would take the store past that ceiling, so this holds one
+    /// `u64` per stored instance and never more.
+    pub(super) issued_instance_identifiers: BTreeSet<u64>,
     pub(super) next_reservation: u64,
     pub(super) next_private_ip: u32,
     /// Every VPC the account holds, by `VpcId`.
@@ -2336,6 +2410,24 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// plus any image a writer stores later. Ordered by id, which is the order the
     /// describe reports and pages over.
     pub images: BTreeMap<String, Image>,
+    /// Every identifier this store has spent on an AMI, whatever became of the image that
+    /// carried it.
+    ///
+    /// EC2's long id form is an OBFUSCATED identifier the service decodes before it resolves
+    /// anything, so what a value DECODES to decides whether it is an AMI id at all
+    /// ([`Self::image_id_identifies_another_resource`]): an identifier this mint spent on
+    /// another kind of resource is no AMI id, while one it spent on an AMI stays an AMI id
+    /// after that AMI has been deregistered and deleted — the image is gone, which is a
+    /// question about an AMI the account cannot see rather than about a value that cannot be
+    /// read. [`Self::images`] and [`Self::images_in_recycle_bin`] answer that for the images
+    /// still held; this set is what answers it for the ones that have gone. Starts EMPTY: a
+    /// fresh account's store has spent none until it publishes Amazon's own catalog.
+    ///
+    /// Written only by [`Self::insert_image`], through the one place that records a spend
+    /// ([`Self::remember_image_identifier`]), and BOUNDED there by
+    /// [`MAX_REMEMBERED_IMAGE_IDENTIFIERS`] entries, so a client that creates and deregisters
+    /// images without end cannot grow this store without end.
+    pub(super) issued_image_identifiers: BTreeSet<u64>,
     /// The non-volatile UEFI variable store of each AMI registered with one, by `ImageId`:
     /// "Base64 representation of the non-volatile UEFI variable store"
     /// (`ImageAttribute$UefiData`), which only a register of an AMI can give it. The
@@ -2343,6 +2435,38 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// [`Self::images`] under the same id, written by the one writer of an image
     /// ([`Self::insert_image`]) and reported by `DescribeImageAttribute`'s `uefiData`.
     pub image_uefi_data: BTreeMap<String, String>,
+    /// The EXPLICIT launch permissions granted on each AMI of the account, by `ImageId`: "a new
+    /// launch permission for the AMI" (`ModifyImageAttributeRequest$LaunchPermission`), one entry
+    /// per image that has been shared with an account, an organization or an organizational unit
+    /// by name. The `all` group is NOT held here — it is the image's own `Public` member — and an
+    /// image nobody has shared by name holds no entry at all. Written through
+    /// [`Self::grant_image_launch_permissions`] / [`Self::revoke_image_launch_permissions`] and
+    /// read through [`Self::image_launch_permissions_of`] /
+    /// [`Self::image_is_launchable_by`], so the attribute report and the inventory's
+    /// `ExecutableUsers` narrowing cannot disagree about one grant (see the module docs of
+    /// `super::image_launch_permissions`).
+    pub image_launch_permissions: BTreeMap<String, ImageLaunchPermissions>,
+    /// The ROOT DEVICE SNAPSHOT this store reports for an AMI the account cannot see, by the
+    /// `ImageId` named: minted once, on the first write that has to name it, and kept, so
+    /// every later answer about that AMI's root device names the same snapshot.
+    ///
+    /// Why it exists: this emulator serves a launch from an AMI it holds no image for (see
+    /// the module docs of `super::launched_root_volumes`), so an instance can be running from
+    /// an image whose own block device mapping this store never had. A root volume restored
+    /// from such an image is still restored FROM A SNAPSHOT — which is what
+    /// `ReplaceRootVolumeTask$SnapshotId` reports of the replacement it creates — and the id
+    /// of that snapshot is a fact of the IMAGE rather than of one task, so it is held here
+    /// under the image id rather than on each record that reports it. There is no snapshot
+    /// RECORD to go with it: the account cannot see the image, so it cannot see the image
+    /// owner's snapshot either, and `DescribeSnapshots` resolves no more for this id than it
+    /// does for any snapshot of another account.
+    ///
+    /// Written by [`Self::image_root_snapshot_id_for_restore`], the one place that mint
+    /// happens, bounded by [`MAX_STORED_RECORDS_PER_STORE`] entries and charged against the
+    /// store's byte budget ([`unseen_image_root_snapshot_bytes`]) exactly as every other
+    /// record of this store is, so request traffic naming fresh ids cannot grow it without
+    /// end.
+    pub unseen_image_root_snapshots: BTreeMap<String, String>,
     /// When the `pending` -> `available` move an AMI COPY left owing falls due, by the
     /// `ImageId` of the image that owes it, on the same monotonic clock and for the same
     /// reason [`Self::vpc_available_at`] holds a `pending` VPC's: the modelled [`Image`]
@@ -2447,10 +2571,9 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// of the same request answers with that interface instead of creating a second one.
     pub network_interface_client_tokens: HashMap<String, String>,
     /// The move the clock owes the ATTACHMENT of a network interface, by
-    /// `NetworkInterfaceId` — the interface counterpart of
-    /// [`Self::network_interface_permission_granted_at`], on the same monotonic clock and the
-    /// same [`TRANSITION_DELAY`], carried as the [`PendingStateMove`] every other owed move of
-    /// this store uses.
+    /// `NetworkInterfaceId` — on the same monotonic clock and the
+    /// same [`TRANSITION_DELAY`] as every other owed move of this store, carried as the
+    /// [`PendingStateMove`] they all use.
     ///
     /// `AttachNetworkInterface` answers an attachment in the non-terminal
     /// [`ATTACHMENT_STATUS_ATTACHING`] and the clock owes it [`ATTACHMENT_STATUS_ATTACHED`];
@@ -2473,13 +2596,6 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// it goes when the interface it is over goes
     /// ([`Self::remove_network_interface`]).
     pub network_interface_permissions: BTreeMap<String, NetworkInterfacePermission>,
-    /// When a `pending` network interface permission's `granted` move falls due, by
-    /// `NetworkInterfacePermissionId` — the permission counterpart of
-    /// [`Self::vpc_available_at`], on the same monotonic clock and the same
-    /// [`TRANSITION_DELAY`]: a permission is recorded `pending` and the clock owes it
-    /// `granted` whether or not anybody calls again.
-    /// [`Self::materialize_due_transitions`] applies it.
-    pub network_interface_permission_granted_at: BTreeMap<String, Instant>,
     /// Every association between one of the account's instances and an IAM instance profile,
     /// by `IamInstanceProfileAssociationId`, as the modelled
     /// [`crate::ops::types::IamInstanceProfileAssociation`] shape itself. Written only by the
@@ -2497,7 +2613,7 @@ pub struct ComAmazonawsEc2Amazonec2State {
     pub iam_instance_profile_association_by_instance: BTreeMap<String, String>,
     /// When the move the clock owes an IAM instance profile association falls due, by
     /// `IamInstanceProfileAssociationId` — the association counterpart of
-    /// [`Self::network_interface_permission_granted_at`], on the same monotonic clock and
+    /// [`Self::vpc_available_at`], on the same monotonic clock and
     /// the same [`TRANSITION_DELAY`]: an `associating` association becomes `associated`, and
     /// a `disassociating` one is removed, whether or not anybody calls again.
     /// [`Self::materialize_due_transitions`] applies it.
@@ -2982,6 +3098,17 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// The DEFAULT association of an IPAM is not listed here: it is completed by the one
     /// entry [`Self::ipam_create_complete_at`] holds for the IPAM it came up with.
     pub ipam_resource_discovery_association_complete_at: BTreeMap<String, Instant>,
+    /// When each resource discovery association a `DisassociateIpamResourceDiscovery` took
+    /// down leaves this store, for the associations that have been disassociated.
+    ///
+    /// The other end of the same association's life, on the same clock as
+    /// [`Self::ipam_resource_discovery_association_complete_at`]: the disassociate answers the
+    /// association in the non-terminal `disassociate-in-progress` state, so the clock owes it
+    /// the END of the association [`TRANSITION_DELAY`] later — the record LEAVES the store
+    /// then ([`Self::remove_ipam_resource_discovery_association`], applied by
+    /// [`Self::materialize_due_transitions`]) rather than being left behind for a describe to
+    /// report a link that no longer links anything.
+    pub ipam_resource_discovery_association_removal_at: BTreeMap<String, Instant>,
     /// An `AssociateIpamResourceDiscovery` `ClientToken` and the association it minted, so a
     /// repeat of the same request answers with that association instead of making a second
     /// one.
@@ -2996,6 +3123,25 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// an IPAM is not listed here: it is completed by the one entry
     /// [`Self::ipam_create_complete_at`] holds for the IPAM it came up with.
     pub ipam_resource_discovery_create_complete_at: BTreeMap<String, Instant>,
+    /// When each resource discovery a `ModifyIpamResourceDiscovery` changed moves from
+    /// `modify-in-progress` to `modify-complete`, for the discoveries that have such a move
+    /// owed.
+    ///
+    /// The discovery counterpart of [`Self::ipam_modify_complete_at`], on the same clock and
+    /// for the same reason: the modify answers the discovery in the non-terminal
+    /// `modify-in-progress` state, so the clock owes it `modify-complete`
+    /// [`TRANSITION_DELAY`] later whether or not anybody calls again.
+    pub ipam_resource_discovery_modify_complete_at: BTreeMap<String, Instant>,
+    /// When each deleted resource discovery's `delete-in-progress` -> `delete-complete`
+    /// transition falls due, for the discoveries a `DeleteIpamResourceDiscovery` has deleted.
+    ///
+    /// The counterpart of [`Self::ipam_resource_discovery_create_complete_at`] for a deletion,
+    /// on the same clock and for the same reason: `DeleteIpamResourceDiscovery` answers the
+    /// discovery in the non-terminal `delete-in-progress` state, so the clock owes it
+    /// `delete-complete` [`TRANSITION_DELAY`] later whether or not anybody calls again.
+    /// Written by [`Self::begin_ipam_resource_discovery_deletion`] and applied by
+    /// [`Self::materialize_due_transitions`]; a discovery nobody has deleted has no entry.
+    pub ipam_resource_discovery_delete_complete_at: BTreeMap<String, Instant>,
     /// A `CreateIpamResourceDiscovery` `ClientToken` and the resource discovery it minted, so
     /// a repeat of the same request answers with that discovery instead of creating a second
     /// one.
@@ -3317,10 +3463,9 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// Ordered by id, the stable order every reader of them reports in.
     ///
     /// `CreateIpamPolicy` is the operation that adds one and `DeleteIpamPolicy` the one
-    /// that starts removing it; the create is still a scaffold, so a fresh account holds
-    /// none — which is why `DeleteIpamPolicy` answers `InvalidIpamPolicyId.NotFound` for
-    /// every well-formed id until it is written, exactly as the real service does for a
-    /// policy that does not exist.
+    /// that starts removing it; a fresh account holds none, so `DeleteIpamPolicy` answers
+    /// `InvalidIpamPolicyId.NotFound` for every well-formed id until a create has written
+    /// one, exactly as the real service does for a policy that does not exist.
     pub ipam_policies: BTreeMap<String, IpamPolicyRecord>,
     /// The ONE policy of [`Self::ipam_policies`] that is ENABLED for the account, and the
     /// Organizations target the enablement was made for — see [`EnabledIpamPolicyRecord`]
@@ -3330,6 +3475,21 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// `GetEnabledIpamPolicy` reports it; a fresh account has enabled nothing, so it starts
     /// `None` and that report says no policy is enabled.
     pub enabled_ipam_policy: Option<EnabledIpamPolicyRecord>,
+    /// The allocation rules of every IPAM policy, by the (`IpamPolicyId`, locale, resource
+    /// type) triple one document is identified by — see the `ipam_policy_documents` module
+    /// for why that triple is the key and [`IpamPolicyDocumentStore`] for the map itself.
+    ///
+    /// `ModifyIpamPolicyAllocationRules` writes one and `GetIpamPolicyAllocationRules`
+    /// reports them; "allocation rules are optional configurations within an IPAM policy"
+    /// (`IpamPolicyDocument$AllocationRules`), so a freshly created policy holds none and
+    /// that read answers an empty set until a modify writes one.
+    pub ipam_policy_allocation_rules: IpamPolicyDocumentStore,
+    /// A `CreateIpamPolicy` `ClientToken` and the `IpamPolicyId` that call minted, so a
+    /// replay of the same request answers with that policy instead of creating a second one:
+    /// "a unique, case-sensitive identifier to ensure the idempotency of the request"
+    /// (`CreateIpamPolicyRequest$ClientToken`) — the same arrangement
+    /// [`Self::ipam_scope_client_tokens`] is for a scope.
+    pub ipam_policy_client_tokens: HashMap<String, String>,
     /// Every IPAM scope the account holds, by `IpamScopeId`, as the modelled [`IpamScope`]
     /// shape itself — "the highest-level container within IPAM" (`IpamScope`), which is what
     /// `CreateIpamPool` resolves its `IpamScopeId` against and takes the pool's IPAM, Region
@@ -3367,6 +3527,28 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// unique, case-sensitive identifier that you provide to ensure the idempotency of the
     /// request" (`CreateIpamScopeRequest$ClientToken`).
     pub ipam_scope_client_tokens: HashMap<String, String>,
+    /// Every IPAM external resource verification token the account holds, by
+    /// `IpamExternalResourceVerificationTokenId`, as the modelled
+    /// [`IpamExternalResourceVerificationToken`] shape itself — see
+    /// [`crate::state::ipam_verification_tokens`]. Ordered by id, which is the order
+    /// `DescribeIpamExternalResourceVerificationTokens` reports and pages over.
+    ///
+    /// A fresh account holds none: a token belongs to the IPAM that created it, so
+    /// `CreateIpamExternalResourceVerificationToken` is the only writer
+    /// ([`Self::insert_ipam_verification_token`]) and until then every token id a request names
+    /// answers [`INVALID_IPAM_VERIFICATION_TOKEN_ID_NOT_FOUND`].
+    pub ipam_verification_tokens: BTreeMap<String, IpamExternalResourceVerificationToken>,
+    /// When a `delete-in-progress` verification token's REMOVAL falls due, by
+    /// `IpamExternalResourceVerificationTokenId` — the arrangement
+    /// [`Self::ipam_scope_delete_at`] holds for a scope, on the same monotonic clock and the
+    /// same [`TRANSITION_DELAY`], applied by the same [`Self::materialize_due_transitions`].
+    pub ipam_verification_token_delete_at: BTreeMap<String, Instant>,
+    /// A `CreateIpamExternalResourceVerificationToken` `ClientToken` and the token id that call
+    /// minted, so a replay of the same request answers with that token instead of minting a
+    /// second one: "a unique, case-sensitive identifier that you provide to ensure the
+    /// idempotency of the request"
+    /// (`CreateIpamExternalResourceVerificationTokenRequest$ClientToken`).
+    pub ipam_verification_token_client_tokens: HashMap<String, String>,
     /// When a `create-in-progress` IPAM pool's move to `create-complete` falls due, by
     /// `IpamPoolId` — the fact the modelled [`IpamPool`] shape carries no member for, stored
     /// beside the pool under the same id the way [`Self::vpc_available_at`] holds a
@@ -3402,6 +3584,18 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// this is the store "you cannot delete an IPAM pool if there are allocations in it"
     /// (`DeleteIpamPool`) is asked of, through [`Self::ipam_pool_allocated_cidrs`].
     pub ipam_pool_allocations: BTreeMap<String, IpamPoolAllocationRecord>,
+    /// What a `ModifyIpamResourceCidr` has recorded about one RESOURCE CIDR of one IPAM, by the
+    /// IPAM, the resource and the range together — see [`IpamResourceCidrSettings`] and the
+    /// `ipam_resource_cidrs` module.
+    ///
+    /// Only the two facts a CALLER decides are held here: whether IPAM monitors the resource CIDR
+    /// and which of its IPAM's scopes the row sits in. Everything else `GetIpamResourceCidrs`
+    /// reports is derived from the resources this store already holds and the pools of the scope
+    /// ([`Self::ipam_resource_cidrs_in_scope`]), so a resource CIDR is never stored twice and this
+    /// report cannot drift from `DescribeVpcs` or `GetIpamPoolAllocations`. A fresh account has
+    /// modified nothing, so it starts empty and every resource CIDR is monitored in its IPAM's
+    /// private default scope.
+    pub ipam_resource_cidr_settings: BTreeMap<IpamResourceCidrKey, IpamResourceCidrSettings>,
     /// An `AllocateIpamPoolCidr` `ClientToken` and the `IpamPoolAllocationId` that call
     /// minted, so a replay of the same request answers with that allocation instead of
     /// handing out a second range: "a unique, case-sensitive identifier that you provide to
@@ -3478,6 +3672,13 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// same [`TRANSITION_DELAY`] as the creation above and applied by
     /// [`Self::materialize_due_transitions`], which SYNCHRONIZES the target as it applies it.
     pub ipam_prefix_list_resolver_target_modify_complete_at: BTreeMap<String, Instant>,
+    /// When a `delete-in-progress` resolver target's move to `delete-complete` falls due, by
+    /// `IpamPrefixListResolverTargetId` — what `DeleteIpamPrefixListResolverTarget` records for
+    /// the target it deleted
+    /// ([`Self::begin_ipam_prefix_list_resolver_target_deletion`]), on the same monotonic clock
+    /// and the same [`TRANSITION_DELAY`] as the two moves above and applied by
+    /// [`Self::materialize_due_transitions`].
+    pub ipam_prefix_list_resolver_target_delete_complete_at: BTreeMap<String, Instant>,
     /// A `CreateIpamPrefixListResolverTarget` `ClientToken` and the
     /// `IpamPrefixListResolverTargetId` that call minted, so a replay of the same request
     /// answers with that target instead of creating a second one: "a unique, case-sensitive
@@ -3516,6 +3717,17 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// request was signed for and a Region with no entry is one the account has never
     /// modified.
     pub vpc_block_public_access_options: BTreeMap<String, VpcBlockPublicAccessOptionsRecord>,
+    /// The zone groups this account has opted in to, by `GroupName` — see
+    /// [`super::local_zones`]. A group with no entry is one the account has not opted in to,
+    /// which is where every Local Zone group starts, and a standard Availability Zone's group
+    /// is not held here at all: such a zone "always has the value of `opt-in-not-required`"
+    /// (`AvailabilityZone$OptInStatus`), so there is nothing to opt in to.
+    pub opted_in_zone_groups: BTreeSet<String>,
+    /// The NitroTPM endorsement keys each instance holds, by instance id — see
+    /// [`super::instance_tpm`]. An instance with no entry is one nothing has asked the
+    /// endorsement key of yet; the key is minted on the first ask and never changes after,
+    /// so every later read of one instance answers the same key.
+    pub instance_endorsement_keys: BTreeMap<String, InstanceEndorsementKeys>,
     /// Every import image task the account has started, by `ImportTaskId` — see the module
     /// docs. Ordered by id, which is the order `DescribeImportImageTasks` reports and pages
     /// over.
@@ -3928,11 +4140,11 @@ pub struct ComAmazonawsEc2Amazonec2State {
     /// first call was.
     pub capacity_manager_disable_client_tokens: BTreeSet<String>,
     /// Which period of each `AWS/EC2` series this store has already published for each
-    /// instance: the instance id, then the metric name, then the START of the period the last
-    /// datapoint of that series carried, as epoch seconds — see [`instance_telemetry`], the
-    /// submodule that owns this slice.
+    /// instance: the instance id, then the metric name, then the instant the last datapoint of
+    /// that series was read at, as epoch seconds — see [`instance_telemetry`], the submodule
+    /// that owns this slice.
     ///
-    /// What it is FOR is one datapoint per period: a period is published into exactly once,
+    /// What it is FOR is one datapoint per period: a period's boundary yields one reading,
     /// however often the sampler looks, so a reader's `Average`, `Minimum` and `Maximum` over a
     /// period agree about what that period measured. The metric name is a `&'static str` out of
     /// [`instance_telemetry::INSTANCE_METRICS`], so no request text reaches this map, and the
@@ -3960,11 +4172,14 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             traffic_mirror_filter_client_tokens: HashMap::new(),
             traffic_mirror_filter_rule_client_tokens: HashMap::new(),
             traffic_mirror_sessions: BTreeMap::new(),
+            traffic_mirror_session_client_tokens: HashMap::new(),
             traffic_mirror_targets: BTreeMap::new(),
             traffic_mirror_target_client_tokens: HashMap::new(),
             reservations: HashMap::new(),
             reservation_order: Vec::new(),
             instances: HashMap::new(),
+            // A fresh account holds no instance, so this store's clock has moved none.
+            applied_instance_moves: VecDeque::new(),
             // A fresh account holds no EC2-Classic instance, so nothing is linked to a
             // ClassicLink-enabled VPC either.
             classic_link_instances: BTreeMap::new(),
@@ -3975,7 +4190,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             client_tokens: HashMap::new(),
             assigned_private_ips: ::std::collections::HashSet::new(),
             stored_bytes: 0,
-            next_instance: 0,
+            issued_instance_identifiers: BTreeSet::new(),
             next_reservation: 0,
             next_private_ip: 0,
             vpcs: BTreeMap::new(),
@@ -4090,7 +4305,15 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             network_insights_analyses: BTreeMap::new(),
             network_insights_analysis_client_tokens: HashMap::new(),
             images: BTreeMap::new(),
+            // This store has spent no identifier on an AMI until it publishes Amazon's own
+            // catalog below, which is what records the ones it spends.
+            issued_image_identifiers: BTreeSet::new(),
             image_uefi_data: BTreeMap::new(),
+            // A fresh account has shared no AMI of its own with anybody by name.
+            image_launch_permissions: BTreeMap::new(),
+            // Nothing has had to name the root snapshot of an AMI this store holds no image
+            // for yet.
+            unseen_image_root_snapshots: BTreeMap::new(),
             // A fresh account has copied no AMI, so no image owes a move and no token names
             // one.
             image_available_at: BTreeMap::new(),
@@ -4118,7 +4341,6 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             network_interface_attachment_move_at: BTreeMap::new(),
             // A fresh account has granted nothing over an interface it does not have yet.
             network_interface_permissions: BTreeMap::new(),
-            network_interface_permission_granted_at: BTreeMap::new(),
             // A fresh account runs no instance as an IAM instance profile.
             iam_instance_profile_associations: BTreeMap::new(),
             iam_instance_profile_association_by_instance: BTreeMap::new(),
@@ -4201,8 +4423,11 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             ipam_resource_discoveries: BTreeMap::new(),
             ipam_resource_discovery_associations: BTreeMap::new(),
             ipam_resource_discovery_association_complete_at: BTreeMap::new(),
+            ipam_resource_discovery_association_removal_at: BTreeMap::new(),
             ipam_resource_discovery_association_client_tokens: HashMap::new(),
             ipam_resource_discovery_create_complete_at: BTreeMap::new(),
+            ipam_resource_discovery_modify_complete_at: BTreeMap::new(),
+            ipam_resource_discovery_delete_complete_at: BTreeMap::new(),
             ipam_resource_discovery_client_tokens: HashMap::new(),
             ipam_client_tokens: HashMap::new(),
             instance_event_tag_registrations: BTreeMap::new(),
@@ -4261,10 +4486,18 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             ipam_policies: BTreeMap::new(),
             // A fresh account holds no policy, so none of them is enabled either.
             enabled_ipam_policy: None,
+            // Nor does any policy hold an allocation rule: a created policy starts with none.
+            ipam_policy_allocation_rules: BTreeMap::new(),
+            ipam_policy_client_tokens: HashMap::new(),
             ipam_scopes: BTreeMap::new(),
             ipam_scope_create_complete_at: BTreeMap::new(),
             ipam_scope_delete_at: BTreeMap::new(),
             ipam_scope_client_tokens: HashMap::new(),
+            // A fresh account has asked no IPAM for a verification token, so none is minted,
+            // none is on its way out and no `ClientToken` has minted one.
+            ipam_verification_tokens: BTreeMap::new(),
+            ipam_verification_token_delete_at: BTreeMap::new(),
+            ipam_verification_token_client_tokens: HashMap::new(),
             ipam_pool_create_complete_at: BTreeMap::new(),
             ipam_pool_delete_complete_at: BTreeMap::new(),
             ipam_pool_client_tokens: HashMap::new(),
@@ -4273,6 +4506,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             // Nothing has allocated a CIDR out of a pool either, so no `ClientToken` has
             // minted an allocation.
             ipam_pool_allocations: BTreeMap::new(),
+            ipam_resource_cidr_settings: BTreeMap::new(),
             ipam_pool_allocation_client_tokens: HashMap::new(),
             ipam_delete_at: BTreeMap::new(),
             // Nothing has created a prefix list resolver or a target against one yet.
@@ -4285,6 +4519,7 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             ipam_prefix_list_resolver_targets: BTreeMap::new(),
             ipam_prefix_list_resolver_target_create_complete_at: BTreeMap::new(),
             ipam_prefix_list_resolver_target_modify_complete_at: BTreeMap::new(),
+            ipam_prefix_list_resolver_target_delete_complete_at: BTreeMap::new(),
             ipam_prefix_list_resolver_target_client_tokens: HashMap::new(),
             ipam_internet_registry_associations: BTreeMap::new(),
             ipam_internet_registry_association_client_tokens: HashMap::new(),
@@ -4294,6 +4529,12 @@ impl Default for ComAmazonawsEc2Amazonec2State {
             // A fresh account has modified no Region's VPC BPA options, so every Region
             // reports the default state and the `off` mode without a record of its own.
             vpc_block_public_access_options: BTreeMap::new(),
+            // A fresh account has opted in to no zone group, so every Local Zone AWS
+            // publishes reports `not-opted-in` and is withheld from a describe that did not
+            // ask for every zone.
+            opted_in_zone_groups: BTreeSet::new(),
+            // A fresh account holds no instance, so there is no endorsement key to report.
+            instance_endorsement_keys: BTreeMap::new(),
             import_image_tasks: BTreeMap::new(),
             // A fresh account has started no export image task, so it has none to report and
             // none to cancel.

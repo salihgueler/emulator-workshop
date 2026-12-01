@@ -49,7 +49,13 @@
 //!   socket or leaves the host. One settled run writes ONE object, keyed under the URI's own
 //!   prefix by the query the results belong to and the run's `queryId`, holding the run's result
 //!   rows as the JSON document a consumer of a published result set parses
-//!   ([`results_object_key`], [`results_json`]).
+//!   ([`results_object_key`], [`results_json`]). The REST of that destination's configuration
+//!   travels with the write, because each member states a condition of it: `ownerAccountId` is
+//!   "the Amazon Web Services accountId for the bucket owning account", so the write states the
+//!   owner it expects and the object store is what refuses a bucket another account owns, and
+//!   `kmsKeyId` is "the Amazon Resource Name (ARN) of the KMS encryption key", so the object is
+//!   written under server-side encryption with that key instead of under the destination
+//!   bucket's own default ([`deliver_to_s3`]).
 //!
 //! WHAT BOUNDS IT: one history read materialises at most [`MAX_CATCHUP_INSTANTS`] schedule
 //! instants, keeps at most [`MAX_TRIGGER_HISTORY_RECORDS`] of them per query and carries out at
@@ -59,11 +65,14 @@
 //! WHICH UNIT the instants are stated in follows each member's own documentation: an epoch
 //! instant of this service is stated in MILLISECONDS unless the member itself says it is a
 //! number of seconds. A scheduled query's schedule window (`scheduleStartTime`,
-//! `scheduleEndTime`) and its history's window and `triggeredTimestamp` say only "in Unix
-//! epoch format", so they carry the milliseconds the instants of the RESOURCE (`creationTime`,
-//! `lastUpdatedTime`, `lastTriggeredTime`) and every other record of this service carry —
-//! which is the unit the store keeps them in, so nothing is converted at that edge. Only a
-//! member that states a number of seconds is seconds: the lookback OFFSETS (`startTimeOffset`,
+//! `scheduleEndTime`) and its history's window say only "in Unix epoch format", stating no
+//! unit at all, so each stated bound is read in the magnitude it states and compared in the
+//! milliseconds the instants of the RESOURCE (`creationTime`, `lastUpdatedTime`,
+//! `lastTriggeredTime`) and every other record of this service are kept in
+//! ([`super::scheduled_query_epoch`]), while a history record states its own
+//! `triggeredTimestamp` in the seconds a consumer of a run reads it in
+//! ([`ScheduledQueryExecution::triggered_secs`]). Only a member that states a number of
+//! seconds is seconds by its own words: the lookback OFFSETS (`startTimeOffset`,
 //! `endTimeOffset`) and the window of the query a run starts (`StartQuery$startTime`,
 //! "specified as epoch time, the number of seconds since January 1, 1970"), which is what
 //! [`execution_window_secs`] converts into.
@@ -157,8 +166,10 @@ pub struct ScheduledQueryExecution {
     /// this run's own rows under it.
     pub query_id: String,
     /// `TriggerHistoryRecord$triggeredTimestamp` — "The timestamp when the scheduled query
-    /// execution was triggered". Kept — and reported — in the epoch MILLISECONDS this service
-    /// states an epoch instant in, which is the unit the run's own query is created at.
+    /// execution was triggered". Kept in the epoch MILLISECONDS the store keeps every instant
+    /// of a scheduled query in, which is the unit the run's own query is created at, and
+    /// REPORTED in the epoch seconds a history record states its instant in
+    /// ([`ScheduledQueryExecution::triggered_secs`]).
     pub triggered_ms: i64,
     /// `TriggerHistoryRecord$executionStatus` — "The execution status of the scheduled query
     /// run", one of the [`EXECUTION_STATUS_RUNNING`] family.
@@ -200,6 +211,20 @@ impl ScheduledQueryExecution {
         }
     }
 
+    /// The instant this run was triggered at as a history record STATES it: the epoch
+    /// SECONDS a consumer of a scheduled query's runs reads it in.
+    ///
+    /// `triggeredTimestamp` says only "The timestamp when the scheduled query execution was
+    /// triggered" and the model renders it a plain `long` with no `timestampFormat`, so the
+    /// member states no unit of its own; the unit is the seconds this service states the window
+    /// of a query's own run in (`StartQuery$startTime`, "the number of seconds since January 1,
+    /// 1970"), which is the instant a client lines a reported run up against. The RESOURCE's
+    /// own instants (`creationTime`, `lastUpdatedTime`, `lastTriggeredTime`) keep the
+    /// milliseconds they are stored in.
+    pub fn triggered_secs(&self) -> i64 {
+        self.triggered_ms.div_euclid(MILLIS_PER_SECOND)
+    }
+
     /// This execution as the model's `TriggerHistoryRecord`, which is what
     /// `GetScheduledQueryHistory` reports — so one stored execution renders the same way
     /// through any reader of it.
@@ -207,7 +232,7 @@ impl ScheduledQueryExecution {
         TriggerHistoryRecord {
             query_id: Some(self.query_id.clone()),
             execution_status: Some(self.status.clone()),
-            triggered_timestamp: Some(self.triggered_ms),
+            triggered_timestamp: Some(self.triggered_secs()),
             error_message: self.error_message.clone(),
             // A query configured with no destination delivers to none, so the member is
             // reported by nothing rather than as an empty list.
@@ -344,8 +369,9 @@ impl ScheduledQueryRecord {
 /// ([`super::log_alarm_queries`]), so none of them has an instant due here.
 ///
 /// The two ends of the schedule window are the caller's own "Unix epoch format" instants,
-/// which state no number of seconds and so are read in the epoch MILLISECONDS this service
-/// states an epoch instant in — the very unit the store keeps its clock in.
+/// which state no unit of their own, so each is read in the magnitude it states and walked in
+/// the milliseconds the store keeps its clock in
+/// ([`super::scheduled_query_epoch`]).
 fn due_instants(record: &ScheduledQueryRecord, now_ms: i64) -> Vec<i64> {
     let Some(created_ms) = record.creation_time_ms else {
         return Vec::new();
@@ -358,9 +384,12 @@ fn due_instants(record: &ScheduledQueryRecord, now_ms: i64) -> Vec<i64> {
     };
     let eligible_from = record
         .schedule_start_time
+        .map(super::scheduled_query_epoch::instant_ms)
         .unwrap_or(created_ms)
         .max(created_ms);
-    let stops_after = record.schedule_end_time;
+    let stops_after = record
+        .schedule_end_time
+        .map(super::scheduled_query_epoch::window_end_ms);
     let timezone = record.timezone.as_deref();
     let mut candidate = match record.last_triggered_time_ms {
         // Every run after the first falls at the next instant the schedule names after the
@@ -448,15 +477,20 @@ impl State {
         for triggered_ms in due_instants(&record, now_ms) {
             let query_id = super::mint_query_id(self.take_query_seq());
             let (start_secs, end_secs) = execution_window_secs(&record, triggered_ms, &schedule);
+            let (run_names, run_identifiers) = run_log_groups(&record);
             let mut query = super::QueryRecord::new(
                 &query_id,
                 &record.query_language,
                 &record.query_string,
-                run_log_group_names(&record),
+                run_names,
                 start_secs,
                 end_secs,
                 triggered_ms,
             );
+            // The configuration named those log groups by name or by ARN, and a query reports
+            // the groups it processed under the identifier it was given
+            // ([`super::QueryRecord::log_group_identifiers`]).
+            query.log_group_identifiers = run_identifiers;
             // The run happened AT the instant the schedule made it due, so the query it minted
             // is not one waiting on the clock to run: it is one that has run, whose results
             // this same call records on it ([`settle`]).
@@ -511,18 +545,23 @@ impl State {
 }
 
 /// The log groups one run of `record` reads, resolved to the names the store keys log groups
-/// by: "An array of log group names or ARNs to query", so either form names the same group. A
+/// by: "An array of log group names or ARNs to query", so either form names the same group —
+/// and, beside each, the identifier the configuration named that group by, which is the form a
+/// query reports its processed log groups under
+/// ([`super::QueryRecord::log_group_identifiers`]). A
 /// query that names none leaves them to its own query string, exactly as a started query whose
 /// `SOURCE` command selects them does.
-fn run_log_group_names(record: &ScheduledQueryRecord) -> Vec<String> {
+fn run_log_groups(record: &ScheduledQueryRecord) -> (Vec<String>, Vec<String>) {
     let mut names: Vec<String> = Vec::with_capacity(record.log_group_identifiers.len());
+    let mut named_by: Vec<String> = Vec::with_capacity(record.log_group_identifiers.len());
     for identifier in &record.log_group_identifiers {
         let name = super::log_group_name_from_identifier(identifier).to_string();
         if !names.contains(&name) {
             names.push(name);
+            named_by.push(identifier.clone());
         }
     }
-    names
+    (names, named_by)
 }
 
 /// Materialise, run and deliver every execution the clock owes the scheduled query
@@ -767,6 +806,13 @@ fn record_run(
                     // specified Amazon S3 destination": the write is made under it, so it
                     // travels with the delivery it authorizes.
                     role_arn: s3.role_arn.clone(),
+                    // The two conditions the destination's own configuration puts on that
+                    // write, each stated by the write itself. A member the configuration
+                    // leaves empty states nothing: `ownerAccountId` and `kmsKeyId` are both
+                    // optional, so a destination naming neither is delivered to with no owner
+                    // expected and under the bucket's own default encryption.
+                    owner_account_id: stated(s3.owner_account_id.as_deref()),
+                    kms_key_id: stated(s3.kms_key_id.as_deref()),
                 })
             }
             // A destination that is no Amazon S3 URI addresses no bucket, so there is nowhere
@@ -820,6 +866,26 @@ struct S3Delivery {
     /// The role the write is made under, whose permissions decide whether it happens at all
     /// ([`super::scheduled_query_delivery_authorization`]).
     role_arn: String,
+    /// `S3Configuration$ownerAccountId` — "The Amazon Web Services accountId for the bucket
+    /// owning account" — which the write states as the owner it expects, so a bucket another
+    /// account owns is refused by the object store rather than written to.
+    owner_account_id: Option<String>,
+    /// `S3Configuration$kmsKeyId` — "The Amazon Resource Name (ARN) of the KMS encryption key"
+    /// — which the write states as the key the delivered object is encrypted under. A
+    /// destination naming none leaves the object to the destination bucket's own default
+    /// encryption configuration.
+    kms_key_id: Option<String>,
+}
+
+/// The value a member STATES, which is nothing at all for one left empty: `ownerAccountId` and
+/// `kmsKeyId` are both optional members of `S3Configuration`, and `kmsKeyId` admits the empty
+/// string (@length min 0), so a blank value names no owner and no key rather than one the write
+/// could state.
+fn stated(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// The lookup-table write one run owes, as the decision about it is taken with no store guard
@@ -920,6 +986,23 @@ async fn deliver_to_s3(
         .body(::aws_sdk_s3::primitives::ByteStream::from(
             delivery.body.clone().into_bytes(),
         ))
+        // "The Amazon Web Services accountId for the bucket owning account": the destination
+        // names the account the bucket is expected to belong to, so the write states it and
+        // Amazon S3 is what judges it — a bucket owned by anyone else takes nothing.
+        .set_expected_bucket_owner(delivery.owner_account_id.clone())
+        // "The Amazon Resource Name (ARN) of the KMS encryption key": a destination that names
+        // one has its object encrypted under that key, which is server-side encryption with a
+        // KMS key and so names that algorithm beside it ("This parameter is allowed if and only
+        // if SSEAlgorithm is set to aws:kms or aws:kms:dsse",
+        // `ApplyServerSideEncryptionByDefault$KMSMasterKeyID`). A destination that names no key
+        // states neither, which leaves the object to the bucket's own default configuration.
+        .set_server_side_encryption(
+            delivery
+                .kms_key_id
+                .as_ref()
+                .map(|_| ::aws_sdk_s3::types::ServerSideEncryption::AwsKms),
+        )
+        .set_ssekms_key_id(delivery.kms_key_id.clone())
         .send()
         .await;
     match answer {

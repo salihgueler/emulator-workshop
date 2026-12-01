@@ -1272,6 +1272,29 @@ pub const INVALID_PUBLIC_IPV4_POOL_NOT_FOUND: &str = "InvalidPublicIpv4Pool.NotF
 /// is the one thing that tells a client which path refused it.
 pub const INVALID_PUBLIC_IPV4_POOL_ID_NOT_FOUND: &str = "InvalidPublicIpv4PoolID.NotFound";
 
+/// EC2's error code for a value a request that READS the pools named that is no public IPv4
+/// pool id AT ALL, so there is nothing to look up.
+///
+/// The `.Malformed` half of the pair above, the way every other id of this service is answered
+/// in two classes ([`INVALID_POOL_ID_MALFORMED`] is the customer-owned pools'): "not an id of
+/// this kind" is a fact about the request and is answered BEFORE any lookup, so a caller can
+/// always tell it from "no such pool".
+pub const INVALID_PUBLIC_IPV4_POOL_ID_MALFORMED: &str = "InvalidPublicIpv4PoolID.Malformed";
+
+/// Whether `value` READS AS a public IPv4 pool id — one this service could have issued.
+///
+/// `ipv4pool-ec2-` followed by lowercase hexadecimal digits, however many of them: the digit
+/// COUNT is not what decides the class, exactly as it is not for a customer-owned pool id
+/// ([`coip_pool_id_reads_as_one`]), so a well-formed id of another length is reported absent
+/// rather than unreadable.
+pub fn public_ipv4_pool_id_reads_as_one(value: &str) -> bool {
+    value
+        .strip_prefix(&format!("{PUBLIC_IPV4_POOL_RESOURCE_TYPE}-"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.chars().all(|digit| digit.is_ascii_hexdigit() && !digit.is_ascii_uppercase())
+        })
+}
+
 /// The message every refusal of an absent public IPv4 pool carries, whichever code it is
 /// refused under: fixed text around the pool id the REQUEST sent, so the caller can tell
 /// which of several ids was not found from the text alone.
@@ -1303,6 +1326,33 @@ pub fn invalid_public_ipv4_pool_id_not_found<E>(pool_id: &str) -> Scaffolded<E> 
         400,
         public_ipv4_pool_not_found_message(pool_id),
     )
+}
+
+/// Refuse one entry of a public IPv4 pool SELECTOR list that is no pool id at all: HTTP 400
+/// `InvalidPublicIpv4PoolID.Malformed`, in the sentence this service words for a pool id it
+/// cannot read ([`coip_pool_id_is_invalid_message`], the one template of that class — the
+/// pool id the REQUEST sent and nothing about the form that was expected).
+pub fn invalid_public_ipv4_pool_id_malformed<E>(pool_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_PUBLIC_IPV4_POOL_ID_MALFORMED,
+        400,
+        super::coip_pool_id_is_invalid_message(pool_id),
+    )
+}
+
+/// The refusal a request that READS the public IPv4 pools answers for a `PoolIds` entry it
+/// could not serve: `.Malformed` for a value that is no pool id at all, and `.NotFound` for
+/// one that reads as a pool id this account holds no pool for.
+///
+/// The ONE place that choice is made, the way [`coip_pool_id_does_not_exist`] makes it for a
+/// customer-owned pool: the id's own FORM decides the class
+/// ([`public_ipv4_pool_id_reads_as_one`]), never the operation that resolved it.
+pub fn public_ipv4_pool_id_does_not_exist<E>(pool_id: &str) -> Scaffolded<E> {
+    if public_ipv4_pool_id_reads_as_one(pool_id) {
+        invalid_public_ipv4_pool_id_not_found(pool_id)
+    } else {
+        invalid_public_ipv4_pool_id_malformed(pool_id)
+    }
 }
 
 /// `value` as an address range of a public IPv4 pool, in the canonical form the pool store
@@ -2013,21 +2063,20 @@ pub fn instance_connect_endpoint_payload_bytes(tags: &[Tag], client_token: Optio
     tag_list_bytes(tags).saturating_add(client_token.map_or(0, str::len))
 }
 
-/// Whether `id` is a well-formed EC2 Instance Connect Endpoint id.
+/// Whether `id` belongs to the EC2 Instance Connect Endpoint id SPACE.
 ///
 /// The model declares no `@pattern` on `InstanceConnectEndpointId`
-/// (`smithy_query(query="shape",shape="InstanceConnectEndpointId")`), so the id form is
-/// EC2's own: `eice-` followed by 8 or 17 lowercase hexadecimal digits — the short and the
-/// long id form every other EC2 resource id takes, as [`volume_id_is_well_formed`] reads a
-/// volume id.
+/// (`smithy_query(query="shape",shape="InstanceConnectEndpointId")`), and this kind's recorded
+/// refusal shows EC2 screening only the SPACE a value belongs to: `eice-` followed by lowercase
+/// alphanumeric characters ([`value_is_in_id_space`]). A value of that form the account holds no
+/// endpoint for is reported ABSENT — it is not held to the hexadecimal alphabet or to one of the
+/// two published digit counts, which is the stricter reading [`volume_id_is_well_formed`] makes
+/// of a volume id on its own recorded evidence.
 pub fn instance_connect_endpoint_id_is_well_formed(id: &str) -> bool {
-    let Some(suffix) = id.strip_prefix(INSTANCE_CONNECT_ENDPOINT_ID_PREFIX) else {
-        return false;
-    };
-    matches!(suffix.len(), 8 | 17)
-        && suffix
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value_is_in_id_space(
+        INSTANCE_CONNECT_ENDPOINT_ID_PREFIX.trim_end_matches('-'),
+        id,
+    )
 }
 
 /// Refuse an EC2 Instance Connect Endpoint id the request named that this service cannot
@@ -2051,21 +2100,44 @@ pub fn require_known_instance_connect_endpoint<E>(
 
 /// Refuse a request that named an EC2 Instance Connect Endpoint id no endpoint of the
 /// account has: HTTP 400 `InvalidInstanceConnectEndpointId.NotFound`, worded as EC2 words
-/// every `Invalid<Kind>.NotFound` of a resource id — `The <resource type> ID '<id>' does not
-/// exist` ([`id_not_found_message`]) over this resource's modelled type
-/// ([`RESOURCE_TYPE_INSTANCE_CONNECT_ENDPOINT`]) — with the id taken from the REQUEST.
+/// this resource's absence — the resource's own display name and the id the REQUEST named,
+/// followed by the remedy sentence that tells the caller what to send instead
+/// ([`instance_connect_endpoint_not_found_message`]).
 pub fn invalid_instance_connect_endpoint_id_not_found<E>(
     endpoint_id: &str,
 ) -> crate::scaffolded::Scaffolded<E> {
     crate::scaffolded::Scaffolded::service_error(
         INVALID_INSTANCE_CONNECT_ENDPOINT_ID_NOT_FOUND,
         400,
-        id_not_found_message(
-            &format!("{RESOURCE_TYPE_INSTANCE_CONNECT_ENDPOINT} ID"),
-            endpoint_id,
-        ),
+        instance_connect_endpoint_not_found_message(endpoint_id),
     )
 }
+
+/// The sentence EC2 answers an EC2 Instance Connect Endpoint id that names no endpoint of
+/// the account with.
+///
+/// Recorded behaviour: this resource is named by the display name AWS publishes it under
+/// ([`INSTANCE_CONNECT_ENDPOINT_DISPLAY_NAME`]) rather than by its modelled `ResourceType`
+/// label, the id is stated UNQUOTED, and the verdict is followed by the remedy — what the
+/// caller has to send instead — so the whole message is `The <display name> <id> does not
+/// exist. Add an existing <display name> ID and retry your request.` with the id the only
+/// part taken from the request, named to the bound every echoed id of this crate is held to
+/// ([`echoed_resource_id`]), so an id kind whose reader takes a value of any length cannot
+/// amplify a small request into an arbitrarily long response.
+pub fn instance_connect_endpoint_not_found_message(endpoint_id: &str) -> String {
+    format!(
+        "The {INSTANCE_CONNECT_ENDPOINT_DISPLAY_NAME} {} does not exist. Add an \
+         existing {INSTANCE_CONNECT_ENDPOINT_DISPLAY_NAME} ID and retry your request.",
+        echoed_resource_id(endpoint_id)
+    )
+}
+
+/// How AWS names an EC2 Instance Connect Endpoint in prose — the name its own API and
+/// documentation publish it under (`Ec2InstanceConnectEndpoint`, "Information about the EC2
+/// Instance Connect Endpoint"), which is what its refusals carry rather than the
+/// `instance-connect-endpoint` label the `ResourceType` enum spells for a tag specification
+/// ([`RESOURCE_TYPE_INSTANCE_CONNECT_ENDPOINT`]).
+pub const INSTANCE_CONNECT_ENDPOINT_DISPLAY_NAME: &str = "Instance Connect Endpoint";
 
 /// Refuse a create that would take the store past [`MAX_INSTANCE_CONNECT_ENDPOINTS`]: HTTP
 /// 400 `InstanceConnectEndpointLimitExceeded`.
@@ -2390,6 +2462,16 @@ pub enum CapacityReservationMove {
     /// allocated to it — the completion of the `canceling` move a cancellation starts on the
     /// SOURCE reservation, after which the capacity is the source's again.
     AllocationCanceled,
+    /// `cancelling` -> `cancelled`: the cancellation charges of a reservation cancelled inside
+    /// its commitment duration have been applied, so the reservation reaches the terminal
+    /// state of a cancel — "The Capacity Reservation transitions to `cancelling` while charges
+    /// are applied" (`CancelCapacityReservation`), and it is `cancelled` once they are.
+    ///
+    /// Carries [`Self::AllocationCanceled`] with it: a cancel of a source reservation releases
+    /// the interruptible allocation it carries in the same call, so that allocation's terminal
+    /// status falls due at the same instant as the reservation's own terminal state, and one
+    /// move owes both rather than the record's single slot having to hold two.
+    Cancelled,
 }
 
 /// The move the clock owes one Capacity Reservation: a [`ClockTransition`] to the next
@@ -2432,6 +2514,10 @@ impl CapacityReservationRecord {
     ///   fell due at the WALL-clock instant its [`CapacityReservationTransition`] names
     ///   ([`ClockTransition::at`], which is what `now` is compared against here), whether or
     ///   not anybody called again.
+    /// * The end of a cancellation that applies charges: a reservation cancelled inside its
+    ///   commitment duration "transitions to `cancelling` while charges are applied"
+    ///   (`CancelCapacityReservation`) and is `cancelled` from the instant that move fell due,
+    ///   again whether or not anybody called again.
     /// * The delivery of a reservation held for a date: one that is `scheduled` is
     ///   "scheduled for delivery on the requested start date" (`CapacityReservation$State`),
     ///   so it is `active` from that date on. Those are the future-dated reservations, which
@@ -2454,8 +2540,14 @@ impl CapacityReservationRecord {
             && self.pending.as_ref().is_some_and(|pending| {
                 matches!(pending.to, CapacityReservationMove::Scheduled) && now >= pending.at
             });
+        let charges_applied = stored == CAPACITY_RESERVATION_STATE_CANCELLING
+            && self.pending.as_ref().is_some_and(|pending| {
+                matches!(pending.to, CapacityReservationMove::Cancelled) && now >= pending.at
+            });
         let stored = if assessed {
             CAPACITY_RESERVATION_STATE_SCHEDULED
+        } else if charges_applied {
+            CAPACITY_RESERVATION_STATE_CANCELLED
         } else {
             stored
         };
@@ -2520,6 +2612,19 @@ impl CapacityReservationRecord {
                 allocation.instance_count = allocation.target_instance_count;
             }
             Some(CapacityReservationMove::AllocationCanceled) => {
+                allocation.status = Some(INTERRUPTIBLE_ALLOCATION_STATUS_CANCELED.to_string());
+                allocation.instance_count = Some(0);
+            }
+            // A cancel that applied charges released the allocation this reservation carried
+            // in the same call, so the allocation is in its terminal status from the instant
+            // the reservation's own terminal state falls due
+            // ([`CapacityReservationMove::Cancelled`]). An allocation already past that is
+            // left where it is: a release is written once, however many times either side of
+            // it is cancelled.
+            Some(CapacityReservationMove::Cancelled)
+                if allocation.status.as_deref()
+                    == Some(INTERRUPTIBLE_ALLOCATION_STATUS_CANCELING) =>
+            {
                 allocation.status = Some(INTERRUPTIBLE_ALLOCATION_STATUS_CANCELED.to_string());
                 allocation.instance_count = Some(0);
             }

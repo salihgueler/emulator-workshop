@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+pub mod checksum_algorithm;
 pub mod kms_reference;
 
 /// The block size, in bytes, of every snapshot this service creates.
@@ -29,6 +30,11 @@ pub const DEFAULT_SNAPSHOT_TIMEOUT_MINUTES: i32 = 60;
 /// TiB)"; the model's own `range` only carries the minimum, so the maximum is enforced
 /// by the handler.
 pub const MAX_VOLUME_SIZE_GIB: i64 = 65_536;
+
+/// `StartSnapshotResponse$Tags` documents "You can specify up to 50 tags per snapshot";
+/// `Tags` is a bare `list` with no `@length` of its own, so the documented maximum is
+/// enforced by the handler, exactly as [`MAX_VOLUME_SIZE_GIB`] is.
+pub const MAX_TAGS_PER_SNAPSHOT: usize = 50;
 
 /// The only checksum algorithm the model's `ChecksumAlgorithm` enum declares, and the
 /// one `PutSnapshotBlockRequest$Checksum` documents ("A Base64-encoded SHA256 checksum
@@ -201,9 +207,9 @@ impl SnapshotEncryption {
 ///   it starts from a parent — the child of an encrypted parent is re-encrypted under the
 ///   key the request named;
 /// * otherwise a snapshot started from a parent has the parent's encryption WHOLE — whether
-///   it is encrypted, its type and its key together — which is why asking for encryption
-///   beside a parent is refused ([`PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE`]): the parent
-///   decides it;
+///   it is encrypted, its type and its key together — which is why SPECIFYING `Encrypted`
+///   beside a parent is refused at all, whatever value it carries
+///   ([`PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE`]): the parent decides it;
 /// * otherwise `Encrypted` asks for the EBS-managed key;
 /// * and a request that carries none of the three creates an unencrypted snapshot: the
 ///   account-level "encryption by default" setting the same sentence names is held by
@@ -368,6 +374,32 @@ impl Snapshot {
         i64::try_from(written).unwrap_or(i64::MAX)
     }
 
+    /// The LINEAR aggregate of the per-block checksums of the blocks WRITTEN into this
+    /// snapshot — the value `CompleteSnapshotRequest$Checksum` carries.
+    ///
+    /// The composition is the one that member documents: "arrange the checksums for each
+    /// written block in ascending order of their block index, concatenate them to form a
+    /// single string, and then generate the checksum on the entire string using the SHA256
+    /// algorithm", reported Base64 as every `Checksum` is
+    /// ([`checksum_base64_sha256`]). The per-block checksums are the stored ones, each
+    /// computed over the bytes the write persisted, so the aggregate describes the content
+    /// this snapshot really holds and nothing the request said about it. Iteration order is
+    /// the `BTreeMap`'s, which is ascending by `BlockIndex` — the order the member names.
+    ///
+    /// Only the blocks this snapshot's own producer WROTE are aggregated, for the same
+    /// reason only they are counted against `ChangedBlocksCount`
+    /// ([`Self::written_block_count`]): a block a child inherits from the snapshot it was
+    /// started from was written to that parent, and the aggregate is over "each written
+    /// block". A snapshot no block was written into therefore aggregates the empty string,
+    /// which is a value like any other.
+    pub fn written_blocks_linear_checksum(&self) -> String {
+        let mut concatenated = String::new();
+        for entry in self.blocks.values().filter(|entry| entry.written) {
+            concatenated.push_str(&entry.checksum);
+        }
+        checksum_base64_sha256(concatenated.as_bytes())
+    }
+
     /// Accept the completion a `CompleteSnapshot` declaring `declared_changed_blocks_count`
     /// asks for, as of `now`, and answer the status it finalises this snapshot to.
     ///
@@ -449,6 +481,41 @@ impl Snapshot {
         self.expiry_time = expiry_from_timeout(now, self.timeout_minutes);
     }
 
+    /// Whether a `BlockToken` this snapshot hands out still resolves at `now`.
+    ///
+    /// `ListSnapshotBlocksResponse$ExpiryTime` is "The time when the `BlockToken` expires"
+    /// (the same member and the same sentence on `ListChangedBlocksResponse`), and the
+    /// instant both listings report for this snapshot is [`Self::expiry_time`] — so that
+    /// instant is when the tokens stop being valid, and a token presented at or after it
+    /// names no block any more.
+    fn block_tokens_valid_at(&self, now: SystemTime) -> bool {
+        now < self.expiry_time
+    }
+
+    /// The block `block_token` names at `block_index` of this snapshot, as of `now`, or
+    /// `None` when the token names no block.
+    ///
+    /// A token names a block only while it is the token stored on the entry at the index
+    /// the request carries AND the instant it expires at has not arrived
+    /// ([`Self::block_tokens_valid_at`]): a token this service never minted, one minted
+    /// for another block, one whose block was superseded or released, and one presented
+    /// past its expiry all alike resolve nothing. Expiry is checked HERE, beside the
+    /// comparison with the stored entry, so every reader of a token applies the whole
+    /// rule rather than half of it.
+    pub fn resolve_block_token(
+        &self,
+        block_index: i32,
+        block_token: &str,
+        now: SystemTime,
+    ) -> Option<&BlockEntry> {
+        if !self.block_tokens_valid_at(now) {
+            return None;
+        }
+        self.blocks
+            .get(&block_index)
+            .filter(|entry| entry.block_token == block_token)
+    }
+
     /// Whether this snapshot holds NO block, at any index: there is no content in it to
     /// read or to compare.
     ///
@@ -460,14 +527,72 @@ impl Snapshot {
     pub fn holds_no_block(&self) -> bool {
         self.blocks.is_empty()
     }
+
+    /// What a `StartSnapshot` answering for this snapshot reports, taken as of NOW.
+    ///
+    /// The answer is a value, not a view: once taken it is what the call that took it
+    /// said, whatever later happens to the snapshot it was taken from. That is what lets
+    /// the create's answer be REMEMBERED beside the `ClientToken` it was given under
+    /// ([`StartSnapshotIdempotencyRecord`]).
+    pub fn start_snapshot_answer(&self) -> StartSnapshotAnswer {
+        StartSnapshotAnswer {
+            snapshot_id: self.snapshot_id.clone(),
+            owner_id: self.owner_id.clone(),
+            status: self.status,
+            start_time: self.start_time,
+            volume_size: self.volume_size,
+            block_size: self.block_size,
+            description: self.description.clone(),
+            tags: self.tags.clone(),
+            parent_snapshot_id: self.parent_snapshot_id.clone(),
+            kms_key_arn: self.kms_key_arn.clone(),
+            sse_type: self.sse_type,
+        }
+    }
+}
+
+/// The answer ONE `StartSnapshot` call gave: every member of its response, as that call
+/// reported them.
+///
+/// Held rather than recomputed because a response is the result of the call that produced
+/// it. A snapshot's record goes on living after the call that minted it — its status moves
+/// when it is sealed and when its `Timeout` falls due, and its blocks come and go — so
+/// rendering a past answer from the record as it stands now would report the snapshot's
+/// present instead of what that call answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSnapshotAnswer {
+    pub snapshot_id: String,
+    pub owner_id: String,
+    pub status: SnapshotStatus,
+    pub start_time: SystemTime,
+    pub volume_size: i64,
+    pub block_size: i32,
+    pub description: Option<String>,
+    pub tags: Vec<StoredTag>,
+    pub parent_snapshot_id: Option<String>,
+    pub kms_key_arn: Option<String>,
+    pub sse_type: Option<SseType>,
 }
 
 /// What a `ClientToken` remembers, so a repeat of the SAME request replays the original
 /// answer while a repeat with DIFFERENT parameters is a `ConflictException`.
+///
+/// `ClientToken` is documented so that the retries "return the result from the original
+/// successful request and they have no additional effect", so what is remembered is that
+/// RESULT ([`answer`](Self::answer)) and not a pointer to a record whose later life the
+/// result never saw. The snapshot the original call minted is the one the answer names.
 #[derive(Debug, Clone)]
 pub struct StartSnapshotIdempotencyRecord {
-    pub snapshot_id: String,
+    /// The answer the original successful request returned, verbatim.
+    pub answer: StartSnapshotAnswer,
     pub request_fingerprint: String,
+}
+
+impl StartSnapshotIdempotencyRecord {
+    /// The snapshot the original request minted, which is the one its answer named.
+    pub fn snapshot_id(&self) -> &str {
+        &self.answer.snapshot_id
+    }
 }
 
 /// Per-service state for com-amazonaws-ebs-ebs. A handler reaches it through [`service_state`].
@@ -614,7 +739,7 @@ impl ComAmazonawsEbsEbsState {
     pub fn remove_snapshot(&mut self, snapshot_id: &str) -> Option<Snapshot> {
         let removed = self.snapshots.remove(snapshot_id)?;
         self.client_tokens
-            .retain(|_, record| record.snapshot_id != snapshot_id);
+            .retain(|_, record| record.snapshot_id() != snapshot_id);
         self.refresh_transition_schedule();
         Some(removed)
     }
@@ -701,6 +826,77 @@ impl ComAmazonawsEbsEbsState {
 // words it the same way; every other refusal in this crate words itself at the site
 // that raises it, because no published rule pins the words.
 
+/// The `@length` maximum of `ErrorMessage`, the shape EVERY modelled error's `Message`
+/// member targets (`smithy_query(query="shape",shape="com.amazonaws.ebs#ErrorMessage")`
+/// reports `@length` 0..256; `ValidationException$Message`,
+/// `ResourceNotFoundException$Message` and each sibling target that shape). A Smithy
+/// `@length` on a string counts CHARACTERS, so that is the unit a message is measured in.
+pub const ERROR_MESSAGE_MAX_LENGTH: usize = 256;
+
+/// One piece of a refusal message: text the SERVICE words, or a value the REQUEST carried.
+#[derive(Debug, Clone, Copy)]
+pub enum MessagePart<'a> {
+    /// Text this service words itself — the sentence a caller matches on — kept whole.
+    Fixed(&'a str),
+    /// A value the request carried, echoed so the caller sees what was refused, and
+    /// elided when echoing it whole would not fit.
+    Echoed(&'a str),
+}
+
+/// A refusal sentence assembled from this service's own text and the values the request
+/// carried, rendered so it satisfies the `@length` of the `Message` member that carries it
+/// ([`ERROR_MESSAGE_MAX_LENGTH`]).
+///
+/// The fixed text is kept whole, and whatever it leaves of the budget is shared equally
+/// between the echoes; each echo is then held to its share by the tree's one elision
+/// (`service_common::validation::echo_held_to`), which keeps a character-boundary-safe
+/// prefix of the value and names the whole value's byte count, exactly as the request
+/// boundary's own walk does — so a caller sees one elision convention whichever side judged
+/// the value. The share is counted in BYTES, which a character-counted `@length` can only
+/// be larger than, so a value carrying multi-byte characters is held more tightly rather
+/// than less.
+///
+/// Needed because an echoed member's own bound does not bound the sentence that carries
+/// it: a member whose maximum is as large as the message member's (`BlockToken` is
+/// `@length` 0..256, exactly the maximum of the `Message` echoing it) leaves no room for
+/// the fixed text, and a header member whose constraints an operation takes off the
+/// request boundary has no enforced bound at all by the time a refusal names its value. So
+/// the fit happens here, once, for every refusal this service words around a request value.
+///
+/// The sentences this service words leave every echo a share far wider than the elision
+/// marker, which is the one thing a caller can read nowhere else and is therefore never
+/// dropped.
+pub fn fitted_message(parts: &[MessagePart<'_>]) -> String {
+    let fixed: usize = parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Fixed(text) => Some(text.len()),
+            MessagePart::Echoed(_) => None,
+        })
+        .sum();
+    let echoes = parts
+        .iter()
+        .filter(|part| matches!(part, MessagePart::Echoed(_)))
+        .count();
+    // A template whose own text fills the budget leaves no room for the value it echoes:
+    // caught here, at test time, rather than shipped as a sentence that cannot carry one.
+    debug_assert!(
+        fixed < ERROR_MESSAGE_MAX_LENGTH,
+        "a refusal template must leave room for the value it echoes"
+    );
+    let share = ERROR_MESSAGE_MAX_LENGTH.saturating_sub(fixed) / echoes.max(1);
+    let mut message = String::new();
+    for part in parts {
+        match part {
+            MessagePart::Fixed(text) => message.push_str(text),
+            MessagePart::Echoed(value) => {
+                message.push_str(&::service_common::validation::echo_held_to(value, share));
+            }
+        }
+    }
+    message
+}
+
 /// The widths of the hex suffix of a snapshot id the service accepts: the original
 /// 8-character EC2 id and the 17-character one it mints today.
 ///
@@ -739,9 +935,15 @@ pub fn is_well_formed_snapshot_id(snapshot_id: &str) -> bool {
 /// invalid. Expected: 'snap-...'.`
 ///
 /// `parameter` is the member's wire name, lower-camelled as the service reports it
-/// (`snapshotId`, `parentSnapshotId`).
+/// (`snapshotId`, `parentSnapshotId`), so it is text the SERVICE words; only the rejected
+/// value comes from the request, and it is echoed through [`fitted_message`].
 pub fn malformed_snapshot_id_message(parameter: &str, value: &str) -> String {
-    format!("Value ({value}) for parameter {parameter} is invalid. Expected: 'snap-...'.")
+    let tail = format!(") for parameter {parameter} is invalid. Expected: 'snap-...'.");
+    fitted_message(&[
+        MessagePart::Fixed("Value ("),
+        MessagePart::Echoed(value),
+        MessagePart::Fixed(&tail),
+    ])
 }
 
 /// The message `GetSnapshotBlock` answers with when a `BlockToken` does not name a block
@@ -750,8 +952,16 @@ pub fn malformed_snapshot_id_message(parameter: &str, value: &str) -> String {
 ///
 /// It states nothing about the block index: a token is the only thing that names a block,
 /// so a token that resolves to nothing is the refusal whatever the index holds.
+///
+/// The token is echoed through [`fitted_message`]: `BlockToken` is `@length` 0..256, which
+/// is the whole budget the `Message` member carrying this sentence has, so a token at its
+/// own maximum is elided to leave room for the sentence.
 pub fn invalid_block_token_message(block_token: &str) -> String {
-    format!("The block token {block_token} is invalid.")
+    fitted_message(&[
+        MessagePart::Fixed("The block token "),
+        MessagePart::Echoed(block_token),
+        MessagePart::Fixed(" is invalid."),
+    ])
 }
 
 /// The message this service answers with when a request names a snapshot that is not
@@ -762,7 +972,11 @@ pub fn invalid_block_token_message(block_token: &str) -> String {
 /// does not resolve — never that a snapshot exists but is in some other state, which is
 /// a different refusal (a `ValidationException` naming the state).
 pub fn snapshot_not_found_message(snapshot_id: &str) -> String {
-    format!("The snapshot '{snapshot_id}' does not exist.")
+    fitted_message(&[
+        MessagePart::Fixed("The snapshot '"),
+        MessagePart::Echoed(snapshot_id),
+        MessagePart::Fixed("' does not exist."),
+    ])
 }
 
 /// The message `PutSnapshotBlock` answers with when the request carries no
@@ -791,13 +1005,15 @@ pub fn absent_required_member_message(smithy_member_name: &str) -> String {
     )
 }
 
-/// The message `PutSnapshotBlock` answers with when the checksum the request presented
-/// for its block payload is not the checksum of the bytes that arrived.
+/// The message this service answers with when the value a request presented in
+/// `x-amz-Checksum` is not the checksum the service computes, for ANY operation carrying
+/// that header: `PutSnapshotBlock`'s checksum of the block payload that arrived, and
+/// `CompleteSnapshot`'s aggregate over the blocks the snapshot holds.
 ///
-/// A request-derived template naming BOTH values: the one computed over the received
-/// payload and the one the request supplied in `x-amz-Checksum` (the member's
-/// `@httpHeader` binding), so a caller can tell a corrupted upload from a checksum it
-/// computed over the wrong bytes.
+/// A request-derived template naming BOTH values: the one the service computed and the one
+/// the request supplied in `x-amz-Checksum` (the member's `@httpHeader` binding), so a
+/// caller can tell content that did not arrive as it was sent from a checksum it computed
+/// over the wrong input.
 pub fn checksum_mismatch_message(computed: &str, supplied: &str) -> String {
     format!(
         "The value passed in as x-amz-Checksum does not match the computed checksum. \
@@ -811,11 +1027,20 @@ pub fn checksum_mismatch_message(computed: &str, supplied: &str) -> String {
 /// A request-derived template naming the rejected algorithm and the supported set, which
 /// is [`CHECKSUM_ALGORITHM_SHA256`] — the only value the modelled `ChecksumAlgorithm`
 /// enum declares.
+///
+/// The algorithm is echoed through [`fitted_message`]: the sentence is worded around a
+/// value the request carried, and this service renders every such sentence through the one
+/// fit, whichever member the value arrived in. The member's own modelled `@length` is
+/// judged before this sentence words it
+/// ([`checksum_algorithm::CHECKSUM_ALGORITHM_SCHEMA`]), so a value that reaches here is
+/// one the model admits and the fit has nothing to elide.
 pub fn unsupported_checksum_algorithm_message(algorithm: &str) -> String {
-    format!(
-        "Unsupported Checksum Algorithm '{algorithm}', supported algorithms are \
-         {CHECKSUM_ALGORITHM_SHA256}"
-    )
+    let tail = format!("', supported algorithms are {CHECKSUM_ALGORITHM_SHA256}");
+    fitted_message(&[
+        MessagePart::Fixed("Unsupported Checksum Algorithm '"),
+        MessagePart::Echoed(algorithm),
+        MessagePart::Fixed(&tail),
+    ])
 }
 
 /// The message `StartSnapshot` answers with when `VolumeSize` is outside the sizes the
@@ -832,9 +1057,20 @@ pub fn invalid_volume_size_message(volume_size: i64) -> String {
     format!("Invalid volume size: {volume_size}")
 }
 
-/// The message `StartSnapshot` answers with when a request asks for a snapshot taken
-/// from a parent AND for encryption: a snapshot inherits its parent's encryption, so the
-/// two cannot be requested together.
+/// The message `StartSnapshot` answers with when a request carries more `Tags` than one
+/// snapshot may hold.
+///
+/// FIXED and request-independent: the sentence states the ceiling
+/// ([`MAX_TAGS_PER_SNAPSHOT`]) in the words the member's own documentation states the rule
+/// in, and interpolates nothing the request carried — not how many tags it sent, not a key
+/// and not a value, since the rule is the same whichever tags were refused.
+pub fn too_many_tags_message() -> String {
+    format!("You can specify up to {MAX_TAGS_PER_SNAPSHOT} tags per snapshot")
+}
+
+/// The message `StartSnapshot` answers with when a request SPECIFIES both a parent
+/// snapshot and `Encrypted`: a snapshot inherits its parent's encryption, so the two
+/// members cannot be specified together, whatever value `Encrypted` carries.
 ///
 /// FIXED and request-independent: the sentence names the two input members and
 /// interpolates nothing — not the parent id, not the volume, not any other value the
@@ -872,7 +1108,13 @@ pub fn block_index_beyond_volume_message(block_index: i32) -> String {
 /// (`FirstSnapshotId` then `SecondSnapshotId`), and nothing else: `The snapshot <first> and
 /// <second> are not related.`
 pub fn unrelated_snapshots_message(first_snapshot_id: &str, second_snapshot_id: &str) -> String {
-    format!("The snapshot {first_snapshot_id} and {second_snapshot_id} are not related.")
+    fitted_message(&[
+        MessagePart::Fixed("The snapshot "),
+        MessagePart::Echoed(first_snapshot_id),
+        MessagePart::Fixed(" and "),
+        MessagePart::Echoed(second_snapshot_id),
+        MessagePart::Fixed(" are not related."),
+    ])
 }
 
 /// The message `ListChangedBlocks` answers with when the snapshot the URI names holds no
@@ -882,7 +1124,11 @@ pub fn unrelated_snapshots_message(first_snapshot_id: &str, second_snapshot_id: 
 /// `Snapshot (<snapshotId>) is empty`. Nothing else of the request or of the stored
 /// snapshot appears in it.
 pub fn empty_snapshot_message(snapshot_id: &str) -> String {
-    format!("Snapshot ({snapshot_id}) is empty")
+    fitted_message(&[
+        MessagePart::Fixed("Snapshot ("),
+        MessagePart::Echoed(snapshot_id),
+        MessagePart::Fixed(") is empty"),
+    ])
 }
 
 /// The message `ListChangedBlocks` answers with when the request names no first snapshot to
@@ -957,6 +1203,92 @@ pub fn decode_page_token(token: &str) -> Option<(String, i32)> {
     let text = String::from_utf8(raw).ok()?;
     let (snapshot_id, index) = text.rsplit_once(':')?;
     Some((snapshot_id.to_string(), index.parse().ok()?))
+}
+
+/// EMULATOR DEFAULT, not modelled behaviour: the page size a listing uses when the request
+/// names no `MaxResults`.
+///
+/// The model bounds `MaxResults` at `range 100..10000` and documents no default, so the
+/// smallest page a caller may ask for is what an unasked-for page carries: it keeps the
+/// response bounded without inventing a larger limit than the model names anywhere.
+///
+/// Stated here rather than in a handler because BOTH listings of this service page the
+/// same way — `ListSnapshotBlocks` over the blocks of one snapshot, `ListChangedBlocks`
+/// over the changed indexes of two — so the rule is one rule.
+pub const DEFAULT_MAX_RESULTS: i32 = 100;
+
+/// How many entries one page carries, for ANY operation of this service that pages: the
+/// `MaxResults` the request named, or [`DEFAULT_MAX_RESULTS`] when it named none.
+///
+/// A value below zero carries nothing rather than saturating into an unbounded page; the
+/// modelled `range` admits none, so this is the saturation branch of the conversion and
+/// not a case of its own.
+pub fn page_size(max_results: Option<i32>) -> usize {
+    usize::try_from(max_results.unwrap_or(DEFAULT_MAX_RESULTS)).unwrap_or(0)
+}
+
+/// The `ValidationExceptionReason` a `NextToken` this service did not issue is refused
+/// under.
+pub const INVALID_PAGE_TOKEN_REASON: &str = "INVALID_PAGE_TOKEN";
+
+/// The message this service answers with when a `NextToken` is not one it issued for the
+/// listing the request asked to resume, for ANY operation that pages.
+///
+/// A request-derived template naming ONE value, the snapshot the listing is of: `NextToken
+/// is not a page token this service issued for snapshot <snapshotId>`. It names no index
+/// and no page size — a token is the only thing that names a page, so a token that resolves
+/// to nothing is the refusal whatever the listing holds.
+pub fn invalid_page_token_message(snapshot_id: &str) -> String {
+    fitted_message(&[
+        MessagePart::Fixed("NextToken is not a page token this service issued for snapshot "),
+        MessagePart::Echoed(snapshot_id),
+    ])
+}
+
+/// A page token this service did not issue, as the reason and the message the refusing
+/// operation's own modelled `ValidationException` carries ([`page_resume_index`]).
+///
+/// The two travel together so that neither listing can refuse the same condition under a
+/// different reason or in different words.
+#[derive(Debug, Clone)]
+pub struct PageTokenRefusal {
+    /// One of `ValidationExceptionReason`'s values: [`INVALID_PAGE_TOKEN_REASON`].
+    pub reason: &'static str,
+    /// The sentence [`invalid_page_token_message`] words for the listing that was asked to
+    /// resume.
+    pub message: String,
+}
+
+/// The block index a listing resumes at, for ANY operation of this service that pages:
+/// the index the `NextToken` names, or else `StartingBlockIndex`, which defaults to the
+/// first index.
+///
+/// `NextToken` wins over `StartingBlockIndex`: "If you specify NextToken, then
+/// StartingBlockIndex is ignored."
+///
+/// A `NextToken` this service issued always names an entry the listing reports (it is
+/// minted from the first entry the previous page did not report), so the token is CHECKED,
+/// not merely decoded: `reports_index` answers whether the listing being resumed reports
+/// the index the token names, and a token that names another snapshot, or an index this
+/// listing does not report, is refused as one this service never issued.
+pub fn page_resume_index(
+    next_token: Option<&str>,
+    starting_block_index: Option<i32>,
+    snapshot_id: &str,
+    reports_index: impl Fn(i32) -> bool,
+) -> Result<i32, PageTokenRefusal> {
+    let Some(token) = next_token else {
+        return Ok(starting_block_index.unwrap_or(0));
+    };
+    decode_page_token(token)
+        .filter(|(token_snapshot_id, next_index)| {
+            token_snapshot_id.as_str() == snapshot_id && reports_index(*next_index)
+        })
+        .map(|(_, next_index)| next_index)
+        .ok_or_else(|| PageTokenRefusal {
+            reason: INVALID_PAGE_TOKEN_REASON,
+            message: invalid_page_token_message(snapshot_id),
+        })
 }
 
 /// The text of a token this service mints for a caller to hand back in a URI QUERY: a

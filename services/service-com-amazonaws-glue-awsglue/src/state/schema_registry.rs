@@ -257,9 +257,11 @@ pub const SCHEMA_VERSION_NUMBER_REQUIRES_ONE: &str =
 pub const SCHEMA_UPDATE_REQUIRES_ONE: &str =
     "One of VersionNumber or Compatibility has to be provided.";
 
-/// How a member the request did not carry is spelled where a refusal renders the whole
-/// `SchemaId` wrapper back ([`schema_id_description`]).
-const ABSENT_MEMBER: &str = "null";
+/// How a member the request did not carry is spelled where a refusal renders a reference
+/// wrapper's members back — the whole `SchemaId` ([`schema_id_description`]), and the
+/// registry name of a registry addressed by its ARN alone
+/// ([`messages::registry_not_found_for_arn`]).
+pub const ABSENT_MEMBER: &str = "null";
 
 /// A `SchemaId` as a refusal renders it: the wrapper's own name and its three members, in
 /// the lower-camel spelling the service uses inside a message, each carrying the value the
@@ -401,6 +403,22 @@ pub fn schema_reference(
     }
 }
 
+/// The refusal a lookup earns where the `SchemaId` resolves to a schema set this endpoint
+/// holds none of, stated with the ADDRESS the request asked for
+/// ([`messages::schema_not_found_at`]).
+///
+/// The ONE rendering of that address, so two operations addressing a schema set the same way
+/// cannot disagree about how the miss reads. Every part is read off the request, which is
+/// what makes the sentence reproducible: the caller sees the reference it sent, member for
+/// member.
+pub fn schema_miss(schema_id: &SchemaId) -> String {
+    messages::schema_not_found_at(
+        non_empty(schema_id.registry_name.as_deref()),
+        non_empty(schema_id.schema_name.as_deref()),
+        non_empty(schema_id.schema_arn.as_deref()),
+    )
+}
+
 /// The refusal a version read earns where the `SchemaId` resolved a schema set this endpoint
 /// holds but the `SchemaVersionNumber` names no version of it: the recorded sentence plus the
 /// ADDRESS the request asked for ([`messages::schema_version_not_found`]).
@@ -501,9 +519,10 @@ pub struct SchemaEntry {
     /// `SchemaStatus`: [`SCHEMA_STATUS_AVAILABLE`] for every schema set this store holds.
     pub status: String,
     /// `SchemaCheckpoint`, "the version number of the checkpoint (the last time the
-    /// compatibility mode was changed)": the version in force when the mode was last set,
-    /// which at create is the version the create registered — or [`NO_SCHEMA_VERSION`] when
-    /// it registered none.
+    /// compatibility mode was changed)": the version the mode was last set at, which at
+    /// create is the version the create registered — or [`NO_SCHEMA_VERSION`] when it
+    /// registered none — and which an `UpdateSchema` naming a `SchemaVersionNumber` moves to
+    /// that version ([`crate::ops::update_schema`]).
     pub checkpoint: i64,
     /// When the schema set was created, reported as `CreatedTime`.
     pub created_time: SystemTime,
@@ -648,6 +667,10 @@ pub struct SchemaVersionEntry {
     pub status: String,
     /// When the version was registered, reported as `CreatedTime`.
     pub created_time: SystemTime,
+    /// The metadata key value pairs put on THIS version, in put order
+    /// ([`super::schema_version_metadata`]): a version a delete removes takes its metadata
+    /// with it, and two versions of one schema set carry their own.
+    pub metadata: Vec<SchemaVersionMetadataEntry>,
 }
 
 impl SchemaVersionEntry {
@@ -665,6 +688,9 @@ impl SchemaVersionEntry {
             definition,
             status: status.to_string(),
             created_time: now,
+            // Metadata is put onto a version by its own operations, so a registration
+            // stores none.
+            metadata: Vec::new(),
         }
     }
 }

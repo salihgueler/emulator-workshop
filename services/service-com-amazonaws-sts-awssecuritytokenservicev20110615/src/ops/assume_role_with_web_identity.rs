@@ -27,12 +27,20 @@
 //!   retrieved for it and the answer is the key-retrieval refusal AWS words for exactly
 //!   that condition;
 //! * a token this emulator ITSELF issued is resolved from the registry
-//!   `service_common::web_identity_tokens` holds (written by the Amazon Cognito Identity
-//!   `GetOpenIdToken` / `GetOpenIdTokenForDeveloperIdentity` that minted it), which is the
-//!   evidence it has in place of a signature of its own;
+//!   `service_common::web_identity_tokens` holds (written by whichever service minted it:
+//!   the Amazon Cognito Identity `GetOpenIdToken` /
+//!   `GetOpenIdTokenForDeveloperIdentity`, or the projected service account token an
+//!   Amazon EKS cluster's Kubernetes API server issues), which is the evidence it has in
+//!   place of a signature of its own — and is exchanged while the account still resolves
+//!   the issuer that issuance names, as a signed token's issuer must be;
 //! * a token it accepts is exchanged, provided the role's trust policy admits the issuer
 //!   for `sts:AssumeRoleWithWebIdentity` with the audience and subject the token carries;
 //!   otherwise `AccessDenied`.
+//!
+//! The inline session policy is parsed BEFORE any of that: it is a member of the request,
+//! so a document that is not a JSON policy document is refused with
+//! `MalformedPolicyDocument` and the parser's own diagnostic rather than as a defect of the
+//! token the request presents.
 //!
 //! ## The session tags the exchange attaches
 //!
@@ -370,8 +378,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::state::{
             packed_policy_bytes, packed_policy_size, packed_policy_too_large_message,
-            parse_role_arn, policy_document_error, sts_arn, Identity, NewSession, SessionKind,
-            SessionPolicies, ASSUME_ROLE_DEFAULT_DURATION_SECONDS,
+            parse_role_arn, relayed_policy_document_error, sts_arn, Identity, NewSession,
+            SessionKind, SessionPolicies, ASSUME_ROLE_DEFAULT_DURATION_SECONDS,
             ATTACHED_TAG_PUBLISHED_CONDITION_KEYS, MAX_MANAGED_SESSION_POLICIES,
             SESSION_TOKEN_SIZE_LIMIT, TAG_SESSION_ACTION,
         };
@@ -387,7 +395,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         let store = ctx.credential_store();
 
-        // The TOKEN is what this caller is, and it is decided first: the recorded behaviour
+        // The inline session policy is part of the REQUEST, and it is read before anything
+        // about the identity the request presents: a document that is not a JSON policy
+        // document is refused with the parser's own diagnostic
+        // (`crate::state::relayed_policy_document_error`) whatever the presented token is,
+        // because a caller is told to fix the document it built rather than to fetch
+        // another token.
+        if let Some(why) = input
+            .policy
+            .as_deref()
+            .and_then(relayed_policy_document_error)
+        {
+            return Err(
+                AssumeRoleWithWebIdentityErrorModeled::MalformedPolicyDocumentException(
+                    MalformedPolicyDocumentException { message: Some(why) },
+                )
+                .into(),
+            );
+        }
+
+        // The TOKEN is what this caller is, and it is decided next: the recorded behaviour
         // of a well-formed but nonexistent `RoleArn` presented with an unreadable token is
         // the token's refusal, not the role's.
         let web_identity = crate::state::web_identity::resolve(
@@ -407,10 +434,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 input.role_arn
             )));
         }
-
-        // An inline session policy is read only AFTER the token has been verified and the
-        // role's trust policy has decided this exchange; see the `policy_document_error`
-        // call below the authorization step.
 
         // The managed session policies a mint may name are capped by the operation's
         // documentation, not by the model's list shape, so the refusal is STS's own
@@ -499,19 +522,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // The authorization boundary is behind us, so the request's OWN session policy is
-        // read now: an inline session policy must be a JSON policy document, and the refusal
-        // "describes the specific error" the submitted document has. Parsing it earlier would
-        // answer `MalformedPolicyDocument` to a caller the role does not admit at all.
-        if let Some(why) = input.policy.as_deref().and_then(policy_document_error) {
-            return Err(
-                AssumeRoleWithWebIdentityErrorModeled::MalformedPolicyDocumentException(
-                    MalformedPolicyDocumentException { message: Some(why) },
-                )
-                .into(),
-            );
-        }
-
         // "By default, the temporary security credentials created by
         // AssumeRoleWithWebIdentity last for one hour", and the ceiling is the role's own
         // maximum session duration.
@@ -539,6 +549,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             account: role.account.clone(),
             arn: assumed_role_arn.clone(),
         };
+
+        // What the presented token established about the END USER this session acts for,
+        // which the session carries and the response reports
+        // (`crate::state::identity_propagation`). It reads the account's provider records,
+        // so it is computed BEFORE the session registry is taken: this handler never holds
+        // the IAM store's guard and the registry's at once.
+        let trusted_identity_propagation =
+            crate::state::identity_propagation::web_identity_context(&*self.engine, &web_identity);
 
         let mut registry = state.lock();
         let minted = crate::state::mint_session(
@@ -568,6 +586,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // very keys this assume was decided under
                 // (`crate::state::federated_claim_keys`).
                 federated_claims: context.clone(),
+                trusted_identity_propagation: trusted_identity_propagation.clone(),
+                // The web identity the exchange federated, as a record of a call made with
+                // the credential names it: the provider that issued the token and the
+                // claims it carried (`crate::state::web_identity::recorded_federation`),
+                // which is what tells a federated session apart from a plainly assumed one
+                // in event history.
+                web_identity_federation: Some(crate::state::web_identity::recorded_federation(
+                    &web_identity,
+                )),
                 ..NewSession::new(session_identity, SessionKind::AssumedRole, duration_seconds)
             },
         );
@@ -624,6 +651,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             source_identity: None,
             session_token_utilization: Some(session_token_utilization),
             session_token_size: Some(session_token_size),
+            // The trusted identity propagation context this exchange set in the session,
+            // absent when the token established none of its keys.
+            trusted_identity_propagation_context: trusted_identity_propagation,
         })
     }
 }
@@ -644,10 +674,11 @@ fn not_authorized_message(action: &str) -> String {
 /// ([`crate::state::web_identity::resolve`]); this is only which modelled error each class
 /// travels as. A token the clock has run out on is `ExpiredToken` / HTTP 400 — the one class
 /// with an error of its own — and every other class is `InvalidIdentityToken` / HTTP 400,
-/// told apart by the fixed text its class carries: a token nothing signed, a signature that
-/// did not check out, an issuer the account registered no provider for, a token the
-/// partition's own web identity issuer minted, a verification key that could not be
-/// retrieved, and a value that is no token at all.
+/// told apart by the fixed text its class carries: a token nothing signed, a token
+/// verification material was read for that did not establish a trusted issuance (a
+/// signature that did not check out, or an issuer the account resolves no identity provider
+/// for), a token the partition's own web identity issuer minted, a verification key that
+/// could not be retrieved, and a value that is no token at all.
 fn refuse_token(defect: crate::state::web_identity::TokenDefect) -> AssumeRoleWithWebIdentityError {
     let message = Some(defect.message());
     match defect {

@@ -16,6 +16,16 @@
 //! so a transaction carrying both classes reports both — which is the only way a caller
 //! can attribute what failed to the action that failed.
 //!
+//! The order the two classes are found in is the service's own. An action is first BOUND to
+//! its table — the table it names, the policies in force, the values its map carries and
+//! the key that map states against the table's own key schema — and only then READ against
+//! the item its key holds: its condition, and the update it applies where that condition
+//! held. So a key the table's schema does not admit is found before any stored item has
+//! been read, and the transaction is cancelled there with every OTHER action reporting the
+//! null code, having never been evaluated; and an action whose condition was not met
+//! reports `ConditionalCheckFailed` alone, since its `UpdateExpression` is never applied to
+//! the item that would have failed it.
+//!
 //! The writes land through the same store write sites `PutItem`, `UpdateItem` and
 //! `DeleteItem` use, so numbers are canonicalized and capacity is accounted the same way
 //! on this path as on the single-item one, and an `Update` applies the same
@@ -25,12 +35,28 @@
 //! modification, so its tables' streams carry none.
 //!
 //! "Transaction requests cannot include multiple operations on one item" and each entry
-//! carries exactly one action: both are a `ValidationException`, as are an item past the
-//! documented size, an `Update` whose resulting item would be past it — the ceiling is the
-//! ITEM's and does not move with the surface, so crossing it refuses the call in the class
-//! and the sentence a single-item `UpdateItem` of the same expression is refused with
-//! rather than cancelling the transaction — and a key that is not the table's. The documented ceiling of 100 action requests is the model's own `@length`
-//! on `TransactItems`, refused before this handler runs. An unknown — or not yet
+//! carries exactly one action: both are a `ValidationException`, as are an item a `Put`
+//! carries past the documented size, a VALUE an action carries that no item could hold —
+//! both are facts of the REQUEST, settled before any table is looked up — and a key that is
+//! not the table's. An `Update` that would leave the item past that size is answered by WHOSE
+//! failure the crossing is, which follows WHICH ceiling the update path held that request to
+//! ([`crossed_the_item_quota`]): an update is weighed over the bytes the item it leaves STORES
+//! plus what the request's own shape costs — the part of the item its clauses leave alone
+//! charged at a floor, the frame each clause states
+//! ([`crate::state::update_charged_size`]). Where that shape costs NOTHING
+//! ([`crate::state::charged_beyond_the_item`]) the ceiling is the quota's own count, so the
+//! only thing a crossing can be is the item having become too large — "an item size becomes
+//! too large (larger than 400 KB) [...] or a similar validation error occurs because of
+//! changes made by the transaction", one of the circumstances `TransactionCanceledException`
+//! documents — and the transaction is CANCELLED, with that action's reason carrying the
+//! sentence the update path words that quota with, like every other failure an action is found
+//! to have by applying it against the item its key holds. Where the shape DOES cost something
+//! the request was held to a ceiling of its own, below the quota and the same however the store
+//! looks, so a statement that crosses it asks for more than this surface admits of a request of
+//! that shape — a fact of the request, so the CALL is refused in the class and the sentence the
+//! single-item `UpdateItem` of the same expression is refused with. The
+//! documented ceiling of 100 action requests is the model's own
+//! `@length` on `TransactItems`, refused before this handler runs. An unknown — or not yet
 //! `ACTIVE` — table is `ResourceNotFoundException`, and
 //! a table whose resource-based policy denies the caller the action it performs
 //! (`dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:DeleteItem` or
@@ -389,23 +415,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
                 // The repeat applied nothing and is billed as the read it was, so the read
                 // half of the tables' throughput is what it counts
-                // ([`crate::state::charge_reported_ledger`]).
-                crate::state::charge_reported_ledger(
+                // ([`crate::state::charge_reported_read_ledger`]).
+                crate::state::charge_reported_read_ledger(
                     &mut store,
                     &region,
-                    &completed.ledger,
-                    crate::state::Consumed::Read,
+                    &completed.replayed,
                     now,
                 );
                 return Ok(TransactWriteItemsOutput {
-                    // A repeat under the token APPLIES NOTHING, so it is billed as the
-                    // read it was: "subsequent TransactWriteItems calls with the same
-                    // client token return the number of read capacity units consumed in
-                    // reading the item" (`TransactWriteItems$ClientRequestToken`) — the
-                    // figures the first call recorded, reported in the read arm.
-                    consumed_capacity: completed.ledger.consumed_capacity(
+                    // A repeat under the token APPLIES NOTHING, so what it is billed is the
+                    // READ of the items the transaction addressed: "subsequent
+                    // TransactWriteItems calls with the same client token return the number
+                    // of read capacity units consumed in reading the item"
+                    // (`TransactWriteItems$ClientRequestToken`) — two transactional read
+                    // units per 4 KB of each of those items
+                    // ([`crate::state::transactional_read_units`]), which is a different
+                    // figure from the write the committing call was billed.
+                    consumed_capacity: completed.replayed.consumed_capacity(
                         input.return_consumed_capacity.as_deref(),
-                        crate::state::CapacityKind::Read,
                         crate::state::KindReport::Named,
                     ),
                     item_collection_metrics: report_item_collection
@@ -415,21 +442,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        // Pass one resolves every action against the stored items and reads its
-        // condition, writing NOTHING: a transaction only lands once all of it is known
-        // to be applicable, and every condition speaks about the item as it stood
-        // before the transaction.
+        // Pass one BINDS every action to its table, writing NOTHING and reading no stored
+        // item: the table it names, the policies in force, the values its map carries and
+        // the key that map states against the table's own key schema
+        // ([`bind_element`]).
         //
-        // An action the transaction cannot apply does not stop the pass: "all of which
+        // An action the transaction cannot bind does not stop the pass: "all of which
         // must either succeed or fail", and the reasons report what EACH action's own
-        // outcome was in request order, so every action is resolved and the failures are
-        // collected ([`Outcome`]) rather than answered where they were found. Only a
-        // defect of the REQUEST refuses the call outright ([`ElementRefusal`]).
-        let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
-        let mut keyed: std::collections::BTreeSet<(String, crate::state::ItemKey)> =
-            std::collections::BTreeSet::new();
+        // outcome was in request order, so every action is bound and the failures are
+        // collected BESIDE the actions that bound — one entry per action, in request
+        // order, which is what keeps every reason aligned with the action it is about.
+        // Only a defect of the REQUEST refuses the call outright ([`ElementRefusal`]).
+        let mut bound: Vec<Result<Bound, String>> = Vec::with_capacity(actions.len());
         for (at, action) in actions.iter().enumerate() {
-            match prepare_element(
+            match bind_element(
                 &*self.engine,
                 &store,
                 &caller,
@@ -437,8 +463,81 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 now,
                 action,
                 &names[at],
-                &mut keyed,
             ) {
+                Ok(element) => bound.push(Ok(element)),
+                Err(ElementRefusal::Call(error)) => return Err(error),
+                Err(ElementRefusal::Element(message)) => bound.push(Err(message)),
+            }
+        }
+
+        // "Transaction requests cannot include multiple operations on one item": a rule
+        // about the whole transaction, so it is answered only once every action has been
+        // bound to the table it names ([`repeats_an_item`]) — a transaction naming a table
+        // that is not there is refused for the missing table, whichever action names it.
+        if repeats_an_item(&bound) {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::DUPLICATE_TRANSACT_ITEM_MESSAGE,
+            ));
+        }
+
+        // A defect an action is found to have while it is BOUND is found before any
+        // stored item has been read, so the transaction is cancelled there: that action
+        // reports its [`crate::state::CANCELLATION_CODE_VALIDATION_ERROR`] with the
+        // sentence the same defect earns on the single-item path, and every OTHER action
+        // reports the null code with no message — "if no error occurred for the
+        // associated item an error with a Null code and Null message will be present"
+        // (`CancellationReason`) — because nothing was ever read for it: no condition of
+        // its was evaluated and no update of its was applied. Nothing was attempted, so
+        // nothing is metered either.
+        if bound.iter().any(Result::is_err) {
+            let codes: Vec<&str> = bound
+                .iter()
+                .map(|element| match element {
+                    Ok(_) => crate::state::CANCELLATION_CODE_NONE,
+                    Err(_) => crate::state::CANCELLATION_CODE_VALIDATION_ERROR,
+                })
+                .collect();
+            let cancellation_reasons: Vec<CancellationReason> = bound
+                .iter()
+                .zip(&codes)
+                .map(|(element, code)| CancellationReason {
+                    code: Some((*code).to_string()),
+                    message: element.as_ref().err().cloned(),
+                    item: None,
+                })
+                .collect();
+            return Err(TransactWriteItemsErrorModeled::TransactionCanceledException(
+                TransactionCanceledException {
+                    message: Some(crate::state::transaction_cancelled_message(&codes)),
+                    cancellation_reasons: Some(cancellation_reasons),
+                },
+            )
+            .into());
+        }
+
+        // Pass two reads every action against the item its key holds: its condition
+        // first, and the update it states only where that condition held
+        // ([`resolve_element`]). A transaction only lands once all of it is known to be
+        // applicable, and every condition speaks about the item as it stood before the
+        // transaction.
+        let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
+        for (action, element) in actions.iter().zip(bound) {
+            // One outcome per action, whichever pass decided it: the cancellation above
+            // already answered a transaction carrying an action that did not bind, and an
+            // action that did not bind still reports its own reason here, so `outcomes`
+            // cannot be shorter than `TransactItems` and no reason can slide onto another
+            // action.
+            let element = match element {
+                Ok(element) => element,
+                Err(message) => {
+                    outcomes.push(Outcome::Failed {
+                        code: crate::state::CANCELLATION_CODE_VALIDATION_ERROR,
+                        message,
+                    });
+                    continue;
+                }
+            };
+            match resolve_element(&store, &region, now, action, element) {
                 Ok(planned) => outcomes.push(Outcome::Applicable(Box::new(planned))),
                 Err(ElementRefusal::Call(error)) => return Err(error),
                 Err(ElementRefusal::Element(message)) => outcomes.push(Outcome::Failed {
@@ -499,10 +598,44 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .filter_map(Outcome::into_planned)
             .collect();
 
+        // A transactional write consumes the write capacity of every table it writes,
+        // exactly as a single-item write of the same item does, so it is ADMITTED from
+        // those tables' budgets before anything is applied
+        // ([`crate::state::Table::write_admits`]). A transaction is all-or-nothing, so one
+        // table with nothing left refuses the whole call rather than part of it; what it
+        // consumed is charged once the ledger below has settled the figure.
+        for table_name in planned
+            .iter()
+            .map(|action| action.table.as_str())
+            .collect::<::std::collections::BTreeSet<&str>>()
+        {
+            if let Err(throttle) = store
+                .active_table(&region, table_name, now)
+                .map_err(lift)?
+                .write_admits(now)
+            {
+                return Err(
+                    TransactWriteItemsErrorModeled::ProvisionedThroughputExceededException(
+                        crate::state::throughput_exceeded(
+                            &crate::state::table_arn(&region, table_name),
+                            throttle,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+        }
+
         // Pass two applies them. Each figure is read back from the table the write
         // landed in, so the capacity fan-out and the item-collection size are computed
         // from stored state rather than from the request.
         let mut ledger = crate::state::WriteLedger::default();
+        // What a later call REPLAYING this transaction's token will be billed: the
+        // transactional READ of each item this transaction addressed, totalled per table
+        // ([`crate::state::transactional_read_units`]). It is settled HERE, where the items
+        // are in hand, because a replay re-reads none of them
+        // ([`crate::state::CompletedTransaction::replayed`]).
+        let mut replayed = crate::state::ReadLedger::default();
         let mut undo: Vec<(String, crate::state::ItemKey, Option<crate::state::Item>)> = Vec::new();
         let mut refused: Option<Self::Error> = None;
         // Where the change feeds of the tables this transaction writes stood before it
@@ -527,6 +660,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         ),
                         ..crate::state::WriteCapacity::default()
                     },
+                );
+                replayed.record(
+                    &action.table,
+                    crate::state::transactional_read_units(
+                        action.before.as_ref().map_or(0, crate::state::item_size),
+                    ),
                 );
                 continue;
             }
@@ -555,6 +694,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     ledger.record(
                         &action.table,
                         &table.write_capacity(action.before.as_ref(), after.as_ref()),
+                    );
+                    // The item a replay would read is the one this action LEAVES at the
+                    // key, weighed as this table meters it ([`Table::metered_item_size`]) —
+                    // and a key a delete leaves empty still costs the minimum a read never
+                    // goes below ([`crate::state::read_capacity_units`]).
+                    replayed.record(
+                        &action.table,
+                        crate::state::transactional_read_units(
+                            after.as_ref().map_or(0, |item| table.metered_item_size(item)),
+                        ),
                     );
                     if report_item_collection {
                         ledger.record_metrics(
@@ -599,17 +748,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "Transactional write requests require two write capacity units": the whole
         // transaction is billed at twice what the same single-item writes would cost.
         ledger.scale_table_units(crate::state::TRANSACTIONAL_CAPACITY_FACTOR);
+        // And the capacity those units stand for is TAKEN from each table's budget, now
+        // that the ledger has settled it: the admission above only asked whether each table
+        // had capacity, so this is where the transaction's cost drains it
+        // ([`crate::state::Table::charge_write_capacity`]) and so throttles what comes
+        // after it.
+        for (table_name, capacity) in ledger
+            .itemised()
+            .map(|(name, capacity)| (name.to_string(), capacity.total()))
+            .collect::<Vec<(String, f64)>>()
+        {
+            if let Ok(table) = store.table_mut(&region, &table_name) {
+                table.charge_write_capacity(capacity, now);
+            }
+        }
         // What the transaction consumed is also what this service publishes as those tables'
         // throughput: the scaled ledger is the figure the response reports, so counting it
         // here is what puts the transactional cost — twice the single-item one — in the
         // series a client graphs and alarms on ([`crate::state::charge_reported_ledger`]).
-        crate::state::charge_reported_ledger(
-            &mut store,
-            &region,
-            &ledger,
-            crate::state::Consumed::Write,
-            now,
-        );
+        crate::state::charge_reported_ledger(&mut store, &region, &ledger, now);
         if let Some(token) = token {
             store.record_transaction(
                 &region,
@@ -618,6 +775,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     actions: canonical,
                     completed_at: now,
                     ledger: ledger.clone(),
+                    replayed,
                 },
             );
         }
@@ -804,7 +962,7 @@ fn check_element_shape(
     action: &Requested<'_>,
     region: &str,
 ) -> Result<String, TransactWriteItemsError> {
-    let name = crate::state::resolve_table_name_in_member(
+    let name = crate::state::resolve_table_name_in_member_clause(
         &format!(
             "{TRANSACT_ITEMS_MEMBER}.{}.member.{}.{}",
             at + 1,
@@ -833,23 +991,27 @@ fn check_element_shape(
     // same limits a stored value is: the documented nesting depth and this emulator's
     // ceiling on a collection's members. The values are this ELEMENT's members, so what
     // they are refused for is stated on its own, like every other refusal about one
-    // element's own members ([`crate::state::unenveloped`]) — and for an `Update` the
-    // documented item ceiling is worded as the UPDATE path words it, because a value it
-    // substitutes is one this change would leave in the stored item
-    // ([`crate::state::stated_for_an_update`]).
-    let updates = matches!(action, Requested::Update(_));
+    // element's own members ([`crate::state::unenveloped`]).
+    //
+    // BINDING a value stores nothing, so the documented item ceiling is not one of those
+    // limits here ([`crate::state::check_substituted_value`]): a value only compared, or
+    // one an action subtracts rather than stores, never becomes item bytes. The ceiling is
+    // stated over the values an `Update` would STORE, where its expression is parsed below,
+    // and over the item each action leaves behind. What bounds the element's substitution
+    // table as a whole is its own total cap.
     for (placeholder, value) in action.expression_attribute_values().into_iter().flatten() {
-        crate::state::check_attribute_value(placeholder, value)
-            .map_err(|error| {
-                if updates {
-                    crate::state::stated_for_an_update(error)
-                } else {
-                    error
-                }
-            })
+        crate::state::check_substituted_value(placeholder, value)
             .map_err(crate::state::unenveloped)
             .map_err(lift)?;
     }
+    // The cap on the MEMBER's total, which in a transaction is this element's own; what
+    // bounds the whole CALL is the documented 4 MB aggregate over every element's data, the
+    // values its expressions substitute among them
+    // ([`crate::state::MAX_TRANSACTION_SIZE_BYTES`], asked of the request once each element
+    // has been read).
+    crate::state::check_substitution_total(action.expression_attribute_values())
+        .map_err(crate::state::unenveloped)
+        .map_err(lift)?;
     // "For ReturnValuesOnConditionCheckFailure, the valid values are: NONE and ALL_OLD."
     if !matches!(
         action.return_values_on_condition_check_failure(),
@@ -861,6 +1023,22 @@ fn check_element_shape(
                 .return_values_on_condition_check_failure()
                 .unwrap_or_default()
         )));
+    }
+    // The grammar of the condition any of the four actions may state is a fact of the
+    // request: whether it READS as a condition depends on its own text and this element's
+    // substitution tables alone, so it is settled in this pass with every other fact of the
+    // request — which is what makes the element a transaction's refusal names the first
+    // LISTED one that carries a defect, rather than whichever element the preparation below
+    // reached first. Evaluating it still waits for the stored item, which is where
+    // [`crate::state::write_condition_satisfied`] reads it.
+    //
+    // Read BEFORE the update an `Update` states, for the reason the single-item write reads
+    // them in that order: an element states its gate and its change through two expression
+    // members, and the defect reported when both carry one is the CONDITION's.
+    if let Some(condition) = action.condition_expression() {
+        crate::state::ParsedCondition::parse("ConditionExpression", condition, substitutions)
+            .map_err(crate::state::refused_in_element)
+            .map_err(lift)?;
     }
     // The grammar of the update an `Update` applies is a fact of the request too, so a
     // malformed one is refused here rather than when the element is prepared. It is the
@@ -875,18 +1053,6 @@ fn check_element_shape(
         )
         .map_err(crate::state::refused_in_element)
         .map_err(lift)?;
-    }
-    // And so is the grammar of the condition any of the four actions may state: whether
-    // it READS as a condition depends on its own text and this element's substitution
-    // tables alone, so it is settled in this pass with every other fact of the request —
-    // which is what makes the element a transaction's refusal names the first LISTED one
-    // that carries a defect, rather than whichever element the preparation below reached
-    // first. Evaluating it still waits for the stored item, which is where
-    // [`crate::state::write_condition_satisfied`] reads it.
-    if let Some(condition) = action.condition_expression() {
-        crate::state::ParsedCondition::parse("ConditionExpression", condition, substitutions)
-            .map_err(crate::state::refused_in_element)
-            .map_err(lift)?;
     }
     // The documented ceiling on how deeply a stored value may nest is a QUOTA, and the
     // fixed sentence AWS states for a quota an ELEMENT of a transaction crossed is stated
@@ -1033,12 +1199,37 @@ fn canonicalized(item: &crate::state::Item) -> crate::state::Item {
     canonical
 }
 
+/// One action BOUND to its table: the key it addresses and what it would write, settled
+/// without reading the item that key holds ([`bind_element`]).
+struct Bound {
+    /// The resolved name of the table it addresses.
+    table: String,
+    /// Whether it reports its item when its condition is not met.
+    returns_old_on_failure: bool,
+    prepared: Prepared,
+}
+
 /// One action resolved against its table: the key it addresses and the write it would
 /// land, computed before any of the transaction is applied.
 struct Prepared {
     key: crate::state::ItemKey,
     addressed: crate::state::Item,
-    write: PlannedWrite,
+    write: BoundWrite,
+}
+
+/// What one action writes, as far as the REQUEST and the table's schema settle it: an
+/// `Update`'s own result is left to the pass that reads the item its key holds
+/// ([`resolve_element`]), because only that item can say what the update leaves.
+enum BoundWrite {
+    /// A `ConditionCheck`, which writes nothing.
+    Check,
+    /// The item a `Put` stores, replacing whatever its key held.
+    Put(crate::state::Item),
+    /// A `Delete`, which removes whatever its key held.
+    Delete,
+    /// An `Update`, parsed once here and applied to the stored item — which is what
+    /// decides its result — in the pass that reads it.
+    Update(crate::state::ParsedUpdate),
 }
 
 /// One action of the transaction, ready to apply.
@@ -1154,24 +1345,32 @@ fn refused_element(error: crate::state::RequestError) -> ElementRefusal {
     }
 }
 
-/// A refusal of ONE ACTION, EXCEPT the documented item-size quota, which refuses the CALL.
+/// How an `Update` element states a refusal about the item its change would LEAVE.
 ///
-/// The ceiling an update is held to is the ITEM's, and it is the same ceiling on every
-/// surface an update arrives through ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]):
-/// an update whose result would not fit in an item cannot be served whatever the rest of
-/// the transaction says, so it is answered in the class and the sentence a single-item
-/// `UpdateItem` of the same expression answers — a request to shrink, not a transaction to
-/// retry. Every other failure the stored item decides stays this action's
-/// ([`refused_element`]).
-fn refused_element_unless_too_large(error: crate::state::RequestError) -> ElementRefusal {
-    match &error {
+/// Every rule about that item can only be found by reading the change against the stored item
+/// (an operand of the wrong type, a document path the stored item cannot hold, an attribute it
+/// does not carry), so it stays this ACTION's failure and cancels the transaction
+/// ([`refused_element`]). A VALUE the request CARRIES that no item could hold is not one of
+/// them: it is a fact of the request, refused before any table is looked up
+/// ([`check_element_shape`]).
+///
+/// The item-SIZE clamp the update language applies while it BUILDS the item trips exactly when
+/// the item the change would leave is past the quota in its OWN bytes, which is one of the two
+/// ceilings an update is held to, so it is answered by the rule that owns both of them
+/// ([`crossed_the_item_quota`]): `charged_beyond_the_item` says whether the update path charges
+/// THIS request anything over those bytes, and the answer follows from that and nothing else.
+fn refused_update_outcome(
+    error: crate::state::RequestError,
+    charged_beyond_the_item: bool,
+) -> ElementRefusal {
+    if matches!(
+        &error,
         crate::state::RequestError::Validation(message)
-            if message == crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE =>
-        {
-            refused_call(error)
-        }
-        _ => refused_element(error),
+            if message == crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE
+    ) {
+        return crossed_the_item_quota(charged_beyond_the_item);
     }
+    refused_element(error)
 }
 
 /// How an action answers a bad key: the cancellation its table's key schema decided, or
@@ -1183,6 +1382,46 @@ fn refused_key(refusal: crate::state::KeyRefusal) -> ElementRefusal {
     }
     refused_call(refusal.into_error())
 }
+
+/// The refusal an `Update` whose change would carry the item past the item-size quota earns:
+/// the transaction is CANCELLED with that action named in the reason list.
+///
+/// What an update is weighed against is not the quota alone: on top of the bytes the item it
+/// leaves STORES, the update path charges the REQUEST for its own shape — the part of the item
+/// the change does not address charged at a floor, so an item short of it buys no headroom, and
+/// the frame each clause of the expression costs ([`crate::state::update_charged_size`]). So an
+/// update is held to one of two ceilings, and WHICH of them it was held to is what decides who
+/// answers for the crossing ([`crate::state::charged_beyond_the_item`]):
+///
+/// * The update path charges this request NOTHING over the bytes the item stores — its
+///   clauses state no frame and the part of the item they leave alone fills its floor — so the
+///   ceiling it was held to is the quota's own count, and the only thing a crossing can be is
+///   the item having become too large. "An item size becomes too large (larger than 400 KB),
+///   or a local secondary index (LSI) becomes too large, or a similar validation error occurs
+///   because of changes made by the transaction" is a circumstance
+///   `TransactionCanceledException` documents, and this is it: the transaction is CANCELLED and
+///   the reason list names THIS action, every other action reporting its own outcome beside it.
+/// * The update path DOES charge it something, so the ceiling it was held to is one of the
+///   request's own, below the quota and the same however the store looks: a statement that
+///   crosses it asks for more than this surface admits of a request of that shape, which is a
+///   fact of the REQUEST — so the CALL is refused in the class and the sentence the single-item
+///   `UpdateItem` of this very expression is refused with, and the caller is told to shrink the
+///   write rather than to retry the transaction.
+///
+/// The sentence is the same either way, because the quota is the same quota; what this
+/// decides is only who answers for it. Nothing else moves it — not the Region the call is
+/// signed for, and not whether the addressed key holds an item at all
+/// (`tests/all/transactional_update_ceiling_answerer.rs` drives both ceilings over those two,
+/// beside the single-item `UpdateItem` of the same statement).
+fn crossed_the_item_quota(charged_beyond_the_item: bool) -> ElementRefusal {
+    if charged_beyond_the_item {
+        return ElementRefusal::Call(crate::scaffolded::Scaffolded::validation(
+            crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
+        ));
+    }
+    ElementRefusal::Element(crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string())
+}
+
 
 /// What ONE action of the transaction turned out to be, in request order: the write it
 /// would land, or the failure it reported.
@@ -1261,18 +1500,43 @@ impl Outcome {
     }
 }
 
-/// Resolve ONE action against its table and read its condition, writing NOTHING.
+/// Whether two of the BOUND actions came to one item of one table — "transaction requests
+/// cannot include multiple operations on one item".
+///
+/// Asked of the whole transaction once every action has been bound, which is what puts the
+/// rule BEHIND every refusal an action earns while it is bound: a table this region does not
+/// hold refuses the call wherever in the list it is named, so a transaction that repeats an
+/// item AND names a missing table is answered for the table, exactly as the single-item call
+/// on that table would be.
+///
+/// Only the actions that BOUND address an item at all: one the transaction already found a
+/// defect in never reached a key of its table's own schema, so it is no part of this rule.
+fn repeats_an_item(bound: &[Result<Bound, String>]) -> bool {
+    let mut keyed: std::collections::BTreeSet<(&str, &crate::state::ItemKey)> =
+        std::collections::BTreeSet::new();
+    bound
+        .iter()
+        .flatten()
+        .any(|element| !keyed.insert((element.table.as_str(), &element.prepared.key)))
+}
+
+/// BIND ONE action to its table, writing NOTHING and reading no stored item.
 ///
 /// `name` is the resolved table name the element addresses, settled with the rest of the
-/// request ([`check_element_shape`]), and `keyed` carries the keys the actions before this
-/// one addressed, because "transaction requests cannot include multiple operations on one
-/// item".
+/// request ([`check_element_shape`]). The rule that no two actions may address one item is
+/// about the TRANSACTION rather than about any one action, so it is NOT asked here: the
+/// caller asks it once every action has been bound to the table it names ([`repeats_an_item`]).
+///
+/// Everything an action can be found to be wrong about WITHOUT the item its key holds is
+/// decided here: the table it names, the policies in force, the values the map it carries
+/// holds, and the key that map states against the table's own KEY SCHEMA. What the item its
+/// key holds decides — its condition, and the update it applies — is read afterwards, over
+/// the actions that bound ([`resolve_element`]).
 ///
 /// Which answer each refusal earns is [`ElementRefusal`]: a defect of the REQUEST refuses
-/// the call, and a failure the action is found to have against the stored item or the
-/// table's own schema cancels the transaction with this action named in the reason list.
-#[allow(clippy::too_many_arguments)]
-fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
+/// the call, and a failure the action is found to have against the table's own schema
+/// cancels the transaction with this action named in the reason list.
+fn bind_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     engine: &Eng,
     store: &Store,
     caller: &crate::state::authorization::Caller,
@@ -1280,8 +1544,7 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     now: ::std::time::SystemTime,
     action: &Requested<'_>,
     name: &str,
-    keyed: &mut std::collections::BTreeSet<(String, crate::state::ItemKey)>,
-) -> Result<Planned, ElementRefusal> {
+) -> Result<Bound, ElementRefusal> {
     let name = name.to_string();
     let substitutions = crate::state::Substitutions::new(
         action.expression_attribute_names(),
@@ -1340,7 +1603,7 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             Prepared {
                 key: table.key_of_transact_item(&item).map_err(refused_key)?,
                 addressed: item.clone(),
-                write: PlannedWrite::Put(item),
+                write: BoundWrite::Put(item),
             }
         }
         Requested::Delete(delete) => {
@@ -1353,7 +1616,7 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     .key_of_transact_key_map(&delete.key)
                     .map_err(refused_key)?,
                 addressed: delete.key.clone(),
-                write: PlannedWrite::Delete,
+                write: BoundWrite::Delete,
             }
         }
         Requested::Check(check) => {
@@ -1366,14 +1629,15 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     .key_of_transact_key_map(&check.key)
                     .map_err(refused_key)?,
                 addressed: check.key.clone(),
-                write: PlannedWrite::Check,
+                write: BoundWrite::Check,
             }
         }
         Requested::Update(update) => {
             // Every refusal this element's own expressions earn is stated
             // outside the request envelope, like the refusals its substitution
             // tables earn above
-            // ([`crate::state::refused_in_element`]).
+            // ([`crate::state::refused_in_element`]). The grammar is the REQUEST's, so it
+            // is read here and carried to the pass that applies it.
             let applied = crate::state::ParsedUpdate::parse(
                 "UpdateExpression",
                 &update.update_expression,
@@ -1385,30 +1649,123 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                 .active_table(region, &name, now)
                 .map_err(refused_call)?;
             deny(caller, table, action, now).map_err(ElementRefusal::Call)?;
-            let key = table
-                .key_of_transact_key_map(&update.key)
-                .map_err(refused_key)?;
+            Prepared {
+                key: table
+                    .key_of_transact_key_map(&update.key)
+                    .map_err(refused_key)?,
+                // The item an `Update` LEAVES can only be computed from the one its key
+                // holds, so what it writes — and what the write is reported for — is
+                // settled in the pass that reads that item ([`resolve_element`]). Until
+                // then the action addresses the `Key` map it named, which is also where
+                // an update of a key that holds no item starts from.
+                addressed: update.key.clone(),
+                write: BoundWrite::Update(applied),
+            }
+        }
+    };
+
+    Ok(Bound {
+        table: name,
+        returns_old_on_failure,
+        prepared,
+    })
+}
+
+/// Read ONE bound action against the item its key holds: its CONDITION first, and the
+/// change it states only where that condition held.
+///
+/// That order is the service's own: an action's `ConditionExpression` "must be satisfied in
+/// order for the conditional operation to succeed" (`Update$ConditionExpression`), so an
+/// action whose condition the stored item does not satisfy has already failed and reports
+/// `ConditionalCheckFailed` alone — the runtime evaluation of its `UpdateExpression`, which
+/// only the stored item can fail, is never reached, exactly as it is never reached by a
+/// single-item `UpdateItem` whose condition is not met. Only where the condition holds is
+/// the update applied, and only then can it earn a failure of its own.
+///
+/// Which answer each refusal earns is [`ElementRefusal`], as it is while the action is
+/// bound: a defect of the REQUEST refuses the call, and a failure the action is found to
+/// have against the stored item cancels the transaction with this action named in the
+/// reason list.
+fn resolve_element(
+    store: &Store,
+    region: &str,
+    now: ::std::time::SystemTime,
+    action: &Requested<'_>,
+    bound: Bound,
+) -> Result<Planned, ElementRefusal> {
+    let Bound {
+        table: name,
+        returns_old_on_failure,
+        prepared,
+    } = bound;
+    let substitutions = crate::state::Substitutions::new(
+        action.expression_attribute_names(),
+        action.expression_attribute_values(),
+    );
+    let before = store
+        .active_table(region, &name, now)
+        .map_err(refused_call)?
+        .items
+        .get(&prepared.key)
+        .cloned();
+    // The element's `ConditionExpression` is this element's member too, so what it
+    // is refused for is stated outside the request envelope
+    // ([`crate::state::refused_in_element`]).
+    let satisfied = crate::state::write_condition_satisfied(
+        action.condition_expression(),
+        None,
+        None,
+        substitutions,
+        before.as_ref(),
+    )
+    .map_err(crate::state::refused_in_element)
+    .map_err(refused_call)?;
+    let (addressed, write) = match prepared.write {
+        BoundWrite::Check => (prepared.addressed, PlannedWrite::Check),
+        BoundWrite::Put(item) => (prepared.addressed, PlannedWrite::Put(item)),
+        BoundWrite::Delete => (prepared.addressed, PlannedWrite::Delete),
+        // An action whose condition was not met writes nothing: the transaction it is part
+        // of is cancelled for it, and its update is never applied — so the stored item
+        // decides nothing else about this action.
+        BoundWrite::Update(_) if !satisfied => (prepared.addressed, PlannedWrite::Nothing),
+        // The ONE thing the stored item decides besides the condition: what the update
+        // leaves at its key. It is read only where the condition held.
+        BoundWrite::Update(applied) => {
+            let table = store
+                .active_table(region, &name, now)
+                .map_err(refused_call)?;
             let partition_key = table.partition_key_name().to_string();
             let sort_key = table.sort_key_name().map(ToString::to_string);
+            // The `Key` map this action addresses: where an update of a key that holds no
+            // item starts from.
+            let addressed_key = prepared.addressed;
             // An update of a key that holds no item starts from the key itself,
-            // so the created item carries the primary key it was addressed by.
-            let mut item = table
-                .items
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| update.key.clone());
+            // so the created item carries the primary key it was addressed by — which is
+            // the map the action was bound as addressing.
+            let mut item = before.clone().unwrap_or_else(|| addressed_key.clone());
+            // What the SHAPE of this request costs the item-size accounting, and whether it
+            // costs anything at all ([`crate::state::charged_beyond_the_item`]) — which is
+            // what decides WHO answers for a crossing of the quota
+            // ([`crossed_the_item_quota`]). Both are read over the part of the item the
+            // change does not address, which it leaves as it found it, so the item the key
+            // HELD answers for them exactly as the one the change leaves does.
+            let shape = applied.request_shape(before.as_ref());
+            let charged_beyond_the_item = crate::state::charged_beyond_the_item(
+                before.as_ref().unwrap_or(&addressed_key),
+                &shape,
+            );
             // APPLYING the update is where the stored item decides: an operand the stored
             // value has the wrong type for, a document path the stored item cannot hold,
             // an attribute it does not carry. None of it can be settled from the request
-            // alone, so it is this ACTION that failed and the transaction is cancelled
-            // with that sentence against this action ([`ElementRefusal::Element`]) — except
-            // the documented item-SIZE quota, which the applied change can also cross and
-            // which refuses the CALL, exactly as the single-item `UpdateItem` of the same
-            // expression is refused ([`refused_element_unless_too_large`]).
+            // alone, so it is this ACTION that failed and the transaction is cancelled with
+            // that sentence against this action ([`ElementRefusal::Element`]) — while the
+            // item-SIZE clamp the update language applies while it BUILDS the item is one of
+            // the two ceilings an update is held to, so it is answered by the rule that owns
+            // both ([`refused_update_outcome`]).
             let touched = applied
-                .apply(&mut item)
+                .apply(&mut item, crate::state::UpdateTarget::of(before.as_ref()))
                 .map_err(crate::state::refused_in_element)
-                .map_err(refused_element_unless_too_large)?;
+                .map_err(|error| refused_update_outcome(error, charged_beyond_the_item))?;
             for attribute in touched.attributes() {
                 if attribute.as_str() == partition_key.as_str()
                     || Some(attribute.as_str()) == sort_key.as_deref()
@@ -1426,39 +1783,37 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                 }
             }
             // The item this update LEAVES is read against the stored one, so every rule
-            // about it is this action's outcome too — except the documented item-SIZE
-            // quota, which is the update's own ceiling and refuses the call
-            // ([`refused_element_unless_too_large`]): a value the update COMPUTES can be
-            // larger than any item may hold.
+            // about it is this action's outcome too ([`refused_update_outcome`]): a value the
+            // update COMPUTES from what the stored item held cannot be settled from the
+            // request alone, and an item carrying one no item may hold is one the
+            // transaction's own change made too large.
             for (attribute, value) in &item {
                 crate::state::check_attribute_value(attribute, value)
                     .map_err(crate::state::stated_for_an_update)
                     .map_err(crate::state::unenveloped)
-                    .map_err(refused_element_unless_too_large)?;
+                    .map_err(|error| refused_update_outcome(error, charged_beyond_the_item))?;
             }
             crate::state::canonicalize_item(&mut item)
                 .map_err(crate::state::unenveloped)
                 .map_err(refused_element)?;
             // Sized over what this element ASKED FOR, exactly as the single-item
-            // `UpdateItem` of the same expression is: the item's non-key bytes plus
-            // what its key portion is charged, plus the entry a local secondary index of
-            // the table holds for it ([`crate::state::update_size_exceeded`]) plus the
-            // frame each clause of the update costs
-            // ([`crate::state::ParsedUpdate::request_shape_charge`]).
+            // `UpdateItem` of the same expression is: the bytes of the attributes the change
+            // addresses plus what the part of the item it leaves alone is charged, plus the
+            // entry a local secondary index of the table holds for it
+            // ([`crate::state::update_size_exceeded`]) plus the frame each clause of the
+            // update costs ([`crate::state::ParsedUpdate::request_shape`]).
             //
-            // Crossing it REFUSES the call, in the class and the sentence the single-item
-            // `UpdateItem` of this very expression is refused with: the ceiling is the
-            // ITEM's, so an update that asks for an item no table may hold asks for
-            // something that cannot be served however the rest of the transaction turns
-            // out, and a caller is told to shrink the write rather than to retry the
-            // transaction. The item a `Put` CARRIES is refused in the same class, worded
-            // for an item that was carried.
-            if crate::state::update_size_exceeded(table, &item, applied.request_shape_charge()) {
-                return Err(ElementRefusal::Call(
-                    crate::scaffolded::Scaffolded::validation(
-                        crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
-                    ),
-                ));
+            // WHO answers for a crossing of that ceiling follows WHICH ceiling this request
+            // was held to ([`crossed_the_item_quota`]): a request the update path charges
+            // nothing of its own was held to the quota's own count, so a crossing is the item
+            // having become too large — the documented cancel circumstance and THIS ACTION's
+            // failure — while one it does charge was held to a ceiling of the request's own,
+            // which no stored item can lift, so a crossing there refuses the CALL as the
+            // single-item `UpdateItem` of this very expression is refused. The item a `Put`
+            // CARRIES is the request's own and is refused before any of the transaction is
+            // applied, worded for an item that was carried.
+            if crate::state::update_size_exceeded(table, &item, &shape) {
+                return Err(crossed_the_item_quota(charged_beyond_the_item));
             }
             table
                 .check_index_key_types(&item)
@@ -1475,61 +1830,26 @@ fn prepare_element<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
             // update's clauses gave it a value for, and the key attributes it
             // started from are not that.
             let adds_nothing = !applied.states_no_action()
-                && !store
-                    .active_table(region, &name, now)
-                    .map_err(refused_call)?
-                    .items
-                    .contains_key(&key)
+                && before.is_none()
                 && item.keys().all(|attribute| {
                     attribute.as_str() == partition_key.as_str()
                         || Some(attribute.as_str()) == sort_key.as_deref()
                 });
-            Prepared {
-                key,
-                addressed: item.clone(),
-                write: if adds_nothing {
+            (
+                item.clone(),
+                if adds_nothing {
                     PlannedWrite::Nothing
                 } else {
                     PlannedWrite::Update(item)
                 },
-            }
+            )
         }
     };
-
-    // "Transaction requests cannot include multiple operations on one item."
-    if !keyed.insert((name.clone(), prepared.key.clone())) {
-        return Err(ElementRefusal::Call(
-            crate::scaffolded::Scaffolded::validation(
-                crate::state::DUPLICATE_TRANSACT_ITEM_MESSAGE,
-            ),
-        ));
-    }
-    let before = store
-        .active_table(region, &name, now)
-        .map_err(refused_call)?
-        .items
-        .get(&prepared.key)
-        .cloned();
-    // The element's `ConditionExpression` is this element's member too, so what it
-    // is refused for is stated outside the request envelope
-    // ([`crate::state::refused_in_element`]).
-    let satisfied = crate::state::write_condition_satisfied(
-        action.condition_expression(),
-        None,
-        None,
-        substitutions,
-        before.as_ref(),
-        // A transaction item states its condition through `ConditionExpression` alone —
-        // the legacy map is no member of one — so the choice never applies here.
-        crate::state::ExpectedShapeRefusals::Enveloped,
-    )
-    .map_err(crate::state::refused_in_element)
-    .map_err(refused_call)?;
     Ok(Planned {
         table: name,
         key: prepared.key,
-        addressed: prepared.addressed,
-        write: prepared.write,
+        addressed,
+        write,
         before,
         satisfied,
         returns_old_on_failure,

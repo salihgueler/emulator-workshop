@@ -30,11 +30,14 @@ use super::PlaneContext;
 use crate::state::DirectiveUse;
 
 /// The `errorType` AppSync reports a field the caller may not access under, and the sentence
-/// it states: the field, and the TYPE THAT DECLARES it.
+/// it states: the field, and ONE type named beside it.
 ///
 /// The ONE wording of that refusal, so every way a field is refused words it alike — the
 /// authorization in front of the API, this module's mode directives, the Cognito group guard
-/// and a resolver's own `util.unauthorized`.
+/// and a resolver's own `util.unauthorized`. WHICH type the sentence names is the caller's to
+/// decide: a refusal decided before any resolver runs is about the type that DECLARES the
+/// field, and one a resolver RAISED while resolving it is about the type the schema declares
+/// FOR that field (`super::execution`).
 pub const UNAUTHORIZED_FIELD_ERROR_TYPE: &str = "Unauthorized";
 
 #[must_use]
@@ -193,6 +196,27 @@ pub fn written_directives<'api>(
         .find(|field| field.name == field_name)
         .map_or(&[][..], |field| field.directives.as_slice());
     Some((on_field, record.parsed.directives.as_slice()))
+}
+
+/// Whether the API's schema DECLARES `field_name` on `type_name`.
+///
+/// Asked beside [`written_directives`] by the guard that decides a field no directive of this
+/// kind speaks about ([`super::user_pool::refused_fields`]): GraphQL's introspection system
+/// adds fields to a type that the schema itself declares nowhere
+/// ([`super::introspection`]), so no directive about one is written anywhere either.
+#[must_use]
+pub fn declares_field(
+    api: &crate::state::GraphqlApiRecord,
+    type_name: &str,
+    field_name: &str,
+) -> bool {
+    api.types.get(type_name).is_some_and(|record| {
+        record
+            .parsed
+            .fields
+            .iter()
+            .any(|field| field.name == field_name)
+    })
 }
 
 /// Whether `api` set up more than ONE authorization mode, which is the API whose schema says

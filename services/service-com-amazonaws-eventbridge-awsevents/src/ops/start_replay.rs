@@ -215,14 +215,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // `Destination.Arn` is "the ARN of the event bus to replay event to", so
         // text that names no event bus is a bad request rather than a missing
-        // resource.
+        // resource — the same requirement, in the same words, as every other
+        // member of this service documented as the ARN of an event bus
+        // (`crate::state::arn_form`).
         let Some(destination_bus) = crate::state::event_bus_name_in_arn(&input.destination.arn)
         else {
-            return Err(crate::scaffolded::Scaffolded::validation(format!(
-                "Parameter Destination.Arn is not valid. Reason: {:?} is not the ARN of an \
-                 event bus.",
-                input.destination.arn
-            )));
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::event_bus_arn_violation("Destination.Arn"),
+            ));
         };
         let destination_bus = destination_bus.to_string();
         let filters = input.destination.filter_arns.clone();
@@ -387,6 +387,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The KMS store the key an encrypted topic target holds lives in,
         // resolved once for the whole replay as the other stores are.
         let kms = crate::state::target_encryption::kms_state(&*self.engine);
+        // The Amazon SQS store a queue target's own documents are read from,
+        // resolved once for the whole replay as the other stores are.
+        let sqs = crate::state::sqs_state(&*self.engine);
         // The base URL this emulator is reached at, which is where a delivery to an
         // HTTP endpoint of it is addressed.
         let endpoint = ctx.endpoint();
@@ -396,10 +399,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             glue: glue.as_ref(),
             appsync: appsync.as_ref(),
             kms: kms.as_ref(),
+            sqs: sqs.as_ref(),
             events: Some(&state),
             endpoint: endpoint.as_str(),
         };
-        let mut budget = crate::ops::put_events::DeliveryBudget::new();
+        // The budget's total is sized for the events THIS replay re-publishes, not
+        // for the entries of one `PutEvents` request: a total written for ten
+        // entries would cut a window of a thousand archived events short part way
+        // through and tell nobody.
+        let mut budget =
+            crate::ops::put_events::DeliveryBudget::for_events(selected.len().max(1));
         let mut clients = crate::ops::put_events::Clients::default();
         // The messages the QUEUE targets of this replay are handed, sent in
         // batches once the replayed events have been matched and decided
@@ -418,6 +427,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // CPU-bound, and without an await point in this loop a cancellation
             // or a shutdown signal would have nowhere to land.
             ::tokio::task::yield_now().await;
+            // This replayed event's own fan-out begins: what its matched rules
+            // deliver is counted afresh, so a replay of a whole window does not
+            // let an earlier event's fan-out decide a later one's.
+            budget.begin_event();
             let Some(envelope) = crate::state::replayed_envelope(&event.envelope, &replay.name)
             else {
                 ::tracing::warn!(
@@ -460,6 +473,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                             trace_header: None,
                             published: republished_at,
                         },
+                        // A replay re-publishes the archived event NOW, so that
+                        // is when the destination bus received it.
+                        republished_at,
                         &mut budget,
                         &mut sends,
                     )

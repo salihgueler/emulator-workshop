@@ -1066,6 +1066,21 @@ static BUCKET_NAMESPACE: Schema = Schema::new_member(
 )
 .with_xml_name("BucketNamespace");
 
+/// The `<Detail>` of an S3 error document: what, inside a DOCUMENT the request carried, the
+/// refusal is about — the element and the statement of a policy whose grant S3 would not
+/// store, which the sentence of such a refusal names neither of. See [`BUCKET_NAME`].
+static REFUSED_DETAIL: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "smithy.framework#RefusedResource$detail",
+        "smithy.framework",
+        "detail",
+    ),
+    ShapeType::String,
+    "detail",
+    28,
+)
+.with_xml_name("Detail");
+
 /// The `<Message>` S3 sends with [`crate::state::NOT_IMPLEMENTED_CODE`] when it is a QUERY
 /// PARAMETER that asked for functionality the service does not implement for the resource
 /// addressed: "NotImplemented — A query parameter you provided implies functionality that is
@@ -1275,6 +1290,11 @@ pub enum ErrorDetail {
     /// namespace, and the account id a name in an account regional namespace embeds, are
     /// spelled.
     BucketNamespace(String),
+    /// A refusal about a DOCUMENT the request carried, named by `<Detail>`: which part of
+    /// that document the service would not take — the action and the statement of a policy
+    /// whose grant cannot work — since the sentence of such a refusal states the condition
+    /// alone and names no part of the document.
+    Detail(String),
 }
 
 /// What asked for functionality the service does not implement — see
@@ -1401,6 +1421,7 @@ impl ErrorDetail {
             Self::Unimplemented(UnimplementedBy::Header(header))
             | Self::MissingHeader(header) => s.write_string(&REFUSED_HEADER, header),
             Self::BucketNamespace(bucket) => s.write_string(&BUCKET_NAMESPACE, bucket),
+            Self::Detail(detail) => s.write_string(&REFUSED_DETAIL, detail),
             Self::Unimplemented(UnimplementedBy::QueryParameter(parameter)) => {
                 s.write_string(&UNIMPLEMENTED_QUERY_PARAMETER, parameter)
             }
@@ -1423,7 +1444,8 @@ impl ErrorDetail {
             | Self::LocationConstraint(name)
             | Self::StorageClassRequested(name)
             | Self::MissingHeader(name)
-            | Self::BucketNamespace(name) => name.clone(),
+            | Self::BucketNamespace(name)
+            | Self::Detail(name) => name.clone(),
             Self::Unimplemented(by) => by.name().to_string(),
             // The first of the series, which is the one such a refusal is reported by.
             Self::Arguments(arguments) => arguments
@@ -1867,12 +1889,18 @@ impl<E> Scaffolded<E> {
 
     /// The refusal every call that may supply a CUSTOMER-PROVIDED encryption key answers one
     /// of the three SSE-C members it cannot use with: the code, the status and the sentence
-    /// that rejection publishes ([`crate::state::CustomerKeyRejection`]).
+    /// that rejection publishes ([`crate::state::CustomerKeyRejection`]), and — where the
+    /// document is the `InvalidArgument` one — the `<ArgumentName>` naming the request field
+    /// it is about ([`crate::state::CustomerKeyRejection::argument`]).
     ///
     /// One place, so a write and a read refuse the same unusable key alike, and nothing about
-    /// the key the request carried travels in the answer.
+    /// the key the request carried travels in the answer: the pair carries the field's name
+    /// and no value.
     pub fn customer_key(rejection: crate::state::CustomerKeyRejection) -> Self {
-        Self::unmodeled(rejection.code(), rejection.status(), rejection.message())
+        match rejection.argument() {
+            Some(argument) => Self::invalid_argument(argument, None, rejection.message()),
+            None => Self::unmodeled(rejection.code(), rejection.status(), rejection.message()),
+        }
     }
 
     /// The refusal a READ of an object stored under a customer-provided key answers a request
@@ -1894,6 +1922,25 @@ impl<E> Scaffolded<E> {
             crate::state::VERSION_ID_ARGUMENT,
             Some(version_id),
             crate::state::invalid_version_id_message(version_id),
+        )
+    }
+
+    /// The refusal the ANNOTATION operations answer an `x-amz-object-if-match` whose value
+    /// this API does not accept with ([`crate::state::object_if_match_is_unacceptable`]
+    /// decides it): the `InvalidArgument` above carrying that refusal's own fixed sentence
+    /// ([`crate::state::OBJECT_IF_MATCH_NOT_ACCEPTED_MESSAGE`]) and the `<ArgumentName>`
+    /// naming the header the caller has to change.
+    ///
+    /// The pair carries the field's NAME and no value: the sentence states that the value
+    /// sent is not one this API takes, and a caller may have written anything into it.
+    ///
+    /// One place, so the write and the delete that carry the member refuse it identically —
+    /// as an argument of the request rather than as a precondition that did not hold.
+    pub fn object_if_match_not_accepted() -> Self {
+        Self::invalid_argument(
+            crate::state::OBJECT_IF_MATCH_CONDITION,
+            None,
+            crate::state::OBJECT_IF_MATCH_NOT_ACCEPTED_MESSAGE,
         )
     }
 

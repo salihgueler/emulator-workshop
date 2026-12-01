@@ -108,9 +108,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::state::client_location::{self, ClientLocation};
+use crate::state::zone_tree;
 use crate::state::{
-    canonical_dns_name, dns_name_address, name_is_in_zone, no_such_hosted_zone, normalize_zone_id,
-    ComAmazonawsRoute53Awsdnsv20130401State, StoredZone,
+    authoritative_dns::name_server_address, canonical_dns_name, dns_name_address, name_is_in_zone,
+    no_such_hosted_zone, normalize_zone_id, ComAmazonawsRoute53Awsdnsv20130401State, StoredZone,
 };
 
 /// The transport the simulated query is answered over (`TransportProtocol`).
@@ -134,6 +135,15 @@ const RESPONSE_CODE_NOERROR: &str = "NOERROR";
 /// carry; `NXDOMAIN` is that registry's code for a name that does not exist in
 /// the zone the answering name servers are authoritative for.
 const RESPONSE_CODE_NXDOMAIN: &str = "NXDOMAIN";
+
+/// The refusal text a query addressed at a PRIVATE hosted zone is answered with
+/// (`InvalidInput`, HTTP 400).
+///
+/// A CONSTANT: the sentence states the restriction the operation's own
+/// documentation gives ("This call only supports querying public hosted zones")
+/// and carries nothing the request named — not the zone id, which the caller's
+/// own request already holds.
+const PRIVATE_ZONE_QUERY_MESSAGE: &str = "Cannot send DNS query to a Private Hosted Zone.";
 
 /// The `CountryCode` of the geolocation record set that answers a query the
 /// service cannot place.
@@ -180,7 +190,12 @@ const RR_TYPE_AAAA: &str = "AAAA";
 /// `MultiValueAnswer`'s own documentation: "Route 53 responds to DNS queries
 /// with up to eight healthy records; if you have eight or fewer healthy records,
 /// Route 53 responds to all DNS queries with all the healthy records."
-const MAX_MULTIVALUE_ANSWERS: usize = 8;
+///
+/// `pub(crate)` because it is also the bound on how many values the record set a
+/// traffic policy instance generates carries
+/// ([`crate::state::traffic_policy_endpoints`]): a multivalue rule is the only
+/// routing that answers from more than one target, so one number bounds both.
+pub(crate) const MAX_MULTIVALUE_ANSWERS: usize = 8;
 
 /// The Amazon EC2 Region the resolver the checking tool simulates sits in when
 /// the request names no resolver of its own.
@@ -265,7 +280,7 @@ fn client_subnet_problem(input: &TestDNSAnswerInput) -> Option<String> {
 /// reads them through this one description, so the policies cannot disagree
 /// about the origin of the same query.
 #[derive(Debug, Clone, Copy, Default)]
-struct QueryOrigin {
+pub(crate) struct QueryOrigin {
     /// The Amazon EC2 Region of the resolver the query is simulated from, when
     /// it is one this service knows ([`DEFAULT_RESOLVER_REGION`]).
     resolver_region: Option<&'static str>,
@@ -288,15 +303,28 @@ struct QueryOrigin {
 /// resolver in the … us-east-1 … Region"), which is what a latency group routes
 /// by and is not an address a geolocation group can be resolved against.
 fn query_origin(input: &TestDNSAnswerInput) -> QueryOrigin {
-    let resolver_ip = input.resolver_ip.as_deref().filter(|ip| !ip.is_empty());
-    let client_subnet_ip = input
-        .edns0_client_subnet_ip
-        .as_deref()
-        .filter(|ip| !ip.is_empty());
-    let client_subnet_mask = input
-        .edns0_client_subnet_mask
-        .as_deref()
-        .filter(|mask| !mask.is_empty());
+    origin_of(
+        input.resolver_ip.as_deref(),
+        input.edns0_client_subnet_ip.as_deref(),
+        input.edns0_client_subnet_mask.as_deref(),
+    )
+}
+
+/// The same reading over the three facts themselves, for a query that reaches a
+/// name server of this emulator over the wire rather than through this operation
+/// ([`crate::state::authoritative_dns`]): there the resolver is the client whose
+/// datagram arrived, and it names no client subnet of its own.
+///
+/// One rule in one place, so a query the checking tool simulates and a query a
+/// resolver really asks are placed the same way.
+pub(crate) fn origin_of(
+    resolver_ip: Option<&str>,
+    client_subnet_ip: Option<&str>,
+    client_subnet_mask: Option<&str>,
+) -> QueryOrigin {
+    let resolver_ip = resolver_ip.filter(|ip| !ip.is_empty());
+    let client_subnet_ip = client_subnet_ip.filter(|ip| !ip.is_empty());
+    let client_subnet_mask = client_subnet_mask.filter(|mask| !mask.is_empty());
     QueryOrigin {
         // A resolver the request DOES name sits wherever its address does, which
         // is not a Region this emulator can read off an address.
@@ -621,17 +649,27 @@ fn address_record_data(address: IpAddr, rr_type: &str) -> Vec<String> {
 /// The answer a zone gives for one name and type: the response code, and the
 /// record data that goes with it.
 ///
-/// Three outcomes, which are the DNS answers the zone's name servers hold for a
-/// query, and the operation returns "information similar to what you would
-/// expect from the answer section of the dig command":
+/// The outcomes are the DNS answers the zone's name servers hold for a query,
+/// and the operation returns "information similar to what you would expect from
+/// the answer section of the dig command":
 ///
 /// * a record set at that name and type — the values the routing policy there
 ///   answers with, under `NOERROR`;
+/// * a name the zone holds no record set at, but which a WILDCARD record set of
+///   the zone covers ([`zone_tree::wildcard_source_of_synthesis`]) — the values
+///   that wildcard answers with, under `NOERROR`, and no record data when the
+///   wildcard holds no record set of the asked-for type, since the covered name
+///   exists either way;
+/// * a name at or below a DELEGATION inside the zone
+///   ([`zone_tree::delegation_cut`]) — `NOERROR` with no record data: the name
+///   servers the delegation names are authoritative there, so the delegated `NS`
+///   record set and everything under the cut are not this zone's answer-section
+///   data. The zone's own apex `NS` record set is not a cut and is answered;
 /// * a name the zone holds other records at, but none of the asked-for type —
 ///   `NOERROR` with no record data, since the name exists and the type does not;
-/// * a name the zone holds no record at, including a name outside the zone the
-///   name servers are authoritative for — `NXDOMAIN`.
-fn answer(
+/// * a name the zone holds no record at and no wildcard covers, including a name
+///   outside the zone the name servers are authoritative for — `NXDOMAIN`.
+pub(crate) fn answer(
     store: &ComAmazonawsRoute53Awsdnsv20130401State,
     zone: &StoredZone,
     name: &str,
@@ -641,8 +679,27 @@ fn answer(
     if !name_is_in_zone(name, &zone.name) {
         return (RESPONSE_CODE_NXDOMAIN, Vec::new());
     }
+    // Where this zone's authority ENDS: at the cut itself the delegated `NS`
+    // record set is the delegation, which this zone does not answer with ("if
+    // you query for the name servers of a subdomain that point to the parent
+    // name servers, those will not be returned"), and below the cut the name
+    // belongs to the delegated zone altogether.
+    if let Some(cut) = zone_tree::delegation_cut(zone, name) {
+        let below_the_cut = cut != canonical_dns_name(name);
+        if below_the_cut || rr_type == zone_tree::RECORD_TYPE_NS {
+            return (RESPONSE_CODE_NOERROR, Vec::new());
+        }
+    }
     let group = zone.records_at(name, rr_type);
     if group.is_empty() {
+        // Nothing of the asked-for type stands AT the name. A wildcard of the
+        // zone answers for it when the zone holds no record set at that name at
+        // all, and then the name exists whether or not the wildcard holds a
+        // record set of the asked-for type.
+        if let Some(wildcard) = zone_tree::wildcard_source_of_synthesis(zone, name, rr_type) {
+            let covered = zone.records_at(&wildcard, rr_type);
+            return (RESPONSE_CODE_NOERROR, record_values(store, &covered, origin));
+        }
         let code = if zone.holds_record_name(name) {
             RESPONSE_CODE_NOERROR
         } else {
@@ -650,12 +707,53 @@ fn answer(
         };
         return (code, Vec::new());
     }
-    let values = answering_members(&group, origin)
+    (RESPONSE_CODE_NOERROR, record_values(store, &group, origin))
+}
+
+/// The values one group of record sets answers with: the members the routing
+/// policy there selects ([`answering_members`]), each read through
+/// [`record_data`].
+///
+/// One reading for the group that stands AT the queried name and for the
+/// wildcard group that answers for a name covered by one, so a synthesised
+/// answer is resolved by the same routing, aliases included, as an answer read
+/// off the name itself.
+fn record_values(
+    store: &ComAmazonawsRoute53Awsdnsv20130401State,
+    group: &[&ResourceRecordSet],
+    origin: QueryOrigin,
+) -> Vec<String> {
+    answering_members(group, origin)
         .into_iter()
         .flat_map(|record| record_data(store, record, origin))
         .take(MAX_RECORD_DATA_ENTRIES)
-        .collect();
-    (RESPONSE_CODE_NOERROR, values)
+        .collect()
+}
+
+/// The name server that served this query, as `Nameserver` names it.
+///
+/// `Nameserver`'s own documentation: "The Amazon Route 53 name server used to
+/// respond to the request" — the server that ANSWERED, named the way a server is
+/// named rather than by restating the delegation the caller already holds from
+/// `CreateHostedZone`. A query reaches ONE of the servers the zone is delegated
+/// to, and each of them is reached at the address it answers DNS at
+/// ([`crate::state::authoritative_dns::name_server_address`]) — the very address
+/// a client following the delegation exchanges its own DNS message with, so what
+/// a caller is told answered is a server it can go and ask itself.
+///
+/// WHICH of them a query reaches is a resolver's own choice among servers that
+/// answer alike, so it is drawn per query ([`draw_below`]) rather than fixed:
+/// two queries of one zone are not always answered by the same server, which is
+/// what makes a per-server diagnostic observable at all.
+///
+/// A zone delegated to nothing names no server, which is the empty value the
+/// member's own `length 0..255` admits.
+fn answering_name_server(zone: &StoredZone) -> String {
+    let drawn = usize::try_from(draw_below(zone.name_servers.len() as u64)).unwrap_or(0);
+    zone.name_servers
+        .get(drawn)
+        .map(|host| name_server_address(host).to_string())
+        .unwrap_or_default()
 }
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
@@ -763,11 +861,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // VPCs it is associated with, which no simulated resolver is in.
         if zone.private_zone {
             return Err(TestDNSAnswerErrorModeled::InvalidInput(InvalidInput {
-                message: Some(format!(
-                    "The hosted zone {} is a private hosted zone; TestDNSAnswer only \
-                     supports querying public hosted zones",
-                    zone.id
-                )),
+                message: Some(PRIVATE_ZONE_QUERY_MESSAGE.to_string()),
             })
             .into());
         }
@@ -777,11 +871,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             answer(&store, zone, &record_name, &input.record_type, origin);
 
         Ok(TestDNSAnswerOutput {
-            // A query reaches ONE of the zone's four authoritative name servers,
-            // and the answer names the one that served it. Read off the zone's
-            // delegation set, so the name server a caller is told answered is
-            // always one of the four the zone's `NS` record delegates to.
-            nameserver: zone.name_servers.first().cloned().unwrap_or_default(),
+            // The name server that answered, as the server it is: one of the
+            // four this zone is delegated to, named by the address it answers
+            // DNS at ([`answering_name_server`]).
+            nameserver: answering_name_server(zone),
             record_name,
             record_type: input.record_type,
             record_data,

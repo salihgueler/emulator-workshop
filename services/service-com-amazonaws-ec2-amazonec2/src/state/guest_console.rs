@@ -80,6 +80,15 @@ pub const GUEST_UPTIME_PATH: &str = "/proc/uptime";
 /// The path cloud-init publishes the instance's own id to its guest at.
 pub const GUEST_INSTANCE_ID_PATH: &str = "/var/lib/cloud/data/instance-id";
 
+/// The path the init system CAPTURES the output of each boot's own program at: the
+/// `cloud-init-output.log` file, which "captures the output of each stage of cloud-init" —
+/// including what the instance's user-data program wrote to its two streams.
+///
+/// It is where a client reads back what that program produced: the console carries the same
+/// lines ([`GUEST_CONSOLE_DEVICE`]), but a console is a fixed-size buffer of the LAST boot,
+/// while this file is on the machine's own storage and is appended to by every boot.
+pub const GUEST_CLOUD_INIT_OUTPUT_LOG: &str = "/var/log/cloud-init-output.log";
+
 /// The directories a guest of this platform already has, so a program that writes into one
 /// of them does not have to make it first.
 pub const GUEST_DIRECTORIES: &[&str] = &[
@@ -132,7 +141,17 @@ pub const MAX_BOOT_CONSOLE_LINE_BYTES: usize = 512;
 pub const MAX_GUEST_FILES: usize = 64;
 
 /// See [`MAX_GUEST_FILES`].
-pub const MAX_GUEST_FILE_BYTES: usize = 64 * 1024;
+///
+/// Sized for a machine that performs real BLOCK I/O: a guest generates a payload on its own
+/// storage, writes it through a device and reads it back ([`super::guest_disk_io`]), so the
+/// machine's storage holds a payload of the size one volume holds for its guest
+/// ([`super::guest_disk_io::MAX_VOLUME_GUEST_BYTES`]) AND the machine's own files beside it — the
+/// ones its boot wrote and the ones an earlier run left. A payload of that size filling the WHOLE
+/// of this would mean a write refused for want of room on a filesystem the machine itself reports
+/// gibibytes of ([`super::guest_filesystem`]), which is a refusal no filesystem of that size
+/// gives, so the machine's storage holds one of those payloads and as much again. Still the
+/// EMULATOR's own number, and still far below what would cost this process anything noticeable.
+pub const MAX_GUEST_FILE_BYTES: usize = 2 * super::guest_disk_io::MAX_VOLUME_GUEST_BYTES;
 
 /// How many commands ONE boot's program performs before the session is given up on.
 ///
@@ -211,6 +230,12 @@ pub struct GuestMachine {
     /// ([`super::guest_block_devices`]). Empty for a machine with nothing attached, which is a
     /// guest with no device to list.
     pub block_devices: Vec<super::guest_block_devices::GuestBlockDevice>,
+    /// The SSH public keys pushed at this instance, which its metadata service publishes to
+    /// the guest under the OS user each was pushed for
+    /// ([`super::guest_managed_ssh_keys`]). Carried with the instant each stops being usable,
+    /// so what a read publishes is what is still active when the read is made; empty for a
+    /// machine nothing was pushed a key at.
+    pub managed_ssh_keys: Vec<super::guest_managed_ssh_keys::ManagedSshKey>,
 }
 
 /// The IAM instance profile one machine runs as, as its guest's metadata service publishes
@@ -319,6 +344,10 @@ impl ComAmazonawsEc2Amazonec2State {
             metadata_endpoint_enabled: instance.detail.http_endpoint
                 == super::METADATA_ENDPOINT_ENABLED,
             metadata_token_required: instance.detail.http_tokens == super::HTTP_TOKENS_REQUIRED,
+            // The keys pushed at this instance, which its guest reads through the metadata
+            // service: carried whole, because whether one is still usable is decided when the
+            // guest READS it rather than when this machine was built.
+            managed_ssh_keys: instance.managed_ssh_keys.clone(),
             // The profile the instance runs as is this store's own record of it; the role it
             // carries is IAM's, and the credentials of that role are the token service's —
             // both filled in by the caller that has those stores in reach.
@@ -456,21 +485,38 @@ pub struct GuestBoot {
     pub runtime: super::guest_services::GuestRuntime,
 }
 
+/// What a boot of one machine STARTS FROM: the storage its earlier boots left behind, how many
+/// bytes of it the machine may hold, the state its init system was in before the machine
+/// restarted, and the DEVICES attached to it.
+///
+/// They travel together because each of them is what the machine HELD when the boot began, and
+/// the boot's own program reads and changes all of them ([`boot_console`]).
+#[derive(Debug, Clone, Copy)]
+pub struct GuestStart<'a> {
+    /// The files the machine's storage already held.
+    pub files: &'a BTreeMap<String, String>,
+    /// How many bytes it may hold ([`guest_volume`]).
+    pub storage_bytes: usize,
+    /// The state its init system was in ([`super::guest_services::GuestRuntime`]).
+    pub runtime: &'a super::guest_services::GuestRuntime,
+    /// The volumes attached to it, as its guest addresses them
+    /// ([`super::guest_disk_io::GuestDisks`]).
+    pub disks: &'a super::guest_disk_io::GuestDisks,
+}
+
 /// What boot number `number` of `machine`'s guest writes to the console, the files it leaves
 /// behind and what it leaves RUNNING.
 ///
-/// `files` are the ones the machine's storage already held (what earlier boots wrote),
-/// `program` is what the instance's user data gives the guest to run, `runtime` is the state
-/// its init system was in before the machine restarted, and `boot_id` and `booted_at` are
-/// this boot's own identity and instant.
+/// `start` is what the machine held when this boot began ([`GuestStart`]), `program` is what the
+/// instance's user data gives the guest to run, and `boot_id` and `booted_at` are this boot's own
+/// identity and instant.
 pub fn boot_console(
     machine: &GuestMachine,
     number: u32,
     boot_id: &str,
     booted_at: SystemTime,
     program: &GuestProgram,
-    files: &BTreeMap<String, String>,
-    runtime: &super::guest_services::GuestRuntime,
+    start: GuestStart<'_>,
 ) -> GuestBoot {
     let mut clock = PrintkClock::default();
     let mut lines: Vec<String> = Vec::new();
@@ -485,9 +531,19 @@ pub fn boot_console(
     // The init system starts the units the machine has ENABLED before it runs the instance's
     // own program, which is what makes a server a previous boot enabled serve again
     // ([`super::guest_services`]).
-    let services = super::guest_services::GuestServices::starting_from(&runtime.restarted());
+    let services = super::guest_services::GuestServices::starting_from(&start.runtime.restarted());
     let (performed, files) = run_guest_program(
-        machine, boot_id, booted_at, number, program, files, &services,
+        machine,
+        boot_id,
+        booted_at,
+        number,
+        program,
+        Performing {
+            files: start.files,
+            storage_bytes: start.storage_bytes,
+            services: &services,
+            disks: start.disks,
+        },
     );
     lines.extend(performed.into_iter().map(|written| match written {
         GuestOutput::Console(line) => line,
@@ -511,8 +567,14 @@ pub fn boot_console(
     }
     GuestBoot {
         lines,
+        runtime: {
+            let mut runtime = services.taken();
+            // The space a file held on the filesystem is the filesystem's again once the file
+            // is gone ([`super::guest_filesystem::release_removed_files`]).
+            super::guest_filesystem::release_removed_files(&mut runtime, &files);
+            runtime
+        },
         files,
-        runtime: services.taken(),
     }
 }
 
@@ -709,10 +771,18 @@ fn cloud_init_line(machine: &GuestMachine, number: u32, text: &str) -> String {
 /// the machine and the boot rather than taken from a request: the same boot of the same
 /// instance always reports the same one, and two boots report different ones.
 fn cloud_init_pid(machine: &GuestMachine, number: u32) -> u32 {
-    let mixed = ::service_common::stable_hex_id(&[
-        machine.instance_id.as_str(),
-        number.to_string().as_str(),
-    ]);
+    guest_process_id(&[machine.instance_id.as_str(), number.to_string().as_str()])
+}
+
+/// The process id a program of a guest runs as, derived from `parts`.
+///
+/// The ONE derivation of a guest's process ids, so everything that reports one — the lines
+/// cloud-init writes about its own stages, and the process the machine names for a socket it is
+/// listening on ([`super::guest_sockets`]) — answers out of one rule rather than two copies of
+/// it: a guest's process ids are the guest's own, so they are derived from what the parts name
+/// rather than taken from a request, and the same parts always answer the same id.
+pub(super) fn guest_process_id(parts: &[&str]) -> u32 {
+    let mixed = ::service_common::stable_hex_id(parts);
     // Read out of the mixed hex without indexing it: the mixer's width is not this
     // function's to assume, so a shorter value answers the lowest pid rather than panicking.
     let value = mixed
@@ -720,8 +790,13 @@ fn cloud_init_pid(machine: &GuestMachine, number: u32) -> u32 {
         .and_then(|head| u32::from_str_radix(head, 16).ok())
         .unwrap_or(0);
     // The init system holds the low pids, so a guest's own services run above them.
-    1_000 + value % 30_000
+    LOWEST_GUEST_PID + value % GUEST_PID_RANGE
 }
+
+/// The lowest process id a program of a guest runs as — the init system holds the ones below it
+/// — and how many ids they are derived across.
+const LOWEST_GUEST_PID: u32 = 1_000;
+const GUEST_PID_RANGE: u32 = 30_000;
 
 /// The command line the kernel of this guest reports being booted with.
 fn guest_command_line(machine: &GuestMachine) -> String {
@@ -799,6 +874,21 @@ fn guest_machine_id(machine: &GuestMachine) -> String {
     format!("{first}{second}")
 }
 
+/// What one performance of a guest's own program works AGAINST: the storage it reads and writes,
+/// how many bytes of it the machine may hold, the services it may start or stop, and the devices it
+/// may perform I/O through.
+#[derive(Debug, Clone, Copy)]
+struct Performing<'a> {
+    /// The files the machine's storage holds now.
+    files: &'a BTreeMap<String, String>,
+    /// How many bytes it may hold ([`guest_volume`]).
+    storage_bytes: usize,
+    /// The services it is running ([`super::guest_services::GuestServices`]).
+    services: &'a super::guest_services::GuestServices,
+    /// The volumes attached to it ([`super::guest_disk_io::GuestDisks`]).
+    disks: &'a super::guest_disk_io::GuestDisks,
+}
+
 /// Perform the guest's own program for boot number `number`, answering what it wrote, the
 /// files it left on the machine's storage and what it left RUNNING on the machine.
 ///
@@ -813,9 +903,14 @@ fn run_guest_program(
     booted_at: SystemTime,
     number: u32,
     program: &GuestProgram,
-    files: &BTreeMap<String, String>,
-    services: &super::guest_services::GuestServices,
+    against: Performing<'_>,
 ) -> (Vec<GuestOutput>, BTreeMap<String, String>) {
+    let Performing {
+        files,
+        storage_bytes,
+        services,
+        disks,
+    } = against;
     // The files the document's own `write_files` module names are part of the storage the
     // FIRST boot of this instance starts with — that module writes them once per instance —
     // with the directories above them made as the module makes them
@@ -831,7 +926,28 @@ fn run_guest_program(
             }
         }
     }
-    let volume = guest_volume(machine, boot_id, booted_at, &held);
+    let volume = guest_volume(
+        machine,
+        boot_id,
+        booted_at,
+        &held,
+        &services.taken(),
+        storage_bytes,
+    )
+    // Where a datagram this program SENDS goes: the machine's own network stack, which is
+    // what carries it to whatever of this guest is listening ([`super::guest_services`]).
+    .with_datagram_sink(::std::sync::Arc::new(services.clone()))
+    // ... and where the bytes of its BLOCK DEVICES come from: the volumes attached to it, so a
+    // program that reads a device with any utility reads what that volume holds
+    // ([`super::guest_disk_io`]).
+    .with_block_device_bytes(::std::sync::Arc::new(disks.clone()));
+    // ... and where a write to the machine's own storage is reported: the volume that storage IS,
+    // so the bytes this program writes into a file of the root filesystem are I/O on the root
+    // volume ([`super::guest_disk_io::storage_write_sink`]).
+    let volume = match super::guest_disk_io::storage_write_sink(disks, &machine.block_devices) {
+        Some(sink) => volume.with_file_write_sink(sink),
+        None => volume,
+    };
     let mut session = ShellSession::in_volume(
         guest_environment(machine, number),
         SessionConfig {
@@ -852,7 +968,19 @@ fn run_guest_program(
     // The programs this machine has installed in it, which a boot script reads the
     // instance's own facts with ([`super::guest_metadata`]) and installs and starts its
     // services with ([`super::guest_services`]).
-    .with_environment_programs(super::guest_services::installed_programs(machine, services));
+    //
+    // The initialisation of this boot has NOT finished while this program is being performed:
+    // the user-data program IS a step of it, so what it is told about it is that it is still
+    // running ([`super::guest_cloud_init`]).
+    .with_environment_programs(super::guest_services::installed_programs(
+        machine,
+        services,
+        disks,
+        super::guest_cloud_init::BootStage {
+            booted_at,
+            finished: false,
+        },
+    ));
     // The instant the boot happened is the console's, and it is also what the kernel counts
     // this boot's uptime from ([`GUEST_UPTIME_PATH`]), which the tree above publishes.
     for command in program.commands_for_boot(number) {
@@ -861,8 +989,24 @@ fn run_guest_program(
             break;
         }
     }
+    // What this program ASKED FOR that this emulator has no program of: such a command did not
+    // run, so whatever it was there to do — including starting a server of its own — is held
+    // nowhere, and what this guest is listening on is therefore not the whole of what it runs
+    // ([`super::guest_services::GuestRuntime::unperformed_program`]).
+    services.note_unresolved_commands(session.unresolved_commands());
     let logged: Vec<String> = session.output().to_vec();
-    let volume = session.into_volume().unwrap_or_default();
+    let mut volume = session.into_volume().unwrap_or_default();
+    // What the program wrote is also CAPTURED on the machine's own storage, where the init
+    // system puts it ([`GUEST_CLOUD_INIT_OUTPUT_LOG`]): that file is how a client reads back
+    // what the instance's own program produced, long after the boot that produced it, and a
+    // later boot APPENDS to what an earlier one left there — which is what makes the file the
+    // record of every boot of the machine rather than of the last one.
+    if !logged.is_empty() {
+        let captured: String = logged.iter().map(|line| format!("{line}\n")).collect();
+        // A machine whose storage will hold no more keeps what it already holds, exactly as it
+        // does for a file the program itself writes.
+        volume.write(GUEST_CLOUD_INIT_OUTPUT_LOG, &captured, true);
+    }
     let mut written: Vec<GuestOutput> = volume
         .device_lines(GUEST_CONSOLE_DEVICE)
         .iter()
@@ -882,11 +1026,18 @@ fn run_guest_program(
 /// The ONE construction of that tree, so every program a guest runs — the boot's own
 /// user-data program and a command something later sends it — reads the same machine, with
 /// the same paths sealed and the same bounds, rather than two readings of one guest.
+///
+/// `storage_bytes` is how many bytes this machine's own storage may hold: its own bound and never
+/// more than the store has room for
+/// ([`ComAmazonawsEc2Amazonec2State::guest_storage_allowance`]), so what one machine's programs can
+/// make this store retain is bounded by what every other machine and volume holds.
 pub(super) fn guest_volume(
     machine: &GuestMachine,
     boot_id: &str,
     booted_at: SystemTime,
     files: &BTreeMap<String, String>,
+    runtime: &super::guest_services::GuestRuntime,
+    storage_bytes: usize,
 ) -> ShellVolume {
     let published = guest_published_files(machine, boot_id, booted_at);
     let published_bytes: usize = published
@@ -906,7 +1057,7 @@ pub(super) fn guest_volume(
     // the caller-supplied — files are bounded by.
     let mut volume = ShellVolume::new(VolumeLimits {
         files: MAX_GUEST_FILES.saturating_add(published.len()),
-        bytes: MAX_GUEST_FILE_BYTES.saturating_add(published_bytes),
+        bytes: storage_bytes.saturating_add(published_bytes),
         directories: VolumeLimits::default()
             .directories
             .saturating_add(published_directories),
@@ -927,6 +1078,18 @@ pub(super) fn guest_volume(
     }
     volume.add_keeping_device(GUEST_CONSOLE_DEVICE);
     volume.add_discarding_device(GUEST_NULL_DEVICE);
+    // What the kernel publishes about the machine's own SOCKETS is not sealed: a program of
+    // this guest that opens or closes a listener publishes the table again
+    // ([`super::guest_cloudwatch_agent::publish_socket_tables`]), the way the kernel does when
+    // one of its sockets changes.
+    volume.put_file(
+        super::guest_cloudwatch_agent::GUEST_NET_UDP_PATH,
+        &super::guest_cloudwatch_agent::udp_socket_table(&runtime.cloudwatch_agent),
+    );
+    volume.put_file(
+        super::guest_cloudwatch_agent::GUEST_NET_UDP6_PATH,
+        &super::guest_cloudwatch_agent::udp6_socket_table(),
+    );
     volume
 }
 
@@ -953,10 +1116,12 @@ fn directories_above(path: &str) -> Vec<String> {
 /// with, how long this boot has been up, the instance id cloud-init published to it — and, for a
 /// machine whose CPU layout this
 /// emulator knows, everything the kernel publishes about its processors
-/// ([`super::guest_cpu::published_cpu_files`]), beside what it publishes about each of the
+/// ([`super::guest_cpu::published_cpu_files`]), beside what it publishes about its MEMORY
+/// ([`super::guest_memory`]) and about each of the
 /// machine's block devices ([`super::guest_block_devices::published_block_device_files`]). A
 /// machine with no known layout gets none of the former rather than a layout nothing derived,
-/// and one with nothing attached none of the latter.
+/// one whose memory size this emulator does not hold no memory figures, and one with nothing
+/// attached none of the latter.
 ///
 /// The ONE listing of that seed, so every program a guest runs reads the same published
 /// values and the budget above is computed from exactly what is seeded.
@@ -991,9 +1156,25 @@ fn guest_published_files(
     if let Some(cpu) = machine.cpu {
         published.extend(super::guest_cpu::published_cpu_files(cpu));
     }
+    // What the kernel publishes about this machine's MEMORY ([`super::guest_memory`]), for a
+    // machine whose memory size this emulator holds: how much it has, and how much of it its
+    // own operating system accounts for.
+    if let Some(memory) =
+        super::guest_memory::guest_memory(machine.processor.map(|(_, memory_mib)| memory_mib))
+    {
+        published.push((
+            super::guest_memory::GUEST_MEMINFO_PATH.to_string(),
+            super::guest_memory::meminfo_contents(memory),
+        ));
+    }
     // What the kernel publishes about this machine's block devices, for a guest that has any
-    // ([`super::guest_block_devices`]).
+    // ([`super::guest_block_devices`]) — beside the device node of each of them and the stable link
+    // that points at it, which is how a program of the guest ADDRESSES one
+    // ([`super::guest_disk_io`]).
     published.extend(super::guest_block_devices::published_block_device_files(
+        &machine.block_devices,
+    ));
+    published.extend(super::guest_disk_io::published_device_files(
         &machine.block_devices,
     ));
     published
@@ -1024,7 +1205,10 @@ mod tests {
 
     use super::super::guest_services::GuestRuntime;
     use super::super::guest_user_data::GuestProgram;
-    use super::{boot_console, kernel_release_in, GuestMachine, CLOUD_INIT_PREFIX};
+    use super::{
+        boot_console, kernel_release_in, GuestMachine, GuestStart, CLOUD_INIT_PREFIX,
+        MAX_GUEST_FILE_BYTES,
+    };
 
     /// A machine of the shape a launch stores.
     fn machine() -> GuestMachine {
@@ -1062,6 +1246,8 @@ mod tests {
                 root: true,
                 major_minor: (259, 0),
             }],
+            // Nothing has pushed a key at this machine.
+            managed_ssh_keys: Vec::new(),
         }
     }
 
@@ -1076,8 +1262,12 @@ mod tests {
             "6e3f1f2a-0f4d-4b7f-9a2e-7c1d5e8b4a30",
             booted,
             &GuestProgram::default(),
-            &BTreeMap::new(),
-            &GuestRuntime::default(),
+            GuestStart {
+                files: &BTreeMap::new(),
+                storage_bytes: MAX_GUEST_FILE_BYTES,
+                runtime: &GuestRuntime::default(),
+                disks: &super::super::guest_disk_io::GuestDisks::none(),
+            },
         );
         let stamped = boot
             .lines
@@ -1145,8 +1335,12 @@ mod tests {
             "6e3f1f2a-0f4d-4b7f-9a2e-7c1d5e8b4a30",
             booted,
             &program,
-            &BTreeMap::new(),
-            &GuestRuntime::default(),
+            GuestStart {
+                files: &BTreeMap::new(),
+                storage_bytes: MAX_GUEST_FILE_BYTES,
+                runtime: &GuestRuntime::default(),
+                disks: &super::super::guest_disk_io::GuestDisks::none(),
+            },
         );
         assert!(
             first.lines.iter().any(|line| line
@@ -1167,8 +1361,12 @@ mod tests {
             "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d",
             booted + Duration::from_secs(30),
             &program,
-            &first.files,
-            &first.runtime,
+            GuestStart {
+                files: &first.files,
+                storage_bytes: MAX_GUEST_FILE_BYTES,
+                runtime: &first.runtime,
+                disks: &super::super::guest_disk_io::GuestDisks::none(),
+            },
         );
         assert!(
             second.lines.iter().any(|line| line

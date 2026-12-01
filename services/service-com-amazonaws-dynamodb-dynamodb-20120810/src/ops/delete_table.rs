@@ -9,6 +9,11 @@
 //! stream the table had enabled goes to `DISABLED` in the streams service's store,
 //! as the doc below states.
 //!
+//! That description carries no `GlobalSecondaryIndexes`: "when you delete a table, any
+//! indexes on that table are also deleted" (the doc below), so the DELETING description
+//! reports no index state — everything else in it is what `DescribeTable` reports for
+//! the table, with the status moved on.
+//!
 //! A table that is still `CREATING` or `UPDATING` is refused with
 //! `ResourceInUseException` — "You tried to delete a table currently in the CREATING
 //! state" (the `ResourceInUseException` doc) — and so is a table that is ALREADY
@@ -307,7 +312,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 now,
             );
         }
-        let description = table.describe(now);
+        let mut description = table.describe(now);
+        // A DELETING description reports no `GlobalSecondaryIndexes`: "when you delete a
+        // table, any indexes on that table are also deleted" (the doc above), so there is
+        // no index state left to report — a list whose entries each carry their own
+        // `IndexStatus` would otherwise state ACTIVE indexes of a table that is going.
+        // Everything else the table carries is reported exactly as `DescribeTable` reports
+        // it, with only the status moved on.
+        description.global_secondary_indexes = None;
+        // The permission the table's items needed on their KMS key goes with the table: a
+        // delete this service accepted is the end of that table's use of the key, so the
+        // grant it held is retired rather than left on a key nothing encrypts under
+        // ([`crate::state::encryption_grant`]). Recorded with this store released, because
+        // the grant lives in the KMS service's own.
+        drop(store);
+        crate::state::encryption_grant::settle_table_grant(&*self.engine, &region, &name, None);
 
         Ok(DeleteTableOutput {
             table_description: Some(description),

@@ -107,8 +107,24 @@ pub const NETWORK_INTERFACE_TYPE_GATEWAY_LOAD_BALANCER_ENDPOINT: &str =
 
 /// The status of a network interface nothing holds: the `NetworkInterfaceStatus` enum's
 /// `available` member (`smithy_query(query="shape",shape="NetworkInterfaceStatus")`), which
-/// is where an interface with no attachment sits — and the one state a delete accepts.
+/// is where an interface with no attachment comes to rest — the status every read reports
+/// once the interface is up and until something attaches it — and the one state a delete
+/// accepts.
 pub const NETWORK_INTERFACE_STATUS_AVAILABLE: &str = "available";
+
+/// The status of a network interface a create has just minted, at the instant of minting.
+///
+/// RECORDED behaviour: that create answers the interface in `pending`, and the modelled
+/// `NetworkInterfaceStatus` enum does not carry that member at all
+/// (`smithy_query(query="shape",shape="NetworkInterfaceStatus")` lists `available`,
+/// `associated`, `attaching`, `in-use` and `detaching`), so the recorded answer is the
+/// requirement for that one response rather than the enum.
+///
+/// It belongs to that ONE answer: every READ of a created interface — the describe a client
+/// makes straight after the create, and one made long after — reports
+/// [`NETWORK_INTERFACE_STATUS_AVAILABLE`], which is the status the interface is STORED in, so
+/// no interface this service holds ever sits in this one.
+pub const NETWORK_INTERFACE_STATUS_PENDING: &str = "pending";
 
 /// The status of a network interface something holds: the `NetworkInterfaceStatus` enum's
 /// `in-use` member, which is where an interface with an attachment sits.
@@ -348,6 +364,51 @@ pub fn network_interface_spec_bytes(spec: &NetworkInterfaceSpec) -> usize {
 }
 
 impl ComAmazonawsEc2Amazonec2State {
+    /// The Region the network interface `interface` lives in, or `None` when nothing on it
+    /// places it in one.
+    ///
+    /// An interface sits in a subnet of ONE VPC and in ONE Availability Zone of that VPC's
+    /// Region, so its Region is its ZONE's ([`region_of_zone_name`], the one reading of
+    /// "which Region is this zone in") — and, for an interface that names no zone, the Region
+    /// of the VPC it belongs to ([`Self::vpc_region`], the one reading of "which Region is
+    /// this VPC in"). The two cannot disagree: every writer of an interface takes both from
+    /// the same subnet.
+    ///
+    /// The ONE reading of "which Region is this interface in", so a report that scopes
+    /// interfaces to a Region and anything else that has to place one cannot disagree.
+    pub fn network_interface_region<'a>(
+        &'a self,
+        interface: &'a NetworkInterface,
+    ) -> Option<&'a str> {
+        if let Some(zone_name) = interface
+            .availability_zone
+            .as_deref()
+            .filter(|zone_name| !zone_name.is_empty())
+        {
+            return Some(region_of_zone_name(zone_name));
+        }
+        interface
+            .vpc_id
+            .as_deref()
+            .and_then(|vpc_id| self.vpc_region(vpc_id))
+    }
+
+    /// Whether the network interface `interface` is one a request signed for `region` can
+    /// see.
+    ///
+    /// EC2 is a REGIONAL service reached through a regional endpoint, so an interface created
+    /// in one Region is invisible to a request signed for another — the same rule
+    /// [`Self::vpc_is_in_region`] states for a VPC's own resources. An interface this store
+    /// cannot place in any Region ([`Self::network_interface_region`]) belongs to no Region's
+    /// caller.
+    pub fn network_interface_is_in_region(
+        &self,
+        interface: &NetworkInterface,
+        region: &str,
+    ) -> bool {
+        self.network_interface_region(interface) == Some(region)
+    }
+
     /// Remove the network interface `network_interface_id` and answer it as it was last
     /// reported, or `None` when the store holds no such interface.
     ///
@@ -819,6 +880,22 @@ pub fn reported_network_interface(interface: &NetworkInterface) -> NetworkInterf
     }
 }
 
+/// One stored network interface as the CREATE that minted it answers with it.
+///
+/// The reported record ([`reported_network_interface`]) with the status of the instant of
+/// minting: `CreateNetworkInterface` is recorded answering the interface in
+/// [`NETWORK_INTERFACE_STATUS_PENDING`], while every READ of it reports the
+/// [`NETWORK_INTERFACE_STATUS_AVAILABLE`] it is stored in. The two are not a drift between
+/// writer and reader: the create reports the interface at the instant it came into being, and
+/// an interface is up by the time any later call can ask about it, so no read of this service
+/// can be answered the minting status.
+pub fn created_network_interface(interface: &NetworkInterface) -> NetworkInterface {
+    NetworkInterface {
+        status: Some(NETWORK_INTERFACE_STATUS_PENDING.to_string()),
+        ..reported_network_interface(interface)
+    }
+}
+
 /// One stored network interface as the INSTANCE that holds it reports it
 /// (`Instance$NetworkInterfaces`, whose entries are `InstanceNetworkInterface`).
 ///
@@ -830,6 +907,7 @@ pub fn reported_network_interface(interface: &NetworkInterface) -> NetworkInterf
 pub(super) fn instance_network_interface_view(
     interface: &NetworkInterface,
     attachment: &NetworkInterfaceAttachment,
+    holds_public_hostname: bool,
 ) -> InstanceNetworkInterface {
     // The public hostname of the address this interface holds, and the public-hostname
     // options naming it, are members of the interface's OWN shape
@@ -838,24 +916,37 @@ pub(super) fn instance_network_interface_view(
     // renders an element this model does not declare — off the SAME stored record this
     // projection reads everything else from, so the two reports of one interface cannot
     // disagree about the name it answers to.
+    //
+    // Nothing is handed over for an instance whose launch has not assigned it a public
+    // hostname yet ([`ComAmazonawsEc2Amazonec2State::instance_holds_public_hostname`], which
+    // the caller asked): the interface then reports neither element, there being no name for
+    // them to carry.
     if let Some(network_interface_id) = interface.network_interface_id.as_deref() {
-        crate::service::recorded_response_members::hold_instance_interface_public_hostname(
-            network_interface_id,
-            interface.public_dns_name.as_deref().unwrap_or_default(),
-            interface_public_ip_dns_name_options(interface),
-        );
+        if holds_public_hostname {
+            crate::service::recorded_response_members::hold_instance_interface_public_hostname(
+                network_interface_id,
+                interface.public_dns_name.as_deref().unwrap_or_default(),
+                interface_public_ip_dns_name_options(interface),
+            );
+        }
     }
     // The public address the interface holds, in the shape the INSTANCE report carries it
     // in: the same stored association, which has no member for the allocation or the
     // association id — those belong to the Elastic IP address record `DescribeAddresses`
     // reports — so one association cannot read one way here and another through
     // `DescribeNetworkInterfaces`.
+    //
+    // Its public hostname follows the one reading of whether the instance has been assigned
+    // one: the ADDRESS is reported from the launch's own answer on, and the name of it only
+    // once the launch that assigns it has finished.
     let interface_association =
         |association: &NetworkInterfaceAssociation| InstanceNetworkInterfaceAssociation {
             carrier_ip: association.carrier_ip.clone(),
             customer_owned_ip: association.customer_owned_ip.clone(),
             ip_owner_id: association.ip_owner_id.clone(),
-            public_dns_name: association.public_dns_name.clone(),
+            public_dns_name: holds_public_hostname
+                .then(|| association.public_dns_name.clone())
+                .flatten(),
             public_ip: association.public_ip.clone(),
         };
     // The same association as the INTERFACE reports: a public address is bound to one
@@ -945,7 +1036,7 @@ pub(super) fn instance_network_interface_view(
 // A permission is a resource of its own — "Describes a permission for a network
 // interface" (`NetworkInterfacePermission`), minted with its own
 // `NetworkInterfacePermissionId` and reported by `DescribeNetworkInterfacePermissions`.
-// What the writer and the reporter share — the id mint, the state the clock owes, the
+// What the writer and the reporter share — the id mint, the state a grant is in, the
 // capacity ceiling and the error codes a refusal carries — lives here, so the two cannot
 // disagree about one permission.
 
@@ -955,15 +1046,16 @@ pub(super) fn instance_network_interface_view(
 /// the separator [`ComAmazonawsEc2Amazonec2State::next_id`] adds.
 pub const NETWORK_INTERFACE_PERMISSION_ID_PREFIX: &str = "eni-perm";
 
-/// A permission that has been recorded but is not in force yet: the
-/// `NetworkInterfacePermissionStateCode` enum's `pending` member
-/// (`smithy_query(query="shape",shape="NetworkInterfacePermissionStateCode")`), the
-/// non-terminal state a permission sits in until [`TRANSITION_DELAY`] has passed.
-pub const NETWORK_INTERFACE_PERMISSION_STATE_PENDING: &str = "pending";
-
-/// A permission that is in force: that enum's `granted` member, the state the clock owes a
-/// `pending` permission [`TRANSITION_DELAY`] after it was recorded.
-pub const NETWORK_INTERFACE_PERMISSION_STATE_GRANTED: &str = "granted";
+/// The state a network interface permission is recorded and reported in: the
+/// `NetworkInterfacePermissionStateCode` enum's `granted` member
+/// (`smithy_query(query="shape",shape="NetworkInterfacePermissionStateCode")`), spelled the
+/// way this API answers it on the wire — in upper case, which is how a recorded grant of this
+/// class reports its state.
+///
+/// A grant is in force as soon as it is recorded: the create answers it in this state, so
+/// there is nothing non-terminal for a clock to move and a caller never has to wait for a
+/// permission it has just been given.
+pub const NETWORK_INTERFACE_PERMISSION_STATE_GRANTED: &str = "GRANTED";
 
 /// The largest number of network interface permissions this in-memory store holds.
 ///
@@ -1024,28 +1116,6 @@ pub fn invalid_network_interface_permission_id_not_found<E>(
              exist"
         ),
     )
-}
-
-/// Refuse a grant to a party the service cannot confirm as an authorized grantee: HTTP 400
-/// `OperationNotPermitted`, naming the account the request asked to grant to.
-///
-/// "Grants an Amazon Web Services-authorized account permission to attach the specified
-/// network interface to an instance in their account" (`CreateNetworkInterfacePermission`):
-/// the standing the grantee needs is given to an ACCOUNT by AWS, out of band, and no
-/// operation of this API gives it — so a grantee the service cannot confirm holds it is
-/// refused the operation and nothing is recorded, whichever interface and permission type
-/// the request named.
-///
-/// This emulator serves one account ([`::engine::emulator_account_id`]), so that account is
-/// the only grantee whose standing it can confirm, exactly as the one account bounds which
-/// peer a transit gateway peering request may name. The sentence's one variable part is the
-/// account the REQUEST named, bounded by [`echoed_resource_id`] like every other echo of a
-/// caller-chosen value.
-pub fn network_interface_permission_grantee_not_authorized<E>(aws_account_id: &str) -> Scaffolded<E> {
-    Scaffolded::operation_not_permitted(format!(
-        "You are not authorized to grant permissions to account {}",
-        echoed_resource_id(aws_account_id)
-    ))
 }
 
 /// Refuse a grant over a network interface the account does not manage: HTTP 400
@@ -1122,8 +1192,8 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// The ONE writer seam, the way [`Self::insert_network_interface`] is for an interface:
     /// everything the service owns is derived here rather than taken from a caller — the id
-    /// and the `pending` state the clock then moves to `granted` one [`TRANSITION_DELAY`]
-    /// later — so two writers cannot report one permission differently. The caller-chosen
+    /// and the [`NETWORK_INTERFACE_PERMISSION_STATE_GRANTED`] state a recorded grant is in —
+    /// so two writers cannot report one permission differently. The caller-chosen
     /// bytes the record retains ([`network_interface_permission_payload_bytes`]) are charged
     /// against the store's byte budget here, so a writer cannot store them uncharged, and
     /// both ceilings are enforced here rather than trusted to the caller.
@@ -1151,19 +1221,15 @@ impl ComAmazonawsEc2Amazonec2State {
             aws_service: spec.aws_service,
             permission: Some(spec.permission),
             // "Information about the state of the permission"
-            // (`NetworkInterfacePermission$PermissionState`): a permission starts out
-            // `pending` and the clock owes it `granted`, so a caller that reads straight
-            // after the write still sees the transient state.
+            // (`NetworkInterfacePermission$PermissionState`): a grant is in force as soon as
+            // it is recorded, so the state it is stored in is the one the create answers and
+            // every later read reports.
             permission_state: Some(NetworkInterfacePermissionState {
-                state: Some(NETWORK_INTERFACE_PERMISSION_STATE_PENDING.to_string()),
+                state: Some(NETWORK_INTERFACE_PERMISSION_STATE_GRANTED.to_string()),
                 status_message: None,
             }),
         };
         self.add_stored_bytes(payload_bytes.saturating_add(STORED_RECORD_OVERHEAD_BYTES));
-        self.network_interface_permission_granted_at.insert(
-            network_interface_permission_id.clone(),
-            due_instant(TRANSITION_DELAY),
-        );
         self.network_interface_permissions
             .insert(network_interface_permission_id.clone(), permission);
         Some(network_interface_permission_id)
@@ -1173,8 +1239,8 @@ impl ComAmazonawsEc2Amazonec2State {
     /// reported, or `None` when the store holds no such permission.
     ///
     /// The exact reverse of [`Self::insert_network_interface_permission`]: the record's
-    /// bytes go back to the store's budget and the move the clock still owed it goes with
-    /// it, so a grant followed by its removal leaves the store exactly where it started.
+    /// bytes go back to the store's budget, so a grant followed by its removal leaves the
+    /// store exactly where it started.
     pub fn remove_network_interface_permission(
         &mut self,
         network_interface_permission_id: &str,
@@ -1189,8 +1255,6 @@ impl ComAmazonawsEc2Amazonec2State {
             )
             .saturating_add(STORED_RECORD_OVERHEAD_BYTES),
         );
-        self.network_interface_permission_granted_at
-            .remove(network_interface_permission_id);
         Some(permission)
     }
 
@@ -1755,6 +1819,11 @@ pub fn canonical_transit_gateway_cidr_blocks<E>(
 /// * `MulticastSupport` — multicast is a gateway the caller asks for, so `disable`.
 /// * `AmazonSideAsn` — [`DEFAULT_AMAZON_SIDE_ASN`].
 ///
+/// `EncryptionSupport` is not a member a request can carry
+/// (`smithy_query(query="shape",shape="TransitGatewayRequestOptions")`): it reports "the
+/// current encryption state of the resource", so a fresh gateway reports
+/// [`ENCRYPTION_STATE_DISABLED`] and only `ModifyTransitGateway` moves it on.
+///
 /// A value outside the published range or an unknown enum member is REFUSED rather than
 /// defaulted, so a typo never reads as "the default". The two default-route-table ids are
 /// left absent: only [`ComAmazonawsEc2Amazonec2State::insert_transit_gateway`], which
@@ -1811,10 +1880,19 @@ pub fn transit_gateway_options<E>(
             OPTION_DISABLE,
         )?),
         // "Defines if the Transit Gateway supports VPC Encryption Control"
-        // (`TransitGatewayOptions$EncryptionSupport`): nothing in this request asks for
-        // VPC Encryption Control, and no operation that would turn it on is implemented,
-        // so no encryption state is reported rather than an invented one.
-        encryption_support: None,
+        // (`TransitGatewayOptions$EncryptionSupport`) reports "the current encryption state
+        // of the resource" (`EncryptionSupport$EncryptionState`), and
+        // `TransitGatewayRequestOptions` carries no member that asks for it — so a gateway a
+        // create has just minted is in the `EncryptionStateValue` catalog's
+        // [`ENCRYPTION_STATE_DISABLED`], which only `ModifyTransitGateway` moves it out of.
+        encryption_support: Some(EncryptionSupport {
+            encryption_state: Some(ENCRYPTION_STATE_DISABLED.to_string()),
+            // "A message describing the encryption state"
+            // (`EncryptionSupport$StateMessage`): nothing has gone wrong with a gateway
+            // that has simply never had encryption turned on, so there is nothing to
+            // describe.
+            state_message: None,
+        }),
     })
 }
 
@@ -2207,11 +2285,27 @@ pub fn require_well_formed_transit_gateway_route_table_id<E>(
     if prefixed_id_is_well_formed(TRANSIT_GATEWAY_ROUTE_TABLE_ID_PREFIX, route_table_id) {
         return Ok(());
     }
-    Err(Scaffolded::service_error(
+    Err(invalid_transit_gateway_route_table_id_malformed(
+        route_table_id,
+    ))
+}
+
+/// The refusal [`require_well_formed_transit_gateway_route_table_id`] answers, on its own:
+/// HTTP 400 [`INVALID_ROUTE_TABLE_ID_MALFORMED`], `Invalid Transit Gateway Route Table id
+/// <id>.`.
+///
+/// Separate from the check because WHICH values an operation can READ as a route table id is
+/// a fact of that operation — the creates that take this id as the route table their new
+/// resource TARGETS are recorded looking an id of any issued length up rather than holding it
+/// to the two lengths EC2 mints
+/// ([`super::require_known_policy_table_entry_target_route_table`]) — while a value that is no
+/// id of this kind at all is refused with this one sentence either way.
+pub fn invalid_transit_gateway_route_table_id_malformed<E>(route_table_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
         INVALID_ROUTE_TABLE_ID_MALFORMED,
         400,
         format!("Invalid Transit Gateway Route Table id {route_table_id}."),
-    ))
+    )
 }
 
 /// A propagation whose enable is being carried out: the `TransitGatewayPropagationState`

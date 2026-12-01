@@ -87,6 +87,20 @@ pub struct MultipartUpload {
     /// WHO initiated the upload: the principal the initiating request signed for, as every
     /// reader of the upload reports it — see [`UploadInitiator`].
     pub initiator: UploadInitiator,
+    /// The version id the object this upload completes into is stored under, or `None` when
+    /// the bucket it was initiated in was not versioning-enabled.
+    ///
+    /// RESERVED at initiation rather than minted by the completion, because that is when S3
+    /// settles it: "Returns the Version ID of the object for the initiated multipart upload,
+    /// if bucket versioning is enabled" (`CreateMultipartUploadOutput$VersionId`). It is held
+    /// with the upload because every later reader of the upload reports the same id —
+    /// `UploadPartOutput$VersionId` and `UploadPartCopyOutput$VersionId` ("version ID of the
+    /// object"), `ListPartsOutput$VersionId` ("the Version ID of the object for the listed
+    /// parts"), `MultipartUpload$VersionId` ("the Version ID of the object for the multipart
+    /// upload") and `AbortMultipartUploadOutput$VersionId` ("the Version ID of the object for
+    /// the aborted multipart upload") — and because the completion stores the object under
+    /// the id the initiation already answered rather than minting a second one.
+    pub version_id: Option<String>,
 }
 
 impl MultipartUpload {
@@ -120,6 +134,7 @@ impl MultipartUpload {
                 .retention
                 .as_ref()
                 .map_or(0, ObjectRetention::retained_bytes)
+            + self.version_id.as_ref().map_or(0, String::len)
     }
 }
 
@@ -193,19 +208,65 @@ impl UploadedPart {
 /// in. Two uploads — of one key or anywhere in the store — therefore never collide, and
 /// the id stays what it was once recorded, because nothing re-derives it.
 pub fn mint_upload_id(bucket: &str, key: &str, sequence: u64) -> String {
+    url_safe_token(&minted_digest(UPLOAD_ID_LABEL, bucket, key, sequence))
+}
+
+/// The bytes a minted id is derived from: the SHA-256 of what KIND of id is being minted, the
+/// bucket, the key and the store's monotonic mint sequence.
+///
+/// Separated fields, so ("a", "bc") and ("ab", "c") cannot hash the same bytes, and `label`
+/// first, so the id of one kind is never derived from the same bytes as the id of another.
+fn minted_digest(label: &[u8], bucket: &str, key: &str, sequence: u64) -> Vec<u8> {
     use ::sha2::Digest;
     let mut digest = ::sha2::Sha256::new();
+    digest.update(label);
+    digest.update([0u8]);
     digest.update(bucket.as_bytes());
-    // A separator, so ("a", "bc") and ("ab", "c") cannot hash the same bytes.
     digest.update([0u8]);
     digest.update(key.as_bytes());
     digest.update([0u8]);
     digest.update(sequence.to_be_bytes());
-    ::aws_smithy_types::base64::encode(digest.finalize().as_slice())
-        .replace('+', "-")
-        .replace('/', "_")
-        .replace('=', "")
+    digest.finalize().to_vec()
 }
+
+/// Which kind of id a derivation is for ([`minted_digest`]).
+const UPLOAD_ID_LABEL: &[u8] = b"upload-id";
+const VERSION_ID_LABEL: &[u8] = b"version-id";
+
+/// `bytes` rendered as the URL-SAFE Base64 token S3's opaque ids are written in: the alphabet
+/// its own published ids are drawn from, and the one that survives the round trip through the
+/// query parameter a client sends such an id back in, where `+` would arrive decoded as a space
+/// and `/` would end the path segment.
+///
+/// One rendering, so every opaque id this store hands out is written the same way.
+fn url_safe_token(bytes: &[u8]) -> String {
+    use ::base64::Engine as _;
+    ::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// `bytes` rendered as a token of the ASCII ALPHANUMERICS alone, one character per byte.
+///
+/// The alphabet a token written this way is drawn from is a property of the RENDERING rather
+/// than of the bytes, which is what a value whose published form admits no other character
+/// needs ([`mint_version_id`]): an encoding whose alphabet is wider than that form writes some
+/// draws inside it and some outside, and which one a draw lands on is not something this
+/// service chooses.
+fn alphanumeric_token(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| {
+            char::from(
+                ALPHANUMERIC_TOKEN_ALPHABET
+                    [usize::from(*byte) % ALPHANUMERIC_TOKEN_ALPHABET.len()],
+            )
+        })
+        .collect()
+}
+
+/// The characters [`alphanumeric_token`] draws a token from: the ASCII alphanumerics, upper
+/// case first, as every alphanumeric token alphabet is ordered.
+const ALPHANUMERIC_TOKEN_ALPHABET: &[u8] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// The entity tag S3 reports for an object written by a single `PutObject`.
 ///
@@ -356,6 +417,45 @@ pub fn etag_value(etag: &str) -> &str {
     etag.trim_matches('"')
 }
 
+/// How many hexadecimal digits the entity tag that IS the MD5 digest of an object's data
+/// carries.
+///
+/// The model states the form itself: "the entity tag may or may not be an MD5 digest of the
+/// object data. If the entity tag is not an MD5 digest of the object data, it will contain one
+/// or more nonhexadecimal characters and/or will consist of less than 32 or more than 32
+/// hexadecimal digits" (`CompleteMultipartUploadOutput$ETag`) — so a tag that IS that digest is
+/// exactly this many of them, which is what [`object_etag`] renders.
+pub const ENTITY_TAG_DIGEST_CHARS: usize = 32;
+
+/// Whether `value` is written in the form S3 publishes an object's ENTITY TAG in.
+///
+/// Two renderings, both of the digest the sentence above describes: the digest alone, which the
+/// tag of an object one write stored carries ([`object_etag`]), and the digest with the
+/// `-<parts>` S3 "appends … with the total number of parts" for an object a multipart upload
+/// assembled ([`multipart_object_etag`]). The digits are the lowercase hexadecimal this service
+/// renders every digest in, and the double quotes the tag is reported inside are HTTP's
+/// quoted-string syntax rather than part of the value ([`etag_value`]), so a value is read with
+/// or without them.
+///
+/// Read where a token of ANOTHER kind is judged, so the two token forms this service publishes
+/// stay apart: an entity tag identifies an object's DATA and names no version of anything, so a
+/// request that carries one where a version id belongs has named no version
+/// ([`super::version_id_is_well_formed`]).
+pub fn is_entity_tag_shaped(value: &str) -> bool {
+    let value = etag_value(value);
+    let (digest, parts) = match value.split_once('-') {
+        Some((digest, parts)) => (digest, Some(parts)),
+        None => (value, None),
+    };
+    digest.chars().count() == ENTITY_TAG_DIGEST_CHARS
+        && digest
+            .chars()
+            .all(|character| matches!(character, '0'..='9' | 'a'..='f'))
+        && parts.is_none_or(|parts| {
+            !parts.is_empty() && parts.chars().all(|part| part.is_ascii_digit())
+        })
+}
+
 /// What a conditional WRITE's members say about the key it addresses, when they do not all
 /// hold — see [`unmet_write_precondition`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +517,75 @@ pub fn unmet_write_precondition(
 /// "`If-Match` does accept a string value of an '*' (asterisk) character to denote a match
 /// of any ETag" (`DeleteObjectRequest$IfMatch`).
 pub const ANY_ENTITY_TAG: &str = "*";
+
+/// Whether the `x-amz-object-if-match` an ANNOTATION operation carries holds a value that
+/// operation does not accept — which is any value that is not ONE entity tag.
+///
+/// The member is the operation's own argument rather than the standard HTTP precondition:
+/// `smithy_query(query="operation",operation="PutObjectAnnotation,DeleteObjectAnnotation")`
+/// reports `ObjectIfMatch: {httpHeader: "x-amz-object-if-match"}` on each, and what it asks
+/// is that "the object's ETag matches the provided value"
+/// (`PutObjectAnnotationRequest$ObjectIfMatch`) — a single tag to compare against. So the
+/// wildcard the HTTP header's own members accept ([`ANY_ENTITY_TAG`]), a list of tags, a weak
+/// tag and a value that is no tag at all are not values this API can compare: they are
+/// refused as the ARGUMENT they are ([`crate::scaffolded::Scaffolded::object_if_match_not_accepted`]),
+/// before any precondition is evaluated, rather than reported as a condition that did not
+/// hold — a client answered 412 would re-read the object and retry a request that can never
+/// succeed.
+///
+/// A tag is recognised by the FORM S3 publishes one in ([`is_entity_tag_shaped`]), with or
+/// without the double quotes HTTP's quoted-string syntax wraps it in, and with its
+/// surrounding whitespace trimmed the way every other entity-tag condition here reads one.
+///
+/// ONE place for the rule, so the write and the delete that carry the member judge it
+/// identically.
+#[must_use]
+pub fn object_if_match_is_unacceptable(object_if_match: Option<&str>) -> bool {
+    object_if_match.is_some_and(|value| !is_entity_tag_shaped(value.trim()))
+}
+
+/// Whether the `x-amz-object-if-match` an ANNOTATION operation carries does NOT hold against
+/// the entity tag of the object version the request addressed.
+///
+/// "If specified, the operation only succeeds if the object's ETag matches the provided
+/// value" (`PutObjectAnnotationRequest$ObjectIfMatch`), so a request carrying none holds.
+/// The two tags are compared by VALUE ([`etag_value`]): a client may send a tag back with or
+/// without the double quotes HTTP's quoted-string syntax wraps it in, and both name the same
+/// object — exactly as the conditional write and the conditional delete compare theirs
+/// ([`unmet_write_precondition`]).
+///
+/// A value this API does not accept at all never reaches here
+/// ([`object_if_match_is_unacceptable`] refuses it first), so what this answers is only
+/// whether the tag the caller named is the tag the object carries.
+#[must_use]
+pub fn object_if_match_is_unmet(object_if_match: Option<&str>, held_etag: &str) -> bool {
+    object_if_match
+        .is_some_and(|expected| etag_value(expected.trim()) != etag_value(held_etag))
+}
+
+/// Whether the `If-None-Match` a WRITE carries asks for a conditional the service does not
+/// implement — which is any value but [`ANY_ENTITY_TAG`].
+///
+/// Every write member bound to that header is documented with the same sentence: "expects the
+/// '*' (asterisk) character" (`PutObjectRequest$IfNoneMatch`,
+/// `CopyObjectRequest$IfNoneMatch`, `CompleteMultipartUploadRequest$IfNoneMatch`, and
+/// `RenameObjectRequest$DestinationIfNoneMatch` as "expects the `*` character (asterisk)").
+/// The wildcard is the only form there is: what the member asks is that the addressed key
+/// hold NOTHING ([`unmet_write_precondition`]), and a specific entity tag asks instead for a
+/// write conditioned on WHICH representation the key holds — functionality the request's
+/// header implies and the operation does not implement, which S3 answers
+/// [`crate::state::NOT_IMPLEMENTED_CODE`] for ([`crate::scaffolded::Scaffolded::not_implemented_header`]),
+/// before anything is written.
+///
+/// The value is compared with its surrounding whitespace trimmed, the way every other
+/// entity-tag condition in this module reads one; the quotes HTTP wraps a tag in are not
+/// trimmed, because a quoted `"*"` is a tag of its own and not the wildcard.
+///
+/// ONE place for the rule, so every write that carries the member refuses the same values.
+#[must_use]
+pub fn if_none_match_is_unsupported(if_none_match: Option<&str>) -> bool {
+    if_none_match.is_some_and(|value| value.trim() != ANY_ENTITY_TAG)
+}
 
 /// The conditional DELETE member a request carries that does NOT hold against the object
 /// version it addresses, named by its header, or `None` when every one of them holds —
@@ -971,6 +1140,62 @@ pub fn incompatible_checksum_pair_message(checksum_type: &str, algorithm: &str) 
     )
 }
 
+/// The message S3 refuses a request naming a `ChecksumAlgorithm` value it does not implement
+/// with.
+///
+/// Fixed text around the SUPPORTED SET, and the set is the model's own enum
+/// (`crate::ops::types::CHECKSUM_ALGORITHM_VALUES`, which
+/// `smithy_query(query="shape",shape="ChecksumAlgorithm")` publishes) rendered in the order
+/// that enum declares them — so the sentence states exactly the algorithms this service
+/// computes and cannot drift from them. It names nothing from the request: what a caller has
+/// to act on is which values ARE accepted, not the one it sent.
+pub fn unsupported_checksum_algorithm_message() -> String {
+    format!(
+        "Checksum algorithm provided is unsupported. Please try again with any of the valid \
+         types: [{}]",
+        crate::ops::types::CHECKSUM_ALGORITHM_VALUES.join(", ")
+    )
+}
+
+/// The message S3 refuses a completion whose `ChecksumType` is not the one its upload was
+/// created with.
+///
+/// "The checksum type … determines how part-level checksums are combined to create an
+/// object-level checksum for multipart objects"
+/// (`CompleteMultipartUploadRequest$ChecksumType`), and that is settled by the INITIATION
+/// ([`settle_multipart_checksum_type`]), so a completion asking for the other mode asks for a
+/// composition the upload was not built for. The text is fixed; the one variable part is the
+/// mode the upload carries, read from the upload's own record (`COMPOSITE` /
+/// `FULL_OBJECT`) — the value that says which mode the completion has to repeat.
+pub fn mismatched_checksum_mode_message(upload_mode: &str) -> String {
+    format!(
+        "The upload was created using the {upload_mode} checksum mode. The complete request \
+         must use the same checksum mode."
+    )
+}
+
+/// The `ChecksumType` the multipart upload a completion addresses was created with: the one
+/// the initiation settled.
+///
+/// An initiation that named an ALGORITHM settles a type ([`settle_multipart_checksum_type`]) —
+/// `COMPOSITE` for every algorithm whose part digests combine into one, which is the default
+/// mode a create that asks for no type gets. An initiation that named NO algorithm settles
+/// none, and the object such an upload completes into is stored under the algorithm every
+/// object S3 protects when the client named none ([`DEFAULT_CHECKSUM_ALGORITHM`], whose
+/// checksum "is always a full object checksum"), so the mode it carries is the one that
+/// algorithm settles: the mode the stored object's own checksum has rather than one of its
+/// own.
+///
+/// ONE reading, so the mode a completion is judged against is the mode the object it would
+/// store carries ([`multipart_checksum`] computes the value under the same rule).
+pub fn upload_checksum_mode(settled: Option<&str>) -> &str {
+    match settled {
+        Some(settled) => settled,
+        None => settle_multipart_checksum_type(DEFAULT_CHECKSUM_ALGORITHM, None)
+            .unwrap_or(CHECKSUM_TYPE_FULL_OBJECT),
+    }
+}
+
 /// The RAW digest bytes the `ChecksumAlgorithm` value `algorithm` computes over `data`, or
 /// `None` for a value this emulator has no implementation of.
 ///
@@ -1166,6 +1391,66 @@ impl ObjectPartRecord {
 /// of data per `GET` request" (`GetObjectRequest$Range`), which is one of the headers that
 /// shared reading ignores, so the whole object is served for it.
 pub use ::service_common::byte_range::{requested_range, ByteSpan, RangeRequest};
+
+/// Whether the `Range` a read carries APPLIES to the version it resolved, judged by the
+/// `If-Range` validator that read presented — `true` for a read that presented none, which is
+/// every unconditional ranged read.
+///
+/// "If the validator given does not match the current validator for the selected
+/// representation of the target resource, then the server MUST ignore the Range header field"
+/// (RFC 9110 §13.1.5, *If-Range*) — so the validator decides whether the read is partial at
+/// all, and it decides it BEFORE the range is read against the object: a stale one leaves the
+/// `Range` out of the request entirely, so the whole representation is served under 200 and
+/// neither of the refusals a range that applies can earn is reached. That is what lets a
+/// resumed download tell "your prefix is still good, here is the rest" from "start again". A
+/// matching validator leaves the `Range` to be read as it stands ([`requested_range`]),
+/// refusals included.
+///
+/// What counts as matching, from the same section: `If-Range = entity-tag / HTTP-date`, so the
+/// validator is ONE value of one of those two forms, compared STRONGLY.
+///
+/// * An entity tag is `opaque-tag = DQUOTE *etagc DQUOTE` (RFC 9110 §8.8.3), so a validator is
+///   read as a tag only while it carries those quotes, and it matches only the object's own tag
+///   — never as the wildcard and never as a list, which that grammar does not admit here. A
+///   value that spells the tag WITHOUT its quotes is no entity tag at all, and a WEAK tag ("W/"
+///   prefixed) is no strong validator: neither matches anything, so the `Range` is ignored.
+/// * A date matches only the instant the object was last modified, compared at the one-second
+///   resolution an HTTP date carries (RFC 9110 §5.6.7), which is the resolution `Last-Modified`
+///   reports the object's own instant in.
+///
+/// A value of neither form states no validator this comparison can make, so it matches nothing
+/// either and the `Range` is ignored rather than applied against a validator nobody stated.
+///
+/// ONE place for the rule, so a GET and a HEAD of the same version cannot disagree about
+/// whether the request's `Range` applies to it.
+#[must_use]
+pub fn range_applies(if_range: Option<&str>, etag: &str, last_modified: SystemTime) -> bool {
+    let Some(validator) = if_range.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    if let Some(tag) = quoted_entity_tag(validator) {
+        return tag == etag_value(etag);
+    }
+    ::aws_smithy_types::DateTime::from_str(
+        validator,
+        ::aws_smithy_types::date_time::Format::HttpDate,
+    )
+    .ok()
+    .and_then(|stated| super::instant_of(&stated))
+    .and_then(whole_seconds)
+    .zip(whole_seconds(last_modified))
+    .is_some_and(|(stated, modified)| stated == modified)
+}
+
+/// The value of `validator` read as a STRONG entity tag — the text inside the double quotes
+/// `opaque-tag` requires — or `None` for a value that is no such tag: one spelled without them,
+/// one marked weak with the `W/` those quotes cannot follow, and anything that is not a tag at
+/// all. See [`range_applies`].
+fn quoted_entity_tag(validator: &str) -> Option<&str> {
+    validator
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+}
 
 /// The code S3 answers a read whose `Range` asks for bytes the object does not have:
 /// `InvalidRange`, HTTP 416 — not a shape in this model, so it travels through the
@@ -1504,24 +1789,50 @@ pub fn verify_declared_integrity(
     }
     for (algorithm, declared) in checksums.pairs() {
         let Some(declared) = declared else { continue };
-        let Some(expected) = checksum_digest(algorithm, body) else {
-            continue;
-        };
-        let decoded = ::aws_smithy_types::base64::decode(declared.trim()).map_err(|_| {
-            IntegrityRejection::MalformedChecksum {
-                algorithm: algorithm.to_string(),
-            }
-        })?;
-        if decoded.len() != expected.len() {
-            return Err(IntegrityRejection::MalformedChecksum {
-                algorithm: algorithm.to_string(),
-            });
+        verify_declared_checksum(algorithm, declared, body)?;
+    }
+    Ok(())
+}
+
+/// Whether the Base64 checksum `declared` under the `ChecksumAlgorithm` value `algorithm`
+/// describes `body`.
+///
+/// The one comparison every declared checksum of this service is judged by, whichever part of
+/// the request carried it: a `Checksum*` member of a write
+/// ([`verify_declared_integrity`] hands each of them over here) and the trailing header a
+/// framed body sends one in — "if you specify `x-amz-trailer` … the checksum is sent in the
+/// trailing header" ([`crate::service::chunked_upload`] judges that one), which says exactly
+/// the same thing about the bytes as the up-front member does and so earns the same answer.
+///
+/// The SHAPE is judged first — a digest of the wrong width, or text that is not Base64 at
+/// all, cannot be the digest of anything, so it is [`IntegrityRejection::MalformedChecksum`]
+/// before any comparison — and only then is the value compared against the digest of the
+/// bytes actually received, which is [`IntegrityRejection::ChecksumMismatch`] when it differs.
+/// An algorithm this emulator cannot compute ([`checksum_digest`]) is left unjudged rather
+/// than refused: no comparison is possible, so neither answer would be a true statement about
+/// the value.
+pub fn verify_declared_checksum(
+    algorithm: &str,
+    declared: &str,
+    body: &[u8],
+) -> Result<(), IntegrityRejection> {
+    let Some(expected) = checksum_digest(algorithm, body) else {
+        return Ok(());
+    };
+    let decoded = ::aws_smithy_types::base64::decode(declared.trim()).map_err(|_| {
+        IntegrityRejection::MalformedChecksum {
+            algorithm: algorithm.to_string(),
         }
-        if decoded != expected {
-            return Err(IntegrityRejection::ChecksumMismatch {
-                algorithm: algorithm.to_string(),
-            });
-        }
+    })?;
+    if decoded.len() != expected.len() {
+        return Err(IntegrityRejection::MalformedChecksum {
+            algorithm: algorithm.to_string(),
+        });
+    }
+    if decoded != expected {
+        return Err(IntegrityRejection::ChecksumMismatch {
+            algorithm: algorithm.to_string(),
+        });
     }
     Ok(())
 }
@@ -1799,20 +2110,118 @@ fn principal_display_name(principal_arn: &str) -> Option<String> {
 /// store — therefore never collide, and the value stays what it was once stored, because
 /// nothing re-derives it.
 ///
-/// Hex, so every character is an ASCII alphanumeric: the id survives a round trip through
-/// the `versionId` query parameter a client sends it back in, where `+` would arrive
-/// decoded as a space and `/` would end the path segment, and it carries only characters
-/// [`version_id_is_well_formed`] accepts.
+/// The rendering is the ASCII-ALPHANUMERIC token ([`alphanumeric_token`]) — the characters
+/// EVERY version id S3 publishes is written in (`3HL4kqtJlcpXroDTDmJ_RGrmHJ1PyFCY`, Amazon S3
+/// User Guide, *Working with object versioning*, is alphanumeric but for one character) — led
+/// by one character of [`VERSION_ID_LEAD_CHARS`], derived from the same digest.
+///
+/// The alphabet is a PROPERTY OF EVERY DRAW rather than of one: the wider URL-safe Base64
+/// alphabet this store writes its other opaque ids in ([`url_safe_token`]) admits `-` and `_`
+/// beside the alphanumerics, so a digest rendered in it comes out written like a published
+/// version id only SOMETIMES — which character a draw lands on is not something this service
+/// chooses — while the alphanumerics are what every published id is written in, so rendering in
+/// them makes every minted id shaped like one. An id stays unique either way: the 31 drawn
+/// characters carry the digest of the bucket, the key and the mint sequence.
+///
+/// The lead character is what makes the token a version id BY CONSTRUCTION rather
+/// than by inspection: it is not a hexadecimal digit, so the id can never come out in the form
+/// this service renders an object's ENTITY TAG in ([`is_entity_tag_shaped`]) — the two are
+/// different kinds of token, and a version id written in the tag's form would make them
+/// indistinguishable wherever one is judged — and it is not the digit the ZERO token is written
+/// in either, so every id handed out is one the shared rule accepts
+/// ([`super::version_id_is_well_formed`], which the unit tests hold this against).
+///
+/// The last [`VERSION_ID_CHECK_CHARS`] characters are the CHECK the mint writes over the
+/// characters before them ([`version_id_check`]), which is what makes an id of this form
+/// READABLE by the issuer that wrote it: a token of the same form carrying any other tail was
+/// not minted here ([`version_id_carries_its_mint_check`]), so an id that has been altered is
+/// told apart from one this store issued without keeping a record of every id ever handed out.
+/// It costs the id nothing: the characters before the check still carry the digest of the
+/// bucket, the key and the mint sequence, so two versions never collide.
 pub fn mint_version_id(bucket: &str, key: &str, sequence: u64) -> String {
+    let digest = minted_digest(VERSION_ID_LABEL, bucket, key, sequence);
+    let lead = digest
+        .first()
+        .map_or(VERSION_ID_LEAD_CHARS[0], |byte| {
+            VERSION_ID_LEAD_CHARS[usize::from(*byte) % VERSION_ID_LEAD_CHARS.len()]
+        });
+    let drawn: String = alphanumeric_token(&digest)
+        .chars()
+        .take(VERSION_ID_CHARS - 1 - VERSION_ID_CHECK_CHARS)
+        .collect();
+    let stem = format!("{lead}{drawn}");
+    let check = version_id_check(&stem);
+    format!("{stem}{check}")
+}
+
+/// How many of a minted version id's characters carry the CHECK the mint wrote over the rest
+/// of it ([`version_id_check`]).
+///
+/// An opaque id is READ by the issuer that wrote it: S3's own ids carry what the service needs
+/// to tell a token it issued from a token that has been altered, which is why it answers a
+/// mutated id as a bad ARGUMENT and keeps the absent-version answer for an id it can still
+/// read. These characters are what gives an id of this issuer's own form that property: they
+/// are derived from the characters before them, so no altered token of the same form carries
+/// them — a width of 8 characters of the token's alphabet leaves a forged tail one chance in
+/// 62^8.
+const VERSION_ID_CHECK_CHARS: usize = 8;
+
+/// Which kind of derivation the check of a minted version id is ([`minted_digest`]'s `label`
+/// plays the same part): its own, so the check over a stem is never the same draw as any other
+/// id derived from it.
+const VERSION_ID_CHECK_LABEL: &[u8] = b"version-id-check";
+
+/// The [`VERSION_ID_CHECK_CHARS`] characters a minted version id ENDS in, over the `stem` it
+/// begins with: the SHA-256 of the two, rendered in the token's own alphabet
+/// ([`alphanumeric_token`]) so the whole id stays written in one class of characters.
+fn version_id_check(stem: &str) -> String {
     use ::sha2::Digest;
     let mut digest = ::sha2::Sha256::new();
-    digest.update(bucket.as_bytes());
-    // A separator, so ("a", "bc") and ("ab", "c") cannot hash the same bytes.
+    digest.update(VERSION_ID_CHECK_LABEL);
     digest.update([0u8]);
-    digest.update(key.as_bytes());
-    digest.update([0u8]);
-    digest.update(sequence.to_be_bytes());
-    // Each byte renders as two hex digits, so half of `VERSION_ID_CHARS` digest bytes
-    // fill the id exactly.
-    ::hex::encode(&digest.finalize()[..VERSION_ID_CHARS / 2])
+    digest.update(stem.as_bytes());
+    alphanumeric_token(&digest.finalize())
+        .chars()
+        .take(VERSION_ID_CHECK_CHARS)
+        .collect()
 }
+
+/// Whether `version_id` is written in the FORM this issuer mints an id in — and so is a token
+/// this service reads as one of its own rather than as a token some other issuer wrote.
+///
+/// The form is what [`mint_version_id`] renders: [`VERSION_ID_CHARS`] characters of the ASCII
+/// alphanumerics, led by one of [`VERSION_ID_LEAD_CHARS`]. A token outside it — another
+/// width, a character of the wider published class such as `-`, `_` or `.`, or any other lead
+/// character — is not of this issuer's making, and this service has nothing to read it with.
+pub(super) fn version_id_is_in_minted_form(version_id: &str) -> bool {
+    version_id.chars().count() == VERSION_ID_CHARS
+        && version_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+        && version_id
+            .chars()
+            .next()
+            .is_some_and(|lead| VERSION_ID_LEAD_CHARS.contains(&lead))
+}
+
+/// Whether `version_id`, read as a token of this issuer's own form
+/// ([`version_id_is_in_minted_form`]), carries the check the mint wrote over its stem
+/// ([`version_id_check`]) — which every id [`mint_version_id`] hands out does, and an ALTERED
+/// one does not.
+pub(super) fn version_id_carries_its_mint_check(version_id: &str) -> bool {
+    if !version_id_is_in_minted_form(version_id) {
+        return false;
+    }
+    // Every character is ASCII here, so the split by characters is a split by bytes.
+    let (stem, check) = version_id.split_at(VERSION_ID_CHARS - VERSION_ID_CHECK_CHARS);
+    check == version_id_check(stem)
+}
+
+/// The characters a minted version id's FIRST one is drawn from: the upper-case letters past
+/// `F`, which are of the alphabet a version id is written in and are neither a hexadecimal
+/// digit — the digits an entity tag's digest is written in — nor the digit the zero token is
+/// written in.
+const VERSION_ID_LEAD_CHARS: [char; 20] = [
+    'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y',
+    'Z',
+];

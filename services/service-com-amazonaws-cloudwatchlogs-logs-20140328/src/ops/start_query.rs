@@ -200,10 +200,10 @@ fn invalid_parameter(message: String) -> StartQueryError {
 /// whole value of the refusal — a caller has to be able to tell WHERE the query is wrong, and
 /// two different faults in two different queries cannot read alike. Both variable parts come
 /// from the request: the symbol is the text the compiler stopped on, taken out of the query
-/// string itself, and the position is that text's place in it. The diagnostic is stated
-/// inside the SDK error envelope this service's refusals carry
-/// ([`crate::state::with_sdk_error_envelope`]), so the status and the code stated in the text
-/// are the ones the response itself answers with. The accompanying
+/// string itself, and the position is that text's place in it. A fault the compiler states a
+/// RULE for states that rule instead, and either way the text is the COMPILER's
+/// ([`unexpected_symbol_message`]), stated inside the envelope this service relays a query
+/// refusal in ([`malformed_query_refusal`]). The accompanying
 /// `QueryCompileError` carries the compiler's own account of WHAT is wrong plus the character
 /// range it stopped in, which is the structure the model declares for the detail.
 fn malformed_query(
@@ -211,14 +211,11 @@ fn malformed_query(
     failure: &crate::state::query_compile::QueryCompileFailure,
 ) -> StartQueryError {
     StartQueryErrorModeled::MalformedQueryException(MalformedQueryException {
-        message: Some(crate::state::with_sdk_error_envelope(
-            // A fault the compiler states a rule for states that rule; one it stopped at a
-            // symbol for names that symbol and where it sits.
+        message: Some(malformed_query_refusal(
             &failure
                 .refusal
                 .clone()
                 .unwrap_or_else(|| unexpected_symbol_message(query, failure)),
-            ENVELOPE_MALFORMED_QUERY,
         )),
         query_compile_error: Some(QueryCompileError {
             message: Some(failure.message.clone()),
@@ -233,8 +230,33 @@ fn malformed_query(
     .into()
 }
 
+/// The body of a refusal for a query the compiler would not build, inside the SDK envelope
+/// CloudWatch Logs states such a refusal in — the clause
+/// ` (Service: AWSLogs; Status Code: 400; Error Code: MalformedQueryException; Request ID:
+/// <id>; Proxy: null)`, whose status and code are the ones this response answers with and
+/// whose id is the one the response reports for the request it answers
+/// ([`crate::state::with_sdk_error_envelope`], [`crate::service::stated_request_id`]).
+///
+/// Every refusal this service answers carries that clause in its message, the recorded
+/// refusals of a query that does not compile among them: the compiler's diagnostic is RELAYED
+/// into the message, clause and all, so a client reading the message of a compile failure
+/// reads the same framing it reads after every other refusal here. Only the modelled
+/// `QueryCompileError` detail beside it carries the diagnostic alone.
+fn malformed_query_refusal(body: &str) -> String {
+    crate::state::with_sdk_error_envelope(body, crate::state::ENVELOPE_MALFORMED_QUERY)
+}
+
 /// The diagnostic a query that does not compile is refused with: the symbol the compiler
 /// stopped on, and where in the submitted query string that symbol sits.
+///
+/// It is the whole of the SENTENCE such a refusal states, which the envelope clause follows
+/// ([`malformed_query_refusal`]). The
+/// ` (Service: …; Status Code: …; Error Code: …; Request ID: …; Proxy: …)` clause a client
+/// reads after every refusal of this service closes this one too: the recorded refusal of a
+/// query that does not compile states the diagnostic and then that clause, which is what the
+/// service RELAYS to its caller. Only the modelled `QueryCompileError` beside it carries the
+/// diagnostic alone, and the request the clause names is the one the response reports in the
+/// header this protocol names one in ([`crate::service::stated_request_id`]).
 ///
 /// The symbol is the text the failure spans, read out of `query` — so it is the caller's own
 /// token and never a word of this emulator's. A span that holds no text is the end of the
@@ -247,10 +269,17 @@ fn unexpected_symbol_message(
     query: &str,
     failure: &crate::state::query_compile::QueryCompileFailure,
 ) -> String {
+    unexpected_symbol_at(query, failure.start_char_offset, failure.end_char_offset)
+}
+
+/// That same diagnostic for a span the caller states itself, in CHARACTER offsets into
+/// `query` — for a compile failure this operation finds rather than one the compiler
+/// reported ([`log_groups_unnamed`]), so both read as one diagnostic.
+fn unexpected_symbol_at(query: &str, start_char_offset: usize, end_char_offset: usize) -> String {
     let symbol: String = query
         .chars()
-        .skip(failure.start_char_offset)
-        .take(failure.end_char_offset.saturating_sub(failure.start_char_offset))
+        .skip(start_char_offset)
+        .take(end_char_offset.saturating_sub(start_char_offset))
         .collect();
     let symbol = symbol.trim();
     let symbol = if symbol.is_empty() {
@@ -258,7 +287,7 @@ fn unexpected_symbol_message(
     } else {
         symbol
     };
-    let (line, position) = line_and_position(query, failure.start_char_offset);
+    let (line, position) = line_and_position(query, start_char_offset);
     format!("unexpected symbol found {symbol} at line {line} and position {position}")
 }
 
@@ -284,12 +313,6 @@ fn line_and_position(query: &str, offset: usize) -> (usize, usize) {
 /// string: there is no text there to name, and the fault is that the query ended.
 const END_OF_QUERY_SYMBOL: &str = "<EOF>";
 
-/// The status and code of a refusal for a query string that does not compile, as the model
-/// declares `MalformedQueryException` for this operation (client error, HTTP 400) — the pair
-/// the SDK envelope of this refusal states ([`crate::state::with_sdk_error_envelope`]).
-const ENVELOPE_MALFORMED_QUERY: crate::state::SdkEnvelopeFacts =
-    crate::state::ENVELOPE_MALFORMED_QUERY;
-
 /// The three members a request may name the log groups to query by, in the order
 /// `StartQuery`'s own documentation lists them ("Either exactly one of the following
 /// parameters: logGroupName, logGroupNames, or logGroupIdentifiers").
@@ -301,6 +324,70 @@ const LOG_GROUP_MEMBERS: [&str; 3] = ["logGroupName", "logGroupNames", "logGroup
 /// `StartQuery$logGroupName`), and `logGroupIdentifiers` is the member the statement's own
 /// clause overrides rather than one it conflicts with.
 const LEGACY_LOG_GROUP_MEMBERS: [&str; 2] = ["logGroupName", "logGroupNames"];
+
+/// Refuse a request that names the log groups to query NOWHERE: neither in one of the three
+/// members that may name them nor in the query string itself.
+///
+/// The query is what has to select the log groups it reads — "a StartQuery operation must
+/// include one of the following: Either exactly one of the following parameters:
+/// logGroupName, logGroupNames, or logGroupIdentifiers; Or the queryString must include a
+/// SOURCE command to select log groups for the query" — so a request naming none of the
+/// three leaves the QUERY STRING as the one place they can be selected, and the string is
+/// read as a query definition SNIPPET, whose opening command has to be the one that selects
+/// them. A string that opens with any other symbol is not such a snippet, so it does not
+/// compile: the fault is in the query rather than in a parameter outside its own range,
+/// which is what this operation models `MalformedQueryException` for.
+///
+/// The refusal is therefore the COMPILER'S diagnostic, not a sentence about the three
+/// members: the fixed text names the syntax that was being read, and then the symbol the
+/// compiler stopped on and where in the submitted string it sits
+/// ([`unexpected_symbol_at`]) — both taken from the query string itself, which is the whole
+/// value of the refusal, since a caller has to be able to tell WHERE its query is wrong. It is
+/// the compiler's own text, stated inside the envelope every compile failure of this operation
+/// is relayed in ([`malformed_query_refusal`]), and it carries the
+/// `QueryCompileError` the model declares for the detail: the same account of what is wrong
+/// and the character range the offending symbol occupies.
+fn log_groups_unnamed(query: &str) -> StartQueryError {
+    let (start_char_offset, end_char_offset) = first_symbol_span(query);
+    let detail = unexpected_symbol_at(query, start_char_offset, end_char_offset);
+    StartQueryErrorModeled::MalformedQueryException(MalformedQueryException {
+        message: Some(malformed_query_refusal(&format!(
+            "{SNIPPET_SYNTAX_PREFIX}{detail}"
+        ))),
+        query_compile_error: Some(QueryCompileError {
+            message: Some(detail),
+            location: Some(QueryCompileErrorLocation {
+                start_char_offset: Some(i32::try_from(start_char_offset).unwrap_or(i32::MAX)),
+                end_char_offset: Some(i32::try_from(end_char_offset).unwrap_or(i32::MAX)),
+            }),
+        }),
+    })
+    .into()
+}
+
+/// The fixed text that diagnostic opens with: which syntax was being read when the compiler
+/// stopped — the query definition snippet a query string that has to select its own log
+/// groups is read as.
+const SNIPPET_SYNTAX_PREFIX: &str = "Invalid syntax while using query definition snippets: ";
+
+/// The span of the FIRST symbol of `query`, in character offsets: the first run of
+/// non-whitespace characters, which is the symbol a snippet's opening command would be.
+///
+/// A query string that is blank has no symbol at all, and the span that holds no text is
+/// reported as the end of the query string ([`END_OF_QUERY_SYMBOL`]).
+fn first_symbol_span(query: &str) -> (usize, usize) {
+    let characters: Vec<char> = query.chars().collect();
+    let start = characters
+        .iter()
+        .position(|character| !character.is_whitespace())
+        .unwrap_or(0);
+    let end = characters
+        .iter()
+        .skip(start)
+        .position(|character| character.is_whitespace())
+        .map_or(characters.len(), |length| start.saturating_add(length));
+    (start, end)
+}
 
 /// Refuse a query asked over a time range that closes before a log group it reads was
 /// created: the range covers no instant of that group's lifetime, which is not a query this
@@ -344,14 +431,13 @@ fn query_results_key_unusable(message: String) -> StartQueryError {
 /// not compile: the compiler's own account of what it stopped on, stated the way this service
 /// states a compile failure (recorded: a refusal for a query the compiler could not build
 /// opens `Compile Error - `), with the submitted statement as the text at fault — which is the
-/// structure the model declares for the detail (`QueryCompileError`).
+/// structure the model declares for the detail (`QueryCompileError`). The compiler's text is
+/// the sentence, inside the envelope every compile failure of this operation is relayed in
+/// ([`malformed_query_refusal`]).
 fn malformed_statement(query: &str, detail: &str) -> StartQueryError {
     let rule = format!("{COMPILE_ERROR_PREFIX}{detail}");
     StartQueryErrorModeled::MalformedQueryException(MalformedQueryException {
-        message: Some(crate::state::with_sdk_error_envelope(
-            &rule,
-            ENVELOPE_MALFORMED_QUERY,
-        )),
+        message: Some(malformed_query_refusal(&rule)),
         query_compile_error: Some(QueryCompileError {
             message: Some(detail.to_string()),
             location: Some(QueryCompileErrorLocation {
@@ -379,6 +465,8 @@ const COMPILE_ERROR_PREFIX: &str = crate::state::query_compile::COMPILE_ERROR_PR
 /// diagnostics state a span with. The detail carries the same place in the structure the model
 /// declares for it (`QueryCompileError`/`QueryCompileErrorLocation`), where the second offset
 /// is one PAST the last character, the way every compile failure of this service reports one.
+/// The compiler's text is the sentence, inside the envelope every compile failure of this
+/// operation is relayed in ([`malformed_query_refusal`]).
 fn malformed_filter_on_aggregate(
     fault: &crate::state::insights::sql::HavingFault,
 ) -> StartQueryError {
@@ -388,14 +476,11 @@ fn malformed_filter_on_aggregate(
         fault.predicate
     );
     StartQueryErrorModeled::MalformedQueryException(MalformedQueryException {
-        message: Some(crate::state::with_sdk_error_envelope(
-            &format!(
-                "{rule} ([{},{}])",
-                fault.start_char_offset,
-                fault.end_char_offset.saturating_sub(1)
-            ),
-            ENVELOPE_MALFORMED_QUERY,
-        )),
+        message: Some(malformed_query_refusal(&format!(
+            "{rule} ([{},{}])",
+            fault.start_char_offset,
+            fault.end_char_offset.saturating_sub(1)
+        ))),
         query_compile_error: Some(QueryCompileError {
             message: Some(rule),
             location: Some(QueryCompileErrorLocation {
@@ -574,8 +659,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
 
         // Whichever place names them, the log groups are resolved to the names the store keys
-        // them by: an identifier may be a name or either ARN form of one group.
-        let log_group_names: Vec<String> = if sql {
+        // them by: an identifier may be a name or either ARN form of one group — and, beside
+        // each name, the identifier the request NAMED that group by, which is what
+        // `ListLogGroupsForQuery` reports the processed log groups as
+        // ([`crate::state::QueryRecord::log_group_identifiers`]).
+        let (log_group_names, log_group_identifiers): (Vec<String>, Vec<String>) = if sql {
             let sources =
                 crate::state::insights::sql::statement_sources(&input.query_string);
             // A statement of this language that does not compile is a malformed query, which
@@ -609,21 +697,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // request asked for, and it is done with the store held: it is bounded by the same
             // budget a run of the query spends ([`crate::state::insights::Budget`]), so one
             // statement cannot buy an unbounded resolution here either.
-            crate::state::insights::selected_groups(
+            let selected: Vec<String> = crate::state::insights::selected_groups(
                 &store,
                 &selectors,
                 &crate::state::insights::Budget::new(),
             )
             .into_iter()
             .filter(|name| store.log_groups.contains_key(name))
-            .collect()
+            .collect();
+            // The statement's own source clause SELECTS the groups rather than naming an
+            // identifier for each, so each selected group is identified by its own name.
+            (selected.clone(), selected)
         } else {
             if named_members.is_empty() && !selects_own_sources {
-                return Err(invalid_parameter(format!(
-                    "Exactly one of {}, or a SOURCE command in the query string, must specify the \
-                     log groups to query.",
-                    LOG_GROUP_MEMBERS.join(", ")
-                )));
+                return Err(log_groups_unnamed(&input.query_string));
             }
             let identifiers: Vec<String> = input
                 .log_group_name
@@ -640,6 +727,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )));
             }
             let mut names: Vec<String> = Vec::with_capacity(identifiers.len());
+            // The identifier each of those groups was named by, kept as the request wrote it:
+            // one entry per group, so a group named twice over — by its name and by its ARN,
+            // or twice the same way — is identified by the FIRST form that named it.
+            let mut named_by: Vec<String> = Vec::with_capacity(identifiers.len());
             for identifier in &identifiers {
                 let name = crate::state::log_group_name_from_identifier(identifier).to_string();
                 if !store.log_groups.contains_key(&name) {
@@ -647,9 +738,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
                 if !names.contains(&name) {
                     names.push(name);
+                    named_by.push(identifier.clone());
                 }
             }
-            names
+            (names, named_by)
         };
 
         // A query in one of the OpenSearch languages reads log groups of ONE log class, so a
@@ -735,6 +827,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             now,
         );
         record.limit = input.limit;
+        record.log_group_identifiers = log_group_identifiers;
         record.user_identity = Some(user_identity);
         // What this service stores for the query is the EFFECTIVE one: the log groups, the
         // range and the row limit this request named as parameters are the `SOURCE` and `limit`

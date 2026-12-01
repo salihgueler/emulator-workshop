@@ -21,8 +21,11 @@
 //! refused (see [`crate::state::crawl_target_grant_refusal`]).
 //!
 //! An S3 target's `Path` names the data a LATER crawl walks rather than a resource this
-//! service owns, so it is persisted as written: the object store is not asked whether it holds
-//! that bucket yet, because a crawler is registered before the data it crawls exists.
+//! service owns, so it is persisted as written: this operation states no precondition that the
+//! bucket behind such a path be one this emulator's own object store serves — a crawler is
+//! routinely registered before the DATA it crawls is written, and over data another account
+//! holds — so what that store answers about a target's bucket refuses nothing, and whether a
+//! crawl can read a target is decided by the crawl (see `crate::state::crawl`).
 //!
 //! ## Shape of an operation
 //!
@@ -274,14 +277,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
-        // `S3Target$Path` is the Amazon S3 path a LATER crawl of this crawler would walk, not
-        // a resource this create brings into being: the crawler definition merely REFERS to
-        // it, and the operation models no not-found error for one. So the path is stored as
-        // written and the object store is never asked whether it holds that bucket — a
-        // crawler is routinely registered before the bucket or the data behind it exists,
-        // and a crawl that cannot read a target reports that on the crawl itself (see
-        // `crate::state::crawl`).
-
         // A target the crawl reads through ANOTHER service's data plane is read as the
         // crawler's `Role`, so the policies in force on that role have to admit the calls
         // the crawl makes there: the queue operations of an S3 target crawled in event mode,
@@ -349,6 +344,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
             }
         }
+
+        // `S3Target$Path` is the Amazon S3 path a LATER crawl of this crawler would walk, not a
+        // resource this create brings into being: the crawler definition merely REFERS to it,
+        // so the path is stored as written, whatever any object store holds under it, and a
+        // crawl that cannot READ a target reports that on the crawl itself (see
+        // `crate::state::crawl`).
 
         let mut store = state.lock();
         if store.crawlers.contains_key(&input.name) {

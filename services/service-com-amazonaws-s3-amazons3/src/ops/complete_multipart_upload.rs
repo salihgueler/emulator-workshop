@@ -373,9 +373,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
         // parts to assemble arrive as the `@httpPayload` member `MultipartUpload`.
         // What this emulator cannot carry out faithfully, refused rather than answered with
         // an object that would claim it: `RequestPayer` asks to be charged for the request,
-        // which nothing here does, and `If-None-Match` "expects the '*' (asterisk) character"
-        // (`CompleteMultipartUploadRequest$IfNoneMatch`) — any other value asks for a
-        // conditional S3 itself answers `NotImplemented`.
+        // which nothing here does.
         //
         // The checksum members are NOT in this list: each carries the client's own value for
         // bytes this emulator holds, judged against the checksum this completion computes
@@ -386,6 +384,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
             return Err(crate::scaffolded::Scaffolded::not_implemented(&format!(
                 "CompleteMultipartUpload with {unserved}"
             )));
+        }
+
+        // And the one FORM of a precondition S3 does not implement: `If-None-Match` "expects
+        // the '*' (asterisk) character" (`CompleteMultipartUploadRequest$IfNoneMatch`), so a
+        // specific entity tag in it asks for a completion conditioned on WHICH representation
+        // the key holds — functionality the header implies and the operation does not
+        // implement, refused through the one rule every write carrying that member is judged
+        // by ([`crate::state::if_none_match_is_unsupported`]) and with the sentence that
+        // refusal publishes, before the upload is assembled.
+        if crate::state::if_none_match_is_unsupported(input.if_none_match.as_deref()) {
+            return Err(crate::scaffolded::Scaffolded::not_implemented_header(
+                crate::state::IF_NONE_MATCH_CONDITION,
+            ));
         }
 
         // The CUSTOMER-PROVIDED key this completion presents, read through the one rule every
@@ -404,11 +415,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
         // bucket, the request fails with the HTTP status code 403 Forbidden (access
         // denied)" — `CompleteMultipartUploadRequest$ExpectedBucketOwner`, judged the way
         // every other operation here judges it: this emulator serves one account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 ACCESS_DENIED_CODE,
                 ACCESS_DENIED_STATUS,
@@ -496,6 +506,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CompleteMultipart
             crate::state::sse_customer::read_refusal(&upload.encryption, presented_key.as_ref())
         {
             return Err(crate::scaffolded::Scaffolded::customer_key_read(refusal));
+        }
+
+        // The checksum MODE half: the completion's `ChecksumType` "determines how part-level
+        // checksums are combined to create an object-level checksum for multipart objects"
+        // (`CompleteMultipartUploadRequest$ChecksumType`), and which composition that is was
+        // settled by the INITIATION — so a completion stating the OTHER mode asks for a
+        // composition this upload was not built for, whatever digest it carries. S3 refuses
+        // that as a request it cannot carry out (`InvalidRequest`, 400) naming the mode the
+        // upload was created with ([`crate::state::mismatched_checksum_mode_message`]), which
+        // is the value the caller has to repeat; the digest check further down would blame the
+        // VALUE instead and send the caller back with the same wrong mode. Judged here —
+        // before any part is matched and before anything is assembled — so such a completion
+        // stores no object and leaves the upload in progress with every part it held.
+        //
+        // A completion stating NO type states nothing to contradict the upload: the mode is
+        // the upload's own, exactly as for one that repeats it.
+        if let Some(stated) = input.checksum_type.as_deref() {
+            let upload_mode = crate::state::upload_checksum_mode(upload.checksum_type.as_deref());
+            if stated != upload_mode {
+                return Err(crate::scaffolded::Scaffolded::unmodeled(
+                    crate::state::INVALID_REQUEST_CODE,
+                    crate::state::INVALID_REQUEST_STATUS,
+                    crate::state::mismatched_checksum_mode_message(upload_mode),
+                ));
+            }
         }
 
         // "For each part in the list, you must provide the PartNumber value and the ETag
@@ -928,21 +963,9 @@ const ENTITY_TOO_SMALL_MESSAGE: &str = "Your proposed upload is smaller than the
 /// The feature `input` asks for that this emulator does not serve, if any — named for the
 /// 501 that refuses it, the way `UploadPart` and `AbortMultipartUpload` name their own.
 fn unserved_feature(input: &CompleteMultipartUploadInput) -> Option<&'static str> {
-    [
-        (input.request_payer.is_some(), "RequestPayer"),
-        (
-            // "Expects the '*' (asterisk) character"
-            // (`CompleteMultipartUploadRequest$IfNoneMatch`): any other value asks for a
-            // conditional on a tag, which S3 itself does not serve on this operation.
-            input
-                .if_none_match
-                .as_deref()
-                .is_some_and(|value| value.trim() != "*"),
-            "an If-None-Match other than '*'",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(asked, name)| asked.then_some(name))
+    [(input.request_payer.is_some(), "RequestPayer")]
+        .into_iter()
+        .find_map(|(asked, name)| asked.then_some(name))
 }
 
 /// The `Checksum*` members of this request, as the store's one mapping from member to
@@ -1030,39 +1053,13 @@ fn refused_write(
         crate::state::ObjectWrite::MetadataTooLarge { bytes } => {
             crate::scaffolded::Scaffolded::metadata_too_large(bytes)
         }
-        crate::state::ObjectWrite::ObjectCountReached => {
-            crate::scaffolded::Scaffolded::validation(format!(
-                "the bucket {:?} already holds the maximum of {} objects this emulator \
-                 keeps per bucket; delete an object before completing the upload of {:?}",
-                input.bucket,
-                crate::state::MAX_OBJECTS_PER_BUCKET,
-                input.key
-            ))
-        }
-        crate::state::ObjectWrite::ByteBudgetReached { would_hold } => {
-            crate::scaffolded::Scaffolded::validation(format!(
-                "assembling {:?} would leave the bucket {:?} holding {would_hold} bytes of \
-                 objects, past the {} bytes this emulator keeps per bucket",
-                input.key,
-                input.bucket,
-                crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-            ))
-        }
-        crate::state::ObjectWrite::TotalObjectCountReached => {
-            crate::scaffolded::Scaffolded::validation(format!(
-                "this emulator already holds the maximum of {} objects across every \
-                 bucket; delete an object before completing the upload of {:?}",
-                crate::state::MAX_OBJECTS_TOTAL,
-                input.key
-            ))
-        }
-        crate::state::ObjectWrite::TotalByteBudgetReached { would_hold } => {
-            crate::scaffolded::Scaffolded::validation(format!(
-                "assembling {:?} would leave this emulator holding {would_hold} bytes of \
-                 objects across every bucket, past the {} bytes it keeps in total",
-                input.key,
-                crate::state::MAX_OBJECT_BYTES_TOTAL
-            ))
+        // The store's own memory guard, which is no quota of the API: S3 bounds neither what
+        // a bucket holds nor what an account holds, so the answer is the code it publishes
+        // for a request it cannot handle rather than an invented one
+        // ([`crate::service::object_write::store_full`]).
+        crate::state::ObjectWrite::TotalVersionCountReached
+        | crate::state::ObjectWrite::TotalByteBudgetReached { .. } => {
+            crate::service::object_write::store_full()
         }
     }
 }

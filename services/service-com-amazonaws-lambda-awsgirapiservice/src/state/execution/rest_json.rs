@@ -73,6 +73,27 @@ pub struct Model {
 static NO_MEMBERS: OnceLock<Map<String, Value>> = OnceLock::new();
 
 impl Model {
+    /// Parse `source` for a model whose namespace is not stated beside it: the namespace is the
+    /// one the model's OWN service shape is declared in, so a short shape name resolves without
+    /// this crate restating it.
+    pub(crate) fn parse_in_its_own_namespace(source: &str) -> Self {
+        let mut parsed = Self::parse(source, "");
+        parsed.namespace = parsed
+            .shapes
+            .iter()
+            .find(|(_, shape)| shape.get("type").and_then(Value::as_str) == Some("service"))
+            .and_then(|(id, _)| id.split('#').next())
+            .unwrap_or_default()
+            .to_string();
+        parsed
+    }
+
+    /// Every shape the model declares, keyed by its shape id — for a question about the model
+    /// as a whole rather than about one shape it holds.
+    pub(crate) fn shapes(&self) -> &Map<String, Value> {
+        &self.shapes
+    }
+
     /// Parse `source`, which is a Smithy model document.
     pub(crate) fn parse(source: &str, namespace: &str) -> Self {
         let shapes = ::serde_json::from_str::<Value>(source)
@@ -166,6 +187,24 @@ fn traits(member: &Value) -> Option<&Map<String, Value>> {
 /// The value of the trait `name` on `member`, if it carries it.
 pub(crate) fn member_trait<'a>(member: &'a Value, name: &str) -> Option<&'a Value> {
     traits(member).and_then(|traits| traits.get(name))
+}
+
+/// Whether a member bound to the WHOLE body, whose shape the model declares as `kind`, carries
+/// what a JSON BODY carries.
+///
+/// A structure, a union, a list, a map or a document IS the body: [`read`] hands that member over
+/// as the document the body decoded to, so every value inside it travels in the form a body
+/// carries one in. Anything else — a blob, text — is the body's own bytes or text, which that
+/// member's value then IS.
+///
+/// Read here, in the module that binds a `restJson1` call, so the seam that reads such an answer
+/// back and the plan of the values an SDK materialises out of it ([`super::blob_members`]) cannot
+/// disagree about one binding.
+pub(crate) fn payload_is_the_body(kind: &str) -> bool {
+    matches!(
+        kind,
+        "structure" | "union" | "list" | "map" | "document"
+    )
 }
 
 /// The shape a member targets.
@@ -477,11 +516,9 @@ pub fn read(
         } else if member_trait(member, RESPONSE_CODE).is_some() {
             read.insert(name.clone(), Value::from(status));
         } else if member_trait(member, PAYLOAD).is_some() {
-            let carried = match model.kind(target(member)) {
-                "structure" | "union" | "list" | "map" | "document" => {
-                    from_wire(model, target(member), &document)
-                }
-                _ => Value::String(body.to_string()),
+            let carried = match payload_is_the_body(model.kind(target(member))) {
+                true => from_wire(model, target(member), &document),
+                false => Value::String(body.to_string()),
             };
             read.insert(name.clone(), carried);
         } else if let Some(carried) = document.get(wire_name(name, member)) {
@@ -595,8 +632,9 @@ const UNRESERVED: ::percent_encoding::AsciiSet = ::percent_encoding::NON_ALPHANU
     .remove(b'~');
 
 /// `text` with every character a URI path segment or a query parameter may not carry
-/// percent-encoded, which is what an SDK does to a value before it reaches a URI.
-fn encoded(text: &str) -> String {
+/// percent-encoded, which is what an SDK does to a value before it reaches a URI — and to a
+/// field of a form-encoded body, which is the same encoding ([`super::query_wire`]).
+pub(crate) fn encoded(text: &str) -> String {
     ::percent_encoding::utf8_percent_encode(text, &UNRESERVED).to_string()
 }
 

@@ -13,8 +13,9 @@
 //! you cannot mix both in one transaction": a mixed list is refused as a whole, and the
 //! two shapes a well-formed transaction takes are
 //!
-//! * a READ transaction — every statement a `SELECT` that addresses ONE item by an
-//!   equality on every key attribute, reporting it (projected as the statement asks)
+//! * a READ transaction — every statement a `SELECT` whose `WHERE` clause addresses ONE
+//!   item by an equality on every key attribute and states nothing beside those
+//!   equalities, reporting it (projected as the statement asks)
 //!   through `Responses` in statement order and nothing for a key that holds no item.
 //!   It writes nothing at all.
 //! * a WRITE transaction — `INSERT`, `UPDATE` and `DELETE`, applied all-or-nothing.
@@ -374,21 +375,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // read it was.
                 // The repeat applied nothing and is billed as the read it was, so the read
                 // half of the tables' throughput is what it counts
-                // ([`crate::state::charge_reported_ledger`]).
-                crate::state::charge_reported_ledger(
+                // ([`crate::state::charge_reported_read_ledger`]).
+                crate::state::charge_reported_read_ledger(
                     &mut store,
                     &region,
-                    &completed.ledger,
-                    crate::state::Consumed::Read,
+                    &completed.replayed,
                     now,
                 );
                 return Ok(ExecuteTransactionOutput {
                     // The repeat re-applies nothing, so no statement of it produced an
                     // item to report ([`reported_responses`]).
                     responses: reported_responses(parsed.iter().map(|_| None)),
-                    consumed_capacity: completed.ledger.consumed_capacity(
+                    consumed_capacity: completed.replayed.consumed_capacity(
                         requested_capacity,
-                        crate::state::CapacityKind::Read,
                         crate::state::KindReport::Named,
                     ),
                 });
@@ -442,7 +441,9 @@ const MIXED_TRANSACTION_MESSAGE: &str =
 /// How a `SELECT` that does not address ONE item of the table is refused.
 ///
 /// A transactional read reports the item its statement names, so the `WHERE` clause must
-/// pin every key attribute by equality. The sentence is the one this surface states that
+/// pin every key attribute by equality and state nothing else: a clause leaving a key
+/// attribute free and one carrying a term that is no such equality each address no one
+/// item, and this is the sentence both earn. It is the one this surface states that
 /// rule with, named for the operation that enforces it exactly as `BatchExecuteStatement`
 /// names itself in its own.
 const SINGLE_ITEM_READ_MESSAGE: &str = "Select statements within ExecuteTransaction must specify \
@@ -603,6 +604,18 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         let Some(filter) = select.filter.as_ref() else {
             return Err(refused(SINGLE_ITEM_READ_MESSAGE));
         };
+        // A transactional read reports the ONE item its statement names, so the `WHERE`
+        // clause states equality conditions on the key attributes AND NOTHING ELSE: a
+        // term that is no such equality — a boolean function, a comparison that is not
+        // `=`, a membership test, a range, a branch of an `OR` — narrows a result set
+        // instead of addressing an item, which is a read no single-item plan serves
+        // ([`crate::state::states_equalities_only`]). It is refused in the sentence this
+        // operation states that rule with rather than applied as a filter over the item
+        // the equalities beside it address, so a statement this transaction cannot serve
+        // never reads as one that matched nothing.
+        if !crate::state::states_equalities_only(filter) {
+            return Err(refused(SINGLE_ITEM_READ_MESSAGE));
+        }
         let condition = crate::state::parsed_condition(filter)
             .map_err(|error| lift(in_slot(at, error)))?;
         let key = crate::state::singleton_key(table, filter).map_err(|error| {
@@ -630,18 +643,18 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // A key that holds no item still consumed the read it asked for, which is why
         // capacity is charged for every statement and only the ones that found an item
         // report one. "Transactional read requests require two read capacity units."
-        let units = crate::state::read_capacity_units(
+        let units = crate::state::transactional_read_units(
             found
                 .as_ref()
                 .map_or(0, |item| table.metered_item_size(item)),
-            true,
-        ) * crate::state::TRANSACTIONAL_CAPACITY_FACTOR;
+        );
         *per_table.entry(name.clone()).or_default() += units;
         responses.push(ItemResponse {
-            // What a statement reports is the `ItemResponse` object, which carries the
-            // projected pairs the read came to and states both of the facts that leave it
-            // with none — no item at the key, and a projection that named nothing of the
-            // item it found — as the object with nothing in it
+            // What a statement reports is decided by the PAIRS its read came to, which is
+            // how the `ItemResponse` of a transactional read is decided everywhere: the
+            // `Item` member is there only for a read that came to at least one pair, and
+            // the object is left with nothing in it both where the key held no item and
+            // where the projection named no location of the one it held
             // ([`crate::state::item_response_item`]).
             item: crate::state::item_response_item(
                 found.map(|item| crate::state::project_item(&item, select.projection.as_ref())),
@@ -649,14 +662,14 @@ fn read_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         });
     }
     // The read capacity each table is provisioned for bounds a PartiQL read transaction
-    // exactly as it bounds `TransactGetItems`: every table is asked whether it covers its
-    // whole share BEFORE any of them is debited, so a refused transaction leaves every
-    // budget where it was.
-    for (name, units) in &per_table {
+    // exactly as it bounds `TransactGetItems`: every table is asked whether it has capacity
+    // BEFORE any of them is debited, so a refused transaction leaves every budget where it
+    // was.
+    for name in per_table.keys() {
         if let Err(throttle) = store
             .active_table(region, name, now)
             .map_err(lift)?
-            .read_admits(*units, now)
+            .read_admits(now)
         {
             return Err(
                 ExecuteTransactionErrorModeled::ProvisionedThroughputExceededException(
@@ -726,21 +739,18 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         // item, so it cancels the transaction. A refusal about the VALUE the request
         // carried needs no table to decide, so it stays a request-level refusal.
         let keying = |error| cancelled_by_element(at, elements, error);
-        // The documented item-size ceiling is the ITEM's and does not move with the surface
-        // an update arrives through ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]):
-        // a statement whose result would not fit in an item asks for something that cannot
-        // be served however the rest of the transaction turns out, so it refuses the CALL in
-        // the class and the sentence a single-item update of it is refused with — a request
-        // to shrink rather than a transaction to retry — exactly as the `Update` action of a
-        // `TransactWriteItems` is. Every other failure applying the change finds stays that
-        // statement's own and cancels the transaction.
-        let unless_too_large = |error: crate::state::RequestError| match &error {
+        // Every refusal about the item a statement's change would LEAVE is that STATEMENT's
+        // failure and cancels the transaction ([`keying`]) — the documented item-size ceiling
+        // excepted ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]), which refuses the
+        // CALL: the change the statement spells is one the update path does not admit, so the
+        // request is refused on its own terms and none of the transaction is applied.
+        let update_outcome = |error: crate::state::RequestError| match error {
             crate::state::RequestError::Validation(message)
                 if message == crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE =>
             {
-                lift(error)
+                crate::scaffolded::Scaffolded::validation(message)
             }
-            _ => keying(error),
+            other => keying(other),
         };
         // A table a statement names that this region does not hold — or does not hold in a
         // status that serves items — is a failure OF THAT STATEMENT, so it cancels the
@@ -868,10 +878,11 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     // The change is APPLIED to the stored item here, so a defect found by
                     // applying it is this statement's own failure and cancels the
                     // transaction ([`cancelled_by_element`]), exactly as the same defect
-                    // does in a `TransactWriteItems` `Update` — except an item the change
-                    // grows past the documented 400 KB ceiling, which refuses the call
-                    // ([`unless_too_large`]).
-                    let touched = clauses.apply(&mut item).map_err(unless_too_large)?;
+                    // does in a `TransactWriteItems` `Update` — the documented 400 KB
+                    // ceiling excepted, which refuses the call ([`update_outcome`]).
+                    let touched = clauses
+                        .apply(&mut item, crate::state::UpdateTarget::of(before.as_ref()))
+                        .map_err(update_outcome)?;
                     for attribute in touched.attributes() {
                         if attribute.as_str() == partition_key.as_str()
                             || Some(attribute.as_str()) == sort_key.as_deref()
@@ -887,12 +898,13 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     // the key limits of every index it is projected into. The size
                     // refusal is the one the UPDATE path states
                     // ([`crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE`]), and it refuses
-                    // the CALL ([`unless_too_large`]); every other rule the applied item
-                    // breaks is this statement's own failure.
+                    // the CALL wherever this statement crosses it, as the size check below
+                    // does; every other rule the applied item breaks is this statement's own
+                    // failure.
                     for (attribute, value) in &item {
                         crate::state::check_attribute_value(attribute, value)
                             .map_err(crate::state::stated_for_an_update)
-                            .map_err(unless_too_large)?;
+                            .map_err(update_outcome)?;
                     }
                     // Canonicalising the applied item stays the CALL's refusal, unlike the
                     // rules above it: what is stored is already canonical (every write path
@@ -902,10 +914,19 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                     crate::state::canonicalize_item(&mut item).map_err(lift)?;
                     {
                         let table = store.active_table(region, &name, now).map_err(lift)?;
-                        if crate::state::update_size_exceeded(table, &item, 0) {
-                            return Err(lift(crate::state::RequestError::Validation(
-                                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE.to_string(),
-                            )));
+                        // Crossing the ceiling refuses the CALL, as it does on the other
+                        // transactional surface where the item still fits the quota: the change
+                        // the statement spells is one the update path does not admit, so the
+                        // request is refused on its own terms and none of the transaction is
+                        // applied.
+                        if crate::state::update_size_exceeded(
+                            table,
+                            &item,
+                            &crate::state::UpdateRequestShape::StatedWithoutAnExpression,
+                        ) {
+                            return Err(crate::scaffolded::Scaffolded::validation(
+                                crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
+                            ));
                         }
                         table.check_index_key_types(&item).map_err(keying)?;
                         table
@@ -1077,11 +1098,42 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
         );
     }
 
+    // A transactional write consumes the write capacity of every table it writes, exactly
+    // as the classic transaction's does, so it is ADMITTED from those tables' budgets
+    // before anything is applied ([`crate::state::Table::write_admits`]). A transaction is
+    // all-or-nothing, so one table with nothing left refuses the whole call rather than part
+    // of it; what it consumed is charged once the ledger below has settled the figure.
+    for table_name in planned
+        .iter()
+        .map(|statement| statement.table.as_str())
+        .collect::<::std::collections::BTreeSet<&str>>()
+    {
+        if let Err(throttle) = store
+            .active_table(region, table_name, now)
+            .map_err(lift)?
+            .write_admits(now)
+        {
+            return Err(
+                ExecuteTransactionErrorModeled::ProvisionedThroughputExceededException(
+                    crate::state::throughput_exceeded(
+                        &crate::state::table_arn(region, table_name),
+                        throttle,
+                    ),
+                )
+                .into(),
+            );
+        }
+    }
+
     // Pass two applies them. Each figure is read back from the table the write landed
     // in, so the capacity fan-out is computed from stored state rather than from the
     // request, and it is totalled PER TABLE: `ConsumedCapacityMultiple` carries one entry
     // per table the transaction reached ([`crate::state::WriteLedger`]).
     let mut recorded = crate::state::WriteLedger::default();
+    // What a later call REPLAYING this transaction's token will be billed, settled here
+    // where the items are in hand, for the reason the classic transaction settles it here
+    // ([`crate::state::CompletedTransaction::replayed`]).
+    let mut replayed = crate::state::ReadLedger::default();
     let mut undo: Vec<(String, crate::state::ItemKey, Option<crate::state::Item>)> = Vec::new();
     let mut refused: Option<ExecuteTransactionError> = None;
     // Where the change feeds of the tables this transaction writes stood before it
@@ -1105,6 +1157,12 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                 ..crate::state::WriteCapacity::default()
             };
             recorded.record(&statement.table, &capacity);
+            replayed.record(
+                &statement.table,
+                crate::state::transactional_read_units(
+                    statement.before.as_ref().map_or(0, crate::state::item_size),
+                ),
+            );
             continue;
         }
         undo.push((
@@ -1140,6 +1198,15 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                 // into its table's own entry below
                 // ([`crate::state::WriteLedger::scale_table_units`]).
                 recorded.record(&statement.table, &capacity);
+                // And what a REPLAY of the token would be billed is the transactional read
+                // of the item this statement leaves at the key, weighed as this table
+                // meters it.
+                replayed.record(
+                    &statement.table,
+                    crate::state::transactional_read_units(
+                        after.as_ref().map_or(0, |item| table.metered_item_size(item)),
+                    ),
+                );
             }
             Err(error) => {
                 refused = Some(lift(error));
@@ -1175,16 +1242,23 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
     }
 
     recorded.scale_table_units(crate::state::TRANSACTIONAL_CAPACITY_FACTOR);
+    // And the capacity those units stand for is TAKEN from each table's budget, now that
+    // the ledger has settled it: the admission above only asked whether each table had
+    // capacity, so this is where the transaction's cost drains it
+    // ([`crate::state::Table::charge_write_capacity`]) and so throttles what comes after it.
+    for (table_name, units) in recorded
+        .itemised()
+        .map(|(name, capacity)| (name.to_string(), capacity.total()))
+        .collect::<Vec<(String, f64)>>()
+    {
+        if let Ok(table) = store.table_mut(region, &table_name) {
+            table.charge_write_capacity(units, now);
+        }
+    }
     // The transactional cost this statement set consumed is what the tables' throughput
     // series carry for it, the same figures the entries above report
     // ([`crate::state::charge_reported_ledger`]).
-    crate::state::charge_reported_ledger(
-        store,
-        region,
-        &recorded,
-        crate::state::Consumed::Write,
-        now,
-    );
+    crate::state::charge_reported_ledger(store, region, &recorded, now);
     // "The capacity units consumed by the entire operation": ONE entry per table the
     // transaction wrote to, whose figure is the sum over the statements that reached it,
     // and no member at all when the request asked for no capacity detail. Projected here,
@@ -1202,6 +1276,7 @@ fn write_transaction<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
                 actions: canonical.to_string(),
                 completed_at: now,
                 ledger: recorded,
+                replayed,
             },
         );
     }

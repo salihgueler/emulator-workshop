@@ -36,7 +36,7 @@
 //!   acknowledge it. A queue the broker does not hold is nothing this consumer can consume
 //!   from, so a mapping naming one is `Enabled` and simply delivers nothing, recording that
 //!   it could not reach its source
-//!   ([`LAST_PROCESSING_RESULT_CONNECTION_ERROR`]) — the reading a pass over a queue that IS
+//!   ([`LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED`]) — the reading a pass over a queue that IS
 //!   there replaces by itself, which is what makes the mapping recover when the queue is
 //!   declared later.
 //! * GATHER. "For ... Amazon MQ ... event sources, the default batching window is 500 ms"
@@ -82,7 +82,7 @@ use ::service_com_amazonaws_mq_mq::state::SharedMessageBroker;
 use super::event_source_poller::{Clients, PollerClaim};
 use super::{
     batch_is_due, service_state, ComAmazonawsLambdaAwsgirapiserviceState,
-    EVENT_SOURCE_MAPPING_STATE_ENABLED, LAST_PROCESSING_RESULT_CONNECTION_ERROR,
+    EVENT_SOURCE_MAPPING_STATE_ENABLED, LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED,
     LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED, LAST_PROCESSING_RESULT_NO_RECORDS,
     LAST_PROCESSING_RESULT_OK, POLL_INTERVAL, STATE_ACTIVE,
 };
@@ -216,31 +216,51 @@ pub fn drive_mq_pollers<Eng: Send + Sync + 'static>(
     ctx: &smithy_server_runtime::OperationContext<'_>,
     engine: &Arc<Eng>,
 ) {
+    drive_mq_pollers_of(ctx, engine, None);
+}
+
+/// The same, over the mapping `only` names alone when it names one — the selection the caller
+/// that arms the pollers of the mappings it REPORTED hands down
+/// ([`super::arm_reported_mapping_pollers`]) — and over every broker mapping of the store when
+/// it names none.
+pub fn drive_mq_pollers_of<Eng: Send + Sync + 'static>(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    engine: &Arc<Eng>,
+    only: Option<&str>,
+) {
     let Some(state) = service_state(&**engine) else {
         return;
     };
     let Ok(runtime) = ::tokio::runtime::Handle::try_current() else {
         return;
     };
-    let claimed: Vec<PollerClaim> = {
+    let claimed: Vec<String> = {
         let mut store = state.lock();
         wanted_broker_mappings(&store)
             .into_iter()
+            .filter(|uuid| only.is_none_or(|named| named == uuid))
             .filter(|uuid| store.claim_event_source_poller(uuid))
-            .map(|uuid| PollerClaim {
-                state: ::engine::ServiceState::clone(&state),
-                uuid,
-                held: true,
-            })
             .collect()
     };
     let callback = ctx.callback().clone();
-    for claim in claimed {
+    for uuid in claimed {
         let callback = callback.clone();
         let engine = Arc::clone(engine);
-        runtime.spawn(async move {
-            poll_one_mapping(&callback, claim, &*engine).await;
-        });
+        // The loop is SUPERVISED, so a pass of it that ends badly costs this mapping the
+        // poller that made it and not its polling
+        // ([`super::poller_supervision::spawn_supervised_poller`]).
+        super::poller_supervision::spawn_supervised_poller(
+            &runtime,
+            ::engine::ServiceState::clone(&state),
+            uuid,
+            move |claim| {
+                let callback = callback.clone();
+                let engine = Arc::clone(&engine);
+                async move {
+                    poll_one_mapping(&callback, claim, &*engine).await;
+                }
+            },
+        );
     }
 }
 
@@ -338,7 +358,7 @@ async fn poll_pass<Eng: Send + Sync + 'static>(
         if let Some(gathering) = session.gathering.get_mut(&target.uuid) {
             gathering.hand_back();
         }
-        record_attempt(&state, &target, LAST_PROCESSING_RESULT_CONNECTION_ERROR);
+        record_attempt(&state, &target, LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED);
         return;
     };
     let gathering = session.gathering.entry(target.uuid.clone()).or_default();
@@ -372,7 +392,7 @@ async fn poll_pass<Eng: Send + Sync + 'static>(
         // back to it, which takes none of them while it is gone and all of them once it is
         // declared again.
         gathering.hand_back();
-        record_attempt(&state, &target, LAST_PROCESSING_RESULT_CONNECTION_ERROR);
+        record_attempt(&state, &target, LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED);
         return;
     }
     let waited = gathering

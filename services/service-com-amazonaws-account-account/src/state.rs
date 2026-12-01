@@ -26,11 +26,24 @@
 //! ALREADY exist refuses an id this emulator holds no record of in one place
 //! too ([`ComAmazonawsAccountAccountState::accessible_account`], and
 //! [`ComAmazonawsAccountAccountState::accessible_account_mut`] where the record
-//! is then changed), and the COMPOSITION of the two —
+//! is then changed), while a write that MAY bring the record into existence has
+//! its own second half in one place
+//! ([`ComAmazonawsAccountAccountState::creatable_account_mut`]), and the
+//! COMPOSITION of the two —
 //! [`ComAmazonawsAccountAccountState::target_account`] for a read,
 //! [`ComAmazonawsAccountAccountState::target_account_mut`] for a write that
-//! must not create a record — is what those handlers call, keeping only the
-//! mapping into their own operation's error enum.
+//! must not create a record,
+//! [`ComAmazonawsAccountAccountState::target_account_or_create`] for a write
+//! that creates one on first touch — is what those handlers call, keeping only
+//! the mapping into their own operation's error enum. That decision is taken
+//! WHOLE
+//! and FIRST: a handler resolves its account target before it decides any
+//! refusal of its own about another input member (which Region a `RegionName`
+//! names, which countries an address is admitted for, which page a token
+//! resumes), so a request that is both an account-target refusal and carries
+//! such a member answers the account-target refusal. A refusal the request
+//! BOUNDARY decides — an absent `@required` member, a value outside a modelled
+//! constraint — still precedes it: that request never reaches a handler.
 //!
 //! The GovCloud slice hangs off that record too:
 //! [`Account::gov_cloud_account`] holds the GovCloud account linked to the
@@ -287,8 +300,9 @@ pub fn is_country_code(country_code: &str) -> bool {
 ///
 /// The ONE statement of the rules the model cannot express about a
 /// `ContactInformation` — the counterpart of [`region_opt_target`] — so
-/// `PutContactInformation` decides through it before it resolves an account or
-/// touches the store, and a refused put writes nothing.
+/// `PutContactInformation` decides through it after the account-target rule,
+/// which is one decision taken whole before a handler decides anything of its
+/// own, and before the store is touched, so a refused put writes nothing.
 pub fn validated_contact_information(
     contact: &ContactInformation,
 ) -> Result<(), ValidationException> {
@@ -375,8 +389,32 @@ const INITIAL_PRIMARY_EMAIL_DOMAIN: &str = "@example.com";
 /// inside `PrimaryEmailAddress`'s modelled `@length(min: 5, max: 64)`: 5
 /// characters of local part, a 12-digit id and 12 of domain is 29, and the
 /// shape carries no `@pattern` to satisfy beyond that.
+///
+/// Because the address is a function of the id ALONE, it is the address that id
+/// will hold whenever its record is first touched — so it belongs to that
+/// account before the record exists, which is what
+/// [`seeded_primary_email_account_id`] reads back off an address and what keeps
+/// one address from reaching two accounts.
 pub fn initial_primary_email(account_id: &str) -> String {
     format!("{INITIAL_PRIMARY_EMAIL_LOCAL_PART}{account_id}{INITIAL_PRIMARY_EMAIL_DOMAIN}")
+}
+
+/// The account whose seeded root address `address` is, or `None` for an address
+/// this emulator mints for no account — the inverse of
+/// [`initial_primary_email`].
+///
+/// An address is one this emulator mints only when it is EXACTLY that form: the
+/// local part, an account id of [`ACCOUNT_ID_LENGTH`] digits (`AccountId`'s own
+/// `^\d{12}$`) and the domain. An address that merely resembles it — another
+/// domain, a middle part that is not twelve digits — is nobody's seeded address
+/// and is admitted like any other.
+pub fn seeded_primary_email_account_id(address: &str) -> Option<&str> {
+    let account_id = address
+        .strip_prefix(INITIAL_PRIMARY_EMAIL_LOCAL_PART)?
+        .strip_suffix(INITIAL_PRIMARY_EMAIL_DOMAIN)?;
+    (account_id.len() == ACCOUNT_ID_LENGTH
+        && account_id.bytes().all(|digit| digit.is_ascii_digit()))
+    .then_some(account_id)
 }
 
 /// How many account records the store holds before a call that would create a
@@ -642,9 +680,11 @@ pub fn region_kind(region_name: &str) -> Option<RegionKind> {
 /// default, which neither opt call can act on.
 ///
 /// The ONE statement of that rule. `EnableRegion` and `DisableRegion` both
-/// decide through it, before either resolves an account or touches the store,
-/// so which Regions count as opt targets — and which refusal every other case
-/// earns — changes here alone and cannot drift between the two operations.
+/// decide through it — after the account-target rule, which is one decision
+/// taken whole before a handler decides anything of its own, and before the
+/// store is touched, so a refused call writes nothing — so which Regions count
+/// as opt targets, and which refusal every other case earns, changes here alone
+/// and cannot drift between the two operations.
 pub fn region_opt_target(region_name: &str) -> Result<(), ValidationException> {
     match region_kind(region_name) {
         None => Err(unknown_region(region_name)),
@@ -1272,6 +1312,13 @@ impl ComAmazonawsAccountAccountState {
     ///
     /// `None` when the id names no record and the store is already at that
     /// bound: no record is created and nothing is written.
+    ///
+    /// The record comes up seeded from the id ([`Account::new`]), its primary
+    /// email address included, and that address is never one another account
+    /// holds: an address this emulator owes an account whose record it has not
+    /// materialised yet is in use by that account from the start
+    /// ([`seeded_primary_email_owed`](Self::seeded_primary_email_owed)), so no
+    /// change can take it away before the record exists.
     pub fn account_mut(&mut self, account_id: &str, now: SystemTime) -> Option<&mut Account> {
         if !self.accounts.contains_key(account_id) && self.accounts.len() >= MAX_ACCOUNTS {
             return None;
@@ -1293,16 +1340,19 @@ impl ComAmazonawsAccountAccountState {
     }
 
     /// Whether `address` is already in use by an account OTHER than
-    /// `account_id`: another account holds it, or another account's update is
-    /// ACCEPTED for it, so its completion is already owed.
+    /// `account_id`: another account holds it, another account's update is
+    /// ACCEPTED for it, so its completion is already owed, or it is the root
+    /// address this emulator owes an account whose record it has not
+    /// materialised yet
+    /// ([`seeded_primary_email_owed`](Self::seeded_primary_email_owed)).
     ///
     /// The question is asked ON BEHALF of one account, and it is asked about
-    /// every OTHER account symmetrically — both halves of the test skip
-    /// `account_id`. Giving an account the address it already holds, or the one
-    /// its own accepted update is already owed, takes that address from nobody
-    /// and changes nothing, so it is not the conflict this service documents
-    /// ("you try to change an account's root user email to an email address
-    /// which is already in use").
+    /// every OTHER account symmetrically — every half of the test skips
+    /// `account_id`. Giving an account the address it already holds, the one its
+    /// own accepted update is already owed, or the root address its own id
+    /// names, takes that address from nobody and changes nothing, so it is not
+    /// the conflict this service documents ("you try to change an account's root
+    /// user email to an email address which is already in use").
     ///
     /// Settle first ([`settle_primary_email_updates`](Self::settle_primary_email_updates)):
     /// an address a completed update put on an account is in use from the
@@ -1310,6 +1360,12 @@ impl ComAmazonawsAccountAccountState {
     /// asked for is NOT in use — nothing has been changed for it yet, and the
     /// passcode it waits for may never arrive.
     pub fn primary_email_in_use_by_other(&self, address: &str, account_id: &str) -> bool {
+        if self
+            .seeded_primary_email_owed(address)
+            .is_some_and(|owed_to| owed_to != account_id)
+        {
+            return true;
+        }
         self.accounts
             .values()
             .filter(|account| account.account_id != account_id)
@@ -1319,6 +1375,30 @@ impl ComAmazonawsAccountAccountState {
                         update.is_accepted() && update.requested_email == address
                     })
             })
+    }
+
+    /// The account `address` is the seeded root address of while this emulator
+    /// holds no record of it — the account that address is OWED.
+    ///
+    /// An account's first primary email address is a function of its id alone
+    /// ([`initial_primary_email`]), so the address belongs to that account from
+    /// the start: materialising the record is this emulator's storage detail
+    /// ([`account_mut`](Self::account_mut) creates one on first touch), not the
+    /// instant the account comes to have a root user email address. Treating
+    /// such an address as free would hand it to another account and then seed
+    /// its own account with it on the next touch, leaving two records holding
+    /// one address — and leaving the account that was handed it unable to even
+    /// re-affirm the address it holds.
+    ///
+    /// An id whose record DOES exist is answered by that record instead: it
+    /// either still holds the address, which the holder half of
+    /// [`primary_email_in_use_by_other`](Self::primary_email_in_use_by_other)
+    /// reports, or a completed update moved it off, which frees the address
+    /// exactly as a completed update frees any other address, because nothing
+    /// seeds an existing record again.
+    fn seeded_primary_email_owed<'a>(&self, address: &'a str) -> Option<&'a str> {
+        seeded_primary_email_account_id(address)
+            .filter(|owed_to| !self.accounts.contains_key(*owed_to))
     }
 
     /// The account `account_id` names, for a mutating operation that must NOT
@@ -1395,6 +1475,50 @@ impl ComAmazonawsAccountAccountState {
     ) -> Result<&mut Account, AccessDeniedException> {
         let account_id = target_account_id(requested)?;
         self.accessible_account_mut(&account_id)
+    }
+
+    /// The same half as [`accessible_account_mut`](Self::accessible_account_mut)
+    /// for a write that MAY bring the record into existence: the record is
+    /// created on first touch ([`account_mut`](Self::account_mut)), so the only
+    /// id refused here is one this emulator holds no record of while the store
+    /// already sits at [`MAX_ACCOUNTS`] ([`account_store_full`]) — that arm
+    /// creates nothing and writes nothing.
+    pub fn creatable_account_mut(
+        &mut self,
+        account_id: &str,
+        now: SystemTime,
+    ) -> Result<&mut Account, AccessDeniedException> {
+        self.account_mut(account_id, now)
+            .ok_or_else(|| account_store_full(account_id))
+    }
+
+    /// The account a WRITE that may bring the record into existence TARGETS:
+    /// the account-id member resolved by [`target_account_id`], then
+    /// [`creatable_account_mut`](Self::creatable_account_mut) — the third
+    /// composition of the account-target rule, beside
+    /// [`target_account`](Self::target_account) for a read and
+    /// [`target_account_mut`](Self::target_account_mut) for a write that must
+    /// not create a record.
+    ///
+    /// `Err` carries the modelled `AccessDeniedException` of either half: the
+    /// member named the caller's own account
+    /// ([`cannot_target_own_account`]), or the write would add a record past
+    /// [`MAX_ACCOUNTS`] ([`account_store_full`]). A caller keeps only the
+    /// mapping into its own operation's error enum.
+    ///
+    /// A handler that must decide a refusal of its OWN about another input
+    /// member in between — after the account target, which is decided whole and
+    /// first, and before any record is created, so a refused call writes
+    /// nothing — calls the two halves in that order instead, exactly as the
+    /// no-create handlers that read the store between them do. Both paths
+    /// decide the same rule with the same two refusals.
+    pub fn target_account_or_create(
+        &mut self,
+        requested: Option<&str>,
+        now: SystemTime,
+    ) -> Result<&mut Account, AccessDeniedException> {
+        let account_id = target_account_id(requested)?;
+        self.creatable_account_mut(&account_id, now)
     }
 }
 

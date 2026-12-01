@@ -134,36 +134,42 @@ fn transact_items_clauses(document: &Value) -> Vec<String> {
 // A CAPPED LIST PAST ITS MAXIMUM
 //
 // A list member carrying more elements than the model admits is a violation the validating
-// WALK reports — so the request is refused before the handler that has the decoded list in
-// hand runs — and AWS's recorded refusals of it state the REJECTED LIST:
-// `Value '[TransactGetItem(get=Get(key={pk=AttributeValue(s=…, n=null, …)}, …))]' at
-// 'transactItems' failed to satisfy constraint: …`, the same object rendering a refused
-// `BatchWriteItem` request map is quoted in, and
-// `Value '[ParameterizedStatement(statement=…, …)]' at 'transactStatements' …` for the
-// PartiQL transaction's own list. That walk hands
+// WALK reports, so the request is refused before the handler that has the decoded list in
+// hand runs, and the clause states what every other violation of a declared bound states:
+// the member path and the bound, in the form the served operation states its clauses in
+// (`super`'s "Which form a constraint clause takes"). For most such members nothing of the
+// rejected list belongs in it — the clause a transactional READ's list past its 100-action
+// cap earns names `TransactItems` and the bound and echoes NOTHING, exactly as the same
+// member's EMPTY case does (`tests/all/collection_cap_constraint_reports.rs` pins both, and
+// `tests/all/transact_items_cap_refusal.rs` drives the maximum over the two transaction
+// operations).
+//
+// The recorded refusal of the PartiQL transaction's own statement list states the REJECTED
+// LIST instead: `TransactStatements`, quoted as
+// `Value '[ParameterizedStatement(statement=…, …)]' at 'transactStatements' …` — the same
+// object rendering a refused `BatchWriteItem` request map is quoted in. The walk hands
 // [`super::EmulatedService::override_refusal`] its own summary of the collection (`<n>
 // items`) rather than the collection, so there is nothing there to render from.
 //
-// The list is therefore read HERE, where the request still is: decoded by the framework's
+// The two TRANSACTIONAL action lists are not quoted that way: the recorded refusal of either
+// `TransactItems` member past the 100-action cap states the member path and the bound with
+// nothing echoed, exactly as the same member's EMPTY case and the batched read's key list
+// do.
+//
+// That list is therefore read HERE, where the request still is: decoded by the framework's
 // OWN deserializer for the served operation's input — the same protocol, the same input
 // schema and the same generated reader the dispatch that follows uses, so this layer
 // cannot disagree with it — and rendered by the one renderer this crate states that form
-// with (`crate::state::rendered_transact_get_items`,
-// `crate::state::rendered_transact_write_items` and
-// `crate::state::rendered_parameterized_statements`). The BOUND is read off the same
+// with (`crate::state::rendered_parameterized_statements`). The BOUND is read off the same
 // generated input schema the walk reads it off, never off a second transcription of the
 // model.
 //
-// Only a list past the MAXIMUM is stated this way, which is the class the recorded
+// Only a list past the MAXIMUM is stated this way, which is the class those recorded
 // refusals carry. A list below the member's minimum is the empty list, whose recorded
-// refusal states the member and the bound alone, so it keeps the walk's own clause
-// (`tests/all/collection_cap_constraint_reports.rs` pins the two side by side).
+// refusal states the member and the bound alone, so it keeps the walk's own clause.
 // =============================================================================
 
-/// The other operation whose `TransactItems` list is quoted back that way.
-const TRANSACT_GET_ITEMS: &str = "TransactGetItems";
-
-/// The PartiQL transaction, whose own statement list is quoted back the same way.
+/// The PartiQL transaction, whose own statement list is quoted back that way.
 const EXECUTE_TRANSACTION: &str = "ExecuteTransaction";
 
 /// The list member of `ExecuteTransaction`, as the model spells it on the wire.
@@ -193,28 +199,6 @@ pub fn capped_list_clause(
     req: &RtRequest,
 ) -> Option<CappedListClause> {
     let (path, rendered, requirement) = match operation {
-        TRANSACT_GET_ITEMS => {
-            let schema = crate::ops::types::TRANSACT_GET_ITEMS_INPUT_SCHEMA;
-            let input: crate::ops::types::TransactGetItemsInput = decoded(protocol, req, schema)?;
-            let requirement =
-                past_declared_maximum(schema, TRANSACT_ITEMS_MEMBER, input.transact_items.len())?;
-            (
-                crate::state::TRANSACT_ITEMS_MEMBER_PATH,
-                crate::state::rendered_transact_get_items(&input.transact_items),
-                requirement,
-            )
-        }
-        TRANSACT_WRITE_ITEMS => {
-            let schema = crate::ops::types::TRANSACT_WRITE_ITEMS_INPUT_SCHEMA;
-            let input: crate::ops::types::TransactWriteItemsInput = decoded(protocol, req, schema)?;
-            let requirement =
-                past_declared_maximum(schema, TRANSACT_ITEMS_MEMBER, input.transact_items.len())?;
-            (
-                crate::state::TRANSACT_ITEMS_MEMBER_PATH,
-                crate::state::rendered_transact_write_items(&input.transact_items),
-                requirement,
-            )
-        }
         EXECUTE_TRANSACTION => {
             let schema = crate::ops::types::EXECUTE_TRANSACTION_INPUT_SCHEMA;
             let input: crate::ops::types::ExecuteTransactionInput = decoded(protocol, req, schema)?;
@@ -229,11 +213,18 @@ pub fn capped_list_clause(
                 requirement,
             )
         }
+        // The transactional action lists are NOT read here: the clause either
+        // `TransactItems` member past its cap earns echoes nothing, so the walk's own clause
+        // about that member stands.
         _ => return None,
     };
+    // The member is NAMED the way the served operation names its members
+    // ([`super::ClauseForms`]) — the same path the walk's own clause about it would state —
+    // and what this seam adds is the VALUE half, which that form has nothing to render from.
+    let stated = super::clause_forms(operation).of(path).stated_path(path);
     Some(CappedListClause {
         path,
-        clause: crate::state::constraint_clause(path, Some(&rendered), &requirement),
+        clause: crate::state::constraint_clause(&stated, Some(&rendered), &requirement),
     })
 }
 
@@ -438,6 +429,131 @@ fn declared_trait<'t, T: 'static>(
     id: &::aws_smithy_schema::ShapeId,
 ) -> Option<&'t T> {
     traits.get(id)?.as_any().downcast_ref::<T>()
+}
+
+/// Where the reader of `req`'s body stands once it has read the request object whole: the
+/// one-based line and column serde's own reader fixes to a failure raised inside that
+/// read, which is the position a `missing field` refusal states.
+///
+/// `None` for an operation whose reader states no position for an absent member
+/// (`super::BODY_READER_OPERATIONS`), and for bytes that are not text at all — bytes no
+/// reader gets a position in are refused as the protocol's own marshalling failure instead
+/// (`super::request_layer`).
+///
+/// A read only runs out of members once the object it was building has been consumed
+/// whole, so the position such a refusal states is that object's end rather than the
+/// member's. Nothing is scanned for it: the position comes from the reader that ran, which
+/// is why a brace inside a string value, an escape and a nested object need no handling
+/// here.
+pub fn body_read_end(operation: &str, req: &RtRequest) -> Option<(usize, usize)> {
+    if !super::reads_body_with_its_own_reader(operation) {
+        return None;
+    }
+    let body = ::std::str::from_utf8(req.body().bytes()?).ok()?;
+    Some(read_to_the_end_of_the_object(body))
+}
+
+/// Read `body` as an object, consuming every entry it carries, and report the position the
+/// reader fixes to the failure that read then raises.
+///
+/// The failure IS the reading: `serde_json` fixes the position of an error raised while
+/// reading an object to just past that object's close, so running a read that consumes the
+/// object and then reports it ran out of members is what produces the position such a
+/// refusal states — the same reader, the same rule, with nothing re-scanning the document.
+/// A body whose top-level value is not an object is reported at the position that value's
+/// own read failed at; no member of such a body is ever found absent, because a body that
+/// builds no input is refused as a marshalling failure first.
+fn read_to_the_end_of_the_object(body: &str) -> (usize, usize) {
+    let mut reader = ::serde_json::Deserializer::from_str(body);
+    match ::serde::Deserializer::deserialize_map(&mut reader, RanOutOfMembers) {
+        Err(reported) => (reported.line(), reported.column()),
+        // The reader above reports a failure for every body, so there is no value here:
+        // `Infallible` has no variants to name.
+        Ok(unreachable) => match unreachable {},
+    }
+}
+
+/// A reader that consumes a JSON object whole and then reports that it ran out of members
+/// — the read a refusal naming an absent member is the position of.
+struct RanOutOfMembers;
+
+impl<'de> ::serde::de::Visitor<'de> for RanOutOfMembers {
+    type Value = ::std::convert::Infallible;
+
+    fn expecting(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: ::serde::de::MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> Result<Self::Value, A::Error> {
+        // What the entries HOLD is read by the layers that are about the values; this read
+        // is about where the object ends, so each entry is stepped over.
+        while entries
+            .next_entry::<::serde::de::IgnoredAny, ::serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Err(::serde::de::Error::custom("the object ends here"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_to_the_end_of_the_object;
+
+    #[test]
+    fn the_read_ends_past_everything_nested_and_quoted_in_the_object() {
+        // Each row is a body and the position the read of its object ends at: a flat
+        // object, one with a nested object, a brace inside a string value, an escaped
+        // quote before such a brace, and a body with bytes after the object.
+        let rows: Vec<(&str, (usize, usize))> = vec![
+            ("{}", (1, 2)),
+            (r#"{"a":1}"#, (1, 7)),
+            (r#"{"a":{"b":1}}"#, (1, 13)),
+            (r#"{"a":"}"}"#, (1, 9)),
+            (r#"{"a":"\"}"}"#, (1, 11)),
+            (r#"{"a":1}  "#, (1, 7)),
+        ];
+        for (body, expected) in rows {
+            let found = read_to_the_end_of_the_object(body);
+            assert_eq!(
+                found, expected,
+                "case {body:?}: expected the read to end at {expected:?}, got {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_column_counts_from_the_start_of_the_line_the_read_ended_on() {
+        // A body written over several lines: the line the object closes on, and the bytes
+        // consumed on that line — which is how the reader counts a position.
+        let rows: Vec<(&str, (usize, usize))> = vec![
+            ("{\n  \"a\": 1\n}", (3, 1)),
+            ("{\n  \"a\": {\n    \"b\": 1\n  }\n}", (5, 1)),
+            ("{\"a\": 1,\n \"b\": 2}", (2, 8)),
+        ];
+        for (body, expected) in rows {
+            let found = read_to_the_end_of_the_object(body);
+            assert_eq!(
+                found, expected,
+                "case {body:?}: expected the read to end at {expected:?}, got {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_that_never_closes_its_object_is_reported_where_the_read_stopped() {
+        // Bytes a reader cannot finish: the reader still states where it got to, which is
+        // the end of the input it ran out of.
+        for body in [r#"{"a":1"#, ""] {
+            let (line, column) = read_to_the_end_of_the_object(body);
+            assert_eq!(
+                line, 1,
+                "case {body:?}: expected the first line, got line {line} column {column}"
+            );
+        }
+    }
 }
 
 

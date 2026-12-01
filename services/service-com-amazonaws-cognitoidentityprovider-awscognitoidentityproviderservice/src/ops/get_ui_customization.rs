@@ -158,9 +158,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let Some(state) = crate::state::service_state(&*self.engine) else {
             return Err(internal_error());
         };
-        // The endpoint this request arrived at, which is where the stored logo
-        // image is located for the caller.
-        let host = crate::state::request_host(ctx);
 
         let guard = state.lock();
         let pool = guard
@@ -190,9 +187,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // falls back to the pool-level default; a pool that has had no branding
         // applied at either level "returns an empty object" (this operation).
         // This read changes nothing.
+        //
+        // The locators it publishes are URLs a browser then fetches, so they
+        // name the endpoint of this emulator this request reached
+        // (`crate::state::reached_endpoint_authority`), which is where this
+        // service serves the stored bytes.
+        let reached_endpoint =
+            crate::state::reached_endpoint_authority(ctx.parts(), ctx.endpoint().as_str());
         let ui_customization = pool
             .ui_customization(input.client_id.as_deref())
-            .map(|stored| pool.to_ui_customization_type(stored, host.as_deref()))
+            .map(|stored| pool.to_ui_customization_type(stored, reached_endpoint.as_deref()))
             .unwrap_or_default();
         Ok(GetUICustomizationOutput { ui_customization })
     }

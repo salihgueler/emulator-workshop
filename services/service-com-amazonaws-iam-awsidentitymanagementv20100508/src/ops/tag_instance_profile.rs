@@ -194,9 +194,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // every operation taking a `Tags` list shares with `CreateInstanceProfile` — a key
         // carrying the prefix AWS reserves and a list naming one key twice are both an
         // "invalid … value … supplied for an input parameter".
-        if let Some(refusal) =
-            crate::state::supplied_tag_refusal(input.tags.iter().map(|tag| tag.key.as_str()))
-        {
+        if let Some(refusal) = crate::state::supplied_tag_refusal(
+            crate::state::TagListTarget::Resource,
+            input.tags.iter().map(|tag| tag.key.as_str()),
+        ) {
             return Err(TagInstanceProfileErrorModeled::InvalidInputException(
                 InvalidInputException {
                     message: Some(refusal.to_string()),
@@ -254,7 +255,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // bound is passed: "if you exceed the allowed maximum number of tags, then the
         // entire request fails".
         let Some(merged) =
-            crate::state::merge_tags(record.profile.tags.as_ref(), input.tags)
+            crate::state::merge_tags(
+                crate::state::TagListTarget::Resource,
+                record.profile.tags.as_ref(),
+                input.tags,
+            )
         else {
             return Err(TagInstanceProfileErrorModeled::LimitExceededException(
                 LimitExceededException {

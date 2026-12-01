@@ -245,11 +245,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`DeleteObjectAnnotationRequest$ExpectedBucketOwner`), judged the way the writer
         // and the reader of this same subresource judge it: this emulator serves one
         // account, so the owner of every bucket it holds is that account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -264,6 +263,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // rather than describing an annotation that could never have been recorded.
         if let Some(rejection) = crate::state::annotation_name_rejection(&input.annotation_name) {
             return Err(crate::scaffolded::Scaffolded::annotation_name(&rejection));
+        }
+
+        // The conditional member this operation defines for itself, judged as the ARGUMENT it
+        // is — before the address is resolved and before any precondition is evaluated — so a
+        // value this API cannot compare is reported as an illegal request form rather than as
+        // a condition that did not hold ([`crate::state::object_if_match_is_unacceptable`],
+        // the one rule the writer of the same subresource judges the same header by).
+        if crate::state::object_if_match_is_unacceptable(input.object_if_match.as_deref()) {
+            return Err(crate::scaffolded::Scaffolded::object_if_match_not_accepted());
         }
 
         // A `versionId` that is not SHAPED like one cannot name a version of anything, so
@@ -317,14 +325,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // conditions during concurrent updates" (this operation's own documentation) —
         // judged against the entity tag of the version just addressed, and BEFORE anything
         // is removed, so a request whose precondition does not hold leaves the object's
-        // annotations exactly as they were. S3 answers a precondition that does not hold
-        // `PreconditionFailed` (412), a code this model carries no shape for, naming the
-        // header that did not hold in its `<Condition>`.
-        if input
-            .object_if_match
-            .as_deref()
-            .is_some_and(|expected| expected != object.etag)
-        {
+        // annotations exactly as they were. The two tags are compared by VALUE through the one
+        // place this member is compared ([`crate::state::object_if_match_is_unmet`]), so a tag
+        // sent back with or without HTTP's quoted-string quotes names the same object. S3
+        // answers a precondition that does not hold `PreconditionFailed` (412), a code this
+        // model carries no shape for, naming the header that did not hold in its
+        // `<Condition>`.
+        if crate::state::object_if_match_is_unmet(input.object_if_match.as_deref(), &object.etag) {
             return Err(crate::scaffolded::Scaffolded::precondition_failed(
                 crate::state::OBJECT_IF_MATCH_CONDITION,
             ));

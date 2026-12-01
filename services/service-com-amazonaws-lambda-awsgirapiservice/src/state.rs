@@ -192,17 +192,21 @@ use base64::Engine as _;
 use sha2::Digest as _;
 
 use crate::ops::types::{
-    AccountLimit, AccountUsage, AliasRoutingConfiguration, AllowedPublishers, CapacityProvider,
+    AcceleratorConfig, AccountLimit, AccountUsage, AliasRoutingConfiguration, AllowedPublishers,
+    CapacityProvider,
     CapacityProviderConfig, CapacityProviderPermissionsConfig, CapacityProviderScalingConfig,
     CapacityProviderTelemetryConfig, CapacityProviderVpcConfig, CodeSigningConfig,
     CodeSigningPolicies, ContextFailedDetails, ContextStartedDetails, ContextSucceededDetails,
     Cors, CreateFunctionOutput, DeadLetterConfig, DurableConfig, Environment,
-    EphemeralStorage, ErrorObject, Event, EventError, EventInput, EventResult,
-    ExecutionFailedDetails, ExecutionStoppedDetails, ExecutionSucceededDetails,
-    ExecutionTimedOutDetails, FileSystemConfig, FunctionScalingConfig,
+    EphemeralStorage, ErrorObject, Event, EventError, EventInput, EventPauseReason,
+    EventResult, EventResumeReason,
+    ExecutionFailedDetails, ExecutionPausedDetails, ExecutionResumedDetails,
+    ExecutionStoppedDetails, ExecutionSucceededDetails,
+    ExecutionTimedOutDetails, FileSystemConfig, FunctionRuntimeConfig, FunctionScalingConfig,
     GetFunctionScalingConfigOutput, GetLayerVersionOutput, GetProvisionedConcurrencyConfigOutput,
     ImageConfig, InstanceRequirements, LayerVersionContentOutput, LayerVersionsListItem,
-    LoggingConfig, PropagateTags, ProvisionedConcurrencyConfigListItem, ResolvedS3Object,
+    LoggingConfig, PauseDetails, PropagateTags, ProvisionedConcurrencyConfigListItem,
+    ResolvedS3Object,
     RetryDetails, SelfManagedEventSource, StepFailedDetails, StepStartedDetails,
     StepSucceededDetails, TenancyConfig, VpcConfig, WaitCancelledDetails, WaitStartedDetails,
     WaitSucceededDetails,
@@ -244,8 +248,8 @@ pub use metrics::{
 };
 pub mod sqs_poller;
 pub use sqs_poller::{
-    batch_is_due, claim_poll_passes, drive_sqs_pollers, poll_due, poll_passes_once, PollSession,
-    POLL_INTERVAL,
+    batch_is_due, claim_poll_passes, drive_sqs_pollers, poll_due, poll_passes_once,
+    records_of_one_read, PollSession, POLL_INTERVAL,
 };
 
 /// And [`mq_poller`] for a mapping on an Amazon MQ for RabbitMQ broker, whose queue hands the
@@ -256,6 +260,20 @@ pub use sqs_poller::{
 #[cfg_attr(target_family = "wasm", path = "state/mq_poller_wasm.rs")]
 pub mod mq_poller;
 pub use mq_poller::drive_mq_pollers;
+
+/// And [`kafka_poller`] for a mapping on an Amazon MSK cluster's topics, whose records sit in
+/// PARTITIONS and are handed out from an offset the consumer carries, with nothing removed by
+/// being read — which is neither how a queue's messages are held nor how a broker's are. It is
+/// re-exported here for the same reason as the three above.
+pub mod kafka_poller;
+pub use kafka_poller::drive_kafka_pollers;
+
+/// And WHO ARMS all of those, which is every operation that creates, changes or reports a
+/// mapping rather than the create alone: [`poller_supervision`] holds that one call, so a
+/// mapping can never report a polling `State` while nothing polls it. Re-exported here for
+/// the same reason as the readers above.
+pub mod poller_supervision;
+pub use poller_supervision::{arm_mapping_pollers, arm_reported_mapping_pollers};
 
 /// The instants this crate publishes as CALENDAR TEXT rather than as an epoch count — a
 /// function URL's Common Log Format instant and an Amazon MQ record's `basicProperties`
@@ -315,6 +333,15 @@ pub use vpc_attachment_authorization::unattachable_vpc_config;
 pub mod file_system_attachment;
 pub use file_system_attachment::unreachable_file_system_refusal;
 
+/// The mount ITSELF — the Amazon EFS access point a function's `FileSystemConfigs` names,
+/// resolved to the files behind it and to what the function's execution role may do there —
+/// lives in [`file_system_mounts`], beside the gate above that admits the configuration, and is
+/// re-exported for the same reason: a handler names it as `crate::state::…`.
+pub mod file_system_mounts;
+pub use file_system_mounts::{
+    mount_failure_message, mounted_file_systems, FileSystemMount, MountDenied,
+};
+
 /// The attachment itself — the elastic network interfaces Lambda stands up in the account's
 /// EC2 inventory for a function's configured subnets, and the VPC those subnets resolve to —
 /// lives in [`vpc_interfaces`], beside the authorization above that gates it, and is
@@ -324,6 +351,11 @@ pub use vpc_interfaces::{
     place_function_interfaces, reconcile_function_interfaces, release_function_interfaces,
     VpcAttachment,
 };
+
+/// Whether the subnets and groups a configuration NAMES are references EC2 can resolve at
+/// all, asked before any of them is attached to anything ([`vpc_references`]).
+pub mod vpc_references;
+pub use vpc_references::unresolvable_vpc_config;
 
 /// Following a container-image package's reference into the Amazon ECR registry — whether
 /// it names an image at all, whether that registry lets this service pull it, and which
@@ -359,12 +391,13 @@ pub use invoke_authorization::{
 };
 
 /// Whether IAM lets the principal a CONTROL-PLANE request speaks for perform the action it
-/// asks for on the resource it addresses — the decision taken before such an operation reads
-/// or writes anything — lives in [`caller_authorization`], beside the invocation gate above
-/// whose reading of the request's principal it shares. It is re-exported here for the same
-/// reason as [`capacity_provider`]: a handler names it as `crate::state::…`.
+/// asks for on the resource it addresses — the decision this service's front door takes before
+/// any such operation reads or writes anything — lives in [`caller_authorization`], beside the
+/// invocation gate above whose reading of the request's principal it shares, together with the
+/// one reading of the ACTION an operation is performed under. It is re-exported here for the
+/// same reason as [`capacity_provider`]: a caller names it as `crate::state::…`.
 pub mod caller_authorization;
-pub use caller_authorization::{authorize_caller, authorize_caller_with_conditions};
+pub use caller_authorization::{authorize_caller, published_action};
 
 /// The CONDITION KEY a call that names a code-signing configuration publishes into that
 /// decision — the value of its own member, which a policy writer narrows the grant by — lives
@@ -473,6 +506,13 @@ pub use archive::{is_over_the_unzipped_limit, unzipped_bytes, unzipped_limit_mes
 pub mod invocation_payload;
 pub use invocation_payload::unparseable_payload_message;
 
+/// What an invocation's `ClientContext` carries, and the refusal for a value that carries no
+/// client context at all, live in [`invocation_client_context`], beside the payload above. It
+/// is re-exported here for the same reason as [`capacity_provider`]: every operation that
+/// takes a client context names it as `crate::state::…`.
+pub mod invocation_client_context;
+pub use invocation_client_context::{client_context_document, INVALID_CLIENT_CONTEXT_MESSAGE};
+
 /// The managed runtime VERSION a function runs on — the ARN it is addressed by, the digest
 /// that ARN carries, the BUILD an execution environment reports initialising on, and the
 /// runtime an offered ARN names back — lives in [`runtime_version`]. It is re-exported here
@@ -516,6 +556,28 @@ pub use durable_checkpoint::{
     mint_checkpoint_token, AnsweredCheckpoint, INVALID_CHECKPOINT_TOKEN_MESSAGE,
 };
 
+/// The PAUSE, the RESUME and the DELETION a caller asks of one durable execution live in
+/// [`durable_pause`], beside the execution they move: which status each is admitted from, the
+/// instant the clock owes the move at, and what a paused execution's `ExecutionTimeout` owes.
+pub mod durable_pause;
+pub use durable_pause::{
+    DeleteOutcome, DurableLifecycle, LifecycleOutcome, EVENT_TYPE_EXECUTION_PAUSED,
+    EVENT_TYPE_EXECUTION_RESUMED, EXECUTION_STATUS_DELETING, EXECUTION_STATUS_PAUSED,
+    EXECUTION_STATUS_PAUSING,
+};
+
+/// The CALLBACKS of a durable execution live in [`durable_callbacks`], beside the execution
+/// they belong to: the id a handler's `wait_for_callback` mints, the window it is open for, and
+/// what a client signalling it does to the execution's history.
+pub mod durable_callbacks;
+pub use durable_callbacks::{
+    callback_address, callback_data_key, callback_not_found_message,
+    callbacks_updated_since_last_checkpoint, mint_callback_id, signal_callback, CallbackAddress,
+    CallbackRecord, CallbackRefusal, CallbackSignal, CALLBACK_CLOSED_MESSAGE, CALLBACK_TYPE,
+    EVENT_TYPE_CALLBACK_FAILED, EVENT_TYPE_CALLBACK_STARTED, EVENT_TYPE_CALLBACK_SUCCEEDED,
+    EVENT_TYPE_CALLBACK_TIMED_OUT,
+};
+
 /// The EventBridge events a durable execution's status changes OWE the account's default
 /// event bus live in [`durable_events`], beside the record whose statuses they report: one
 /// event per status an execution moves into, published off the response path, with the clock
@@ -538,6 +600,13 @@ pub use function_url::{AddressedFunctionUrl, FunctionUrlTarget};
 #[cfg_attr(target_family = "wasm", path = "state/function_url_endpoint_wasm.rs")]
 pub mod function_url_endpoint;
 pub use function_url_endpoint::{open_function_url_endpoint, FunctionUrlEndpoint};
+
+/// The HTTP an address of this service serves on one connection, and what one request on it
+/// may take: the ONE statement of that scaffolding, which every address of this service
+/// answers through ([`function_url_endpoint`], and the API endpoint the execution environment
+/// serves).
+#[cfg(not(target_family = "wasm"))] // WASM SPIKE: hyper; no address of this service is served in a tab.
+pub mod in_process_http_plane;
 
 /// The workspace's one reading of an authenticated pagination token, which this store's
 /// paginated reads mint their `NextMarker` with ([`page_marker`]): the secret lives on the
@@ -1265,8 +1334,14 @@ pub struct FunctionConfig {
     pub package_type: String,
     /// Exactly one architecture, per the model's `@length(min: 1, max: 1)`.
     pub architectures: Vec<String>,
-    /// The environment variables, ordered so a read reports them deterministically.
-    pub environment: BTreeMap<String, String>,
+    /// The environment the configuration HOLDS, when a call configured one: the variables it
+    /// names, ordered so a read reports them deterministically.
+    ///
+    /// `None` for a function no call ever stated an `Environment` for, and `Some` for one
+    /// that did — holding an EMPTY map when the call named no variable, because an
+    /// environment of no variables is a configured environment rather than no environment at
+    /// all, and the two are different configurations every read tells apart.
+    pub environment: Option<BTreeMap<String, String>>,
     /// The layer versions this configuration holds, in the order the caller named
     /// them, each resolved against the layer the store holds.
     pub layers: Vec<FunctionLayer>,
@@ -1311,6 +1386,16 @@ pub struct FunctionConfig {
     pub capacity_provider_config: Option<CapacityProviderConfig>,
     /// The durable-execution settings, when the caller named them.
     pub durable_config: Option<DurableConfig>,
+    /// The customer-managed runtime the function runs on, when the caller named one:
+    /// `FunctionRuntimeConfig` is "the customer-managed runtime configuration for your
+    /// function. Specifies the customer-managed runtime and the runtime alias that your
+    /// function uses." A function on a managed runtime holds none.
+    pub runtime_config: Option<FunctionRuntimeConfig>,
+    /// The accelerator settings of the function's execution environment, when the caller
+    /// named them: `AcceleratorConfig` is "the accelerator resource settings for a Lambda
+    /// execution environment, including the amount of accelerator memory to allocate." A
+    /// function that asked for no accelerator holds none.
+    pub accelerator_config: Option<AcceleratorConfig>,
     /// The tenant isolation settings, when the caller named them. `CreateFunction` is
     /// the only operation that sets this one: "Tenant isolation configuration cannot be
     /// modified after function creation", and `UpdateFunctionConfiguration` models no
@@ -1594,6 +1679,19 @@ pub const LAYER_VERSION_REVISION_PRECONDITION_MESSAGE: &str =
     "The Revision Id provided does not match the latest Revision Id. Call the GetLayerPolicy \
      API to retrieve the latest Revision Id";
 
+/// The refusal an operation that acts on the UNPUBLISHED version alone answers a
+/// `FunctionName` carrying a qualifier with.
+///
+/// "These settings can vary between versions of a function and are locked when you publish a
+/// version. You can't modify the configuration of a published version, only the unpublished
+/// version" (`UpdateFunctionConfiguration`), and the same sentence covers a published
+/// version's code (`UpdateFunctionCode`): such a call takes a name, a `$LATEST` qualifier or
+/// an unqualified ARN and nothing else. AWS states that as what the API SUPPORTS, in fixed
+/// text that carries nothing of the request — neither the qualifier nor the name — so both
+/// operations answer it from here rather than each wording the same refusal its own way.
+pub const QUALIFIER_UNSUPPORTED_MESSAGE: &str =
+    "This API only supports unqualified ARN or $LATEST.";
+
 /// The qualifier a `FunctionName`/`Qualifier` pair NAMES, as opposed to the
 /// [`VERSION_LATEST`] an unqualified request resolves to. It may come from either, and
 /// [`resolve_function`] refuses a pair that names two different ones.
@@ -1686,11 +1784,25 @@ pub const PROVISIONED_CONCURRENCY_READY: &str = "READY";
 ///
 /// AWS documents no duration for it — only that the allocation is not immediate ("The
 /// status of the allocation process" is `IN_PROGRESS` while Lambda prepares the
-/// environments) — so the span is EMULATOR-CHOSEN, the same half second this slice uses
-/// for a function's own activation ([`ACTIVATION_DELAY`]). It is never zero, so a caller
-/// that reads the configuration straight after setting it sees the `IN_PROGRESS` status
-/// and the zero allocation that go with a warm-up still under way.
-pub const PROVISIONED_CONCURRENCY_ALLOCATION_DELAY: Duration = Duration::from_millis(500);
+/// environments) — so the span is EMULATOR-CHOSEN, and what it has to serve are both
+/// halves of what the API advertises.
+///
+/// It is never zero, so the call that ACCEPTS the allocation, and a read taken in the same
+/// breath as it, report the `IN_PROGRESS` status and the zero allocation that go with a
+/// warm-up still under way — the asynchronous shape `PutProvisionedConcurrencyConfig`
+/// documents by answering 202 rather than a finished allocation.
+///
+/// And it is SHORT, a tenth of a second rather than the half second a function's own
+/// activation takes ([`ACTIVATION_DELAY`]), because a client does not sit this span out: it
+/// POLLS for `READY` before it cuts traffic over to the allocation (the wait AWS's own
+/// waiters implement over `GetProvisionedConcurrencyConfig`), and such a poll looks again on
+/// the order of a second and gives up after a handful of looks. A span that outlasts the
+/// first looks a readiness poll takes leaves that client waiting on a status this emulator
+/// has nothing left to do for: the environments an allocation stands for are the pool's and
+/// are built on the invoke path, so no work of this process is pending on the warm-up. So
+/// the span is the smallest one that still makes the transient status observable, and the
+/// looks a polling client takes find the allocation ready.
+pub const PROVISIONED_CONCURRENCY_ALLOCATION_DELAY: Duration = Duration::from_millis(100);
 
 /// The message a provisioned-concurrency operation refuses with when the qualifier a
 /// configuration would be ADDED to names the unpublished version.
@@ -2164,6 +2276,17 @@ pub struct DurableExecutionRecord {
     /// handled correctly. If provided, Lambda uses this token to detect and handle duplicate
     /// requests within a 15-minute window."
     pub answered_checkpoint: Option<AnsweredCheckpoint>,
+    /// The CALLBACKS this execution has minted, keyed by the id a client addresses each one
+    /// by ([`durable_callbacks`]).
+    ///
+    /// A callback is the wait a handler takes for something outside the execution to finish,
+    /// so it is held for as long as the execution is: what a client signalled it with is part
+    /// of what happened to the execution. Bounded by
+    /// [`durable_callbacks::MAX_EXECUTION_CALLBACKS`].
+    pub callbacks: BTreeMap<String, durable_callbacks::CallbackRecord>,
+    /// The PAUSE, the RESUME and the DELETION a caller has asked of this execution, and the
+    /// instants the clock owes each of those moves at ([`durable_pause`]).
+    pub lifecycle: DurableLifecycle,
 }
 
 impl DurableExecutionRecord {
@@ -2175,21 +2298,21 @@ impl DurableExecutionRecord {
     /// [`EXECUTION_STATUS_TIMED_OUT`] and it ended when that timeout fell due. It would
     /// have been owed at the same instant even if nobody had called.
     pub fn materialize(&mut self, now: SystemTime) {
+        // The pause, the resume and the timeout a paused execution owes, each at the instant
+        // the clock made it due ([`durable_pause`]): they are applied first, because a pause
+        // that fell due takes the execution out of `RUNNING` and a resume that fell due puts
+        // it back, and the rest of this reads the status it is in now.
+        self.materialize_lifecycle(now);
         if self.status != EXECUTION_STATUS_RUNNING {
             return;
         }
+        // Whatever the clock owed the execution's own CALLBACKS first: a callback whose window
+        // closed is closed at the instant it closed, which is before any `ExecutionTimeout`
+        // that fell due afterwards closes the history
+        // ([`DurableExecutionRecord::timeout_callbacks`]).
+        self.timeout_callbacks(now);
         if let Some(due) = self.timeout_due.filter(|due| now >= *due) {
-            self.status = EXECUTION_STATUS_TIMED_OUT.to_string();
-            self.ended = Some(due);
-            self.timeout_due = None;
-            // The history records what happened, so the transition the clock owed is
-            // appended as the event it is, timed at the instant it fell due rather than
-            // at the call that noticed it. `ExecutionTimedOutDetails$Error` is optional
-            // and no in-process runtime here produced an error payload for the
-            // execution, so none is reported.
-            let mut event = self.next_event(EVENT_TYPE_EXECUTION_TIMED_OUT, due);
-            event.execution_timed_out_details = Some(ExecutionTimedOutDetails { error: None });
-            self.history.push(event);
+            self.time_out(due);
         }
     }
 
@@ -2198,16 +2321,28 @@ impl DurableExecutionRecord {
     /// A durable execution is the handle on ONE invocation of a durable function, so the
     /// status it ends in is the one that invocation's run produced: a handler that returned
     /// makes the execution [`EXECUTION_STATUS_SUCCEEDED`] carrying the result it returned,
-    /// and a run that failed — a handler that raised, a run its timeout ended, a run this
-    /// emulator could not make at all — makes it [`EXECUTION_STATUS_FAILED`] carrying the
-    /// error that failure is. Nothing here reports a result or an error the run did not
-    /// produce.
+    /// and a run that failed — a handler that raised, a run this emulator could not make at
+    /// all — makes it [`EXECUTION_STATUS_FAILED`] carrying the error that failure is. Nothing
+    /// here reports a result or an error the run did not produce.
+    ///
+    /// A run a bound of TIME ended ([`DurableOutcome::OutOfTime`]) settles an execution that
+    /// still owes its OWN timeout on nothing: `ExecutionTimeout` is "the maximum time (in
+    /// seconds) that a durable execution can run before timing out. This timeout applies to
+    /// the entire durable execution, not individual function invocations", so the execution
+    /// is still RUNNING until that timeout falls due and then ends
+    /// [`EXECUTION_STATUS_TIMED_OUT`] ([`Self::materialize`]) — the status of an execution
+    /// the service itself ended, which is not the `FAILED` of a handler that raised. An
+    /// execution of a function whose configuration names no timeout is ended by that stop
+    /// like any other failure, because nothing else would ever end it.
     ///
     /// An execution already in a terminal status is NOT moved and nothing is appended: a
     /// caller's `StopDurableExecution` and the timeout the clock owed both end it for good,
     /// and the run of a stopped execution cannot re-open it.
     pub fn settle(&mut self, outcome: &DurableOutcome, now: SystemTime) {
         if self.status != EXECUTION_STATUS_RUNNING {
+            return;
+        }
+        if matches!(outcome, DurableOutcome::OutOfTime(_)) && self.timeout_due.is_some() {
             return;
         }
         // The instant the execution ended, at the resolution every report of it shares
@@ -2232,7 +2367,7 @@ impl DurableExecutionRecord {
                 });
                 self.history.push(event);
             }
-            DurableOutcome::Failed(error) => {
+            DurableOutcome::Failed(error) | DurableOutcome::OutOfTime(error) => {
                 self.status = EXECUTION_STATUS_FAILED.to_string();
                 self.error = Some(error.clone());
                 let mut event = self.next_event(EVENT_TYPE_EXECUTION_FAILED, now);
@@ -2393,6 +2528,16 @@ pub enum DurableOutcome {
     Succeeded(Option<String>),
     /// The run did not produce a result: the error it ended on.
     Failed(ErrorObject),
+    /// The run was ended by a bound of TIME rather than by the handler
+    /// ([`execution::Stop::out_of_time`]): the error that stop was reported as.
+    ///
+    /// It is held apart from [`DurableOutcome::Failed`] because the span one invocation of
+    /// the function was given is not the span its EXECUTION has: `ExecutionTimeout` "applies
+    /// to the entire durable execution, not individual function invocations", so an execution
+    /// that still owes that timeout is ended by it — as the `TIMED_OUT` the clock makes due
+    /// ([`DurableExecutionRecord::materialize`]) — and not by one run of its handler running
+    /// out of time.
+    OutOfTime(ErrorObject),
 }
 
 /// What became of a [`FunctionRecord::start_durable_execution`] call.
@@ -2407,7 +2552,13 @@ pub enum DurableExecutionStart {
     /// The function already held an execution of that name carrying a DIFFERENT payload,
     /// which is the state the modelled `DurableExecutionAlreadyStartedException`
     /// describes. Nothing was stored.
-    NameAlreadyStarted,
+    ///
+    /// The ARN is the EXISTING execution's, which the refusal names so the caller can reach
+    /// the execution already running under the name it asked for. It is absent when the name
+    /// is held by ANOTHER tenant: an execution is one tenant's work, so nothing of it —
+    /// including the ARN it is addressed by — is reported to a caller it does not belong to
+    /// ([`FunctionRecord::start_durable_execution_for_tenant`]).
+    NameAlreadyStarted(Option<String>),
     /// The function already holds [`MAX_DURABLE_EXECUTIONS`], so the start was refused
     /// and nothing was stored.
     LimitExceeded,
@@ -2465,15 +2616,21 @@ pub fn alias_name_message(name: &str) -> String {
     pattern_violation_message("name", name, ALIAS_NAME_PATTERN)
 }
 
-/// The message the READ of an alias refuses with when the function holds no alias of that
-/// name: `ResourceNotFoundException`'s own sentence, naming the alias by the
-/// fully-qualified ARN the request asked about.
+/// The message the READ of an alias refuses with when no alias of that name can be read:
+/// `ResourceNotFoundException`'s own sentence, naming the alias by the fully-qualified ARN
+/// the request asked about.
 ///
 /// `alias_arn` is the function's unqualified ARN qualified by the alias name
-/// ([`FunctionRecord::versioned_arn`]), so the whole sentence is built from the request:
-/// the caller recovers the ARN it asked for by stripping the fixed prefix, which is how
-/// every Lambda resource-shaped refusal states the resource it could not find (compare
-/// the `Function not found: <arn>` [`resolve_function`] builds).
+/// ([`FunctionRecord::versioned_arn`] for a function this store holds, and
+/// [`qualified_arn`] over [`function_arn`] for one it does not), so the whole sentence is
+/// built from the request: the caller recovers the ARN it asked for by stripping the fixed
+/// prefix, which is how every Lambda resource-shaped refusal states the resource it could
+/// not find (compare the `Function not found: <arn>` [`resolve_function`] builds for the
+/// operations whose subject is the function itself).
+///
+/// The READ of an alias answers this for every reason the alias cannot be read — the
+/// function holds no alias of the name, or no such function exists — because the resource
+/// the request addressed is the alias either way.
 ///
 /// Lambda words this absence per operation rather than once for the resource kind, so the
 /// WRITE of an alias states the same ARN after its own prefix
@@ -2825,7 +2982,7 @@ pub use event_source_mapping::{
     event_source_mapping_transition_reason, event_source_vendor, is_kafka_source, is_shard_source,
     is_stream_source, metrics_config_refusal, mint_event_source_mapping_uuid, names_event_source,
     queue_visibility_refusal, queue_visibility_timeout_seconds, scaling_config_sets_no_limit,
-    supports_at_timestamp,
+    supports_at_timestamp, supports_starting_position, unsupported_starting_position_message,
     DEFAULT_BATCHING_WINDOW_SECONDS,
     DEFAULT_BATCH_SIZE_QUEUE, DEFAULT_BATCH_SIZE_STREAM, DEFAULT_PARALLELIZATION_FACTOR,
     DYNAMODB_STREAM_SEGMENT, EVENT_SOURCE_MAPPING_DELETE_DELAY,
@@ -2839,7 +2996,8 @@ pub use event_source_mapping::{
     EVENT_SOURCE_RESOURCE_TABLE, EVENT_SOURCE_RESOURCE_VPC_CONNECTION,
     EVENT_SOURCE_VENDOR_DOCUMENT_DB, EVENT_SOURCE_VENDOR_DYNAMODB, EVENT_SOURCE_VENDOR_KAFKA,
     EVENT_SOURCE_VENDOR_KINESIS, EVENT_SOURCE_VENDOR_MQ, EVENT_SOURCE_VENDOR_QUEUE,
-    INFINITE_RETENTION, LAST_PROCESSING_RESULT_CONNECTION_ERROR,
+    INFINITE_RETENTION, LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED,
+    LAST_PROCESSING_RESULT_CONNECTION_ERROR,
     LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED,
     LAST_PROCESSING_RESULT_NO_RECORDS, LAST_PROCESSING_RESULT_OK,
     MAX_EVENT_SOURCE_MAPPINGS, MAX_EVENT_SOURCE_MAPPING_PAGE_SIZE,
@@ -2867,6 +3025,23 @@ pub use event_source_request::{
 /// that asks ANOTHER service: see the module's own header.
 pub mod event_source_queue_probe;
 pub use event_source_queue_probe::absent_queue_event_source_refusal;
+
+/// WHICH stream of WHICH table a DynamoDB `EventSourceArn` names lives in
+/// [`event_source_stream_resolution`], beside the readings above: it is the one reading of that
+/// value's two halves, which the member's own reading of what names an event source at all is
+/// written on — see the module's own header.
+pub mod event_source_stream_resolution;
+pub use event_source_stream_resolution::{names_one_table_stream, table_stream_named};
+
+/// Whether the customer managed key such a mapping's FILTER CRITERIA would be sealed under
+/// lets this service open them again lives in [`filter_criteria_key`], apart from the readings
+/// above for the same reason the queue probe is: it asks the service that owns keys. The create
+/// and the update share it, so neither accepts a key the other would refuse — see the module's
+/// own header.
+pub mod filter_criteria_key;
+pub use filter_criteria_key::{
+    filter_criteria_key_denial, regional_service_principal, FILTER_CRITERIA_KEY_DENIED_MESSAGE,
+};
 
 /// WHICH destinations such a mapping may hand a record of a failed batch to lives in
 /// [`event_source_mapping_destination`], beside the slice above, and is re-exported here for
@@ -4117,116 +4292,6 @@ pub fn mint_revision_id() -> String {
     ::uuid::Uuid::new_v4().to_string()
 }
 
-/// AWS's published Lambda quota for environment variables: 4 KB for all of a function's
-/// environment variables combined.
-pub const MAX_ENVIRONMENT_BYTES: usize = 4 * 1024;
-
-/// The environment variable names Lambda sets itself and will not let a function's
-/// configuration set.
-///
-/// The Lambda Developer Guide's "Use Lambda environment variables" lists these as the
-/// RESERVED runtime environment variables: "Lambda reserves [them] … you cannot set these
-/// keys in your function's configuration." The variables the runtime sets that the guide
-/// does NOT reserve (`TZ`, `LANG`, `PATH`, `LD_LIBRARY_PATH`,
-/// `AWS_XRAY_CONTEXT_MISSING`, the X-Ray daemon address and port) are deliberately absent:
-/// a function may set those, and the run's own environment applies its value
-/// (`crate::state::execution`). A request naming a reserved key is refused whole, so the
-/// function keeps the environment it had.
-const RESERVED_ENVIRONMENT_KEYS: &[&str] = &[
-    "AWS_ACCESS_KEY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_DEFAULT_REGION",
-    "AWS_EXECUTION_ENV",
-    "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
-    "AWS_LAMBDA_FUNCTION_NAME",
-    "AWS_LAMBDA_FUNCTION_VERSION",
-    "AWS_LAMBDA_INITIALIZATION_TYPE",
-    "AWS_LAMBDA_LOG_GROUP_NAME",
-    "AWS_LAMBDA_LOG_STREAM_NAME",
-    "AWS_LAMBDA_RUNTIME_API",
-    "AWS_REGION",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SECRET_KEY",
-    "AWS_SESSION_TOKEN",
-    "LAMBDA_RUNTIME_DIR",
-    "LAMBDA_TASK_ROOT",
-    "_HANDLER",
-    "_X_AMZN_TRACE_ID",
-];
-
-/// What the environment budget is measured on: the variables as ONE serialized JSON
-/// object, which is the string AWS's refusal reports it measured.
-///
-/// The quota is on the set rather than on any one variable, so what counts is the whole
-/// mapping as it travels — every key, every value and the punctuation that separates them
-/// — and not the bare key and value bytes, which would admit a set AWS refuses. Written
-/// through `serde_json`, so a character a JSON string cannot hold literally contributes
-/// the bytes of its escape, exactly as it does on the wire.
-#[must_use]
-pub fn measured_environment(variables: &BTreeMap<String, String>) -> String {
-    ::serde_json::to_string(variables).unwrap_or_default()
-}
-
-/// The refusal a set of environment variables past [`MAX_ENVIRONMENT_BYTES`] gets.
-///
-/// Fixed text, with the string the quota was measured on as its one variable part, which
-/// is what tells a caller what was counted.
-#[must_use]
-pub fn environment_too_large_message(measured: &str) -> String {
-    format!(
-        "Lambda was unable to configure your environment variables because the environment \
-         variables you have provided exceeded the 4KB limit. String measured: {measured}"
-    )
-}
-
-/// The refusal a set of environment variables naming a key Lambda reserves gets.
-///
-/// Fixed text, with the reserved keys the REQUEST used as its one variable part — which is
-/// what tells a caller which of its own variables to drop. Listed in the order
-/// [`RESERVED_ENVIRONMENT_KEYS`] states, so one request is refused one way.
-#[must_use]
-pub fn reserved_environment_keys_message(reserved: &[&str]) -> String {
-    format!(
-        "Lambda was unable to configure your environment variables because the environment \
-         variables you have provided contains reserved keys that are currently not supported \
-         for modification. Reserved keys used in this request: {}",
-        reserved.join(", ")
-    )
-}
-
-/// The environment variables an `Environment` member asks a function to hold, ordered so
-/// a read reports them deterministically.
-///
-/// `Err` carries the message of the refusal, in the words AWS gives each: the set names a
-/// key Lambda reserves for the runtime, or it is larger than the documented quota. Both
-/// state what Lambda could not do and then the part of the REQUEST that stopped it — the
-/// reserved keys the request used, and the whole set as it was measured — so a caller can
-/// see which of its own variables to change. Every operation that accepts an `Environment`
-/// applies the same two rules, so the check lives here rather than once per operation.
-pub fn environment_variables(
-    environment: Option<&Environment>,
-) -> Result<BTreeMap<String, String>, String> {
-    let variables: BTreeMap<String, String> = environment
-        .and_then(|environment| environment.variables.clone())
-        .map(|variables| variables.into_iter().collect())
-        .unwrap_or_default();
-    // The reserved keys are checked FIRST: a request naming one is refused for the key
-    // whatever the set's size, because the key is what the caller has to drop.
-    let reserved: Vec<&str> = RESERVED_ENVIRONMENT_KEYS
-        .iter()
-        .copied()
-        .filter(|key| variables.contains_key(*key))
-        .collect();
-    if !reserved.is_empty() {
-        return Err(reserved_environment_keys_message(&reserved));
-    }
-    let measured = measured_environment(&variables);
-    if measured.len() > MAX_ENVIRONMENT_BYTES {
-        return Err(environment_too_large_message(&measured));
-    }
-    Ok(variables)
-}
-
 /// A `FunctionName` the wire accepted, split into the parts that identify a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionReference {
@@ -4747,6 +4812,11 @@ pub fn resolve_layer_version_ref<'a>(
 pub mod layer_store;
 pub use layer_store::*;
 
+/// The layer versions LAMBDA ITSELF publishes into every Region, and the public parameter
+/// names each is advertised under; see the module's own header.
+pub mod published_layers;
+pub use published_layers::*;
+
 #[cfg(test)]
 mod tests;
 
@@ -4817,8 +4887,18 @@ pub use code_signing::{
     CODE_SIGNING_POLICY_ENFORCE, CODE_SIGNING_UNSUPPORTED_FOR_IMAGE_MESSAGE,
 };
 
+/// The AMAZON COGNITO IDENTITY an invocation was made by, resolved off the credential it was
+/// signed with — what the runtime reports in `context.identity`; see the module's own header.
+pub mod caller_cognito_identity;
+pub use caller_cognito_identity::{caller_cognito_identity, InvocationIdentity};
+
 /// WHICH values a member whose `@pattern` alternates whole-value branches admits — the "an
 /// ARN, or nothing at all" members no request boundary judges as a whole value; see the
 /// module's own header.
 mod arn_member_form;
 pub use arn_member_form::{arn_or_empty_refusal, is_arn_or_empty, ARN_OR_EMPTY_PATTERN};
+
+/// The rules an `Environment` a request carries is judged by — the shape of each variable's
+/// name, the names Lambda reserves and the published size quota; see the module's own header.
+mod environment_rules;
+pub use environment_rules::*;

@@ -202,8 +202,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The request addresses ONE existing policy — the new version is a
         // version OF it — so the only `Id` with nothing to add a version to is
-        // one the store holds no policy record under, refused through the ONE
-        // place this service words a traffic policy it does not hold. A policy
+        // one the store holds no policy record under. That is reported by the
+        // refusal's IDENTITY ALONE — the `Error` element carries `Type` and
+        // `Code` and no `Message` child — which `no_such_traffic_policy` is the
+        // one place to word, for this path as for every other operation
+        // addressed at a policy id nothing minted. A policy
         // whose versions have all been flagged by a delete is still a policy
         // record: "Route 53 never fully deletes the traffic policy … if you
         // retain the ID of the policy", so its id keeps resolving and the

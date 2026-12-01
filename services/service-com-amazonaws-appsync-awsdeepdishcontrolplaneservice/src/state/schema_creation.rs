@@ -15,6 +15,11 @@
 //! afterwards. A document the GraphQL type system cannot hold together settles to
 //! `FAILED`, carrying the reason as the status detail — the work is done on the
 //! document the call carried, never on anything the response needs.
+//!
+//! Every state is reported WITH the detail that goes with it, the one an API no creation
+//! has ever run for included: the status and "Detailed information about the status of the
+//! schema creation operation" are the two members of one report, so neither is answered
+//! without the other.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -52,20 +57,53 @@ pub const SCHEMA_NOT_APPLICABLE: &str = "NOT_APPLICABLE";
 pub const SCHEMA_PROCESSING_DETAIL: &str =
     "The schema creation is scheduled and has not been performed yet.";
 
-/// The `details` that goes with [`SCHEMA_SUCCESS`], for a creation that installed
-/// `type_count` types.
+/// The FIXED text of the `details` that goes with [`SCHEMA_NOT_APPLICABLE`]: the id of the
+/// API the report was asked about follows it ([`schema_not_applicable_detail`]).
+///
+/// RECORDED behaviour supplies this sentence, and it reports the ABSENCE of a creation in
+/// flight — that no schema creation is ongoing in the API — rather than claiming none has
+/// ever been performed for it, a claim the service does not make.
+pub const SCHEMA_NOT_APPLICABLE_DETAIL_PREFIX: &str =
+    "No schema creation is ongoing in GraphQL API ";
+
+/// The `details` that goes with [`SCHEMA_NOT_APPLICABLE`], for the API `api_id`.
+///
+/// `GetSchemaCreationStatus` reports "Detailed information about the status of the schema
+/// creation operation" BESIDE the status, for every state that status can be in: the state
+/// an API no creation has ever run for is in is detailed too rather than answered with the
+/// member missing, and what there is to detail about it is that no creation is ongoing in
+/// THAT API — so a client that reads the detail beside the status is told which API has no
+/// schema-creation activity instead of finding nothing there, or a sentence that holds for
+/// every API alike.
+///
+/// The API id is the one variable part, and it is the API the call addressed: the report is
+/// about one API's schema, so the detail names it rather than being a constant
+/// ([`SCHEMA_NOT_APPLICABLE_DETAIL_PREFIX`] is all of it that is fixed).
+pub fn schema_not_applicable_detail(api_id: &str) -> String {
+    format!("{SCHEMA_NOT_APPLICABLE_DETAIL_PREFIX}{api_id}")
+}
+
+/// The `details` that goes with [`SCHEMA_SUCCESS`], for a creation whose document states
+/// `definitions` definitions.
 ///
 /// The member is "Detailed information about the status of the schema creation
-/// operation", and what a creation that succeeded has to detail is the type system it
-/// installed: the sentence states HOW MANY types the document the creation carried
-/// defines, so a caller that reports or gates on how much of its document was accepted
+/// operation", and what a creation that succeeded has to detail is the schema it
+/// installed: the sentence states HOW MANY definitions the document the creation compiled
+/// states, so a caller that reports or gates on how much of its document was accepted
 /// reads that number off the schema it submitted rather than off a constant sentence.
+///
+/// RECORDED behaviour is what the count is over: the DEFINITIONS the document states
+/// rather than the types it declares. A document of one type definition is detailed as one,
+/// and a document that also binds its root operation types in a `schema` definition — a
+/// definition that declares no type — is detailed as one more than the types it declares.
+/// So every definition the document states is counted once, and nothing the service
+/// contributes to a schema is.
 ///
 /// The count is the only variable part: the noun is not inflected for it, because the
 /// sentence recorded behaviour supplies carries the plural form and the service states no
 /// rule that would change it with the number.
-pub fn schema_success_detail(type_count: usize) -> String {
-    format!("Successfully created schema with {type_count} types.")
+pub fn schema_success_detail(definitions: usize) -> String {
+    format!("Successfully created schema with {definitions} types.")
 }
 
 /// How long after a `StartSchemaCreation` the creation it scheduled comes due.
@@ -84,9 +122,16 @@ pub const SCHEMA_CREATION_SPAN: Duration = Duration::from_secs(3);
 /// without reading anything of a later request.
 #[derive(Debug, Clone)]
 pub enum SchemaCreationOutcome {
-    /// The document defines a type system; these are the types it declares, keyed as
-    /// every type operation addresses one — by name within its API.
-    Created(BTreeMap<String, TypeRecord>),
+    /// The document defines a type system the API can hold.
+    Created {
+        /// The types the document declares, keyed as every type operation addresses one —
+        /// by name within its API. These are the API's types: `GetType` and `ListTypes`
+        /// report exactly them.
+        types: BTreeMap<String, TypeRecord>,
+        /// How many definitions the document states, which is what the creation's own
+        /// detail is counted over ([`schema_success_detail`]).
+        definitions: usize,
+    },
     /// The document defines no type system, for this reason.
     Failed(String),
 }
@@ -181,11 +226,11 @@ impl GraphqlApiRecord {
             schema.outcome.take()
         });
         let (status, details) = match outcome {
-            Some(SchemaCreationOutcome::Created(types)) => {
-                // Counted off the type system this creation installs — the types its
-                // document defines — so the detail reports the schema that was created
-                // rather than a sentence that holds for every one.
-                let detail = schema_success_detail(types.len());
+            Some(SchemaCreationOutcome::Created { types, definitions }) => {
+                // Counted off the document this creation compiled — every definition it
+                // states ([`schema_success_detail`]) — so the detail reports the schema
+                // that was created rather than a sentence that holds for every one.
+                let detail = schema_success_detail(definitions);
                 self.types = types;
                 // The document is the WHOLE type system of this API, so nothing a merge
                 // installed on it is held any longer either: a Merged API's contributions
@@ -211,12 +256,18 @@ impl GraphqlApiRecord {
     /// The `SchemaStatus` of this API's schema and the detail that goes with it, as
     /// `GetSchemaCreationStatus` reports them.
     ///
-    /// An API no schema creation has ever run for is in [`SCHEMA_NOT_APPLICABLE`] and
-    /// has no detail to report: there is no creation to detail.
+    /// BOTH are reported for every state: the detail is what the status it goes with
+    /// means, so an API no schema creation has ever run for — which is in
+    /// [`SCHEMA_NOT_APPLICABLE`] — carries the detail of having no creation ongoing in it,
+    /// named by its own id ([`schema_not_applicable_detail`]), rather than leaving the
+    /// member out, and a creation that ran carries the detail IT stored.
     pub fn schema_creation_status(&self) -> (String, Option<String>) {
         match self.schema.as_ref() {
             Some(schema) => (schema.status.clone(), Some(schema.details.clone())),
-            None => (SCHEMA_NOT_APPLICABLE.to_string(), None),
+            None => (
+                SCHEMA_NOT_APPLICABLE.to_string(),
+                Some(schema_not_applicable_detail(&self.api_id)),
+            ),
         }
     }
 }

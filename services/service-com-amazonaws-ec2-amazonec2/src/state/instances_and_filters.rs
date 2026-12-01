@@ -9,6 +9,42 @@
 
 use super::*;
 
+/// The lowest identifier the FIRST instance of an account can be allocated.
+///
+/// An EC2 instance identifier is 64 bits wide (the long id form carries 17 hexadecimal
+/// digits for it, [`LONG_RESOURCE_ID_DIGITS`]), and the first one an account is allocated is
+/// drawn between this floor and [`FIRST_INSTANCE_IDENTIFIER_CEILING`]: high enough that the
+/// digits of the id it prints as carry no hint of being the account's first, and low enough
+/// that the identifiers drawn above it ([`MAX_INSTANCE_IDENTIFIER_STEP`]) have room left for
+/// orders of magnitude more instances than [`MAX_STORED_INSTANCES`].
+const FIRST_INSTANCE_IDENTIFIER_FLOOR: u64 = 1 << 60;
+
+/// One past the highest identifier the FIRST instance of an account can be allocated; see
+/// [`FIRST_INSTANCE_IDENTIFIER_FLOOR`].
+const FIRST_INSTANCE_IDENTIFIER_CEILING: u64 = 1 << 62;
+
+/// How far above the highest identifier already issued the next one can be drawn.
+///
+/// The gap is what makes an identifier unguessable from the one before it, and the ceiling on
+/// it is what keeps the space from being spent: the identifiers above
+/// [`FIRST_INSTANCE_IDENTIFIER_CEILING`] hold millions of steps this wide, which is far more
+/// instance ids than one run of this emulator allocates.
+const MAX_INSTANCE_IDENTIFIER_STEP: u64 = 1 << 40;
+
+/// A value drawn from `0..bound`, from the host's own randomness — the source the key
+/// material this service generates is drawn from as well.
+///
+/// A host that will not hand out randomness leaves the draw at the bottom of the range
+/// rather than failing the call that asked for an id: an identifier is unique because it is
+/// drawn ABOVE every one already issued, which holds however the draw came out.
+fn drawn_below(bound: u64) -> u64 {
+    let mut bytes = [0_u8; 8];
+    if ::aws_lc_rs::rand::fill(&mut bytes).is_err() {
+        return 0;
+    }
+    u64::from_be_bytes(bytes) % bound.max(1)
+}
+
 impl InstanceRecord {
     /// The state the clock owes an instance that has just reached `state`, or `None` when
     /// `state` is the end of the move it was making.
@@ -64,14 +100,46 @@ impl ComAmazonawsEc2Amazonec2State {
 
     /// A fresh, unused `i-` instance id.
     ///
-    /// The long form every instance id EC2 issues takes: `i-` and 17 lowercase
-    /// hexadecimal digits of a counter that starts at one, so the id is never the null
-    /// id and its leading digit is `0` — one of the two forms
-    /// [`instance_id_is_well_formed`] reads, which is what lets an id outside them be
-    /// answered as malformed rather than looked up.
+    /// The long form every instance id EC2 issues takes: `i-` and 17 lowercase hexadecimal
+    /// digits of the identifier the instance is allocated. A 64-bit identifier never fills
+    /// the seventeenth digit, so the leading digit is `0` and the id is never the null id —
+    /// one of the two forms [`instance_id_is_well_formed`] reads, which is what lets an id
+    /// outside them be answered as malformed rather than looked up.
+    ///
+    /// The identifier is DRAWN from that space, not counted up from one. EC2 allocates a
+    /// resource identifier UNPREDICTABLY, so a value a caller writes down for itself names no
+    /// resource of the account: an operation handed an id nothing was allocated answers the
+    /// refusal for a resource it does not hold, rather than the refusal that belongs to some
+    /// live resource an id counted from one would have landed on. Every draw lands ABOVE each
+    /// identifier already issued ([`ComAmazonawsEc2Amazonec2State::issued_instance_identifiers`]),
+    /// so no instance can be handed an id another already holds and launch order is still id
+    /// order — the order `DescribeInstances` reports and pages over.
     pub fn mint_instance_id(&mut self) -> String {
-        self.next_instance += 1;
-        format!("i-{:017x}", self.next_instance)
+        let identifier = self.drawn_instance_identifier();
+        self.issued_instance_identifiers.insert(identifier);
+        format!("i-{identifier:017x}")
+    }
+
+    /// The identifier the next instance of the account is allocated: a value drawn above
+    /// every identifier already issued, so it is both unpredictable and unused.
+    ///
+    /// The arithmetic cannot leave the space: the first identifier is drawn below
+    /// [`FIRST_INSTANCE_IDENTIFIER_CEILING`], each later one climbs by at most
+    /// [`MAX_INSTANCE_IDENTIFIER_STEP`], and the store admits at most
+    /// [`MAX_STORED_INSTANCES`] instances to draw for — a highest identifier far below the
+    /// top of the 64-bit space. The add is written saturating all the same, so no draw here
+    /// can overflow whatever those ceilings become.
+    fn drawn_instance_identifier(&self) -> u64 {
+        let Some(highest) = self.issued_instance_identifiers.last().copied() else {
+            // The FIRST identifier of the account is drawn high in the space, so neither it
+            // nor the ones that climb from it reads as a position in a sequence, and far
+            // enough below the top of the space to leave room for the climb.
+            return FIRST_INSTANCE_IDENTIFIER_FLOOR
+                + drawn_below(FIRST_INSTANCE_IDENTIFIER_CEILING - FIRST_INSTANCE_IDENTIFIER_FLOOR);
+        };
+        // The step is drawn from the identifiers just above the highest one, which is what
+        // keeps the digits of an id unguessable from the id before it.
+        highest.saturating_add(1 + drawn_below(MAX_INSTANCE_IDENTIFIER_STEP))
     }
 
     /// The next unused primary private IPv4 address, or `None` when the search is
@@ -316,6 +384,11 @@ impl ComAmazonawsEc2Amazonec2State {
                     at,
                 );
             }
+            // The same event in the history of the EC2 Fleet that placed this instance, if one
+            // did: an EC2 Fleet names the instances it placed itself, so the event is recorded
+            // for the instance rather than for a Spot request it may not have been placed
+            // through. One idempotent termination still records one event.
+            self.record_fleet_instance_event(instance_id, EVENT_SUB_TYPE_TERMINATED, at);
             // An instance on its way out no longer runs in the Capacity Reservation it was
             // launched into, so that capacity is available again. Written on the SAME
             // idempotent arm as the move itself, so a second termination cannot give the
@@ -503,6 +576,9 @@ impl ComAmazonawsEc2Amazonec2State {
     /// service's private DNS name out of `pendingVerification`
     /// ([`Self::materialize_due_private_dns_name_verifications`]).
     ///
+    /// So is a `pending` network interface a create minted reaching `available`, the clock
+    /// bringing it up whether or not anybody called again.
+    ///
     /// So is the public IPv4 address Amazon maps to a RUNNING instance: the address is
     /// released at the instant a stop completes and a fresh one assigned at the instant a
     /// start does ([`crate::state::instance_mapped_public_ipv4`]).
@@ -543,15 +619,29 @@ impl ComAmazonawsEc2Amazonec2State {
         // this walk because each reaches the account's interfaces as well as the instance.
         let mut stopped: Vec<String> = Vec::new();
         let mut started: Vec<String> = Vec::new();
+        // Every move this sweep APPLIED: recorded after the walk below, for the publications
+        // that report those moves ([`crate::state::AppliedInstanceMove`]).
+        let mut applied: Vec<(String, InstanceStateName, Instant)> = Vec::new();
         for instance in self.instances.values_mut() {
-            let due = instance
+            // EVERY move the clock has already made due, in the order they fell due: a chain
+            // whose whole span has passed (`shutting-down` -> `terminated`) is applied in ONE
+            // sweep, so a reader is told where the instance IS and not where it was one move
+            // ago, and the event of each of those moves finds the move recorded. The walk is
+            // bounded by the chain itself: [`InstanceRecord::state_after`] gives `terminated`
+            // no successor, so at most the two moves of one chain are applied here, and a move
+            // still in its span ends it.
+            while let Some((state, due_at, reason)) = instance
                 .pending_transition
                 .as_ref()
                 .filter(|pending| now >= pending.due_at)
-                .map(|pending| (pending.to, pending.due_at, pending.reason.clone()));
-            if let Some((state, due_at, reason)) = due {
+                .map(|pending| (pending.to, pending.due_at, pending.reason.clone()))
+            {
                 instance.state = state;
                 instance.pending_transition = None;
+                // The state the instance ENTERED, recorded so the event that move is
+                // published as reports a move this store really made, whatever the instance
+                // does next.
+                applied.push((instance.instance_id.clone(), state, due_at));
                 // The reason the move was made FOR, where the move carried one: it is the
                 // reason for the transition that has just happened, so it is recorded as that
                 // transition is applied rather than while the instance was still on its way.
@@ -596,6 +686,11 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         for address in released {
             self.release_private_ip(&address);
+        }
+        // The moves this sweep made, recorded for the events they are published as: the walk
+        // above held this store's instances, so they are written once it has let go of them.
+        for (instance_id, state, due_at) in applied {
+            self.record_applied_instance_move(&instance_id, state, due_at);
         }
         // "The public IPv4 address is released when you stop… your instance" and a new one is
         // assigned when it starts again (the EC2 User Guide's "Public IPv4 addresses"): both
@@ -716,30 +811,6 @@ impl ComAmazonawsEc2Amazonec2State {
         for prefix_list_id in deleted {
             self.remove_managed_prefix_list(&prefix_list_id);
         }
-        // A permission granted over a network interface is recorded `pending` and reaches
-        // `granted` at its due instant, whether or not anybody called — the permission
-        // counterpart of the moves above.
-        let network_interface_permissions = &mut self.network_interface_permissions;
-        self.network_interface_permission_granted_at
-            .retain(|network_interface_permission_id, due_at| {
-                if now < *due_at {
-                    return true;
-                }
-                if let Some(permission) =
-                    network_interface_permissions.get_mut(network_interface_permission_id)
-                {
-                    if let Some(state) = permission.permission_state.as_mut() {
-                        if state.state.as_deref()
-                            == Some(NETWORK_INTERFACE_PERMISSION_STATE_PENDING)
-                        {
-                            state.state =
-                                Some(NETWORK_INTERFACE_PERMISSION_STATE_GRANTED.to_string());
-                        }
-                    }
-                }
-                // The move is applied once; nothing is owed on this permission any more.
-                false
-            });
         // The two moves an IAM instance profile association owes the clock: `associating` ->
         // `associated`, and the REMOVAL of one whose disassociation has been started.
         self.settle_due_iam_instance_profile_associations(now);
@@ -1042,6 +1113,11 @@ impl ComAmazonawsEc2Amazonec2State {
         // the same contract as its creation above, on the same clock, and it synchronizes the
         // version the modification left it configured for.
         self.materialize_due_ipam_prefix_list_resolver_target_modifications(now);
+        // A target `DeleteIpamPrefixListResolverTarget` answered as `delete-in-progress` reaches
+        // `delete-complete` once its due instant has passed, whether or not anybody called —
+        // the other end of the same target's life, owed and applied exactly as its creation and
+        // its modification are above.
+        self.materialize_due_ipam_prefix_list_resolver_target_deletions(now);
         // A resource discovery `CreateIpamResourceDiscovery` answered as `create-in-progress`
         // reaches `create-complete` once its due instant has passed, whether or not anybody
         // called — the same contract as the scope above. The DEFAULT discovery of an IPAM is
@@ -1060,6 +1136,16 @@ impl ComAmazonawsEc2Amazonec2State {
                 // The transition is applied once; nothing is owed on this discovery any more.
                 false
             });
+        // A resource discovery a `ModifyIpamResourceDiscovery` answered as
+        // `modify-in-progress` reaches `modify-complete` once its due instant has passed,
+        // whether or not anybody called — the same contract as its creation above, on the same
+        // clock, and the discovery's counterpart of the IPAM's own modification move.
+        self.materialize_due_ipam_resource_discovery_modifications(now);
+        // A resource discovery `DeleteIpamResourceDiscovery` answered as `delete-in-progress`
+        // reaches `delete-complete` once its due instant has passed, whether or not anybody
+        // called — the other end of the same discovery's life, owed and applied exactly as its
+        // creation is above.
+        self.materialize_due_ipam_resource_discovery_deletions(now);
         // A resource discovery association `AssociateIpamResourceDiscovery` answered as
         // `associate-in-progress` reaches `associate-complete` once its due instant has
         // passed, whether or not anybody called — the same contract as the scope above. The
@@ -1083,6 +1169,13 @@ impl ComAmazonawsEc2Amazonec2State {
                 // more.
                 false
             });
+        // An association a `DisassociateIpamResourceDiscovery` left `disassociate-in-progress`
+        // is GONE once the instant that call recorded for it has passed, whether or not
+        // anybody called again — the other end of the same association's life, owed and
+        // applied on the same clock as the move above, and a REMOVAL for the reason
+        // `begin_ipam_resource_discovery_disassociation` gives: a disassociated association
+        // links nothing, so it is not left behind for a describe to report.
+        self.materialize_due_ipam_resource_discovery_disassociations(now);
         // A Verified Access endpoint `CreateVerifiedAccessEndpoint` answered as `pending`
         // reaches `active` once its due instant has passed, whether or not anybody called —
         // the same contract as a `pending` VPC's move above, and the reason the endpoint's
@@ -1114,7 +1207,23 @@ impl ComAmazonawsEc2Amazonec2State {
         // A VPC BPA exclusion `CreateVpcBlockPublicAccessExclusion` answered as
         // `create-in-progress` reaches `create-complete` once its due instant has passed,
         // whether or not anybody called — the same contract as a `pending` VPC's move
-        // above.
+        // above. An exclusion a `DeleteVpcBlockPublicAccessExclusion` left
+        // `delete-in-progress` reaches `delete-complete` on the same terms, which is the END
+        // of the exclusion: its record leaves the store then rather than being left behind
+        // for a describe to report an exclusion that exempts nothing.
+        let deleted: Vec<String> = self
+            .vpc_block_public_access_exclusions
+            .iter()
+            .filter(|(_, record)| {
+                record.pending.as_ref().is_some_and(|pending| {
+                    now >= pending.due_at && pending.to == VPC_BPA_EXCLUSION_STATE_DELETE_COMPLETE
+                })
+            })
+            .map(|(exclusion_id, _)| exclusion_id.clone())
+            .collect();
+        for exclusion_id in deleted {
+            self.remove_vpc_block_public_access_exclusion(&exclusion_id);
+        }
         for record in self.vpc_block_public_access_exclusions.values_mut() {
             let due = record
                 .pending
@@ -1470,36 +1579,90 @@ impl ComAmazonawsEc2Amazonec2State {
             }
         });
         // The end of a Network Access Scope analysis `StartNetworkInsightsAccessScopeAnalysis`
-        // answered as `running`: at its due instant the analysis reaches the terminal
-        // `AnalysisStatus` the start recorded for it, whether or not anybody called again —
-        // the same contract as a `pending` VPC's move above.
-        for record in self.network_insights_access_scope_analyses.values_mut() {
-            let Some(pending) = record
-                .pending
-                .as_ref()
-                .filter(|pending| now >= pending.due_at)
-                .cloned()
+        // answered as `running`: at its due instant the analysis is RUN against the stored
+        // network and reaches the terminal `AnalysisStatus` the start recorded for it,
+        // whether or not anybody called again — the same contract as a `pending` VPC's move
+        // above. The analyses due are collected first because analyzing one borrows the
+        // network interfaces, groups, ACLs and routes it reads — and at most
+        // [`MAX_SCOPE_ANALYSES_PER_CLOCK_PASS`] of them are run in ONE pass, so the work this
+        // call does is bounded whatever the store holds: an analysis left over is still due
+        // and is run by the next pass, which is the same answer a caller would have got had
+        // it called then.
+        let due_scope_analyses: Vec<(String, String, String)> = self
+            .network_insights_access_scope_analyses
+            .iter()
+            .filter_map(|(analysis_id, record)| {
+                record
+                    .pending
+                    .as_ref()
+                    .filter(|pending| now >= pending.due_at)?;
+                Some((
+                    analysis_id.clone(),
+                    record
+                        .view
+                        .network_insights_access_scope_id
+                        .clone()
+                        .unwrap_or_default(),
+                    // The Region the analysis was started in, which its own ARN names: that
+                    // is where a prefix list a security group rule names is read from.
+                    crate::state::reachability_trace::path_region(
+                        record
+                            .view
+                            .network_insights_access_scope_analysis_arn
+                            .as_deref(),
+                    ),
+                ))
+            })
+            .take(MAX_SCOPE_ANALYSES_PER_CLOCK_PASS)
+            .collect();
+        for (analysis_id, scope_id, region) in due_scope_analyses {
+            // The findings are read off the network as it stands at the due instant — the
+            // interfaces, security groups, network ACLs and routes each candidate path runs
+            // through — so an analysis reports what the stored network admits.
+            let outcome =
+                self.analyze_network_insights_access_scope(&scope_id, &analysis_id, &region);
+            let Some(record) = self
+                .network_insights_access_scope_analyses
+                .get_mut(&analysis_id)
             else {
+                continue;
+            };
+            let Some(pending) = record.pending.take() else {
                 continue;
             };
             record.view.status = Some(pending.to.to_string());
             // "The analysis end date" (`NetworkInsightsAccessScopeAnalysis$EndDate`): the
             // analysis ended when the move fell due, not when somebody next asked about it.
             record.view.end_date = Some(system_time_to_date_time(pending.at));
-            record.view.status_message = Some(ANALYSIS_UNSUPPORTED_STATUS_MESSAGE.to_string());
+            // "The status message": this analysis produced a result, so there is no failure
+            // to report; "the warning message" says so when the report is PARTIAL.
+            record.view.status_message = None;
+            record.view.warning_message = outcome
+                .partial
+                .then(|| ACCESS_SCOPE_ANALYSIS_PARTIAL_WARNING.to_string());
             // "Indicates whether there are findings"
-            // (`NetworkInsightsAccessScopeAnalysis$FindingsFound`): nothing analyzed this
-            // scope, so whether it has findings was never determined — which is exactly
-            // what the `FindingsFound` catalog's `unknown` member says. `AnalyzedEniCount`
-            // stays absent for the same reason: no network interface was analyzed.
-            record.view.findings_found = Some(FINDINGS_FOUND_UNKNOWN.to_string());
-            record.pending = None;
+            // (`NetworkInsightsAccessScopeAnalysis$FindingsFound`), answered by what the
+            // analysis found, with "the number of network interfaces analyzed" beside it.
+            record.view.findings_found = Some(
+                if outcome.findings.is_empty() {
+                    FINDINGS_FOUND_FALSE
+                } else {
+                    FINDINGS_FOUND_TRUE
+                }
+                .to_string(),
+            );
+            record.view.analyzed_eni_count = Some(outcome.analyzed_eni_count);
+            record.findings = outcome.findings;
         }
         // The end of a path analysis `StartNetworkInsightsAnalysis` answered as `running`,
         // on the same contract as the access scope analysis above: at its due instant the
         // analysis reaches its terminal `AnalysisStatus`, whether or not anybody called
         // again. The analyses due are collected first because reading the VERDICT of one
-        // borrows the networks it traces.
+        // borrows the networks it traces — and, exactly as for the access scope analyses
+        // above, at most [`MAX_SCOPE_ANALYSES_PER_CLOCK_PASS`] of them are traced in ONE
+        // pass, so the work this call does is bounded whatever the store holds: an analysis
+        // left over is still due and is run by the next pass, which is the same answer a
+        // caller would have got had it called then.
         let due_analyses: Vec<(String, &'static str, String)> = self
             .network_insights_analyses
             .iter()
@@ -1515,6 +1678,7 @@ impl ComAmazonawsEc2Amazonec2State {
                         .unwrap_or_default(),
                 ))
             })
+            .take(MAX_SCOPE_ANALYSES_PER_CLOCK_PASS)
             .collect();
         for (analysis_id, owed, path_id) in due_analyses {
             // The verdict is read off the network as it stands at the due instant — the
@@ -1594,6 +1758,14 @@ impl ComAmazonawsEc2Amazonec2State {
         // [`Self::begin_ipam_scope_deletion`] gives: a deleted scope is one
         // `DescribeIpamScopes` reports as not existing.
         self.materialize_due_ipam_scope_deletions(now);
+        // A verification token a `DeleteIpamExternalResourceVerificationToken` answered as
+        // `delete-in-progress` was GONE at the instant that call recorded for it, whether or not
+        // anybody called again — removed rather than parked in a terminal state for the reason
+        // [`Self::begin_ipam_verification_token_deletion`] gives. And a token whose `NotAfter`
+        // has passed was `expired` at that instant, on the WALL clock the member names, whether
+        // or not anybody called.
+        self.materialize_due_ipam_verification_token_deletions(now);
+        self.expire_due_ipam_verification_tokens(SystemTime::now());
         // The resources whose own record carries the move the clock owes it
         // ([`PendingStateMove`]): a transit gateway attachment an acceptance or a rejection
         // left transient, a multicast domain a create left `pending` and one subnet
@@ -1996,6 +2168,27 @@ impl ComAmazonawsEc2Amazonec2State {
                 }
                 CapacityReservationMove::Scheduled => {
                     record.view.state = Some(CAPACITY_RESERVATION_STATE_SCHEDULED.to_string());
+                }
+                CapacityReservationMove::Cancelled => {
+                    // The end of a cancellation that applied charges: the reservation left
+                    // the states it was billing in through `cancelling`, and the charges have
+                    // now been applied, so it is in the terminal state a cancel ends in —
+                    // with the allocation that same cancel released in its own terminal
+                    // status, which fell due at this instant too.
+                    record.view.state = Some(CAPACITY_RESERVATION_STATE_CANCELLED.to_string());
+                    if let Some(allocation) = record
+                        .view
+                        .interruptible_capacity_allocation
+                        .as_mut()
+                        .filter(|allocation| {
+                            allocation.status.as_deref()
+                                == Some(INTERRUPTIBLE_ALLOCATION_STATUS_CANCELING)
+                        })
+                    {
+                        allocation.status =
+                            Some(INTERRUPTIBLE_ALLOCATION_STATUS_CANCELED.to_string());
+                        allocation.instance_count = Some(0);
+                    }
                 }
                 CapacityReservationMove::AllocationActive => {
                     if let Some(allocation) = record.view.interruptible_capacity_allocation.as_mut()
@@ -2441,6 +2634,10 @@ impl ComAmazonawsEc2Amazonec2State {
     /// belongs to is no longer one of the instance's — the same reading
     /// [`Self::network_interface_attachment`] takes.
     pub fn instance_network_interfaces(&self, instance_id: &str) -> Vec<InstanceNetworkInterface> {
+        // Whether this instance has been assigned its public hostname yet, asked ONCE for the
+        // whole report so every interface of one instance answers the same
+        // ([`Self::instance_holds_public_hostname`] carries the rule).
+        let holds_public_hostname = self.instance_holds_public_hostname(instance_id);
         let mut attached: Vec<(i32, InstanceNetworkInterface)> = self
             .attached_network_interface_records(instance_id)
             .into_iter()
@@ -2448,7 +2645,7 @@ impl ComAmazonawsEc2Amazonec2State {
                 let attachment = interface.attachment.as_ref()?;
                 Some((
                     attachment.device_index.unwrap_or_default(),
-                    instance_network_interface_view(interface, attachment),
+                    instance_network_interface_view(interface, attachment, holds_public_hostname),
                 ))
             })
             .collect();
@@ -3323,6 +3520,22 @@ pub fn modelled_catalog_word<E>(
 /// The bytes a tag map holds.
 pub fn tag_bytes(tags: &BTreeMap<String, String>) -> usize {
     tags.iter().map(|(key, value)| key.len() + value.len()).sum()
+}
+
+/// The sentence a refusal carries when the caller-supplied bytes a request would store take
+/// this store past [`MAX_STORED_BYTES`]: what it holds, that bound, and what the request
+/// asked to add.
+///
+/// The bound is the EMULATOR's rather than an AWS quota, so the sentence says so. Here,
+/// ONCE, because more than one surface refuses this cause — this service's own writers, each
+/// under the error code its operation answers, and the Resource Groups Tagging API, which
+/// reports it as that resource's per-resource failure — and one sentence is what keeps them
+/// from wording one cause several ways.
+pub fn stored_bytes_exhausted_message(held: usize, wanted: usize) -> String {
+    format!(
+        "This emulator holds {held} of at most {MAX_STORED_BYTES} bytes of caller-supplied \
+         instance data, so it cannot store {wanted} more"
+    )
 }
 
 /// The bytes a modelled `Tag` list holds.

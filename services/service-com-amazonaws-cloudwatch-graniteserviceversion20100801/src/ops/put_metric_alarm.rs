@@ -10,8 +10,9 @@
 //! `ValidationError` and stores nothing.
 //!
 //! Each action ARN is judged before that: an action naming a Region other than the alarm's own,
-//! and an action of a vendor whose actions CloudWatch carries out ITSELF
-//! (`automate`, `swf`) whose relative id names none of that vendor's actions, are both refused
+//! and an action of a vendor whose relative-id FORM CloudWatch itself publishes (the
+//! `automate` and `swf` EC2 instance actions, the `autoscaling` scaling policy) whose relative
+//! id that form does not admit, are both refused
 //! the same way, off the ARN alone and whatever the alarm's metric watches.
 //!
 //! The same refusal answers a configuration CloudWatch would not create: a `Period` it does
@@ -289,6 +290,7 @@ use std::collections::HashSet;
 // EC2 metric, come from the one definition this crate holds — the same one the EXECUTION of
 // such an action reads the instance off, so the precondition and the execution cannot drift.
 use crate::state::alarm_actions::ec2_instance_actions;
+use crate::state::ConfiguredActions;
 
 /// Whether `arn` names one of the four EC2 instance actions.
 ///
@@ -346,42 +348,12 @@ fn carries_unsatisfiable_ec2_action(input: &PutMetricAlarmInput) -> bool {
     if watches_instance_metric_only(input) {
         return false;
     }
-    [
-        input.alarm_actions.as_deref(),
-        input.ok_actions.as_deref(),
-        input.insufficient_data_actions.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .flatten()
-    .any(|arn| is_ec2_instance_action(arn))
-}
-
-/// The three action lists a request configures, in the order a refusal reads them.
-///
-/// Each one's documentation lists the same action values, so every rule that judges an action
-/// ARN judges all three — and reads them off ONE place, so two such rules cannot come to read
-/// different lists.
-fn configured_action_lists(input: &PutMetricAlarmInput) -> [Option<&[String]>; 3] {
-    [
-        input.ok_actions.as_deref(),
-        input.alarm_actions.as_deref(),
-        input.insufficient_data_actions.as_deref(),
-    ]
-}
-
-/// Why one of this request's actions names a vendor whose own actions CloudWatch carries out,
-/// with a relative id that vendor has no action for — `None` when every action names a
-/// resource of some other vendor, or an action of the set.
-///
-/// All three action lists count. Read through the one reading of those ARNs this crate has, so
-/// an action an alarm may carry is exactly one the execution can then perform.
-fn unknown_action_relative_id(input: &PutMetricAlarmInput) -> Option<String> {
-    configured_action_lists(input)
+    input
+        .action_lists()
         .into_iter()
         .flatten()
         .flatten()
-        .find_map(|action| ec2_instance_actions::unknown_relative_id_error(action))
+        .any(|arn| is_ec2_instance_action(arn))
 }
 
 /// The sub-minute `Period` values an ALARM is evaluated on: "Valid values are 10, 20, 30, and
@@ -504,11 +476,21 @@ const NO_RETURNED_QUERY_REFUSAL: &str = "Exactly one element of the metrics list
 ///
 /// The expression is validated by the metrics query service this operation calls, and
 /// CloudWatch reports that call's own failure: its message is the expression error followed by
-/// this envelope, naming the service and the status it answered with. It carries no per-run
-/// value — the request id in it is empty — so it is a fixed part of the refusal's wording.
-const EXPRESSION_REFUSAL_ENVELOPE: &str = " (Service: AmazonCloudWatch; Status Code: 400; \
-                                           Error Code: ValidationException; Request ID: ; \
-                                           Proxy: null)";
+/// this envelope, naming the service, the status it answered with, the class it answered under
+/// and the REQUEST the whole refusal answers — the same id this response states in
+/// `ResponseMetadata.RequestId` and in its `x-amzn-requestid` header, so a client correlating
+/// the sentence with the response it arrived on reads one value
+/// (`service_common::query_error_envelope::served_request_id`, the id this service decided this
+/// request would be answered under before the handler ran).
+///
+/// The one place the trailer is built, so every refusal of this family closes the same way.
+fn expression_refusal(query_id: &str, detail: &str) -> String {
+    let request_id = ::service_common::query_error_envelope::served_request_id().unwrap_or_default();
+    format!(
+        "Error in expression '{query_id}': {detail} (Service: AmazonCloudWatch; Status Code: \
+         400; Error Code: ValidationException; Request ID: {request_id}; Proxy: null)"
+    )
+}
 
 /// The refusal for an alarm configuration CloudWatch would not create, or `None` when this
 /// request is one it would.
@@ -824,12 +806,7 @@ fn unresolvable_metrics(input: &PutMetricAlarmInput) -> Option<String> {
         // is one the metrics query service this operation calls would refuse too.
         let parsed = match crate::state::metric_math::parse(expression) {
             Ok(parsed) => parsed,
-            Err(error) => {
-                return Some(format!(
-                    "Error in expression '{}': {}{EXPRESSION_REFUSAL_ENVELOPE}",
-                    query.id, error.message
-                ))
-            }
+            Err(error) => return Some(expression_refusal(&query.id, &error.message)),
         };
         if let Some(unknown) = crate::state::metric_math::references(&parsed)
             .into_iter()
@@ -837,10 +814,9 @@ fn unresolvable_metrics(input: &PutMetricAlarmInput) -> Option<String> {
         {
             // Built from the request: the expression that could not be resolved, and the
             // id in it that names no query of this request.
-            return Some(format!(
-                "Error in expression '{}': ID '{unknown}' not \
-                 found{EXPRESSION_REFUSAL_ENVELOPE}",
-                query.id
+            return Some(expression_refusal(
+                &query.id,
+                &format!("ID '{unknown}' not found"),
             ));
         }
         if crate::state::metric_math::calls_function(&parsed, SEARCH_FUNCTION) {
@@ -1022,19 +998,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let region = crate::state::request_region(ctx.parts());
         // Each action ARN is judged BEFORE the members of the request are weighed against one
         // another: an action is executed in the Region the alarm lives in, so one naming
-        // another Region could never run, and an action of a vendor whose actions CloudWatch
-        // carries out itself has to name one of that vendor's own actions. Both are read off
+        // another Region could never run, and an action of a vendor whose relative-id form
+        // CloudWatch publishes has to be written in that form. Both are read off
         // the ARN alone, so neither waits on what the alarm watches — the refusal answers a
         // request whose metric already names an instance exactly as it answers one whose
         // metric does not. Refused before the write, so nothing is created and an alarm this
         // call would have replaced keeps the actions it already had.
         if let Some(message) =
-            crate::state::foreign_action_region_error(configured_action_lists(&input), &region)
+            crate::state::foreign_action_region_error(input.action_lists(), &region)
         {
             return Err(crate::scaffolded::Scaffolded::validation_error(message));
         }
 
-        if let Some(message) = unknown_action_relative_id(&input) {
+        if let Some(message) =
+            crate::state::unknown_action_relative_id_error(input.action_lists())
+        {
             return Err(crate::scaffolded::Scaffolded::validation_error(message));
         }
 
@@ -1324,8 +1302,12 @@ fn write_alarm(
             // to INSUFFICIENT_DATA. The alarm is then evaluated and its state is set
             // appropriately." — so this write starts the span during which the alarm
             // still reports the state it left behind, and the first evaluation against
-            // the stored metric data becomes due at its end.
-            evaluation_due_secs: now + crate::state::alarm_evaluation::EVALUATION_DELAY_SECS,
+            // the stored metric data becomes due at its end. The span is the one a WRITE
+            // owes ([`crate::state::alarm_evaluation::WRITE_EVALUATION_DELAY_SECS`]): what a
+            // client does straight after this call is write the rest of its estate and turn
+            // to the target of the actions this alarm fires, not read the alarm.
+            evaluation_due_secs: now
+                + crate::state::alarm_evaluation::WRITE_EVALUATION_DELAY_SECS,
             // "its state is left unchanged" by an update, but no state this write leaves is one
             // a caller FORCED: a configuration write hands the alarm back to its own
             // evaluation, so nothing is standing that the evaluation must not cut short.
@@ -1335,6 +1317,11 @@ fn write_alarm(
             // so this write records none of them: the first evaluation that is due for the
             // alarm reads them out of the series the store holds.
             contributors: Vec::new(),
+            // The state this write leaves is the one it set, or the one an updated alarm
+            // already reported — neither of them a state an evaluation decided over a window
+            // its missing-data arm stood in for, so there is no explanation here for a later
+            // evaluation to replace ([`crate::state::alarm_evaluation`]).
+            state_reached_without_datapoints: false,
         },
     );
     store.record_history(

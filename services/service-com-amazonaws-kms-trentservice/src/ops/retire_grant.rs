@@ -12,9 +12,11 @@
 //! key associated with the grant"
 //! (`smithy_query(query="doc",shape="RetireGrantRequest",member="KeyId")`) — the key ARN
 //! alone, where every other `KeyId` in this service also takes a key id or an alias. And
-//! a grant it cannot attribute to a held grant is refused with the authorization failure
-//! that reports nothing about the grant: KMS does not confirm to a caller that cannot
-//! retire a grant whether that grant exists.
+//! a grant named by `KeyId` and `GrantId` that this endpoint does not hold is refused with
+//! the authorization failure that reports nothing about the grant: KMS does not confirm to
+//! a caller that cannot retire a grant whether that grant exists. A `GrantToken`, by
+//! contrast, IDENTIFIES the grant for this call, so one that resolves to no held grant
+//! identifies none and is refused as the invalid token it is for this endpoint.
 //!
 //! ## Shape of an operation
 //!
@@ -322,33 +324,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let by_token = match input.grant_token.as_deref() {
             Some(token) => match state.grant_for_token(&region, token) {
                 Some(grant) => Some(grant.grant_id.clone()),
-                // A token that is not one this service minted names no grant at all,
-                // so the TOKEN "is not valid". One whose grant is gone carries no
-                // permission to retire anything, which — since "permission to retire a
-                // grant is determined primarily by the grant" — is an authorization
-                // failure rather than an absent resource.
+                // This member IDENTIFIES the grant to retire — "identifies the grant to
+                // be retired"
+                // (`smithy_query(query="doc",shape="RetireGrantRequest",member="GrantToken")`)
+                // — so a value this endpoint resolves to no grant it holds identifies no
+                // grant at all, whatever its form: a value outside the alphabet a grant
+                // token is written in, a token another endpoint minted, and a token whose
+                // grant has since been retired or revoked alike. For THIS call the token
+                // is what "is not valid", which is the refusal the operation models for
+                // it. The authorization failure is the answer to a grant the request
+                // named by `KeyId` and `GrantId`, where KMS discloses nothing about the
+                // grant; it is not an answer to a token that names nothing.
                 None => {
-                    return Err(match crate::state::decode_grant_token(token) {
-                        // The token is well formed and names a grant, but the store
-                        // holds no such grant, so it carries no permission to retire
-                        // one: an authorization failure rather than a bad token.
-                        Some(_) => crate::scaffolded::Scaffolded::access_denied(
-                            crate::state::retire_grant_access_denied_message(
-                                &caller.arn,
-                                Self::NAME,
-                            ),
-                        ),
-                        // Not a token this service minted, so it names no grant at
-                        // all: the TOKEN is what "is not valid".
-                        None => RetireGrantErrorModeled::InvalidGrantTokenException(
-                            InvalidGrantTokenException {
-                                message: Some(
-                                    "The specified grant token is not valid.".to_string(),
-                                ),
-                            },
-                        )
-                        .into(),
-                    });
+                    return Err(RetireGrantErrorModeled::InvalidGrantTokenException(
+                        InvalidGrantTokenException {
+                            message: Some("The specified grant token is not valid.".to_string()),
+                        },
+                    )
+                    .into());
                 }
             },
             None => None,

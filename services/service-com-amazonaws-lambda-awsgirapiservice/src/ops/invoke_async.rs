@@ -271,6 +271,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &input.function_name,
             None,
         )?;
+        // WHO this invocation is made by, as the runtime reports it to the handler in
+        // `context.identity`: the Amazon Cognito identity the credential this request was
+        // signed with was vended to, and `None` for a credential no identity pool vended
+        // (`crate::state::caller_cognito_identity`). Read before the store is taken, like
+        // every other fact of the request.
+        let cognito_identity = crate::state::caller_cognito_identity(&*self.engine, ctx, now);
         let mut store = state.lock();
 
         // `InvokeAsync` carries no `Qualifier` parameter of its own, so the only
@@ -297,23 +303,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     }
                 })?;
 
-        // The model documents the provisioning window on `CreateFunction` ("During this
-        // time, you can't invoke or modify the function") and on `StateReasonCode`
-        // ("When the code is Creating, you can't invoke or modify the function"), so an
-        // invocation that arrives inside it is refused rather than queued.
-        if record.state != crate::state::STATE_ACTIVE {
-            return Err(InvokeAsyncErrorModeled::ResourceConflictException(
-                ResourceConflictException {
-                    r#type: None,
-                    message: Some(format!(
-                        "The operation cannot be performed at this time. The function is \
-                         currently in the following state: {}",
-                        record.state
-                    )),
-                },
-            )
-            .into());
-        }
+        // The provisioning window the model documents on `CreateFunction` ("During this
+        // time, you can't invoke or modify the function") refuses the invocations that RUN
+        // the function for their caller, and not the QUEUEING this entry point performs:
+        // "For asynchronous invocation, Lambda adds events to a queue before sending them
+        // to your function" (`Invoke`'s own documentation), and this operation's answer
+        // promises that queueing alone — "a success response (202 Accepted) indicates that
+        // the request is queued for invocation". So an event accepted while the function is
+        // still being provisioned is queued like any other, and the function is sent it
+        // once it is invocable (`crate::state::FunctionRecord::queue_async_invocation`).
 
         // "The payload limit is 256KB. For larger payloads, for up to 1MB, use Invoke."
         // `RequestTooLargeException` is not among this operation's modelled errors, and
@@ -402,7 +400,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 handler: resolved_config.handler.clone(),
                 code_revision: record
                     .serving_revision_of(&executed_version, &resolved_config.revision_id),
-                variables: resolved_config.environment.clone(),
+                variables: resolved_config.environment.clone().unwrap_or_default(),
                 memory_size: resolved_config.memory_size,
                 ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
                 timeout: resolved_config.timeout,
@@ -422,6 +420,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // invoked it named one.
                 client_context: None,
                 tenant_id: None,
+                // The identity the CALLER of this accepting call was vended, which is the
+                // identity the delivery's own run reports: the event is invoked on behalf of
+                // the caller that queued it.
+                cognito_identity: cognito_identity.clone(),
                 request_id: request_id.clone(),
                 // The X-Ray trace context this invocation runs with: the chain the caller
                 // named, under the rule the function's `TracingConfig` mode gives
@@ -446,6 +448,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     &function_name,
                     &record.vpc_network_interface_ids,
                 ),
+                // The FILE SYSTEMS the run mounts: each Amazon EFS access point the function's
+                // `FileSystemConfigs` name, resolved to the access point's own root directory
+                // and the files behind it (`crate::state::file_system_mounts`).
+                file_systems: crate::state::mounted_file_systems(
+                    &*self.engine,
+                    &region,
+                    &resolved_config,
+                    now,
+                ),
                 // Where the run's log is delivered, and what the function's execution role
                 // may do there (`crate::state::execution::log_delivery`).
                 logs: Some(crate::state::log_target(
@@ -460,6 +471,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     &*self.engine,
                     &metered,
                 )),
+                // Whether the execution environment the delivery runs in is RESTORED FROM A
+                // SNAPSHOT, which is what gives it a restore phase at all
+                // (`crate::state::restores_from_a_snapshot`).
+                restored_from_a_snapshot: crate::state::restores_from_a_snapshot(
+                    resolved_config.snap_start_apply_on.as_deref(),
+                    &executed_version,
+                ),
                 // An event delivery is the BUFFERED delivery: nothing streams a queued
                 // event's answer anywhere, so the run answers under that quota.
                 streamed: false,

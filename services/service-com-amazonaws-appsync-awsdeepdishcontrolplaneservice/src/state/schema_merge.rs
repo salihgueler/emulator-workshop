@@ -37,8 +37,8 @@ use std::time::SystemTime;
 
 use super::{
     arn_region, combine_type_definitions, type_resource,
-    ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState, TypeConflict, TypeDefinition,
-    TypeRecord, ARN_SERVICE, DEFAULT_REGION,
+    ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState, MergedDefinitions, TypeConflict,
+    TypeDefinition, TypeRecord, ARN_SERVICE, DEFAULT_REGION,
 };
 
 impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
@@ -64,6 +64,50 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
             .retain(|_, association| !association.deletion_due(now));
         for merged_api_id in merged_apis {
             self.settle_composition(&merged_api_id);
+        }
+    }
+
+    /// Schedule the merge an `AUTO_MERGE` association owes once its SOURCE API has changed.
+    ///
+    /// A Merged API's role is assumed, among other things, "to prompt the AUTO_MERGE to
+    /// update the merged API endpoint with the source API changes automatically"
+    /// (`GraphqlApi$mergedApiExecutionRoleArn`), so a change in a source API is what
+    /// schedules the merge that carries it: an association of that merge type needs no call
+    /// asking for one, while a `MANUAL_MERGE` association keeps what its last performed
+    /// merge carried until `StartSchemaMerge` asks for the next.
+    ///
+    /// Scheduling is all this does, exactly as the call that asks for a merge does
+    /// ([`super::SourceApiAssociationRecord::schedule_merge`], the write both go through):
+    /// the merge comes due one span later, carries the source API as it stands at THAT
+    /// instant, and is materialised by the clock — so a change made while a merge is already
+    /// owed is carried by that merge rather than postponing it, however many changes arrive.
+    /// An association whose deletion the clock owes is being destroyed and has no schema left
+    /// to merge, which is the one case nothing is scheduled.
+    ///
+    /// Nothing ASKED for this merge, so nothing is refused here: a source API that changed
+    /// while its association was already non-terminal needs no answer, which is why this
+    /// schedules the merge directly rather than through the guarded initiation
+    /// ([`super::SourceApiAssociationRecord::start_merge`]) a caller's `StartSchemaMerge`
+    /// takes.
+    ///
+    /// `source_api` names the API that changed in either form a request can name one by, so a
+    /// call that addressed its API by ARN prompts exactly the merges a call that addressed it
+    /// by `apiId` does; a reference this account holds no API under changed nothing to merge.
+    pub fn prompt_auto_merge(&mut self, source_api: &str, now: SystemTime) {
+        let Some(source_api_id) = self.graphql_apis.api_id_of(source_api) else {
+            return;
+        };
+        // What the merge DEPENDS on, read when it is scheduled: a schema creation the source
+        // API still owes installs the types the merge carries
+        // ([`super::merge_due_instant`]).
+        let source_schema_due = self.schema_creation_due(&source_api_id);
+        for association in self.source_api_associations.values_mut() {
+            if association.source_api_id != source_api_id
+                || association.merge_type != super::AUTO_MERGE_TYPE
+            {
+                continue;
+            }
+            association.schedule_merge(now, source_schema_due);
         }
     }
 
@@ -108,7 +152,9 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
     /// A contribution that cannot be composed with the rest is not installed at all: the
     /// association reports [`super::MERGE_FAILED`] with the conflict, and what its LAST
     /// PERFORMED merge carried goes back as its contribution — a merge that failed carries
-    /// no schema, so the Merged API keeps exactly what it held.
+    /// no schema, so the Merged API keeps exactly what it held. A source API that holds no
+    /// type at all when the merge comes due likewise leaves nothing to carry, so that
+    /// merge is not performed either ([`super::no_types_detail`] is what it details).
     fn perform_merge(&mut self, association_id: &str, due_at: SystemTime) {
         let Some(association) = self.source_api_associations.get(association_id) else {
             return;
@@ -117,16 +163,47 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
         let merged_api_id = association.merged_api_id.clone();
         // What this association contributed until now, held onto until the contribution
         // this merge carries is known to compose.
-        let performed = (association.merged_types.clone(), association.merge_order);
-        let source_types = self
+        let performed = (
+            association.merged_types.clone(),
+            association.merged_definitions.clone(),
+            association.merge_order,
+        );
+        // The source API's type system AND what resolves it, taken together at the due
+        // instant: a merged field is answered by the definition the merge that declared it
+        // carried ([`MergedDefinitions`]).
+        let source = self.graphql_apis.get(&source_api_id).map(|api| {
+            (
+                api.types.clone(),
+                MergedDefinitions::of(api),
+            )
+        });
+        let (source_types, source_definitions) = source.unwrap_or_default();
+        // Who holds the API the merge reads, for the detail a merge that found nothing in
+        // it carries ([`super::no_types_detail`]).
+        let source_account = self
             .graphql_apis
             .get(&source_api_id)
-            .map(|api| api.types.clone())
-            .unwrap_or_default();
+            .map(|api| api.owner.clone())
+            .unwrap_or_else(|| ::engine::emulator_account_id().to_string());
+
+        // A merge carries the source API's type system into the Merged API, so a source
+        // API that holds no type at the instant the merge comes due has no schema to
+        // carry and the merge cannot be performed: the association reports
+        // [`super::MERGE_FAILED`] with what the merge found, and the Merged API keeps
+        // exactly what it held — including whatever an EARLIER merge of this association
+        // carried, since a merge that was not performed withdraws nothing.
+        if source_types.is_empty() {
+            if let Some(association) = self.source_api_associations.get_mut(association_id) {
+                association.merge_failed_without_types(&source_account);
+            }
+            return;
+        }
+
         let order = self.next_seq();
 
         if let Some(association) = self.source_api_associations.get_mut(association_id) {
             association.merged_types = source_types;
+            association.merged_definitions = source_definitions;
             association.merge_order = order;
             association.merge_due_at = None;
         }
@@ -144,7 +221,8 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
         }
         if let Some(association) = self.source_api_associations.get_mut(association_id) {
             association.merged_types = performed.0;
-            association.merge_order = performed.1;
+            association.merged_definitions = performed.1;
+            association.merge_order = performed.2;
         }
         self.settle_composition(&merged_api_id);
     }
@@ -165,6 +243,8 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
         for (association_id, conflict) in conflicts {
             if let Some(association) = self.source_api_associations.get_mut(&association_id) {
                 association.merged_types.clear();
+                // A contribution that is not installed resolves nothing either.
+                association.merged_definitions = MergedDefinitions::default();
                 association.merge_failed(&conflict.conflict());
             }
         }

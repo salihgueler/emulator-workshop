@@ -287,12 +287,14 @@ impl Caller {
 /// the refusal message when they do not.
 ///
 /// `presented` is `Some` of the grants the request's own grant tokens name — the handler
-/// resolves them, because a token this service never minted is a different, modelled
+/// resolves them, because a value that is not a grant token at all is a different, modelled
 /// refusal — and `None` for a request that presents no grant token at all. A request that
-/// DOES present one is treated as drawing its permission from the grants those tokens
-/// name, which is narrower than the real service, where a grant token is additive: that
-/// is this emulator's one documented divergence here, and each handler's module doc
-/// records it.
+/// presents tokens naming grants this endpoint holds is treated as drawing its permission
+/// from those grants, which is narrower than the real service, where a grant token is
+/// additive: that is this emulator's one documented divergence here, and each handler's
+/// module doc records it. A request whose tokens name NO grant this endpoint holds presents
+/// an EMPTY set, and is judged exactly as one that presented no token: such a token carries
+/// no permission and takes none away.
 ///
 /// `context` is the request's encryption context, which a grant's
 /// `EncryptionContextEquals` / `EncryptionContextSubset` constraint is judged against, which
@@ -447,7 +449,15 @@ pub fn authorize_use(
     // tokens name — and, for a request that presents none, those ISSUED to the caller:
     // "the grantee principal" holds the grant's permissions without presenting anything,
     // which is why `RetireGrant` and `RevokeGrant` withdraw its access.
-    if let Some(presented) = presented {
+    //
+    // A request whose tokens name NO grant this endpoint holds presents an EMPTY set, and
+    // is in exactly the position of one that presented no token at all: "use a grant token
+    // when your permission to call this operation comes from a new grant that has not yet
+    // achieved eventual consistency"
+    // (`smithy_query(query="doc",shape="CreateGrantResponse",member="GrantToken")`) makes a
+    // token an ADDITIONAL source of permission, so a token that names nothing takes none of
+    // the permission already in force away.
+    if let Some(presented) = presented.filter(|presented| !presented.is_empty()) {
         return presented
             .iter()
             .any(|grant| grant.permits(&key.key_id, operation, context))
@@ -895,7 +905,33 @@ pub fn caller<Eng: Send + Sync + 'static>(
 /// Call it BEFORE this service's store is locked: it takes IAM's own.
 #[must_use]
 pub fn role_caller<Eng: Send + Sync + 'static>(engine: &Eng, role_arn: &str) -> Caller {
-    let mut caller = Caller {
+    let Some(iam_state) = iam_store::service_state(engine) else {
+        return undocumented_role_caller(role_arn);
+    };
+    let store = iam_state.lock();
+    role_caller_in(&store, role_arn)
+}
+
+/// [`role_caller`] over an IAM store the asking service has ALREADY locked, for a service
+/// that reaches IAM through a store handle rather than through the engine.
+///
+/// The same caller either way — the role's ARN as the spelling a statement names it by and
+/// the role's own identity-based documents read through IAM's own accessor — so the two
+/// ways in cannot read one role differently.
+#[must_use]
+pub fn role_caller_in(
+    store: &iam_store::ComAmazonawsIamAwsidentitymanagementv20100508State,
+    role_arn: &str,
+) -> Caller {
+    let mut caller = undocumented_role_caller(role_arn);
+    caller.read_policies_of(store, role_arn);
+    caller
+}
+
+/// The role caller with NO document read for it yet: what a role whose documents cannot be
+/// reached at all carries, which leaves the key's own policy as the only authority over it.
+fn undocumented_role_caller(role_arn: &str) -> Caller {
+    Caller {
         arn: role_arn.to_string(),
         principals: vec![role_arn.to_string()],
         account: iam::account_principals(role_arn),
@@ -906,13 +942,7 @@ pub fn role_caller<Eng: Send + Sync + 'static>(engine: &Eng, role_arn: &str) -> 
         // A role another service uses a key AS is the identity of a request that service
         // makes, not one arriving through a service on somebody else's behalf.
         via_service: None,
-    };
-    let Some(iam_state) = iam_store::service_state(engine) else {
-        return caller;
-    };
-    let store = iam_state.lock();
-    caller.read_policies_of(&store, role_arn);
-    caller
+    }
 }
 
 /// The role name an STS assumed-role session ARN names.

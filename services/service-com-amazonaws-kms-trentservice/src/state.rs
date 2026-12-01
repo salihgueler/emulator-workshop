@@ -57,6 +57,7 @@ mod asymmetric;
 mod aws_managed;
 mod call_request_id;
 mod cryptography;
+mod ec_private_key;
 mod ed25519ph;
 mod grants;
 mod import;
@@ -71,6 +72,7 @@ pub use asymmetric::*;
 pub use aws_managed::*;
 pub use call_request_id::*;
 pub use cryptography::*;
+pub use ec_private_key::*;
 pub use grants::*;
 pub use import::*;
 pub use key_agreement::*;
@@ -529,10 +531,12 @@ impl ComAmazonawsKmsTrentserviceState {
     /// An empty `tokens` answers an empty list: a request that presents none is not
     /// asking to be authorized by a grant.
     ///
-    /// [`GrantRefusal::MalformedToken`] when a token is not one this service minted,
-    /// so it names no grant at all. [`GrantRefusal::NotAuthorized`] when every token
-    /// is well formed but none names a grant the store still holds: the permission
-    /// that came from a grant is gone once the grant is.
+    /// [`GrantRefusal::MalformedToken`] when a value is not a grant token at all
+    /// ([`names_a_grant_token`]). [`GrantRefusal::NotAuthorized`] when every value is a
+    /// grant token but none names a grant this endpoint holds — it was retired or
+    /// revoked, or minted somewhere else — which carries no permission and no refusal:
+    /// a grant token ADDS permission, so a request presenting one names everything else
+    /// in force as well.
     pub fn grants_for_tokens(
         &self,
         region: &str,
@@ -543,7 +547,12 @@ impl ComAmazonawsKmsTrentserviceState {
         }
         let mut named = Vec::with_capacity(tokens.len());
         for token in tokens {
-            let grant_id = decode_grant_token(token).ok_or(GrantRefusal::MalformedToken)?;
+            if !names_a_grant_token(token) {
+                return Err(GrantRefusal::MalformedToken);
+            }
+            let Some(grant_id) = decode_grant_token(token) else {
+                continue;
+            };
             if let Some(grant) = self.grant(region, &grant_id) {
                 named.push(grant);
             }
@@ -3142,6 +3151,20 @@ impl Cmk {
     /// This key's `KeyMetadata`, computed from the record — the one place the
     /// metadata is built, so `CreateKey` and `DescribeKey` cannot disagree.
     pub fn metadata(&self) -> KeyMetadata {
+        self.metadata_at(SystemTime::now())
+    }
+
+    /// The same, as of ONE instant.
+    ///
+    /// Every transient state of a key is derived from the clock rather than written
+    /// when it falls due, and SEVERAL members of this one document derive from it: the
+    /// key state and the `Enabled` it follows, the primary-key designation of the key's
+    /// multi-Region set, and whether the clock has taken the key's imported material
+    /// away. Reading the clock once per member would let one document straddle the
+    /// instant a transient state ends — a key still reported `Updating` beside the
+    /// designation that move had not yet carried, which is a pair no caller of the real
+    /// service observes — so the whole document is projected as of one instant.
+    pub fn metadata_at(&self, now: SystemTime) -> KeyMetadata {
         KeyMetadata {
             aws_account_id: Some(self.aws_account_id.clone()),
             key_id: self.key_id.clone(),
@@ -3153,10 +3176,10 @@ impl Cmk {
             // it is read from the state a READER reports: a replica still being
             // created, and a key whose imported material the clock has taken away,
             // are not enabled.
-            enabled: self.reported_key_state() == KEY_STATE_ENABLED,
+            enabled: self.reported_key_state_at(now) == KEY_STATE_ENABLED,
             description: Some(self.description.clone()),
             key_usage: Some(self.key_usage.clone()),
-            key_state: Some(self.reported_key_state().to_string()),
+            key_state: Some(self.reported_key_state_at(now).to_string()),
             deletion_date: self.deletion_date.map(date_time),
             // Only a key with imported key material expires, and only when the caller
             // asked for material that does: both members are read from what the caller
@@ -3200,13 +3223,13 @@ impl Cmk {
             multi_region_configuration: self
                 .multi_region_topology
                 .as_ref()
-                .map(|topology| topology.configuration(&self.key_id, &self.region)),
+                .map(|topology| topology.configuration_at(&self.key_id, &self.region, now)),
             pending_deletion_window_in_days: None,
             mac_algorithms: self.algorithms_under(KEY_USAGE_GENERATE_VERIFY_MAC),
             xks_key_configuration: None,
             current_key_material_id: self
                 .reported_key_material_id()
-                .filter(|_| !self.key_material_expired()),
+                .filter(|_| !self.key_material_expired_at(now)),
         }
     }
 
@@ -3250,10 +3273,15 @@ impl Cmk {
     /// a deletion the CLOCK makes due, so it is read from the instant the caller set
     /// rather than written by whoever happens to look.
     pub fn key_material_expired(&self) -> bool {
+        self.key_material_expired_at(SystemTime::now())
+    }
+
+    /// The same, as of ONE instant ([`Self::metadata_at`]).
+    pub fn key_material_expired_at(&self, now: SystemTime) -> bool {
         self.imported_material
             .as_ref()
             .and_then(|imported| imported.valid_to)
-            .is_some_and(|valid_to| SystemTime::now() >= valid_to)
+            .is_some_and(|valid_to| now >= valid_to)
     }
 
     /// The `KeyState` a READER reports for this key, which is the one it carries unless
@@ -3263,10 +3291,15 @@ impl Cmk {
     /// and a key its set is still moving the primary-key designation through is
     /// `Updating` until that move is due ([`Self::is_updating_primary_region`]).
     pub fn reported_key_state(&self) -> &str {
-        if self.is_creating() {
+        self.reported_key_state_at(SystemTime::now())
+    }
+
+    /// The same, as of ONE instant ([`Self::metadata_at`]).
+    pub fn reported_key_state_at(&self, now: SystemTime) -> &str {
+        if self.is_creating_at(now) {
             return KEY_STATE_CREATING;
         }
-        if self.key_material_expired() {
+        if self.key_material_expired_at(now) {
             return KEY_STATE_PENDING_IMPORT;
         }
         // A key whose set is still moving its primary Region reports the transient
@@ -3275,7 +3308,7 @@ impl Cmk {
         // the transient state stands in for the ENABLED state it suspends. A key
         // awaiting deletion, awaiting key material or disabled goes on reporting what
         // it is: the move changes none of those, and each refuses what it refused.
-        if self.key_state == KEY_STATE_ENABLED && self.is_updating_primary_region() {
+        if self.key_state == KEY_STATE_ENABLED && self.is_updating_primary_region_at(now) {
             return KEY_STATE_UPDATING;
         }
         &self.key_state
@@ -3284,8 +3317,12 @@ impl Cmk {
     /// Whether this key is still in the transient [`KEY_STATE_CREATING`] state, which
     /// the clock ends by itself — see [`REPLICA_CREATING_SPAN`].
     pub fn is_creating(&self) -> bool {
-        self.creating_until
-            .is_some_and(|until| SystemTime::now() < until)
+        self.is_creating_at(SystemTime::now())
+    }
+
+    /// The same, as of ONE instant ([`Self::metadata_at`]).
+    pub fn is_creating_at(&self, now: SystemTime) -> bool {
+        self.creating_until.is_some_and(|until| now < until)
     }
 
     /// Whether the clock still owes this key's multi-Region key set the primary-Region
@@ -3298,9 +3335,14 @@ impl Cmk {
     /// the reported designation comes from, so the state and the designation can never
     /// disagree about whether the move is over.
     pub fn is_updating_primary_region(&self) -> bool {
+        self.is_updating_primary_region_at(SystemTime::now())
+    }
+
+    /// The same, as of ONE instant ([`Self::metadata_at`]).
+    pub fn is_updating_primary_region_at(&self, now: SystemTime) -> bool {
         self.multi_region_topology
             .as_ref()
-            .is_some_and(|topology| topology.is_moving_through(&self.region))
+            .is_some_and(|topology| topology.is_moving_through_at(&self.region, now))
     }
 
     /// Whether this key can be used in a cryptographic operation right now.
@@ -3930,6 +3972,17 @@ pub fn generate_key_pair(key_spec: &str) -> Option<GeneratedKeyPair> {
     use ::aws_lc_rs::signature::KeyPair as _;
     use ::sm2::pkcs8::{EncodePrivateKey, EncodePublicKey};
 
+    // An `ML_KEM_*` spec names a key-encapsulation pair, which this service runs through
+    // one mechanism ([`MlKemKeyPair`]) wherever it appears: the pair a caller is handed is
+    // of the same parameter set, in the same two encodings, as the one a KMS key of that
+    // spec holds.
+    if let Some(pair) = MlKemKeyPair::generate(key_spec) {
+        return Some(GeneratedKeyPair {
+            public_key_spki: pair.public_key_spki()?,
+            private_key_pkcs8: pair.private_key_pkcs8()?,
+        });
+    }
+
     match key_pair_kind(key_spec)? {
         KeyPairKind::Rsa(modulus_bits) => {
             let private_key =
@@ -3944,7 +3997,12 @@ pub fn generate_key_pair(key_spec: &str) -> Option<GeneratedKeyPair> {
             let pair = ::aws_lc_rs::signature::EcdsaKeyPair::generate(signing_algorithm).ok()?;
             Some(GeneratedKeyPair {
                 public_key_spki: pair.public_key().as_der().ok()?.as_ref().to_vec(),
-                private_key_pkcs8: pair.to_pkcs8v1().ok()?.as_ref().to_vec(),
+                // The PKCS#8 this library writes omits the OPTIONAL named-curve
+                // parameters of the SEC1 key inside it, which KMS carries
+                // ([`with_named_curve_parameters`]).
+                private_key_pkcs8: with_named_curve_parameters(
+                    pair.to_pkcs8v1().ok()?.as_ref(),
+                )?,
             })
         }
         KeyPairKind::Ed25519 => {
@@ -3964,7 +4022,12 @@ pub fn generate_key_pair(key_spec: &str) -> Option<GeneratedKeyPair> {
             let secret = ::sm2::SecretKey::from_slice(&scalar).ok()?;
             Some(GeneratedKeyPair {
                 public_key_spki: secret.public_key().to_public_key_der().ok()?.as_ref().to_vec(),
-                private_key_pkcs8: secret.to_pkcs8_der().ok()?.as_bytes().to_vec(),
+                // An SM2 pair is an elliptic-curve pair, so its private half carries
+                // the curve the same way every other one does
+                // ([`with_named_curve_parameters`]).
+                private_key_pkcs8: with_named_curve_parameters(
+                    secret.to_pkcs8_der().ok()?.as_bytes(),
+                )?,
             })
         }),
     }
@@ -4121,8 +4184,8 @@ const RSA_ENCRYPTION_ALGORITHMS: &[&str] = &[
 /// which every spec that can derive a shared secret supports.
 const ECDH: &[&str] = &[KEY_AGREEMENT_ALGORITHM_ECDH];
 
-/// The only `KeyEncapsulationAlgorithm`
-/// (`smithy_query(shape="KeyEncapsulationAlgorithm")`), which every spec that can
+/// The only `EncapsulationAlgorithmSpec`
+/// (`smithy_query(shape="EncapsulationAlgorithmSpec")`), which every spec that can
 /// encapsulate a shared secret supports.
 const ML_KEM: &[&str] = &[ENCAPSULATION_ALGORITHM_ML_KEM];
 
@@ -4303,7 +4366,7 @@ const KEY_SPEC_PROFILES: &[KeySpecProfile] = &[
     },
     // Asymmetric ML-KEM key pairs (key encapsulation only), which share the one
     // key-encapsulation mechanism the model declares
-    // (`smithy_query(shape="KeyEncapsulationAlgorithm")`); the parameter set is the one
+    // (`smithy_query(shape="EncapsulationAlgorithmSpec")`); the parameter set is the one
     // the spec's own name gives.
     KeySpecProfile {
         key_spec: KEY_SPEC_ML_KEM_512,
@@ -4749,6 +4812,20 @@ pub fn wrong_key_usage_message(key: &Cmk, operation: &str) -> String {
         key.arn, key.key_usage
     )
 }
+
+/// How KMS refuses generating a data key under a key whose material is not an AES
+/// symmetric encryption key: "You must use a symmetric encryption KMS key to encrypt
+/// data keys. You cannot use an asymmetric KMS key or a key in a custom key store"
+/// (`smithy_query(query="doc",shape="GenerateDataKey")`).
+///
+/// Fixed text that names no key: the caller named the key in its own request, and what is
+/// wrong is the KIND of key it named rather than anything about the one record this
+/// endpoint holds. One constant for the whole service, beside
+/// [`wrong_key_usage_message`], so every operation that seals a data key refuses this in
+/// the same words, and so does every service whose own call to one of them is relayed to
+/// its caller.
+pub const NOT_SYMMETRIC_ENCRYPTION_MESSAGE: &str =
+    "You cannot generate a data key with an asymmetric CMK";
 
 /// How KMS refuses an algorithm the key's own key spec does not support: the
 /// algorithm "specified for the operation is incompatible with the type of key

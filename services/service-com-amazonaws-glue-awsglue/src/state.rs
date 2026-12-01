@@ -273,8 +273,10 @@ mod column_statistics_values;
 mod conditional_triggers;
 mod connection_tests;
 mod connection_type_catalog;
+mod connector_entities;
 mod crawl;
 mod crawl_authorization;
+mod crawl_event_source;
 mod crawl_history;
 mod crawl_source;
 mod crawl_table_grouping;
@@ -291,6 +293,7 @@ mod glue_etl;
 mod hive_registration;
 mod hive_types;
 mod iceberg_metadata;
+mod identity_authorization;
 mod identity_center;
 mod integrations;
 mod job_run_events;
@@ -304,11 +307,16 @@ mod pagination;
 mod partition_predicate;
 mod policy_documents;
 mod registered_connection_types;
+mod runtime_sdk;
 mod schema_compatibility;
+mod schema_compatibility_json;
+mod schema_compatibility_protobuf;
 mod schema_definition_canonical;
 mod schema_definition_json;
+mod schema_definition_json_meta;
 mod schema_definition_protobuf;
 mod schema_registry;
+mod schema_version_metadata;
 mod scheduled_triggers;
 mod security_configurations;
 mod sessions;
@@ -316,6 +324,7 @@ mod statement_execution;
 mod table_rows;
 mod tagged_resources;
 mod triggers;
+mod usage_profile_limits;
 mod workflow_runs;
 mod workflows;
 
@@ -330,8 +339,10 @@ pub use column_statistics_values::*;
 pub use conditional_triggers::*;
 pub use connection_tests::*;
 pub use connection_type_catalog::*;
+pub use connector_entities::*;
 pub use crawl::*;
 pub use crawl_authorization::*;
+pub use crawl_event_source::*;
 pub use crawl_history::*;
 pub use crawl_source::*;
 pub use crawl_table_grouping::*;
@@ -348,6 +359,7 @@ pub use glue_etl::*;
 pub use hive_registration::*;
 pub use hive_types::*;
 pub use iceberg_metadata::*;
+pub use identity_authorization::*;
 pub use identity_center::*;
 pub use integrations::*;
 pub use job_run_events::*;
@@ -361,11 +373,16 @@ pub use pagination::*;
 pub use partition_predicate::*;
 pub use policy_documents::*;
 pub use registered_connection_types::*;
+pub use runtime_sdk::*;
 pub use schema_compatibility::*;
+pub use schema_compatibility_json::*;
+pub use schema_compatibility_protobuf::*;
 pub use schema_definition_canonical::*;
 pub use schema_definition_json::*;
+pub use schema_definition_json_meta::*;
 pub use schema_definition_protobuf::*;
 pub use schema_registry::*;
+pub use schema_version_metadata::*;
 pub use scheduled_triggers::*;
 pub use security_configurations::*;
 pub use sessions::*;
@@ -373,6 +390,7 @@ pub use statement_execution::*;
 pub use table_rows::*;
 pub use tagged_resources::*;
 pub use triggers::*;
+pub use usage_profile_limits::*;
 pub use workflow_runs::*;
 pub use workflows::*;
 
@@ -430,6 +448,7 @@ use crate::ops::types::{
     LineageConfiguration,
     Node, NotificationProperty, Partition, PartitionInput, Predecessor, Predicate,
     PrincipalPermissions,
+    MetadataKeyValuePair,
     ProfileConfiguration,
     RLSProperties,
     RecrawlPolicy, RegistryId, S3Target, Schedule,
@@ -449,6 +468,7 @@ use crate::ops::types::{
     Trigger, TriggerNodeDetails,
     Tag, TargetProcessingProperties, TargetTableConfig,
     TriggerUpdate,
+    UpdateAssetInput,
     UpdateClassifierInput, UpdateColumnStatisticsTaskSettingsInput, UpdateCrawlerInput,
     UpdateDataQualityRulesetInput, UpdateGlossaryInput, UpdateGlossaryTermInput,
     UpdateMLTransformInput,
@@ -1146,6 +1166,17 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// through that endpoint, and the same name is free in every other Region. The inner
     /// key is the name exactly as sent — the model documents no case fold for `Job$Name`.
     pub jobs: HashMap<String, HashMap<String, JobEntry>>,
+    /// The runs of the job definitions a delete removed, keyed by the REGION the job was
+    /// created in and then by its name, in name order.
+    ///
+    /// `DeleteJob` removes a job DEFINITION; a run already started of it is a record of its
+    /// own, so the paths that address a RUN keep resolving it here once the definition is
+    /// gone ([`DeletedJobRuns`] states the rule and what is kept). Reached only through
+    /// [`Self::job_runs_mut`], never through [`Self::job`] or [`Self::job_mut`], so a read
+    /// or a write of the definition is unaffected; dropped when a create takes the name
+    /// again ([`Self::insert_job`]) and bounded by
+    /// [`MAX_DELETED_JOB_RUN_HISTORIES`].
+    pub deleted_job_runs: HashMap<String, BTreeMap<String, DeletedJobRuns>>,
     /// Every trigger this emulator holds, keyed by the REGION it was created in and then
     /// by its name, in name order.
     ///
@@ -1456,8 +1487,8 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// `DeleteGlueIdentityCenterConfiguration` and
     /// `UpdateGlueIdentityCenterConfiguration` take no input at all, so the account is the
     /// whole address of the configuration and there is at most one of it. A create while
-    /// one is stored is therefore a duplicate rather than an overwrite, and a read or a
-    /// delete while none is stored is a miss.
+    /// one is stored is therefore a duplicate rather than an overwrite, and a read, an
+    /// update or a delete while none is stored is a miss.
     pub identity_center_configuration: Option<IdentityCenterConfigurationEntry>,
     /// The job-run state changes this store has observed and not published yet, oldest
     /// first ([`job_run_events`]).
@@ -1505,10 +1536,13 @@ pub struct ComAmazonawsGlueAwsglueState {
     /// run's script ([`hand_off_job_script`]) and an interactive session's statement — kept so
     /// an execution this service began is reachable, and so abortable, rather than detached.
     ///
-    /// Bounded by construction: a hand-off takes one of its path's permits BEFORE it spawns
-    /// ([`MAX_CONCURRENT_JOB_SCRIPT_RUNS`], [`MAX_CONCURRENT_STATEMENT_RUNS`]), so at most that
-    /// many executions are ever in flight, and the handles of the ones that have ended are
-    /// dropped whenever another is recorded ([`Self::record_handed_off_execution`]).
+    /// Bounded by construction: an execution is handed off once per CLAIMED run or statement,
+    /// and the runs a job keeps are themselves bounded ([`MAX_RUNS_PER_JOB`]), so the list
+    /// holds the executions running a script — at most
+    /// [`MAX_CONCURRENT_JOB_SCRIPT_RUNS`] / [`MAX_CONCURRENT_STATEMENT_RUNS`] of them at a
+    /// time, which is what those permits bound — beside the ones still waiting for an
+    /// interpreter of their own; the handles of the ones that have ended are dropped whenever
+    /// another is recorded ([`Self::record_handed_off_execution`]).
     pub handed_off_executions: Vec<::tokio::task::JoinHandle<()>>,
 }
 
@@ -1868,6 +1902,13 @@ impl ComAmazonawsGlueAwsglueState {
     /// the results it produced name the profile they were measured alongside, and the model
     /// over the datapoints starts training from the instant the run finished.
     pub fn settle_due_data_quality_ruleset_evaluation_runs(&mut self, now: SystemTime) {
+        // A run a cancel asked to stop settles as that stop, whatever its data sources hold,
+        // so those are settled first and read no catalog and publish no result at all.
+        for run in &mut self.data_quality_ruleset_evaluation_runs {
+            if run.is_stopping() {
+                run.settle_stop_if_due(now);
+            }
+        }
         let misses: Vec<(usize, Option<String>)> = self
             .data_quality_ruleset_evaluation_runs
             .iter()
@@ -1927,6 +1968,17 @@ impl ComAmazonawsGlueAwsglueState {
     ) -> Option<&DataQualityRulesetEvaluationRunEntry> {
         self.data_quality_ruleset_evaluation_runs
             .iter()
+            .find(|run| run.id == id)
+    }
+
+    /// The stored data quality ruleset evaluation run with this id, mutably: what a cancel
+    /// moves.
+    pub fn data_quality_ruleset_evaluation_run_mut(
+        &mut self,
+        id: &str,
+    ) -> Option<&mut DataQualityRulesetEvaluationRunEntry> {
+        self.data_quality_ruleset_evaluation_runs
+            .iter_mut()
             .find(|run| run.id == id)
     }
 
@@ -2353,17 +2405,18 @@ impl ComAmazonawsGlueAwsglueState {
         self.resource_policies.remove(resource_arn).is_some()
     }
 
-    /// The policies attached to INDIVIDUAL resources, in the order their ARNs sort in.
+    /// Every resource policy this account holds, in the order their resources' ARNs sort
+    /// in.
     ///
-    /// Every stored policy except an account-level Data Catalog policy
-    /// ([`names_a_catalog`]), which is the set `GetResourcePolicies` enumerates: the
-    /// catalog's own policy is reported by `GetResourcePolicy`, which addresses it
-    /// directly, and is not one of the individual resources' policies that list reports.
-    pub fn individual_resource_policies(&self) -> Vec<(&String, &ResourcePolicyEntry)> {
-        self.resource_policies
-            .iter()
-            .filter(|(resource_arn, _)| !names_a_catalog(resource_arn))
-            .collect()
+    /// This is the set `GetResourcePolicies` enumerates — "a list of the individual
+    /// resource policies AND the account-level resource policy"
+    /// (`GetResourcePoliciesResponse$GetResourcePoliciesResponseList`) — so the Data
+    /// Catalog's own policy is one element of it like any individual resource's, beside
+    /// being readable on its own through `GetResourcePolicy`. Keyed by ARN in a
+    /// [`BTreeMap`], so the order is the ARNs' own and one page follows another
+    /// deterministically.
+    pub fn attached_resource_policies(&self) -> Vec<(&String, &ResourcePolicyEntry)> {
+        self.resource_policies.iter().collect()
     }
 
     /// Whether the store can hold another workflow, i.e. is below [`MAX_WORKFLOWS`].
@@ -3020,6 +3073,56 @@ impl ComAmazonawsGlueAwsglueState {
         }
     }
 
+    /// End the execution of the run `run_id` of the workflow `workflow_name` at `now`, and
+    /// answer the job definitions whose runs took a stop.
+    ///
+    /// "Stops the execution of the specified workflow run" is a stop of the whole run: the run
+    /// itself enters the status it is brought to rest from ([`WorkflowRunEntry::stop`]), and so
+    /// does every job run its actions began, through the one place a job run takes a stop
+    /// ([`JobRunEntry::submit_stop`]) — so a run a client stopped reports its actions STOPPED
+    /// rather than claiming work still going. A run of an action that has already finished
+    /// keeps what it came to: there is nothing left of it to stop.
+    ///
+    /// Nothing further begins inside the run either: a gate of its workflow fires only inside a
+    /// run that is still executing
+    /// ([`Self::fire_satisfied_conditional_triggers`]), so the stage behind a stopped run's
+    /// gate is never initiated.
+    ///
+    /// The walk is over the actions of this one run, bounded by the triggers a workflow holds.
+    pub fn stop_workflow_run(
+        &mut self,
+        region: &str,
+        workflow_name: &str,
+        run_id: &str,
+        now: SystemTime,
+    ) -> Vec<String> {
+        // The actions of the run, resolved before the run is borrowed to write to.
+        let Some(actions) = self
+            .workflow(workflow_name)
+            .and_then(|workflow| workflow.run(run_id))
+            .map(|run| run.action_job_runs.clone())
+        else {
+            return Vec::new();
+        };
+        if let Some(run) = self
+            .workflow_mut(workflow_name)
+            .and_then(|workflow| workflow.run_mut(run_id))
+        {
+            run.stop(now);
+        }
+        let mut stopped: BTreeSet<String> = BTreeSet::new();
+        for begun in actions {
+            let submitted = self
+                .job_mut(region, &begun.job_name)
+                .and_then(|job| job.run_mut(&begun.run_id))
+                .is_some_and(|job_run| job_run.submit_stop(now));
+            if submitted {
+                stopped.insert(begun.job_name);
+            }
+        }
+        stopped.into_iter().collect()
+    }
+
     /// Store `entry` as this account's workflow under its own name, which is the key every
     /// read addresses it by ([`Self::workflow`]) — so the namespace's key form lives in
     /// [`insert_workflow_into`] rather than in each handler that writes to it.
@@ -3079,8 +3182,35 @@ impl ComAmazonawsGlueAwsglueState {
             .and_then(|jobs| jobs.get_mut(name))
     }
 
+    /// The record a RUN of `name` belongs to: the live job definition of that name, else —
+    /// once a delete has removed the definition — the history that delete retained
+    /// ([`DeletedJobRuns`]).
+    ///
+    /// This is what every path that addresses a job RUN resolves through, because a run
+    /// outlives the definition it was started of: `DeleteJob` deletes the definition, and
+    /// the run `StartJobRun` already minted an id for stays reportable under that id.
+    /// Mutable, because a run read materialises the states the clock had already made due
+    /// ([`JobEntry::settle_due_runs`]) and the execution path records what a run's script
+    /// came to. A read or a write of the DEFINITION goes through [`Self::job`] /
+    /// [`Self::job_mut`] instead and so still answers the modelled miss for a deleted job.
+    pub fn job_runs_mut(&mut self, region: &str, name: &str) -> Option<&mut JobEntry> {
+        if self.job(region, name).is_some() {
+            return self.job_mut(region, name);
+        }
+        self.deleted_job_runs
+            .get_mut(region)
+            .and_then(|histories| histories.get_mut(name))
+            .map(|history| &mut history.job)
+    }
+
     /// Store `entry` as the Region `region`'s job definition under its own name.
     pub fn insert_job(&mut self, region: &str, entry: JobEntry) {
+        // The name now names a NEW job definition, so the runs the delete of the previous
+        // one retained under it are dropped: a run of the definition that is gone is not a
+        // run of this one, and nothing can reach it again.
+        if let Some(histories) = self.deleted_job_runs.get_mut(region) {
+            histories.remove(&entry.name);
+        }
         self.jobs
             .entry(region.to_string())
             .or_default()
@@ -3090,16 +3220,76 @@ impl ComAmazonawsGlueAwsglueState {
     /// Remove the job definition `name` from the Region `region`, answering the record
     /// that was removed, or `None` when that Region holds no job under that name.
     ///
-    /// The whole record goes: a job's tags and the runs started of it are held ON the
-    /// entry ([`JobEntry::tags`], [`JobEntry::runs`]), so the name a delete frees carries
-    /// neither into the next create under it. The removed entry is handed back rather
-    /// than dropped, for symmetry with [`Self::remove_connection`] — today's caller only
-    /// needs to know WHETHER a record went. Matched by name and Region exactly as the
-    /// read path matches them ([`Self::job`]).
-    pub fn remove_job(&mut self, region: &str, name: &str) -> Option<JobEntry> {
-        self.jobs
+    /// The DEFINITION is what goes, with the tags held on that record — so the name a
+    /// delete frees carries no tag into the next create under it. The runs already started
+    /// of it do NOT go: they are records of their own, kept under the name the delete freed
+    /// ([`DeletedJobRuns`]) so the paths that address a run still resolve them, and dropped
+    /// when a create takes that name again. The removed entry is handed back rather than
+    /// dropped, for symmetry with [`Self::remove_connection`] — today's caller only needs
+    /// to know WHETHER a record went. Matched by name and Region exactly as the read path
+    /// matches them ([`Self::job`]).
+    pub fn remove_job(
+        &mut self,
+        region: &str,
+        name: &str,
+        now: SystemTime,
+    ) -> Option<JobEntry> {
+        let removed = self
+            .jobs
             .get_mut(region)
-            .and_then(|jobs| jobs.remove(name))
+            .and_then(|jobs| jobs.remove(name))?;
+        if !removed.runs.is_empty() {
+            self.retain_deleted_job_runs(region, &removed, now);
+        }
+        Some(removed)
+    }
+
+    /// Keep the runs of the job definition `job`, which a delete removed at `now`, for the
+    /// paths that address a run ([`Self::job_runs_mut`]).
+    ///
+    /// Bounded by [`MAX_DELETED_JOB_RUN_HISTORIES`]: past that many histories the one whose
+    /// delete is OLDEST is dropped, so one process holds a bounded number of them however
+    /// many jobs are created and deleted through it. The walk is over the histories held,
+    /// which that same bound limits.
+    fn retain_deleted_job_runs(&mut self, region: &str, job: &JobEntry, now: SystemTime) {
+        self.deleted_job_runs
+            .entry(region.to_string())
+            .or_default()
+            .insert(
+                job.name.clone(),
+                DeletedJobRuns {
+                    job: job.clone(),
+                    deleted_on: now,
+                },
+            );
+        while self.retained_job_run_histories() > MAX_DELETED_JOB_RUN_HISTORIES {
+            let Some((oldest_region, oldest_name)) = self
+                .deleted_job_runs
+                .iter()
+                .flat_map(|(region, histories)| {
+                    histories
+                        .iter()
+                        .map(move |(name, history)| (region, name, history.deleted_on))
+                })
+                .min_by_key(|(_, _, deleted_on)| *deleted_on)
+                .map(|(region, name, _)| (region.clone(), name.clone()))
+            else {
+                break;
+            };
+            if let Some(histories) = self.deleted_job_runs.get_mut(&oldest_region) {
+                histories.remove(&oldest_name);
+                if histories.is_empty() {
+                    self.deleted_job_runs.remove(&oldest_region);
+                }
+            }
+        }
+    }
+
+    /// How many deleted job definitions' run histories this store holds, across every
+    /// Region. The walk is over the Regions one process has been addressed in, so it is
+    /// bounded.
+    pub fn retained_job_run_histories(&self) -> usize {
+        self.deleted_job_runs.values().map(BTreeMap::len).sum()
     }
 
     /// Every job definition the Region `region` holds, in name order.
@@ -3559,18 +3749,20 @@ impl ComAmazonawsGlueAwsglueState {
     }
 
     /// The stored schema set `schema_name` of registry `registry_name`, or the SENTENCE a
-    /// read that resolved its `SchemaId` to that pair is refused with.
+    /// read that resolved `schema_id` to that pair is refused with.
     ///
     /// The container is resolved before what it holds, so the two misses are told apart: a
     /// registry this endpoint holds none of is reported as the REGISTRY being absent
     /// ([`messages::registry_not_found_for_schema`], which names it), and only a registry
-    /// that exists but holds no such schema set is the schema miss
-    /// ([`messages::SCHEMA_NOT_FOUND`]). A client is therefore never told to create a
-    /// schema inside a registry that does not exist.
+    /// that exists but holds no such schema set is the schema miss, which states the ADDRESS
+    /// the read looked the set up by ([`schema_miss`]) exactly as the registry miss beside it
+    /// names the registry. A client is therefore never told to create a schema inside a
+    /// registry that does not exist.
     pub fn schema_or_miss(
         &self,
         registry_name: &str,
         schema_name: &str,
+        schema_id: &SchemaId,
     ) -> Result<&SchemaEntry, String> {
         let Some(registry) = self.registries.get(registry_name) else {
             return Err(messages::registry_not_found_for_schema(registry_name));
@@ -3578,7 +3770,7 @@ impl ComAmazonawsGlueAwsglueState {
         registry
             .schemas
             .get(schema_name)
-            .ok_or_else(|| messages::SCHEMA_NOT_FOUND.to_string())
+            .ok_or_else(|| schema_miss(schema_id))
     }
 
     /// The stored schema set `schema_name` of registry `registry_name`, mutably.

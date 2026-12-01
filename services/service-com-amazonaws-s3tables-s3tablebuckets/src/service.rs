@@ -63,6 +63,15 @@ use crate::ops::types::{BadRequestException, SCHEMA_BAD_REQUEST_EXCEPTION};
 /// the decision every operation this service serves is taken behind.
 mod authorization;
 
+/// What a request addresses: the input members that name the resource it acts
+/// on, read once for the decisions taken in front of every handler.
+mod addressing;
+
+/// Whether the ARNs a request addresses a resource by name the Region this
+/// endpoint serves — the check every operation this service serves is taken
+/// behind.
+mod addressed_region;
+
 /// How this service refuses a request body it cannot read into the operation's
 /// modelled input at all — a layer in FRONT of the generated walk, because the
 /// framework states that failure in its own codec's words under an error code
@@ -397,8 +406,8 @@ fn constraint_refusal(refusal: &Refusal, violations: &[Violation]) -> Option<Ref
 }
 
 /// Wire one `crate::ops::<module>::<Operation>` per line into `$table`, each
-/// wrapped in [`authorization::Authorized`] (the resource-based policy on the
-/// table bucket the request addresses decides the call) and keyed by its
+/// wrapped in [`authorization::Authorized`] (the policies in force on the caller
+/// and on the resource the request addresses decide the call) and keyed by its
 /// operation shape name — the routing key `ServerHttpProtocol::routing_key`
 /// resolves and the generated table is keyed by.
 macro_rules! gate_operations {
@@ -423,11 +432,11 @@ macro_rules! gate_operations {
 pub struct EmulatedService<Eng: Send + Sync + 'static> {
     entry: crate::ServiceDefinition<Eng>,
     /// The same operations the generated table holds, each wrapped in
-    /// [`authorization::Authorized`] so the resource-based policy on the table
-    /// bucket a request addresses decides the call before the handler runs.
-    /// Keyed by the routing key the protocol resolves — the key the generated
-    /// table uses — and built from the SAME shared engine, so a wrapped
-    /// operation reads and writes the one store.
+    /// [`authorization::Authorized`] so the policies in force on the caller and
+    /// on the table bucket a request addresses decide the call before the
+    /// handler runs. Keyed by the routing key the protocol resolves — the key
+    /// the generated table uses — and built from the SAME shared engine, so a
+    /// wrapped operation reads and writes the one store.
     gated: smithy_server_runtime::OperationRoutingTable,
     /// This service's wire protocol, built ONCE here because
     /// [`Service::override_protocol`] hands back a borrow of it.
@@ -458,16 +467,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     pub fn new(engine: Arc<Eng>) -> Self {
         let mut gated = smithy_server_runtime::OperationRoutingTable::new();
         // EVERY operation this crate serves (one per file in `src/ops/`), because
-        // the decision is the SERVICE's and not one operation's: a bucket policy
-        // governs every call that acts on that bucket or on anything inside it,
-        // and an operation whose input addresses no table bucket simply has no
-        // document to be decided against, which the gate reads off that
-        // operation's own input. An operation added later is added here as well,
-        // or it is served with its bucket's policy ignored; the test below fails
-        // when one is missing.
+        // the decision is the SERVICE's and not one operation's: every operation
+        // of this service documents the permission it takes, and a bucket policy
+        // governs every call that acts on that bucket or on anything inside it.
+        // An operation whose input addresses no resource simply has nothing to be
+        // decided against, which the gate reads off that operation's own input.
+        // An operation added later is added here as well, or it is served with
+        // the policies in force ignored; the test below fails when one is
+        // missing.
         gate_operations!(
             gated,
             engine,
+            complete_table_migration::CompleteTableMigration,
             create_namespace::CreateNamespace,
             create_table::CreateTable,
             create_table_bucket::CreateTableBucket,
@@ -480,10 +491,12 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             delete_table_bucket_replication::DeleteTableBucketReplication,
             delete_table_policy::DeleteTablePolicy,
             delete_table_replication::DeleteTableReplication,
+            disassociate_table_replication::DisassociateTableReplication,
             get_namespace::GetNamespace,
             get_table::GetTable,
             get_table_bucket::GetTableBucket,
             get_table_bucket_encryption::GetTableBucketEncryption,
+            get_table_bucket_logging::GetTableBucketLogging,
             get_table_bucket_maintenance_configuration::GetTableBucketMaintenanceConfiguration,
             get_table_bucket_metrics_configuration::GetTableBucketMetricsConfiguration,
             get_table_bucket_policy::GetTableBucketPolicy,
@@ -493,6 +506,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             get_table_maintenance_configuration::GetTableMaintenanceConfiguration,
             get_table_maintenance_job_status::GetTableMaintenanceJobStatus,
             get_table_metadata_location::GetTableMetadataLocation,
+            get_table_migration::GetTableMigration,
             get_table_policy::GetTablePolicy,
             get_table_record_expiration_configuration::GetTableRecordExpirationConfiguration,
             get_table_record_expiration_job_status::GetTableRecordExpirationJobStatus,
@@ -501,9 +515,11 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             get_table_storage_class::GetTableStorageClass,
             list_namespaces::ListNamespaces,
             list_table_buckets::ListTableBuckets,
+            list_table_migrations::ListTableMigrations,
             list_tables::ListTables,
             list_tags_for_resource::ListTagsForResource,
             put_table_bucket_encryption::PutTableBucketEncryption,
+            put_table_bucket_logging::PutTableBucketLogging,
             put_table_bucket_maintenance_configuration::PutTableBucketMaintenanceConfiguration,
             put_table_bucket_metrics_configuration::PutTableBucketMetricsConfiguration,
             put_table_bucket_policy::PutTableBucketPolicy,
@@ -514,9 +530,12 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             put_table_record_expiration_configuration::PutTableRecordExpirationConfiguration,
             put_table_replication::PutTableReplication,
             rename_table::RenameTable,
+            start_table_migration::StartTableMigration,
+            sync_table_migration::SyncTableMigration,
             tag_resource::TagResource,
             untag_resource::UntagResource,
             update_table_metadata_location::UpdateTableMetadataLocation,
+            update_table_migration::UpdateTableMigration,
         );
         Self {
             entry: crate::ServiceDefinition::new(Arc::clone(&engine)),
@@ -608,7 +627,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             }
             // Everything the model names is served out of the gated table: the
             // SAME operation the generated table holds, behind the
-            // resource-policy decision (see [`authorization`]). The key is the
+            // authorization decision (see [`authorization`]). The key is the
             // one that table's own protocol resolved, so this is no re-route —
             // and a key no handler serves resolves to `None` here exactly as it
             // does in the generated table, leaving the router's routing-error
@@ -694,6 +713,10 @@ mod tests {
         "/smithy-model/com-amazonaws-s3tables-s3tablebuckets.json"
     );
 
+    /// The namespace and the table the catalog cases below are addressed for.
+    const NAMESPACE: &str = "ns";
+    const TABLE: &str = "t";
+
     /// Every operation name the MODEL declares, read from the model this crate
     /// was generated from rather than from a hand-kept list — so a rule stated
     /// over "every operation of this service" is checked over the surface the
@@ -711,7 +734,7 @@ mod tests {
             .filter_map(|(id, _)| id.rsplit('#').next().map(str::to_string))
             .collect();
         assert!(
-            operations.len() >= 49,
+            operations.len() >= 58,
             "case \"the model's surface\": expected this service's operations, got {operations:?}"
         );
         operations
@@ -723,8 +746,8 @@ mod tests {
     ///
     /// The names come from the MODEL rather than from a second hand list, so an
     /// operation that gains a handler and not an entry in `gate_operations!`
-    /// fails here instead of silently serving a call the addressed bucket's
-    /// policy denies — and a key spelled differently from the generated table's
+    /// fails here instead of silently serving a call the policies in force
+    /// refuse — and a key spelled differently from the generated table's
     /// fails here instead of silently never being reached by
     /// `override_operation`.
     #[test]
@@ -741,13 +764,158 @@ mod tests {
                 service.gated.get(operation).is_some(),
                 "case {operation:?}: every operation this crate serves is served behind the \
                  authorization gate; this one is missing from gate_operations!, so a request it \
-                 serves ignores the policy on the table bucket it addresses"
+                 serves is answered without the authorization decision"
             );
         }
         assert_eq!(
-            served, 49,
-            "case \"the served surface\": expected the 49 operations this crate has a handler \
+            served, 58,
+            "case \"the served surface\": expected the 58 operations this crate has a handler \
              for, got {served}"
+        );
+    }
+
+    /// RULE applied to the OTHER seam `override_operation` serves: the Iceberg
+    /// REST catalog is not an operation of this model, so no entry of
+    /// `gate_operations!` can wrap it in [`authorization::Authorized`] — the
+    /// authorization decision is taken inside the catalog instead, against the
+    /// control-plane action each of its endpoints takes
+    /// ([`iceberg_rest::decided_as`]).
+    ///
+    /// Every request the catalog CLAIMS must therefore name an action and a
+    /// resource for that decision, or it would be served with the policies in
+    /// force ignored. The one exception is a configuration request naming no
+    /// warehouse: it addresses no resource of this service at all, and the
+    /// catalog refuses it for naming none.
+    #[test]
+    fn every_request_the_iceberg_catalog_claims_is_decided_against_a_resource() {
+        // The warehouse prefix travels as one path segment, so a value with no
+        // separator in it stands in for the table bucket ARN a client addresses
+        // the catalog by; what this asserts is which action and which resource
+        // the decision is taken on, not how the segment is spelled.
+        let warehouse = "warehouse";
+        let table = || Some((NAMESPACE.to_string(), TABLE.to_string()));
+        // (case, method, uri, the decision the endpoint must be taken under)
+        let rows: Vec<(&str, &str, String, iceberg_rest::Decided)> = vec![
+            (
+                "the warehouse's configuration",
+                "GET",
+                format!("/iceberg/v1/config?warehouse={warehouse}"),
+                iceberg_rest::Decided {
+                    operation: "GetTableBucket",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "the warehouse's namespaces",
+                "GET",
+                format!("/iceberg/v1/{warehouse}/namespaces"),
+                iceberg_rest::Decided {
+                    operation: "ListNamespaces",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "one namespace",
+                "GET",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}"),
+                iceberg_rest::Decided {
+                    operation: "GetNamespace",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "whether a namespace exists",
+                "HEAD",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}"),
+                iceberg_rest::Decided {
+                    operation: "GetNamespace",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "a namespace's tables",
+                "GET",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables"),
+                iceberg_rest::Decided {
+                    operation: "ListTables",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "a table's metadata",
+                "GET",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
+                iceberg_rest::Decided {
+                    operation: "GetTableMetadataLocation",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+            (
+                "whether a table exists",
+                "HEAD",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
+                iceberg_rest::Decided {
+                    operation: "GetTable",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+            (
+                "a commit to a table",
+                "POST",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
+                iceberg_rest::Decided {
+                    operation: "UpdateTableMetadataLocation",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+            (
+                "a table method the catalog does not serve",
+                "DELETE",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
+                iceberg_rest::Decided {
+                    operation: "GetTable",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+        ];
+        for (case, method, uri, expected) in rows {
+            assert!(
+                iceberg_rest::serves(method, &uri),
+                "case {case:?}: the catalog must claim {method} {uri}"
+            );
+            let decided = iceberg_rest::decided_as(method, &uri).unwrap_or_else(|| {
+                panic!(
+                    "case {case:?}: every request the catalog claims names a resource to decide \
+                     against; {method} {uri} names none, so it would be served with the policies \
+                     in force ignored"
+                )
+            });
+            assert_eq!(
+                decided, expected,
+                "case {case:?}: expected the decision to be taken on that action and resource"
+            );
+        }
+
+        // The one request that names no resource: a configuration request naming
+        // no warehouse, which the catalog refuses for naming none.
+        let no_warehouse = "/iceberg/v1/config";
+        assert!(
+            iceberg_rest::serves("GET", no_warehouse),
+            "case \"a configuration naming no warehouse\": the catalog claims it"
+        );
+        assert!(
+            iceberg_rest::decided_as("GET", no_warehouse).is_none(),
+            "case \"a configuration naming no warehouse\": it addresses no resource of this \
+             service"
         );
     }
 }

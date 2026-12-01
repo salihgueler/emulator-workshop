@@ -146,19 +146,40 @@ pub struct ConnectionTypeDetails {
     pub rest_configuration: Option<RestConfiguration>,
 }
 
+/// What a LISTING of the service's connection types reports about ONE of them: the type's
+/// own identity, what a connection of it connects to and what it supports.
+///
+/// These are the three things the service states about a connection type whichever kind it
+/// is, so a listing and a read of one type are composed from the SAME summary
+/// ([`ConnectionTypeEntry::summary`] for a connector the service ships,
+/// [`RegisteredConnectionTypeEntry::summary`] for one this account registered) and cannot
+/// disagree about them. What a read adds beyond the summary is the per-property descriptors
+/// of the create, which a listing does not report ([`ConnectionTypeDetails`]).
+#[derive(Debug, Clone)]
+pub struct ConnectionTypeSummary {
+    /// The type summarised, as the service records its name.
+    pub connection_type: String,
+    /// What a connection of this type connects to, or `None` where nothing states it — a
+    /// custom type whose registration carried no `Description`.
+    pub description: Option<String>,
+    /// The authentication types, data operations and compute environments it supports.
+    pub capabilities: Capabilities,
+}
+
 /// Everything the service knows about `connection_type`, or `None` when it serves no such
 /// connection type: the catalog entry recorded for that type, with the descriptors the way
 /// it reaches its source carries.
 pub fn describe_connection_type(connection_type: &str) -> Option<ConnectionTypeDetails> {
     let entry = connection_type_entry(connection_type)?;
     let family = entry.family;
-    let capabilities = entry.capabilities();
+    let summary = entry.summary();
+    let capabilities = summary.capabilities;
     let connection_options = family.connection_options();
     let compute_environment_configurations =
         family.compute_environment_configurations(&capabilities, &connection_options);
     Some(ConnectionTypeDetails {
-        connection_type: entry.connection_type.to_string(),
-        description: Some(family.describe(entry.source)),
+        connection_type: summary.connection_type,
+        description: summary.description,
         capabilities,
         connection_properties: family
             .connection_properties(takes_stored_credentials(entry.authentication_types)),
@@ -186,6 +207,17 @@ impl ConnectionTypeEntry {
                 .collect(),
             supported_data_operations: self.family.supported_data_operations(),
             supported_compute_environments: self.family.supported_compute_environments(),
+        }
+    }
+
+    /// What the service states about this type wherever it states it: its name, what a
+    /// connection of it connects to, and what it supports — the summary a LISTING reports
+    /// and a read of this one type is composed from.
+    pub fn summary(&self) -> ConnectionTypeSummary {
+        ConnectionTypeSummary {
+            connection_type: self.connection_type.to_string(),
+            description: Some(self.family.describe(self.source)),
+            capabilities: self.capabilities(),
         }
     }
 }
@@ -603,17 +635,16 @@ pub fn authentication_configuration(authentication_types: &[&str]) -> Option<Aut
     }
     let supports = |kind: &str| authentication_types.contains(&kind);
 
-    // Each admitted authentication type describes itself, as the modelled
-    // `AllowedValue$Description` is for.
-    let mut authentication_type = required_input(
-        "AuthenticationType",
-        "The kind of credentials this connection authenticates with.",
-    );
+    // The authentication type's own descriptor is the one the service publishes for every
+    // connection type, and each type it admits describes itself under the modelled
+    // `AllowedValue$Description`.
+    let mut authentication_type =
+        required_input("AuthenticationType", AUTHENTICATION_TYPE_DESCRIPTION);
     authentication_type.allowed_values = Some(
         authentication_types
             .iter()
             .map(|kind| AllowedValue {
-                description: Some(authentication_type_description(kind).to_string()),
+                description: Some(authentication_type_description(kind)),
                 value: (*kind).to_string(),
             })
             .collect(),
@@ -635,29 +666,17 @@ pub fn authentication_configuration(authentication_types: &[&str]) -> Option<Aut
     })
 }
 
-/// What the authentication type named here is, as the value describes itself where a
-/// connection type admits it.
-fn authentication_type_description(kind: &str) -> &'static str {
-    match kind {
-        AUTHENTICATION_TYPE_BASIC => {
-            "Authentication with the user name and password the data source is reached as."
-        }
-        AUTHENTICATION_TYPE_OAUTH2 => {
-            "Authentication with an access token obtained from the provider's OAuth2 \
-             authorization server."
-        }
-        AUTHENTICATION_TYPE_CUSTOM => {
-            "Authentication with the credentials the connector itself defines the keys of."
-        }
-        AUTHENTICATION_TYPE_IAM => {
-            "Authentication with the identity the caller's own credentials speak for, so the \
-             connection holds none."
-        }
-        // Every value here comes from a catalog entry's own list, so no other kind can reach
-        // this; a value the model adds later describes itself as authentication in general
-        // rather than as one of the four above.
-        _ => "Authentication with the credentials this kind calls for.",
-    }
+/// What the `AuthenticationType` property of a connection type IS, as the service publishes
+/// the descriptor: one sentence, the same for every connection type, because the property is
+/// the same property — which type of authentication a connection of it is created with.
+const AUTHENTICATION_TYPE_DESCRIPTION: &str = "Authentication type to connect to data source.";
+
+/// How one admitted authentication type describes itself in the `AllowedValues` of the
+/// `AuthenticationType` property: the value, followed by what it is — authentication. The
+/// description is composed from the VALUE, so a value the model adds later describes itself
+/// the same way the four it declares today do.
+fn authentication_type_description(kind: &str) -> String {
+    format!("{kind} Authentication")
 }
 
 /// What the compute environment named here is, as its configuration describes it.

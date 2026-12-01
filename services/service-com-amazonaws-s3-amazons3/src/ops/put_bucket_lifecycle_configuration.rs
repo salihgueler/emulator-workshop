@@ -211,11 +211,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`PutBucketLifecycleConfigurationRequest$ExpectedBucketOwner`), judged the way
         // `PutBucketReplication` judges it: this emulator serves one account, so that
         // account owns every bucket it holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 ACCESS_DENIED_STATUS,
@@ -264,7 +263,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "You specify the lifecycle configuration in your request body": a request that
         // carries none names no configuration to apply, which S3 answers with
-        // `MissingRequestBodyError` ("Request body is empty", HTTP 400) — the channel
+        // `MissingRequestBodyError` ("Request Body is empty", HTTP 400) — the channel
         // `PutBucketAcl` answers a request that names no ACL at all through.
         let Some(configuration) = input.lifecycle_configuration else {
             return Err(crate::scaffolded::Scaffolded::unmodeled(

@@ -24,7 +24,10 @@
 //! ([`crate::state::subscription_delivery::health_check`]), which is what tells a client at
 //! wiring time that the destination it named is reachable. That record is written UNDER the
 //! `roleArn` the filter is configured with, like every later delivery, so a role whose
-//! permissions do not let CloudWatch Logs write to the destination puts nothing on it.
+//! permissions do not let CloudWatch Logs write to the destination puts nothing on it — and a
+//! configuration whose role states such permissions is refused with
+//! `InvalidParameterException` before anything is stored
+//! ([`crate::state::subscription_delivery::undeliverable_under_role_message`]).
 //! This is the ONLY file to touch for this operation.
 //!
 //! ## Shape of an operation
@@ -274,12 +277,80 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &crate::state::log_group_arn(&region, &input.log_group_name, false),
         )
         .await;
+        // A STREAM destination is validated at configuration time by the record the put writes
+        // to it ([`crate::state::subscription_delivery::health_check`]), so whether the service
+        // that owns that stream holds it at all is asked of that service here — before the
+        // store's guard is taken, for the reason above. The destination the question is about
+        // is the PHYSICAL one a delivery would reach, so a logical destination is resolved to
+        // its target first; that read holds the guard for its own duration only, and the guard
+        // is gone before the call is made. What the answer decides is applied inside the
+        // configuration step, in the place the service answers it: after everything about the
+        // request itself, and before anything is stored.
+        let (physical_destination, delivery_role) = crate::state::service_state(&*self.engine)
+            .map(|state| {
+                let store = state.lock();
+                (
+                    crate::state::subscription_delivery::physical_destination_arn(
+                        &store,
+                        &input.destination_arn,
+                    ),
+                    // The role a delivery through the stored filter would be made under, which
+                    // for a logical destination is the role that destination carries rather than
+                    // the filter's own.
+                    crate::state::subscription_delivery::delivery_role(
+                        &store,
+                        &input.destination_arn,
+                        input.role_arn.as_deref(),
+                    ),
+                )
+            })
+            .unwrap_or((None, None));
+        let missing_destination = match physical_destination.as_deref() {
+            Some(destination_arn) => {
+                crate::state::subscription_delivery::missing_destination_resource_message(
+                    ctx,
+                    &region,
+                    destination_arn,
+                )
+                .await
+            }
+            None => None,
+        };
+        // That test message is WRITTEN UNDER the role the configuration names, like every later
+        // delivery through the filter, so the write is the role's to make: it happens only where
+        // the permissions in force on that role or the policy the destination itself carries
+        // allow the destination service's own write on that resource, and a configuration nothing
+        // allows it to is refused rather than stored
+        // ([`crate::state::subscription_delivery::undeliverable_under_role_message`]). Both
+        // documents live in other services, so this too is asked before the store's guard is
+        // taken, and what the answer decides is applied inside the configuration step — after
+        // everything about the request itself, and before anything is stored.
+        let undeliverable_under_role =
+            match (physical_destination.as_deref(), delivery_role.as_deref()) {
+                (Some(destination_arn), Some(role_arn)) => {
+                    crate::state::subscription_delivery::undeliverable_under_role_message(
+                        ctx,
+                        &region,
+                        destination_arn,
+                        role_arn,
+                    )
+                    .await
+                }
+                _ => None,
+            };
         // Configuring the filter holds the store's guard, so it is done in a SYNCHRONOUS
         // step ([`PutSubscriptionFilter::configure`]) and the guard is gone by the time the
         // health check it resolved is handed over below: a lock guard must not be held
         // across an in-process call into another service.
-        let health_check =
-            self.configure(input, &region, unassumable_role, unpermitted_destination)?;
+        let health_check = self.configure(
+            input,
+            &region,
+            unassumable_role,
+            unpermitted_destination,
+            missing_destination
+                .map(ToString::to_string)
+                .or(undeliverable_under_role),
+        )?;
         // The put VALIDATES the destination: CloudWatch Logs writes one health-check record
         // to it, before any log event of this filter exists
         // ([`crate::state::subscription_delivery::health_check`]).
@@ -309,6 +380,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutSubscriptionFi
         region: &str,
         unassumable_role: Option<String>,
         unpermitted_destination: Option<String>,
+        undeliverable_destination: Option<String>,
     ) -> Result<Option<crate::state::subscription_delivery::Delivery>, PutSubscriptionFilterError>
     {
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
@@ -347,25 +419,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutSubscriptionFi
         }
 
         // "To perform a PutSubscriptionFilter operation for any destination except a
-        // Lambda function, you must also have the iam:PassRole permission": a stream of
-        // one of the two streaming services named as a DIRECT destination is delivered to
-        // through a role CloudWatch Logs assumes, so a filter on one cannot be configured
-        // without it. The other two kinds carry their own authorisation — a Lambda
-        // function is invoked directly, and a logical destination was given its role by
+        // Lambda function, you must also have the iam:PassRole permission": a delivery to
+        // one of the vendors CloudWatch Logs reaches by assuming a role is made under the
+        // role the put names, so a filter on one cannot be configured without it. The two
+        // kinds that carry their own authorisation need no `roleArn` — a Lambda function is
+        // invoked directly, and a logical destination was given its role by
         // `PutDestination` ("You don't need to provide the ARN when you are working with a
-        // logical destination for cross-account delivery") — so neither needs `roleArn`.
-        // The refusal names the vendor it was asked to deliver to.
+        // logical destination for cross-account delivery").
         //
-        // This runs BEFORE the destination-kind check below because that is the order the
-        // service answers in: a put of a streaming-vendor ARN that names no stream, with
-        // no roleArn, is refused for the missing role rather than for the resource the ARN
-        // names.
+        // The question is asked of the ARN's VENDOR
+        // ([`crate::state::subscription_role_required_vendor`]), which is what the delivery
+        // would be made to, and the refusal names that vendor. It runs BEFORE the
+        // destination-kind check below because that is the order the service answers in: an
+        // ARN of a role-assumed vendor naming a resource this operation delivers to nothing
+        // in — another of this service's own resources, say — is refused for the missing
+        // role rather than for the resource the ARN names.
         if input.role_arn.is_none() {
             if let Some(vendor) =
                 crate::state::subscription_role_required_vendor(&input.destination_arn)
             {
-                return Err(invalid(format!(
-                    "destinationArn for vendor {vendor} cannot be used without roleArn"
+                return Err(invalid(crate::state::destination_role_required_message(
+                    vendor,
                 )));
             }
         }
@@ -495,6 +569,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutSubscriptionFi
         // log group could never receive an event of it, so the filter is not stored
         // ([`crate::state::lambda_destination`]).
         if let Some(message) = unpermitted_destination {
+            return Err(invalid(message));
+        }
+
+        // The same validation for a STREAM destination: the service that owns the stream the
+        // filter would deliver to reports it holds no such stream, or the role the test delivery
+        // would be made under may not write to it, so the configuration could never deliver a
+        // record and the filter is not stored
+        // ([`crate::state::subscription_delivery::missing_destination_resource_message`],
+        // [`crate::state::subscription_delivery::undeliverable_under_role_message`]).
+        if let Some(message) = undeliverable_destination {
             return Err(invalid(message));
         }
 

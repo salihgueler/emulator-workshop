@@ -7,8 +7,8 @@
 //!
 //! * The pool is named by `UserPoolId` and the user by `Username`, which "is
 //!   typically your user's username, but it can be any of their alias
-//!   attributes" or "the sub of a local user" (this operation's own
-//!   documentation) — how [`crate::state::UserPool::user`] resolves one. An
+//!   attributes" (this operation's own documentation) — how
+//!   [`crate::state::UserPool::user`] resolves one. An
 //!   absent pool answers `ResourceNotFoundException` and an absent user
 //!   `UserNotFoundException`.
 //! * What the submitted list does to that user is
@@ -230,23 +230,24 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(internal_error());
         };
         // The update is written under this service's lock, and that lock is
-        // RELEASED before the pool's custom email sender is invoked: nothing else
+        // RELEASED before any of the pool's trigger functions is invoked: nothing else
         // of this service can be served while a function is being waited for.
         let issued = self.write_update(&input)?;
 
-        // A pool that routes a medium's messages to a custom sender delivers each code
-        // this update sent by handing it to that function instead of sending it — one
-        // invocation per message, each to the sender of the medium its own attribute is
-        // reached over. This operation is authorized by IAM credentials and names no app
-        // client, so the event reports none.
+        // Whatever this pool's `LambdaConfig` puts over each message this update sent is fired
+        // here — one invocation per message, over the medium its own attribute is reached
+        // over: a custom sender for that medium is handed the code and delivers it, and a pool
+        // that delivers the message itself has its custom message function word it
+        // ([`crate::state::lambda_triggers::message_delivery`]). This operation is authorized
+        // by IAM credentials and names no app client, so the event reports none.
         for code in issued {
-            crate::state::lambda_triggers::custom_sender::fire_over_medium(
+            crate::state::lambda_triggers::message_delivery::fire_over_medium(
                 ctx,
                 &state,
                 &input.user_pool_id,
                 &code.username,
                 &code.medium,
-                crate::state::lambda_triggers::custom_sender::Stage::UpdateUserAttribute,
+                crate::state::lambda_triggers::message_delivery::Stage::UpdateUserAttribute,
                 crate::state::lambda_triggers::Caller::of(ctx.parts(), None),
                 input.client_metadata.as_ref(),
                 &code.code,
@@ -472,17 +473,18 @@ fn user_not_found() -> AdminUpdateUserAttributesError {
 fn refused(refusal: crate::state::AttributeUpdateRefusal) -> AdminUpdateUserAttributesError {
     match refusal {
         crate::state::AttributeUpdateRefusal::Invalid(message) => invalid_parameter(message),
-        crate::state::AttributeUpdateRefusal::AliasTaken(name) => alias_exists(&name),
+        crate::state::AttributeUpdateRefusal::AliasTaken(_) => alias_exists(),
     }
 }
 
 /// This operation's `AliasExistsException` for a value another user of the pool
-/// already holds as its alias. The message names the attribute the request
-/// submitted and no stored value, so it reports which submitted value collided
-/// without disclosing whose.
-fn alias_exists(name: &str) -> AdminUpdateUserAttributesError {
+/// already holds as its alias, carrying the fixed sentence Amazon Cognito states
+/// such a refusal in ([`crate::state::ALIAS_EXISTS_MESSAGE`]) — which names
+/// neither the attribute the request submitted nor the account that holds the
+/// alias.
+fn alias_exists() -> AdminUpdateUserAttributesError {
     AdminUpdateUserAttributesErrorModeled::AliasExistsException(AliasExistsException {
-        message: Some(format!("An account with the given {name} already exists.")),
+        message: Some(crate::state::ALIAS_EXISTS_MESSAGE.to_string()),
     })
     .into()
 }

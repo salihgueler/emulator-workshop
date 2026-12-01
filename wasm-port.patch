@@ -1,16 +1,16 @@
 diff --git a/services/common/Cargo.toml b/services/common/Cargo.toml
-index b7feab0..273d6d7 100644
+index fa35249..3ba8fc1 100644
 --- a/services/common/Cargo.toml
 +++ b/services/common/Cargo.toml
-@@ -219,7 +219,6 @@ ring = "0.17"
- # services among its users), which is why no capability class arrives with this
- # declaration. Not the pure-Rust `rsa` crate, whose two timing advisories this
- # repository's dependency audit blocks.
+@@ -248,7 +248,6 @@ ring = "0.17"
+ # `ssh_ed25519`: the same library derives an Ed25519 key pair's public half from its seed —
+ # the one Edwards25519 implementation the services that hold OpenSSH key material share,
+ # rather than a second one beside it.
 -aws-lc-rs = "1"
- # ... and the PKCS#8 / PKCS#1 structures that library encodes a generated RSA key pair as,
- # which the PUBLIC modulus and exponent a JWK publishes are read out of (RFC 5958 §2),
- # rather than keeping a second copy of them beside the key.
-@@ -280,11 +279,9 @@ base64 = "0.22"
+ # `ssh_ed25519`: the OpenSSH key TYPES that derivation is expressed in, so the services
+ # that hold Ed25519 key material keep writing the key files, public-key lines and
+ # fingerprints of this crate. `ed25519` is deliberately NOT enabled: the curve arithmetic
+@@ -314,11 +313,9 @@ base64 = "0.22"
  # certificate selection and the key loading for every presenting service. The TLS
  # implementation this workspace already terminates every handshake with, at the workspace's
  # own version, so no second one arrives with this declaration.
@@ -22,9 +22,9 @@ index b7feab0..273d6d7 100644
  # `h264_mp4`: the MP4 file an H.264 byte stream is written into, and the track a
  # stored file's samples are read out of — through the maintained ISO base media
  # implementation this workspace already reads and writes those containers with,
-@@ -324,11 +321,11 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
- # hand-assembled bytes.
- png = "0.18"
+@@ -397,11 +394,11 @@ aws-smithy-cbor = "0.62.2"
+ # alike, which is why its entry sits beside the rest.
+ jmespath = { version = "0.5", default-features = false }
  
 -[dev-dependencies]
 -# `acm_certificate_termination`'s own cases load REAL certificate material, minted by the
@@ -40,10 +40,10 @@ index b7feab0..273d6d7 100644
  [lints]
  workspace = true
 diff --git a/services/common/src/data_plane_addressing.rs b/services/common/src/data_plane_addressing.rs
-index f10564a..ec2e4c6 100644
+index ce4b0e8..5857f94 100644
 --- a/services/common/src/data_plane_addressing.rs
 +++ b/services/common/src/data_plane_addressing.rs
-@@ -225,6 +225,7 @@ pub fn service_endpoint_host(endpoint_prefix: &str, region: &str) -> String {
+@@ -228,6 +228,7 @@ pub fn service_endpoint_host(endpoint_prefix: &str, region: &str) -> String {
  /// `services/service-com-amazonaws-pricing-awspricelistservice/src/state.rs` and
  /// `services/service-com-amazonaws-lambdamicrovms-lambdamicrovms/src/state/microvm_endpoint.rs`.
  /// Nothing new inlines it again — call this module.
@@ -52,13 +52,13 @@ index f10564a..ec2e4c6 100644
  pub fn listener_authority(listener: &::emulator_server::ResourceListener) -> String {
      listener.authority()
 diff --git a/services/common/src/jws_signing.rs b/services/common/src/jws_signing.rs
-index 5a5649a..b36e3ab 100644
+index 0250b50..94024de 100644
 --- a/services/common/src/jws_signing.rs
 +++ b/services/common/src/jws_signing.rs
-@@ -56,10 +56,12 @@ const TOKEN_HEADER_TYPE: &str = "JWT";
- 
+@@ -68,10 +68,12 @@ pub const JWS_HEADER_TYPE: &str = "JWS";
  /// The modulus size an RSA key pair is generated at: 2048 bits, the width
- /// RSASSA-PKCS1-v1_5 with SHA-256 is used at and the smallest a JOSE verifier accepts.
+ /// RSASSA-PKCS1-v1_5 is used at at every SHA-2 digest and the smallest a JOSE verifier
+ /// accepts.
 +#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: aws-lc-rs is native only.
  const RSA_KEY_SIZE: ::aws_lc_rs::rsa::KeySize = ::aws_lc_rs::rsa::KeySize::Rsa2048;
  
@@ -68,7 +68,7 @@ index 5a5649a..b36e3ab 100644
  #[derive(Clone)]
  enum PrivateKey {
      /// The RSA key pair [`RS256`] signs with.
-@@ -68,6 +70,12 @@ enum PrivateKey {
+@@ -80,6 +82,12 @@ enum PrivateKey {
      Ecdsa(::std::sync::Arc<::aws_lc_rs::signature::EcdsaKeyPair>),
  }
  
@@ -81,7 +81,7 @@ index 5a5649a..b36e3ab 100644
  /// One key an issuer signs with: the private half a token is signed with, and the public
  /// half its key set publishes under the `kid` a verifier finds it by.
  #[derive(Clone)]
-@@ -108,6 +116,12 @@ impl SigningKey {
+@@ -120,6 +128,12 @@ impl SigningKey {
      /// an issuer's keys when the issuer is created and never per request.
      #[must_use]
      pub fn generate(algorithm: &str) -> Option<Self> {
@@ -92,17 +92,17 @@ index 5a5649a..b36e3ab 100644
 +        }
 +        #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
          match algorithm {
-             RS256 => Self::generate_rsa(),
-             ES384 => Self::generate_ecdsa(),
-@@ -116,6 +130,7 @@ impl SigningKey {
-     }
- 
-     /// The RSA half of [`Self::generate`].
+             RS256 => Self::generate_rsa(RS256),
+             RS512 => Self::generate_rsa(RS512),
+@@ -131,6 +145,7 @@ impl SigningKey {
+     /// The RSA half of [`Self::generate`], for the RSASSA-PKCS1-v1_5 algorithm `algorithm`
+     /// names: one key family, whose digest is chosen where the signature is computed
+     /// ([`Self::sign`]), so the published parameters of a key are the same either way.
 +    #[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
-     fn generate_rsa() -> Option<Self> {
+     fn generate_rsa(algorithm: &'static str) -> Option<Self> {
          use ::aws_lc_rs::encoding::AsDer as _;
  
-@@ -138,6 +153,7 @@ impl SigningKey {
+@@ -153,6 +168,7 @@ impl SigningKey {
      }
  
      /// The elliptic-curve half of [`Self::generate`].
@@ -110,7 +110,7 @@ index 5a5649a..b36e3ab 100644
      fn generate_ecdsa() -> Option<Self> {
          use ::aws_lc_rs::signature::KeyPair as _;
  
-@@ -217,12 +233,18 @@ impl SigningKey {
+@@ -245,12 +261,18 @@ impl SigningKey {
      /// leaving this module: the certificate over it is signed through [`Self::sign`].
      #[must_use]
      pub fn public_key_der(&self) -> Vec<u8> {
@@ -129,7 +129,7 @@ index 5a5649a..b36e3ab 100644
      }
  
      /// The signature over `signing_input` under this key's own algorithm, in the form
-@@ -234,6 +256,13 @@ impl SigningKey {
+@@ -262,6 +284,13 @@ impl SigningKey {
      /// rather than one carrying bytes that are not a signature.
      #[must_use]
      pub fn sign(&self, signing_input: &[u8]) -> Option<Vec<u8>> {
@@ -143,7 +143,7 @@ index 5a5649a..b36e3ab 100644
          let random = ::aws_lc_rs::rand::SystemRandom::new();
          match &self.private {
              PrivateKey::Rsa(key) => {
-@@ -252,6 +281,7 @@ impl SigningKey {
+@@ -281,6 +310,7 @@ impl SigningKey {
                  Some(key.sign(&random, signing_input).ok()?.as_ref().to_vec())
              }
          }
@@ -151,7 +151,7 @@ index 5a5649a..b36e3ab 100644
      }
  
      /// `claims` as a compact JWS (RFC 7515 §3.1) signed with this key:
-@@ -306,6 +336,7 @@ pub fn key_set<'k>(keys: impl IntoIterator<Item = &'k SigningKey>) -> ::serde_js
+@@ -351,6 +381,7 @@ pub fn key_set<'k>(keys: impl IntoIterator<Item = &'k SigningKey>) -> ::serde_js
  /// `RSAPrivateKey`, which carries the public modulus and exponent beside the private ones —
  /// so the published parameters are read out of the key the issuer holds rather than kept a
  /// second time beside it.
@@ -160,10 +160,10 @@ index 5a5649a..b36e3ab 100644
      let pkcs8 = ::pkcs8::PrivateKeyInfo::try_from(private_key_pkcs8).ok()?;
      let key = <::pkcs1::RsaPrivateKey as ::pkcs1::der::Decode>::from_der(pkcs8.private_key).ok()?;
 diff --git a/services/common/src/lib.rs b/services/common/src/lib.rs
-index adef6b7..c8b68fd 100644
+index 5d9a5a1..25a56c1 100644
 --- a/services/common/src/lib.rs
 +++ b/services/common/src/lib.rs
-@@ -312,6 +312,7 @@ pub mod acm_certificate_key_material;
+@@ -321,6 +321,7 @@ pub mod acm_certificate_key_material;
  /// The TLS server a service that TERMINATES a connection under an ACM certificate answers
  /// a handshake with: the key each certificate's material loads as, and the selection among
  /// several of them by the server name the `ClientHello` asked for.
@@ -171,15 +171,15 @@ index adef6b7..c8b68fd 100644
  pub mod acm_certificate_termination;
  /// The inventory of which Active Directory directories the account holds, written by the
  /// AWS Directory Service control plane — which creates and deletes them — and read by the
-@@ -411,6 +412,7 @@ pub mod api_gateway_access_logs;
+@@ -435,6 +436,7 @@ pub mod api_gateway_access_logs;
  /// its location, decoded as its SerDe says they hold them — and of the LOAD of those rows
  /// into this workspace's in-process SQL engine, for every service whose data plane answers a
  /// query over such a table, so two of them cannot decode one table differently.
 +#[cfg(not(target_family = "wasm"))] // WASM SPIKE: reads through `sql_wire_planes`; no service in the build uses it.
  pub mod catalog_table_rows;
- /// The ONE clock an emulated service's clock-owed transitions are decided against — the due
- /// instants a transient status is recorded with and the comparisons that materialise them —
-@@ -472,6 +474,7 @@ pub mod static_web_servers;
+ /// The renaming [`error_detail_member`] states, for a failure answered on a service's
+ /// `rpcv2Cbor` protocol — the CBOR half of the rule, so a service whose model declares that
+@@ -517,6 +519,7 @@ pub mod static_web_servers;
  /// answers at — recorded by the service that opened the resource's listener, and read by a
  /// client of this emulator that was handed one of those addresses, so the connection it opens
  /// is a pipe to that plane's own handler rather than a socket.
@@ -187,7 +187,7 @@ index adef6b7..c8b68fd 100644
  pub mod dialable_data_planes;
  /// What DNS FIREWALL decides about a query asked inside a VPC — recorded by the service that
  /// owns the rule groups, and read by whatever ANSWERS such a query, so the decision is made
-@@ -558,6 +561,7 @@ pub mod injected_api_faults;
+@@ -631,6 +634,7 @@ pub mod injected_api_faults;
  /// first byte that tells a TLS record from a request in the clear, and the replay of that
  /// byte to whoever reads the stream next — for every service that serves one announced
  /// address over both schemes.
@@ -195,7 +195,7 @@ index adef6b7..c8b68fd 100644
  pub mod in_band_tls;
  /// The ONE reading of whether an in-process call to another emulated service reached that
  /// service at all, rather than being refused by the front door for a request no mounted
-@@ -592,6 +596,7 @@ pub mod iam_trust_policy;
+@@ -665,6 +669,7 @@ pub mod iam_trust_policy;
  pub mod iot_commands;
  pub mod iot_job_executions;
  pub mod iot_jobs;
@@ -203,7 +203,7 @@ index adef6b7..c8b68fd 100644
  pub mod iot_mqtt_broker;
  /// The ONE construction of the in-process Kinesis client a service DELIVERS a data record
  /// through, so that hop — and the fact that it opens no socket — is configured once rather
-@@ -647,6 +652,7 @@ pub mod openid_discovery;
+@@ -728,6 +733,7 @@ pub mod openid_discovery;
  /// The ONE bounded evaluation of a caller-written JSONata expression, for every service
  /// whose API carries one — so the ceilings that confine an engine evaluating a caller's
  /// text are stated, and met, in one place rather than per service.
@@ -211,7 +211,7 @@ index adef6b7..c8b68fd 100644
  pub mod jsonata;
  /// The ONE bounded, session-local POSIX/bash shell session every service that has to
  /// PERFORM caller-supplied shell text drives — a build's command lines, a container's
-@@ -663,6 +669,7 @@ pub mod posix_shell_text_filters;
+@@ -748,6 +754,7 @@ pub mod posix_shell_clock;
  /// The INSTANCE METADATA SERVICE an emulated node publishes to the programs inside it, and the
  /// HTTP client those programs read it with — one statement of that wire for every service that
  /// holds such a node.
@@ -219,7 +219,15 @@ index adef6b7..c8b68fd 100644
  pub mod instance_metadata_service;
  /// The FILES a bounded shell session works over: the seam a session reaches them through, the
  /// utilities that read and change them (`cat`, `ls`, `mkdir`, `touch`, `rm`, `sync`), the
-@@ -867,6 +874,7 @@ pub mod sql_row_locks;
+@@ -977,6 +984,7 @@ pub mod shared_path;
+ /// The ONE derivation of an OpenSSH Ed25519 key pair's PUBLIC half from its private seed,
+ /// for every service that hands out, records or re-reads Ed25519 key material in the
+ /// OpenSSH key formats.
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: aws-lc-rs; only EC2 (full build) uses it.
+ pub mod ssh_ed25519;
+ /// The ONE reading of the payload hash a SigV4-signed request declares, and of whether that
+ /// hash covers the body that arrived — for every data plane whose own front end is handed a
+@@ -1018,6 +1026,7 @@ pub mod sql_row_locks;
  /// The ONE home for a service whose DATA plane is a SQL-wire database endpoint: the
  /// listener a client dials, the server half of the MySQL or PostgreSQL protocol, and the
  /// confined in-process SQL engine its statements run against.
@@ -227,6 +235,76 @@ index adef6b7..c8b68fd 100644
  pub mod sql_wire_planes;
  /// The ONE home for the two refusals the resource-tagging layer in front of a service
  /// answers with, for every service whose recordings show that layer's own error classes.
+diff --git a/services/python-guest-substrate/Cargo.toml b/services/python-guest-substrate/Cargo.toml
+index dd52dca..04a7a35 100644
+--- a/services/python-guest-substrate/Cargo.toml
++++ b/services/python-guest-substrate/Cargo.toml
+@@ -45,7 +45,6 @@ rustpython-ruff_python_parser = "=0.16.5"
+ rustpython-ruff_python_trivia = "=0.16.5"
+ rustpython-ruff_source_file = "=0.16.5"
+ rustpython-ruff_text_size = "=0.16.5"
+-nix = { version = "0.31", default-features = false, features = ["resource"] }
+ # The guest's arbitrary-precision integer arithmetic, PINNED here for the same reason the
+ # parser crates above are: `pymath` — the math module `rustpython-vm` builds on — accepts any
+ # `malachite-bigint` 0.x and resolves the newest on its own, which declares a `rust-version`
+@@ -69,10 +68,9 @@ nix = { version = "0.31", default-features = false, features = ["resource"] }
+ # removes the second copy and pulls nothing new in).
+ malachite-bigint = "=0.12.0"
+ 
+-[dev-dependencies]
+-# Declares one module per `tests/all/<name>.rs`, so this crate's single test target is its
+-# root file alone.
+-automod = { workspace = true }
++# WASM SPIKE: not in the browser build (a WASI module has no resource usage to read).
++[target.'cfg(not(target_family = "wasm"))'.dependencies]
++nix = { version = "0.31", default-features = false, features = ["resource"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/services/python-guest-substrate/src/lib.rs b/services/python-guest-substrate/src/lib.rs
+index 466f1f1..2a847a9 100644
+--- a/services/python-guest-substrate/src/lib.rs
++++ b/services/python-guest-substrate/src/lib.rs
+@@ -275,6 +275,7 @@ fn refusing_runtime_function(
+ }
+ 
+ /// The size of a page of this process's memory, which a faulted-page count is scaled by.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ const PAGE_BYTES: u64 = 4_096;
+ 
+ /// How many bytes of memory THIS THREAD has faulted in, as the host reports it.
+@@ -284,6 +285,13 @@ const PAGE_BYTES: u64 = 4_096;
+ /// UPPER bound on what the run holds — the side to err on for a figure a bound is judged on.
+ #[must_use]
+ pub fn faulted_bytes() -> u64 {
++    // WASM SPIKE: a WASI module has no per-thread resource usage to read, so a run's memory
++    // reads as 0 and only the interpreter's own limits bound it.
++    #[cfg(target_family = "wasm")]
++    {
++        0
++    }
++    #[cfg(not(target_family = "wasm"))]
+     page_bytes(::nix::sys::resource::UsageWho::RUSAGE_THREAD)
+ }
+ 
+@@ -294,10 +302,17 @@ pub fn faulted_bytes() -> u64 {
+ /// not reaching the host at all.
+ #[must_use]
+ pub fn process_faulted_bytes() -> u64 {
++    // WASM SPIKE: no resource usage to read in a WASI module (see [`faulted_bytes`]).
++    #[cfg(target_family = "wasm")]
++    {
++        0
++    }
++    #[cfg(not(target_family = "wasm"))]
+     page_bytes(::nix::sys::resource::UsageWho::RUSAGE_SELF)
+ }
+ 
+ /// The faulted pages `who` reports, in bytes.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ fn page_bytes(who: ::nix::sys::resource::UsageWho) -> u64 {
+     match ::nix::sys::resource::getrusage(who) {
+         Ok(usage) => {
 diff --git a/services/service-com-amazonaws-account-account/Cargo.toml b/services/service-com-amazonaws-account-account/Cargo.toml
 index ddf4ff3..b83502d 100644
 --- a/services/service-com-amazonaws-account-account/Cargo.toml
@@ -241,10 +319,10 @@ index ddf4ff3..b83502d 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-acm-certificatemanager/Cargo.toml b/services/service-com-amazonaws-acm-certificatemanager/Cargo.toml
-index 422ac8f..dd8cc10 100644
+index 04fa9f2..bf56c01 100644
 --- a/services/service-com-amazonaws-acm-certificatemanager/Cargo.toml
 +++ b/services/service-com-amazonaws-acm-certificatemanager/Cargo.toml
-@@ -70,31 +70,5 @@ sec1 = "0.7"
+@@ -85,28 +85,5 @@ sec1 = "0.7"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -259,9 +337,6 @@ index 422ac8f..dd8cc10 100644
 -# cryptography library the service verifies them through — never with the code under test.
 -# TEST-ONLY.
 -ring = "0.17"
--# RSA key GENERATION, which `ring` does not do, so one row of the account-key table can be
--# an RSA key. TEST-ONLY.
--aws-lc-rs = "1"
 -# Generates the real certificates and key pairs the import tests feed the service,
 -# independently of the DER this crate reads.
 -rcgen = "0.13"
@@ -276,11 +351,43 @@ index 422ac8f..dd8cc10 100644
 -
  [lints]
  workspace = true
+diff --git a/services/service-com-amazonaws-acmpca-acmprivateca/Cargo.toml b/services/service-com-amazonaws-acmpca-acmprivateca/Cargo.toml
+index 2cebd14..317725e 100644
+--- a/services/service-com-amazonaws-acmpca-acmprivateca/Cargo.toml
++++ b/services/service-com-amazonaws-acmpca-acmprivateca/Cargo.toml
+@@ -44,7 +44,7 @@ regex = "1.13"
+ # before a CA is created or updated with it: Amazon Web Services Private CA writes its
+ # CRLs to that bucket, and S3 is called over the in-process callback into this same
+ # emulator (no network client feature is enabled: the transport is the emulator's own).
+-aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
++aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+ # The CloudWatch metric store a CA publishes its issuance series into
+ # (`state::issuance_metrics`): the datapoints go into the store `PutMetricData` writes and
+ # `ListMetrics` / `GetMetricStatistics` read, which is reached through the shared engine and
+@@ -60,18 +60,6 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
+ # through the IAM service's own accessors (`state::authorization`).
+ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+ 
+-[dev-dependencies]
+-# Generates the real certificates and certification requests the tests feed the
+-# service, independently of the DER this crate writes itself.
+-rcgen = "0.13"
+-# Writes and reads the CBOR documents the tests drive this service's rpcv2Cbor wire with,
+-# independently of the encoder the emulator answers them with.
+-ciborium = "0.2"
+-# The CRL-bucket suite mounts the S3 service beside this one on a single engine, because
+-# CreateCertificateAuthority resolves a CRL configuration's bucket by calling S3 in
+-# process.
+-service-com-amazonaws-s3-amazons3 = { workspace = true }
+-
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
 diff --git a/services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice/Cargo.toml b/services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice/Cargo.toml
-index fad79e8..cf64e47 100644
+index 0f18f7c..69c121b 100644
 --- a/services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice/Cargo.toml
 +++ b/services/service-com-amazonaws-appsync-awsdeepdishcontrolplaneservice/Cargo.toml
-@@ -186,60 +186,5 @@ service-com-amazonaws-acm-certificatemanager = { workspace = true }
+@@ -213,56 +213,5 @@ rand = "0.9"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -293,10 +400,6 @@ index fad79e8..cf64e47 100644
 -# half, the CloudWatch service the metric assertions read through and the base64 the
 -# handshake's auth token is written in are already this crate's own dependencies.
 -tokio = { workspace = true, features = ["net", "time"] }
--# The generator behind the property-based API-key deletion-time suite: the expirations it
--# asserts the derivation over are DRAWN from the published validity window rather than
--# hand-picked. Test-only, seeded, and nothing of it reaches `src/`.
--rand = "0.9"
 -# The owners of what a data source introspection reads — the Data API that serves the
 -# cluster's databases, the RDS control plane that holds the cluster, and the Secrets Manager
 -# (with the KMS the secret is sealed under) the login comes from — mounted beside this
@@ -341,11 +444,47 @@ index fad79e8..cf64e47 100644
 -
  [lints]
  workspace = true
+diff --git a/services/service-com-amazonaws-billing-awsbilling/Cargo.toml b/services/service-com-amazonaws-billing-awsbilling/Cargo.toml
+index 809afb0..ce35b3f 100644
+--- a/services/service-com-amazonaws-billing-awsbilling/Cargo.toml
++++ b/services/service-com-amazonaws-billing-awsbilling/Cargo.toml
+@@ -70,12 +70,5 @@ tracing = { workspace = true }
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-sha2 = { workspace = true }
+-hex = { workspace = true }
+-# Declares one module per `tests/all/<name>.rs`, so a new suite is picked up by
+-# adding the file alone.
+-automod = { workspace = true }
+-
+ [lints]
+ workspace = true
+diff --git a/services/service-com-amazonaws-billingconductor-awsbillingconductor/Cargo.toml b/services/service-com-amazonaws-billingconductor-awsbillingconductor/Cargo.toml
+index 06863a5..fdffd75 100644
+--- a/services/service-com-amazonaws-billingconductor-awsbillingconductor/Cargo.toml
++++ b/services/service-com-amazonaws-billingconductor-awsbillingconductor/Cargo.toml
+@@ -36,14 +36,5 @@ service-com-amazonaws-organizations-awsorganizationsv20161128 = { workspace = tr
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-# Declares one module per `tests/all/<name>.rs` file, so a new suite is picked up by
+-# adding the file.
+-automod = { workspace = true }
+-# `pagination_token_authenticator`: the cases there assemble the digest a caller can
+-# compute over a token's own payload, which is exactly what a pagination token may not be
+-# authenticated by. DEV-ONLY — nothing in `src/` digests a token.
+-sha2 = { workspace = true }
+-
+ [lints]
+ workspace = true
 diff --git a/services/service-com-amazonaws-cloudfront-cloudfront2020-05-31/Cargo.toml b/services/service-com-amazonaws-cloudfront-cloudfront2020-05-31/Cargo.toml
-index 2061a57..5519d98 100644
+index 7f5cbde..cbc561c 100644
 --- a/services/service-com-amazonaws-cloudfront-cloudfront2020-05-31/Cargo.toml
 +++ b/services/service-com-amazonaws-cloudfront-cloudfront2020-05-31/Cargo.toml
-@@ -167,66 +167,5 @@ rust_iso3166 = "0.2"
+@@ -168,66 +168,5 @@ rust_iso3166 = "0.2"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -413,10 +552,10 @@ index 2061a57..5519d98 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-cloudhsmv2-baldrapiservice/Cargo.toml b/services/service-com-amazonaws-cloudhsmv2-baldrapiservice/Cargo.toml
-index 3a2c315..6ce7a56 100644
+index 464dfa9..0d5c0e5 100644
 --- a/services/service-com-amazonaws-cloudhsmv2-baldrapiservice/Cargo.toml
 +++ b/services/service-com-amazonaws-cloudhsmv2-baldrapiservice/Cargo.toml
-@@ -39,12 +39,5 @@ service-common = { path = "../common" }
+@@ -43,12 +43,5 @@ aws-smithy-cbor = "0.62.2"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -430,10 +569,10 @@ index 3a2c315..6ce7a56 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/Cargo.toml b/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/Cargo.toml
-index c6bd318..6a369b7 100644
+index 095862e..1614f2d 100644
 --- a/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/Cargo.toml
 +++ b/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/Cargo.toml
-@@ -134,70 +134,5 @@ sqlparser = "0.59"
+@@ -142,70 +142,5 @@ minicbor = { version = "2.3", features = ["alloc"] }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -505,10 +644,10 @@ index c6bd318..6a369b7 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/src/service.rs b/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/src/service.rs
-index 436d06b..488ceb2 100644
+index a1203ad..d02be78 100644
 --- a/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/src/service.rs
 +++ b/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801/src/service.rs
-@@ -105,6 +105,13 @@ type ServedDefinition<Eng> = service_common::query_error_envelope::RequestIdEnve
+@@ -115,6 +115,13 @@ type ServedDefinition<Eng> = service_common::query_error_envelope::RequestIdEnve
  /// multi-thread runtime — the one the emulator boots — so on a current-thread runtime (a
  /// `#[tokio::test]`, or a caller driving the router in-process) the work runs inline, where
  /// there is no other worker to protect.
@@ -523,7 +662,7 @@ index 436d06b..488ceb2 100644
      match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
          Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
 diff --git a/services/service-com-amazonaws-cloudwatchlogs-logs-20140328/Cargo.toml b/services/service-com-amazonaws-cloudwatchlogs-logs-20140328/Cargo.toml
-index 80a120d..1e275a6 100644
+index 7b343f4..1255447 100644
 --- a/services/service-com-amazonaws-cloudwatchlogs-logs-20140328/Cargo.toml
 +++ b/services/service-com-amazonaws-cloudwatchlogs-logs-20140328/Cargo.toml
 @@ -86,19 +86,19 @@ aws-sdk-lambda = { version = "1", default-features = false }
@@ -550,7 +689,7 @@ index 80a120d..1e275a6 100644
  # `uuid`: the resource suffix of an `importSourceArn` has to be an identifier CloudTrail gives
  # an event data store — the UUID its published ARN format carries — so the form is read by this
  # maintained parser rather than laid out here (`state::import_source`).
-@@ -113,52 +113,5 @@ aws-sdk-ec2 = { version = "1", default-features = false }
+@@ -122,56 +122,5 @@ base64 = "0.22"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -600,6 +739,10 @@ index 80a120d..1e275a6 100644
 -# on the shared engine and mount that service beside this one to create one through its API.
 -# Already a dependency of `src/`; an integration test reaches it only through this list.
 -service-com-amazonaws-observabilityadmin-observabilityadmin = { workspace = true }
+-# The OTLP endpoint answers in the OpenTelemetry protocol's protobuf messages, so the suite
+-# about that surface writes its export requests and decodes its answers the way a client does.
+-# Already a dependency of `src/`; an integration test reaches it only through this list.
+-prost = "0.14"
 -
  [lints]
  workspace = true
@@ -654,7 +797,7 @@ index 0a0f2f0..d21ca40 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/Cargo.toml b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/Cargo.toml
-index 1dc102a..0ff62a4 100644
+index e932ea2..b513a77 100644
 --- a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/Cargo.toml
 +++ b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/Cargo.toml
 @@ -59,7 +59,6 @@ service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = t
@@ -665,7 +808,7 @@ index 1dc102a..0ff62a4 100644
  # `ExportTableToPointInTime` writes the exported items into the destination bucket through
  # Amazon S3's OWN store on the same engine, so a caller lists and reads those objects
  # where S3 holds them (`state::export_objects`).
-@@ -77,7 +76,6 @@ ruzstd = "0.9"
+@@ -81,7 +80,6 @@ ruzstd = "0.9"
  # The KMS service owns the keys a table's `SSESpecification` names: resolving the key id,
  # ARN, alias name or alias ARN a request carries into the key ARN `SSEDescription` reports
  # is that service's answer, read through its `state` seam (`state::encryption`).
@@ -673,7 +816,7 @@ index 1dc102a..0ff62a4 100644
  # CloudWatch owns the Contributor Insights rules this feature IS: enabling contributor
  # insights on a table or index mints them in that service's own insight-rule store, where
  # `DescribeInsightRules` lists them and `GetInsightRuleReport` reports the ranked keys
-@@ -91,7 +89,6 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
+@@ -95,7 +93,6 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
  # an import creates `/aws-dynamodb/imports` in that service's own log-group store, which is
  # where `DescribeLogGroups` then reports it and what the `CloudWatchLogGroupArn` an import
  # reader answers with names (`state::import_log_groups`).
@@ -681,7 +824,7 @@ index 1dc102a..0ff62a4 100644
  # `query_error_envelope`: the tree's one statement of how a response names the request it
  # answers (`x-amzn-RequestId`), wired into this service's operation dispatch and its
  # framework-level error renderers (`service::EmulatedService`).
-@@ -113,17 +110,15 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
+@@ -117,17 +114,15 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
  # (`state::region_opt_in`).
  service-com-amazonaws-account-account = { workspace = true }
  
@@ -706,7 +849,7 @@ index 1dc102a..0ff62a4 100644
  # API, mounted beside this one on the shared engine
  # (`tests/all/resource_policy_principal_unique_ids`).
 diff --git a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption.rs b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption.rs
-index 8b1a4a6..b644684 100644
+index dbb75e7..4da0bf2 100644
 --- a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption.rs
 +++ b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption.rs
 @@ -143,6 +143,18 @@ pub fn requested_encryption<Eng: Send + Sync + 'static>(
@@ -762,6 +905,75 @@ index 8b1a4a6..b644684 100644
  fn unusable_key_fault(
      key: &::service_com_amazonaws_kms_trentservice::state::Cmk,
  ) -> super::RequestError {
+@@ -268,6 +293,7 @@ fn unusable_key_fault(
+ ///
+ /// `region` is the Region the request was signed for, which is the endpoint the key was
+ /// looked up at and so the Region of any ARN that sentence names.
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE: only the KMS-backed paths above reach it.
+ pub fn unknown_sse_key(region: &str, key_id: &str) -> super::RequestError {
+     wrapped_kms_fault(
+         KMS_VALIDATION_PREFIX,
+diff --git a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption_grant.rs b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption_grant.rs
+index 727a0e0..dba573b 100644
+--- a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption_grant.rs
++++ b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/encryption_grant.rs
+@@ -51,7 +51,9 @@
+ use std::collections::HashMap;
+ use std::time::SystemTime;
+ 
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ use ::service_com_amazonaws_kms_trentservice::ops::types::GrantConstraints;
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ use ::service_com_amazonaws_kms_trentservice::state as kms_store;
+ 
+ use super::TableEncryption;
+@@ -131,6 +133,14 @@ pub fn settle_table_grant<Eng: Send + Sync + 'static>(
+     name: &str,
+     encryption: Option<&TableEncryption>,
+ ) {
++    // WASM SPIKE: the browser build holds no KMS store, so there is no grant to settle (the
++    // case below of an engine carrying none).
++    #[cfg(all(target_family = "wasm", not(emulator_full)))]
++    {
++        let _ = (engine, region, name, encryption);
++    }
++    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
++    {
+     let Some(state) = kms_store::service_state(engine) else {
+         return;
+     };
+@@ -217,6 +227,7 @@ pub fn settle_table_grant<Eng: Send + Sync + 'static>(
+             ..GrantConstraints::default()
+         }),
+     });
++    }
+ }
+ 
+ /// [`settle_table_grant`] for the table `name` in every Region of `settlements`, each against
+@@ -267,6 +278,7 @@ pub fn group_settlements(
+ }
+ 
+ /// The key a table's items are encrypted under, as KMS answered for it.
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ struct GrantedKey {
+     /// The key id of the KMS key, which is what a grant records: a grant names the key it
+     /// RESOLVED to, so repointing an alias moves no grant.
+@@ -283,6 +295,7 @@ struct GrantedKey {
+ /// rather than a second account of key material here — "you cannot create a grant … for an
+ /// asymmetric KMS key that allows the GenerateDataKey operation" — so an operation the key
+ /// cannot perform is one no grant on it carries.
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ fn permitted_operations(key: &kms_store::Cmk) -> Vec<String> {
+     GRANT_OPERATIONS
+         .iter()
+@@ -293,6 +306,7 @@ fn permitted_operations(key: &kms_store::Cmk) -> Vec<String> {
+ 
+ /// Whether `grant` is the grant this service holds for the table `name`: one for this
+ /// service's principal, constrained to that table's data ([`table_encryption_context`]).
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ fn grants_this_table(grant: &kms_store::Grant, name: &str) -> bool {
+     grant.grantee_identity() == Some(SERVICE_PRINCIPAL)
+         && grant
 diff --git a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/import_log_groups.rs b/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/import_log_groups.rs
 index bee0138..e2e39ea 100644
 --- a/services/service-com-amazonaws-dynamodb-dynamodb-20120810/src/state/import_log_groups.rs
@@ -848,16 +1060,20 @@ index 72d8d6d..6910b32 100644
      engine: &Eng,
      store: &ComAmazonawsDynamodbDynamodb20120810State,
 diff --git a/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810/Cargo.toml b/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810/Cargo.toml
-index dece74d..a780392 100644
+index 0753885..a780392 100644
 --- a/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810/Cargo.toml
 +++ b/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810/Cargo.toml
-@@ -32,9 +32,5 @@ hex = { workspace = true }
+@@ -32,13 +32,5 @@ hex = { workspace = true }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
 -[dev-dependencies]
 -sha2 = { workspace = true }
 -hex = { workspace = true }
+-# The model-derived schemas the request walk is driven by, so a test reads a member
+-# name or a `@length` window off the MODEL instead of restating it.
+-aws-smithy-schema = { workspace = true }
+-aws-smithy-schema-server = { workspace = true }
 -
  [lints]
  workspace = true
@@ -886,10 +1102,10 @@ index ab5b908..31179a3 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-ec2-amazonec2/Cargo.toml b/services/service-com-amazonaws-ec2-amazonec2/Cargo.toml
-index f79437d..d96baae 100644
+index 1e2134c..2ec0070 100644
 --- a/services/service-com-amazonaws-ec2-amazonec2/Cargo.toml
 +++ b/services/service-com-amazonaws-ec2-amazonec2/Cargo.toml
-@@ -101,12 +101,12 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
+@@ -119,17 +119,17 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
  # A certificate is ACM's resource: `CreateClientVpnEndpoint` resolves the server and client
  # root certificates it is given against that service's own `DescribeCertificate`, over the
  # emulator's in-process callback, rather than keeping a second copy of them.
@@ -901,10 +1117,16 @@ index f79437d..d96baae 100644
  # data key is withdrawn rather than created.
 -aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
 +aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+ # `state::ssm_image_aliases`: the AWS Systems Manager client an `ImageId` of the
+ # `resolve:ssm:` form is resolved through, over the in-process callback into this same
+ # emulator — the parameter such a value names is Parameter Store's own resource, so the launch
+ # that turns it into an AMI id asks that service rather than keeping a second copy of it.
+-aws-sdk-ssm = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
++aws-sdk-ssm = { version = "1", default-features = false, features = ["behavior-version-latest"] }
  # `state::volume_notifications`: the EventBridge client an EBS volume's create outcome is
  # published through, over the in-process callback into this same emulator — the bus the event
  # reaches a client's rules on is that service's own. No network client feature is enabled: the
-@@ -133,59 +133,5 @@ aws-sdk-s3 = { version = "1", default-features = false }
+@@ -156,59 +156,5 @@ aws-sdk-s3 = { version = "1", default-features = false }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -965,7 +1187,7 @@ index f79437d..d96baae 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/Cargo.toml b/services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/Cargo.toml
-index 2269cab..426cc7b 100644
+index 1c72b4e..248ff34 100644
 --- a/services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/Cargo.toml
 +++ b/services/service-com-amazonaws-ecr-amazonec2containerregistry-v20150921/Cargo.toml
 @@ -71,7 +71,7 @@ aws-sdk-eventbridge = { version = "1", default-features = false }
@@ -977,11 +1199,49 @@ index 2269cab..426cc7b 100644
  # Computes the query-string SigV4 signature a published layer download URL carries, and
  # the one the download plane verifies before serving a byte
  # (`state::presigned_layer_download_url`).
+@@ -83,12 +83,6 @@ aws-credential-types = "1"
+ # hand (`state::replication_backfill`).
+ uuid = { version = "1", features = ["v4"] }
+ 
+-[dev-dependencies]
+-# Declares one module per `tests/all/<name>.rs` file, so this crate's one integration-test
+-# target (rooted at `tests/all/main.rs`) carries no per-suite list for a new suite to be
+-# forgotten from.
+-automod = { workspace = true }
+-
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+diff --git a/services/service-com-amazonaws-efs-magnolioapiservice-v20150201/Cargo.toml b/services/service-com-amazonaws-efs-magnolioapiservice-v20150201/Cargo.toml
+index c054a80..c6c06b4 100644
+--- a/services/service-com-amazonaws-efs-magnolioapiservice-v20150201/Cargo.toml
++++ b/services/service-com-amazonaws-efs-magnolioapiservice-v20150201/Cargo.toml
+@@ -41,20 +41,5 @@ ipnet = "2"
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-# One module per `tests/all/<name>.rs`, so a new suite is a new file: this crate's tests
+-# are the single `all` target rooted at `tests/all/main.rs`.
+-automod = { workspace = true }
+-sha2 = { workspace = true }
+-hex = { workspace = true }
+-# The EC2 service, mounted beside this one in the test harness: that a mount target is
+-# placed in a subnet the account really has can only be driven end to end with the owner of
+-# subnets on the same engine. DEV-ONLY: this crate depends on no other service's crate
+-# outside its tests.
+-service-com-amazonaws-ec2-amazonec2 = { workspace = true }
+-# Lets a suite assert a minted id or ARN against the pattern a consuming service's model
+-# carries for it, written out as that model writes it.
+-regex = "1.13"
+-
+ [lints]
+ workspace = true
 diff --git a/services/service-com-amazonaws-eventbridge-awsevents/Cargo.toml b/services/service-com-amazonaws-eventbridge-awsevents/Cargo.toml
-index 4745c56..fb5e8c6 100644
+index 4502abe..3d077a1 100644
 --- a/services/service-com-amazonaws-eventbridge-awsevents/Cargo.toml
 +++ b/services/service-com-amazonaws-eventbridge-awsevents/Cargo.toml
-@@ -98,26 +98,22 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+@@ -105,26 +105,22 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
  # key, so `PutEvents` resolves the bus's `KmsKeyIdentifier` in the KMS service's
  # OWN store (the one `DisableKey`/`EnableKey` write) rather than keeping a second
  # copy of a key's state.
@@ -1008,7 +1268,16 @@ index 4745c56..fb5e8c6 100644
  # A global endpoint's failover policy WATCHES an Amazon Route 53 health check,
  # which is Route 53's resource: `CreateEndpoint`/`UpdateEndpoint` resolve it
  # through that service's own `GetHealthCheck` over the in-process callback
-@@ -134,57 +130,20 @@ uuid = { version = "1", features = ["v4"] }
+@@ -137,7 +133,7 @@ aws-sdk-route53 = { version = "1", default-features = false }
+ # (`DescribeConnection$SecretArn`), which is created, re-versioned and deleted
+ # through that service's own API as this service's own service principal
+ # (`state::connection_secret`).
+-aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
++aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+ # `uuid`: a state-machine target's execution is named `<event id>_<uuid>`, whose
+ # suffix is a fresh v4 UUID per invocation (`ops::put_events`).
+ uuid = { version = "1", features = ["v4"] }
+@@ -147,61 +143,20 @@ uuid = { version = "1", features = ["v4"] }
  cron = "0.15"
  chrono = { version = "0.4", default-features = false, features = ["std"] }
  
@@ -1042,7 +1311,6 @@ index 4745c56..fb5e8c6 100644
 -# it: on the queue, on the topic, on the state machine's executions — and the role
 -# a target names, plus the metric a failed delivery counts, live in IAM and
 -# CloudWatch.
--service-com-amazonaws-sqs-amazonsqs = { workspace = true }
 -service-com-amazonaws-sns-amazonsimplenotificationservice = { workspace = true }
 -service-com-amazonaws-sfn-awsstepfunctions = { workspace = true }
 -service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
@@ -1075,6 +1343,11 @@ index 4745c56..fb5e8c6 100644
 -# EventBridge on one engine: the endpoint suites create the health check through that
 -# service's own CreateHealthCheck, which is where the existence check reads it.
 -service-com-amazonaws-route53-awsdnsv20130401 = { workspace = true }
+-# Secrets Manager, mounted beside EventBridge on one engine: a connection's credential
+-# lives in a secret that service holds, so the suites that assert what the connection's
+-# `SecretArn` names read it back through that service's own GetSecretValue and
+-# DescribeSecret.
+-service-com-amazonaws-secretsmanager-secretsmanager = { workspace = true }
 -
  [lints]
  workspace = true
@@ -1162,10 +1435,10 @@ index 3720a11..ed96a30 100644
      // The fields of this operation beside the one the shared attempt already names, each
      // asked as its own attempt: the action, the rule and the target are this delivery's and
 diff --git a/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs b/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
-index 61b2d79..460bdd0 100644
+index 769969c..4e15fcb 100644
 --- a/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
 +++ b/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
-@@ -959,6 +959,17 @@ const KMS_ENCRYPTION_EXCEPTION: &str = "KMSEncryptionException";
+@@ -995,6 +995,17 @@ const KMS_ENCRYPTION_EXCEPTION: &str = "KMSEncryptionException";
  /// Called with NO store guard held: the bus configuration was read under this
  /// service's guard and released, and the KMS guard is taken here and released
  /// before anything is routed.
@@ -1183,7 +1456,7 @@ index 61b2d79..460bdd0 100644
  fn bus_key_refusals<Eng: Send + Sync + 'static>(
      engine: &Eng,
      region: &str,
-@@ -2426,8 +2437,6 @@ fn notify_workflow(
+@@ -2568,8 +2579,6 @@ fn notify_workflow(
      region: &str,
      arn: &str,
  ) -> crate::state::InvocationOutcome {
@@ -1192,7 +1465,7 @@ index 61b2d79..460bdd0 100644
      let Some(name) = ::service_common::arn::resource_id_of_type(arn, WORKFLOW_RESOURCE_TYPE)
          .filter(|name| !name.is_empty())
      else {
-@@ -2440,6 +2449,14 @@ fn notify_workflow(
+@@ -2582,6 +2591,14 @@ fn notify_workflow(
              "this emulator carries no Glue store to deliver the event to".to_string(),
          );
      };
@@ -1207,7 +1480,7 @@ index 61b2d79..460bdd0 100644
      // The guard is held for the handover alone, which is one counted event and at
      // most the one run a completed batch starts.
      let delivered = glue
-@@ -2469,6 +2486,7 @@ fn notify_workflow(
+@@ -2611,6 +2628,7 @@ fn notify_workflow(
              }
          }
      }
@@ -1215,15 +1488,16 @@ index 61b2d79..460bdd0 100644
  }
  
  /// The error code Glue answers for an entity a request names and this account
-@@ -3998,13 +4016,31 @@ fn target_key_refusal_message(service: &str, status: u16, code: &str) -> String
-          Error Code: {KMS_ACCESS_DENIED_CODE}; Request ID: {kms_request_id}; Proxy: null) \
-          (Service: {service}; Status Code: {status}; Error Code: {code}; Request ID: \
-          {relaying_request_id}; Proxy: null)",
--        ::service_com_amazonaws_kms_trentservice::state::unauthorized_resource_message(
-+        kms_unauthorized_resource_message(
+@@ -3712,7 +3730,7 @@ fn target_key_refusal(service: &str, status: u16, code: &str) -> (String, String
+ /// identifies ONE refused call — there are two nested calls, so there are two ids.
+ fn target_key_refusal_message(service: &str, status: u16, code: &str) -> String {
+     nested_key_refusal_message(
+-        &::service_com_amazonaws_kms_trentservice::state::unauthorized_resource_message(
++        &kms_unauthorized_resource_message(
              crate::state::SERVICE_PRINCIPAL,
              KMS_GENERATE_DATA_KEY_OPERATION,
-         )
+         ),
+@@ -3761,6 +3779,24 @@ fn nested_key_refusal_message(refused: &str, service: &str, status: u16, code: &
      )
  }
  
@@ -1399,11 +1673,68 @@ index df34fda..dadab4e 100644
  #[cfg(test)]
  mod tests {
      use super::*;
+diff --git a/services/service-com-amazonaws-eventbridge-awsevents/src/state/other_service_stores.rs b/services/service-com-amazonaws-eventbridge-awsevents/src/state/other_service_stores.rs
+index 90aeb24..ae0f116 100644
+--- a/services/service-com-amazonaws-eventbridge-awsevents/src/state/other_service_stores.rs
++++ b/services/service-com-amazonaws-eventbridge-awsevents/src/state/other_service_stores.rs
+@@ -78,11 +78,25 @@ pub type MetricSeriesKey =
+ /// operation of the Glue model serves — so the delivery reaches that store
+ /// directly, the way this service's own metrics reach CloudWatch's
+ /// ([`count_rule_metric`]).
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ pub type GlueState = ::service_com_amazonaws_glue_awsglue::ComAmazonawsGlueAwsglueState;
+ 
++/// WASM SPIKE: a store type nothing can hold, standing in for Glue's.
++#[cfg(all(target_family = "wasm", not(emulator_full)))]
++pub enum GlueState {}
++
++/// WASM SPIKE: the browser build mounts no Glue.
++#[cfg(all(target_family = "wasm", not(emulator_full)))]
++pub fn glue_state<Eng: Send + Sync + 'static>(
++    _engine: &Eng,
++) -> Option<::engine::ServiceState<GlueState>> {
++    None
++}
++
+ /// The Glue store in the SAME shared engine, which is where a workflow and its
+ /// triggers live. `None` means the engine carries no such store — a deployment
+ /// with no Glue to deliver to, which is evidence of nothing.
++#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
+ pub fn glue_state<Eng: Send + Sync + 'static>(
+     engine: &Eng,
+ ) -> Option<::engine::ServiceState<GlueState>> {
+@@ -97,8 +111,14 @@ pub fn glue_state<Eng: Send + Sync + 'static>(
+ /// operation is handed to the very code that endpoint serves
+ /// (`crate::ops::put_events::app_sync`), reading and writing the records that
+ /// service's own operations do.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ pub type AppSyncState =
+     ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState;
++/// WASM SPIKE: the browser builds link no AppSync crate (it serves its data planes on
++/// listeners of its own, and links ACM, Cognito, WAF, Route 53 and EC2), so there is never an
++/// AppSync store to deliver to.
++#[cfg(target_family = "wasm")]
++pub enum AppSyncState {}
+ 
+ /// The AppSync store in the SAME shared engine, which is where a GraphQL API, its
+ /// resolvers and the endpoints it is served on live. `None` means the engine
+@@ -107,5 +127,11 @@ pub type AppSyncState =
+ pub fn appsync_state<Eng: Send + Sync + 'static>(
+     engine: &Eng,
+ ) -> Option<::engine::ServiceState<AppSyncState>> {
++    #[cfg(target_family = "wasm")] // WASM SPIKE
++    {
++        let _ = engine;
++        None
++    }
++    #[cfg(not(target_family = "wasm"))]
+     ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::state::service_state(engine)
+ }
 diff --git a/services/service-com-amazonaws-eventbridge-awsevents/src/state/target_encryption.rs b/services/service-com-amazonaws-eventbridge-awsevents/src/state/target_encryption.rs
-index 59dff99..95f4620 100644
+index ef26dca..cb2c46b 100644
 --- a/services/service-com-amazonaws-eventbridge-awsevents/src/state/target_encryption.rs
 +++ b/services/service-com-amazonaws-eventbridge-awsevents/src/state/target_encryption.rs
-@@ -17,7 +17,9 @@
+@@ -26,7 +26,9 @@
  //! with nothing else changed and the two services cannot disagree about what a
  //! key policy says.
  
@@ -1413,7 +1744,7 @@ index 59dff99..95f4620 100644
  use ::service_com_amazonaws_kms_trentservice::state::authorization as kms_authorization;
  
  /// The attribute Amazon SNS and Amazon SQS both report an encrypted resource's
-@@ -36,16 +38,30 @@ const GENERATE_DATA_KEY_OPERATION: &str = "GenerateDataKey";
+@@ -45,16 +47,30 @@ const GENERATE_DATA_KEY_OPERATION: &str = "GenerateDataKey";
  /// The KMS store in the SAME shared engine, which is where the key a target is
  /// encrypted with lives. `None` means the engine carries no such store — a
  /// deployment with no KMS to ask, which is evidence of nothing.
@@ -1444,7 +1775,7 @@ index 59dff99..95f4620 100644
  /// Whether the key `identifier` names withholds `kms:GenerateDataKey` from this
  /// service, so a message EventBridge hands to the target `resource_arn` names
  /// cannot be encrypted at all.
-@@ -86,6 +102,13 @@ pub fn generate_data_key_denied(
+@@ -95,6 +111,13 @@ pub fn generate_data_key_denied(
          );
          return false;
      };
@@ -1458,74 +1789,38 @@ index 59dff99..95f4620 100644
      let caller =
          kms_authorization::Caller::service_principal(super::SERVICE_PRINCIPAL, resource_arn);
      let store = kms.lock();
-@@ -108,6 +131,7 @@ pub fn generate_data_key_denied(
+@@ -117,6 +140,7 @@ pub fn generate_data_key_denied(
          None,
      )
      .is_err()
 +    }
  }
  
- /// The endpoint of the service `vendor` names in `region`, as a key policy's
-diff --git a/services/service-com-amazonaws-eventbridge-awsevents/src/state.rs b/services/service-com-amazonaws-eventbridge-awsevents/src/state.rs
-index d23f224..40cdf89 100644
---- a/services/service-com-amazonaws-eventbridge-awsevents/src/state.rs
-+++ b/services/service-com-amazonaws-eventbridge-awsevents/src/state.rs
-@@ -2664,11 +2664,25 @@ pub type MetricSeriesKey =
- /// operation of the Glue model serves — so the delivery reaches that store
- /// directly, the way this service's own metrics reach CloudWatch's
- /// ([`count_rule_metric`]).
-+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
- pub type GlueState = ::service_com_amazonaws_glue_awsglue::ComAmazonawsGlueAwsglueState;
- 
-+/// WASM SPIKE: a store type nothing can hold, standing in for Glue's.
-+#[cfg(all(target_family = "wasm", not(emulator_full)))]
-+pub enum GlueState {}
-+
-+/// WASM SPIKE: the browser build mounts no Glue.
-+#[cfg(all(target_family = "wasm", not(emulator_full)))]
-+pub fn glue_state<Eng: Send + Sync + 'static>(
-+    _engine: &Eng,
-+) -> Option<::engine::ServiceState<GlueState>> {
-+    None
-+}
-+
- /// The Glue store in the SAME shared engine, which is where a workflow and its
- /// triggers live. `None` means the engine carries no such store — a deployment
- /// with no Glue to deliver to, which is evidence of nothing.
-+#[cfg(not(all(target_family = "wasm", not(emulator_full))))] // WASM SPIKE
- pub fn glue_state<Eng: Send + Sync + 'static>(
-     engine: &Eng,
- ) -> Option<::engine::ServiceState<GlueState>> {
-@@ -2683,8 +2697,14 @@ pub fn glue_state<Eng: Send + Sync + 'static>(
- /// operation is handed to the very code that endpoint serves
- /// (`crate::ops::put_events::app_sync`), reading and writing the records that
- /// service's own operations do.
-+#[cfg(not(target_family = "wasm"))] // WASM SPIKE
- pub type AppSyncState =
-     ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState;
-+/// WASM SPIKE: the browser builds link no AppSync crate (it serves its data planes on
-+/// listeners of its own, and links ACM, Cognito, WAF, Route 53 and EC2), so there is never an
-+/// AppSync store to deliver to.
-+#[cfg(target_family = "wasm")]
-+pub enum AppSyncState {}
- 
- /// The AppSync store in the SAME shared engine, which is where a GraphQL API, its
- /// resolvers and the endpoints it is served on live. `None` means the engine
-@@ -2693,6 +2713,12 @@ pub type AppSyncState =
- pub fn appsync_state<Eng: Send + Sync + 'static>(
-     engine: &Eng,
- ) -> Option<::engine::ServiceState<AppSyncState>> {
-+    #[cfg(target_family = "wasm")] // WASM SPIKE
+ /// Why the ROLE `role_arn` names may not have a data key generated under the key
+@@ -164,6 +188,13 @@ pub fn role_generate_data_key_refusal(
+     via_service: &str,
+ ) -> Option<String> {
+     let (kms, iam) = (kms?, iam?);
++    #[cfg(all(target_family = "wasm", not(emulator_full)))] // WASM SPIKE: no KMS store can be mounted.
 +    {
-+        let _ = engine;
++        let _ = (kms, iam, region, identifier, role_arn, reported_as, via_service);
 +        None
 +    }
-+    #[cfg(not(target_family = "wasm"))]
-     ::service_com_amazonaws_appsync_awsdeepdishcontrolplaneservice::state::service_state(engine)
++    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
++    {
+     let caller = {
+         let store = iam.lock();
+         // A role the account does not hold, one carrying an attachment whose
+@@ -196,6 +227,7 @@ pub fn role_generate_data_key_refusal(
+         None,
+     )
+     .err()
++    }
  }
  
+ /// The endpoint of the service `vendor` names in `region`, as a key policy's
 diff --git a/services/service-com-amazonaws-glue-awsglue/Cargo.toml b/services/service-com-amazonaws-glue-awsglue/Cargo.toml
-index f4b437f..8a30268 100644
+index 8739b55..49ecb08 100644
 --- a/services/service-com-amazonaws-glue-awsglue/Cargo.toml
 +++ b/services/service-com-amazonaws-glue-awsglue/Cargo.toml
 @@ -57,29 +57,29 @@ service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
@@ -1563,7 +1858,13 @@ index f4b437f..8a30268 100644
  # The glob patterns a crawler's `S3Target$Exclusions` are written in, matched against each
  # object's path relative to the target — `**`, `{a,b}` and character classes included — by
  # the globset crate rather than by a hand-rolled matcher.
-@@ -136,48 +136,5 @@ service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+@@ -142,53 +142,10 @@ service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+ # over the in-process callback into this same emulator, through the ONE client
+ # `service_common::sqs_client` builds (no network client feature is enabled: the transport is
+ # the emulator's own, so no socket is opened and no host is resolved).
+-aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
++aws-sdk-sqs = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+ 
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -1576,7 +1877,7 @@ index f4b437f..8a30268 100644
 -# a Parquet reader rather than with assumptions about their bytes
 -# (`tests/all/job_script_parquet_output.rs`). Only the Snappy codec the write uses is
 -# enabled; no arrow or async feature is.
--parquet = { version = "60", default-features = false, features = ["snap"] }
+-parquet = { version = "60.2", default-features = false, features = ["snap"] }
 -# Writes the .zip a blueprint's archive is published as, so the layout suite stages the
 -# archive a caller would publish (`tests/all/blueprint_layout_deployment.rs`).
 -zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -1604,19 +1905,19 @@ index f4b437f..8a30268 100644
 -# stack creates the bucket, the role, the job, the queues, the queue policies and the rule
 -# through each owning service's own API, so the deployment has to be served here.
 -service-com-amazonaws-cloudformation-cloudformation = { workspace = true }
--# The CloudFormation and Amazon SQS clients that suite deploys the stack and reads the
--# delivered envelope with, over the in-process callback into this same emulator (no network
--# client feature is enabled: the transport is the emulator's own).
+-# The CloudFormation client that suite deploys the stack with, over the in-process callback
+-# into this same emulator (no network client feature is enabled: the transport is the
+-# emulator's own). The Amazon SQS client it reads the delivered envelope with is the one the
+-# crawl's own event-queue consumer uses, declared among the dependencies above.
 -aws-sdk-cloudformation = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
--aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
 -
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-iam-awsidentitymanagementv20100508/Cargo.toml b/services/service-com-amazonaws-iam-awsidentitymanagementv20100508/Cargo.toml
-index 78cbe17..cdf3a71 100644
+index 6855e30..ac47b69 100644
 --- a/services/service-com-amazonaws-iam-awsidentitymanagementv20100508/Cargo.toml
 +++ b/services/service-com-amazonaws-iam-awsidentitymanagementv20100508/Cargo.toml
-@@ -85,16 +85,5 @@ jsonc-parser = "0.26"
+@@ -86,16 +86,5 @@ jsonc-parser = "0.26"
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -1634,10 +1935,10 @@ index 78cbe17..cdf3a71 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-iamtoolbox-authrequestservice/Cargo.toml b/services/service-com-amazonaws-iamtoolbox-authrequestservice/Cargo.toml
-index 8c963b7..58cb4b6 100644
+index 800a740..a871cdd 100644
 --- a/services/service-com-amazonaws-iamtoolbox-authrequestservice/Cargo.toml
 +++ b/services/service-com-amazonaws-iamtoolbox-authrequestservice/Cargo.toml
-@@ -27,9 +27,5 @@ tracing = { workspace = true }
+@@ -31,9 +31,5 @@ tracing = { workspace = true }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -1647,6 +1948,114 @@ index 8c963b7..58cb4b6 100644
 -
  [lints]
  workspace = true
+diff --git a/services/service-com-amazonaws-kafka-kafka/Cargo.toml b/services/service-com-amazonaws-kafka-kafka/Cargo.toml
+index 8efc34f..d78bc74 100644
+--- a/services/service-com-amazonaws-kafka-kafka/Cargo.toml
++++ b/services/service-com-amazonaws-kafka-kafka/Cargo.toml
+@@ -16,7 +16,8 @@ emulator-server = { workspace = true }
+ emulator-telemetry = { workspace = true }
+ aws-smithy-runtime-api = { workspace = true }
+ aws-smithy-types = { workspace = true }
+-tokio = { workspace = true, features = ["io-util", "net"] }
++# WASM SPIKE: `net` is under the not-wasm target below (tokio refuses it on WASI).
++tokio = { workspace = true, features = ["io-util"] }
+ bytes = { workspace = true }
+ http = { workspace = true }
+ serde_json = { workspace = true }
+@@ -107,29 +108,12 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
+ # from there rather than keeping a second copy of that reading.
+ service-com-amazonaws-secretsmanager-secretsmanager = { workspace = true }
+ 
++# WASM SPIKE: not in the browser build.
++[target.'cfg(not(target_family = "wasm"))'.dependencies]
++tokio = { workspace = true, features = ["io-util", "net"] }
++
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-# Declares one module per `tests/all/<name>.rs` from `tests/all/main.rs`, so this crate's one
+-# integration-test target picks each suite up from its own file.
+-automod = { workspace = true }
+-# The data-plane suite drives a real Apache Kafka client against a cluster's own socket
+-# in ONE process: `rustls` / `tokio-rustls` run the client side of the TLS the encrypted
+-# access paths are served over, which the core terminates. Both are the versions this
+-# workspace already builds.
+-rustls = { workspace = true }
+-tokio-rustls = "0.26"
+-# A SASL/SCRAM secret names a customer managed key, and Secrets Manager seals the value it
+-# stores under that key by asking KMS: the suite that drives a credential sealed that way
+-# mounts the service that OWNS the key beside this one, on the same engine, and mints the
+-# key through its own `CreateKey`.
+-service-com-amazonaws-kms-trentservice = { workspace = true }
+-# The CRC-32 Apache Kafka's older message formats checksum every message with, which the
+-# data-plane suite frames those formats with: the same crate this crate's record layer takes
+-# it from, so the suite's framing and the broker's agree by construction rather than by a
+-# second implementation.
+-flate2 = "1"
+-
+ [lints]
+ workspace = true
+diff --git a/services/service-com-amazonaws-kafka-kafka/src/state/broker_plane.rs b/services/service-com-amazonaws-kafka-kafka/src/state/broker_plane.rs
+index e73dafc..a2404ee 100644
+--- a/services/service-com-amazonaws-kafka-kafka/src/state/broker_plane.rs
++++ b/services/service-com-amazonaws-kafka-kafka/src/state/broker_plane.rs
+@@ -60,6 +60,7 @@ pub mod sasl;
+ pub mod topic_config;
+ pub mod topics;
+ pub mod transactions;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab.
+ pub mod wire;
+ 
+ /// The broker node id a cluster with no broker nodes of its own reports itself under in
+@@ -697,12 +698,14 @@ pub struct ClusterEndpoint {
+     /// the cluster's endpoints answers the address a client was already given.
+     host: String,
+     /// Held only to keep the port open; the core owns the socket and its lifetime.
++    #[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab.
+     _listener: ::emulator_server::ResourceListener,
+     /// The record that makes this endpoint reachable at the address it is published at by
+     /// a client running in THIS process (`service_common::dialable_data_planes`) — the
+     /// code of a Lambda function attached to the cluster's VPC, which is the one vantage
+     /// point a VPC-only bootstrap address is reachable from. Dropped with the listener, so
+     /// nothing resolves to a port that is closed.
++    #[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab.
+     _dialable: Option<::service_common::dialable_data_planes::OpenedPlanes>,
+ }
+ 
+@@ -814,6 +817,16 @@ async fn open_access_method<Eng: Send + Sync + 'static>(
+     path: AccessPath,
+     state: &::engine::ServiceState<ComAmazonawsKafkaKafkaState>,
+ ) -> Option<()> {
++    // WASM SPIKE: the browser builds open no listener of a service's own, which is the engine
++    // with no listener surface documented above: no endpoint is opened, and the caller answers
++    // its modelled error.
++    #[cfg(target_family = "wasm")]
++    {
++        let _ = (engine, ctx, region, cluster_arn, path, state);
++        None
++    }
++    #[cfg(not(target_family = "wasm"))]
++    {
+     let key = (cluster_arn.to_string(), path);
+     let listeners = (engine as &dyn ::std::any::Any)
+         .downcast_ref::<::engine::InMemoryEngine>()?
+@@ -880,6 +893,7 @@ async fn open_access_method<Eng: Send + Sync + 'static>(
+         "opened a cluster's Apache Kafka endpoint for an access method"
+     );
+     Some(())
++    }
+ }
+ 
+ /// The broker a cluster's access method answers as, over this service's own
+@@ -892,6 +906,7 @@ async fn open_access_method<Eng: Send + Sync + 'static>(
+ /// reachable only from inside that VPC, so the client that reads it out of the control
+ /// plane and dials it is code this emulator itself runs — a function attached to that VPC
+ /// — and both ends are the same broker over the same log.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE: no resource listeners in a tab.
+ fn broker_of_node<Eng: Send + Sync + 'static>(
+     engine: &Eng,
+     ctx: &::smithy_server_runtime::OperationContext<'_>,
 diff --git a/services/service-com-amazonaws-kinesis-kinesis-20131202/Cargo.toml b/services/service-com-amazonaws-kinesis-kinesis-20131202/Cargo.toml
 index 8b86d24..19cea84 100644
 --- a/services/service-com-amazonaws-kinesis-kinesis-20131202/Cargo.toml
@@ -1682,10 +2091,10 @@ index 8b86d24..19cea84 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-kms-trentservice/Cargo.toml b/services/service-com-amazonaws-kms-trentservice/Cargo.toml
-index 22e0e3c..e357909 100644
+index a15678a..a2bf7b9 100644
 --- a/services/service-com-amazonaws-kms-trentservice/Cargo.toml
 +++ b/services/service-com-amazonaws-kms-trentservice/Cargo.toml
-@@ -103,18 +103,5 @@ service-com-amazonaws-cloudhsmv2-baldrapiservice = { workspace = true }
+@@ -114,18 +114,5 @@ service-com-amazonaws-cloudhsmv2-baldrapiservice = { workspace = true }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -1705,16 +2114,19 @@ index 22e0e3c..e357909 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/Cargo.toml b/services/service-com-amazonaws-lambda-awsgirapiservice/Cargo.toml
-index 08f3c6e..1d0156f 100644
+index b3f3156..22d4a25 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/Cargo.toml
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/Cargo.toml
-@@ -40,12 +40,11 @@ service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+@@ -40,7 +40,7 @@ service-com-amazonaws-sqs-amazonsqs = { workspace = true }
  # (`state::event_source_request`): it is reached through the shared engine, which needs the
  # owning service's state TYPE. The same store holds the QUEUES of each broker's own data
  # plane, which the mapping's poller consumes (`state::mq_poller`).
 -service-com-amazonaws-mq-mq = { workspace = true }
 +# WASM SPIKE: Amazon MQ and `amq-protocol` are under the not-wasm target below.
- # The AMQP 0-9-1 basic properties a message of such a broker carries, which is how the
+ # An event source mapping on an Amazon MSK cluster CONSUMES the topics it names, and a
+ # cluster's topics and their partition logs live in the Amazon MSK emulator's own store
+ # (`state::kafka_poller`): the records are read through the same data-plane reading that
+@@ -51,7 +51,6 @@ service-com-amazonaws-kafka-kafka = { workspace = true }
  # message is stored and what the event a RabbitMQ mapping hands its function reports for it
  # (`state::mq_poller`): the same codec the broker's own wire is served with, so one process
  # has one reading of those values.
@@ -1722,7 +2134,7 @@ index 08f3c6e..1d0156f 100644
  # A mapping is also accepted against what the invoked function's EXECUTION ROLE may read on
  # the event source (`state::event_source_authorization`): the role's policies live in the
  # IAM emulator's store, reached through that same shared engine. The same store holds the
-@@ -57,7 +56,6 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+@@ -63,7 +62,6 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
  # in the Amazon SQS store above, and a data stream's or a table stream's attached policy in
  # these two — each read through the owning service's own store over the shared engine, which
  # needs that service's state TYPE.
@@ -1730,15 +2142,15 @@ index 08f3c6e..1d0156f 100644
  service-com-amazonaws-dynamodb-dynamodb-20120810 = { workspace = true }
  # The age a stream mapping's poller meters for a batch is measured from the instant the
  # batch's newest record was WRITTEN (`state::event_source_arrival`), and a DynamoDB stream
-@@ -70,7 +68,6 @@ service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = t
+@@ -76,7 +74,6 @@ service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { workspace = t
  # written into, and taken back out of, the Amazon EC2 emulator's inventory over the shared
  # engine — which needs that service's state TYPE — so the subnets they sit in resolve to the
  # VPC the function reports and a client reading `DescribeNetworkInterfaces` sees them.
 -service-com-amazonaws-ec2-amazonec2 = { workspace = true }
- # A container-image package names an image in the Amazon ECR registry, and Lambda follows
- # that reference when the package is stored (`state::image_source`): the registry's own
- # image and tag records are reached through the shared engine, which needs the owning
-@@ -84,7 +81,6 @@ service-com-amazonaws-signer-wallabyservice = { workspace = true }
+ # A function's `FileSystemConfigs` mounts an Amazon EFS ACCESS POINT into the execution
+ # environment, and the files behind it are the file system's own, held by the service that
+ # owns it (`state::file_system_mounts`): the access point's root directory, its `PosixUser`
+@@ -97,7 +94,6 @@ service-com-amazonaws-signer-wallabyservice = { workspace = true }
  # A function's own invocation logs go to the CloudWatch Logs store of the same engine
  # (`state::log_delivery`), which is where `FilterLogEvents` and `GetLogEvents` read them
  # from: the delivery writes that service's own records rather than a second copy.
@@ -1746,23 +2158,23 @@ index 08f3c6e..1d0156f 100644
  # An invocation is authorized against the principal its access key id speaks for, which is
  # the session the token service minted that key for — the same record `GetCallerIdentity`
  # answers from (`state::invoke_authorization`), reached through the shared engine.
-@@ -310,7 +306,6 @@ aws-sdk-eventbridge = { version = "1", default-features = false }
+@@ -359,7 +355,6 @@ aws-sdk-eventbridge = { version = "1", default-features = false }
  #   `cc` at build time, which is outside this crate's forbidden `unsafe_code`; the
  #   version is pinned and resolves with a checksum in Cargo.lock. No advisory stands
  #   against this line.
 -rquickjs = { version = "0.14", features = ["loader"] }
- rustpython-vm = { version = "0.6", default-features = false, features = [
-     "compiler",
- ] }
-@@ -321,7 +316,6 @@ rustpython-ruff_python_parser = "=0.16.5"
+ # The WebAssembly interpreter a `nodejs*` handler's `WebAssembly` global stands on
+ # (`crate::state::execution::node::wasm`): the managed runtimes are stock Node.js, where a
+ # module a handler compiles RUNS, so the bytes are executed by this engine rather than
+@@ -392,7 +387,6 @@ rustpython-ruff_python_parser = "=0.16.5"
  rustpython-ruff_python_trivia = "=0.16.5"
  rustpython-ruff_source_file = "=0.16.5"
  rustpython-ruff_text_size = "=0.16.5"
 -nix = { version = "0.31", default-features = false, features = ["resource"] }
- # The TRAFFIC SPLIT an alias with a `RoutingConfig` performs: one uniform draw per
- # invocation decides which of the two versions that invocation runs on
- # (`state::alias_routing`).
-@@ -334,9 +328,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
+ # The DATABASE ENGINE the `sqlite3` module of the Python standard library this runtime
+ # supplies runs its statements on (`state::execution::guest_sqlite`): the `bundled` SQLite
+ # already in this workspace, at the version and feature set every other in-process database
+@@ -426,9 +420,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
  # is what makes the published `FunctionUrl` an address a client dials by its host alone
  # (`src/state/function_url_endpoint.rs`). `hyper-util` carries the tokio IO and timer
  # adapters for it, `http-body-util` the bounded body reader and the one-shot body.
@@ -1772,7 +2184,7 @@ index 08f3c6e..1d0156f 100644
  # `InvokeWithResponseStream`'s `PayloadChunk` carries its blob as the FRAME's own payload
  # (`@eventPayload`), which the framework's event serializer does not express: that one
  # frame is written with the event-stream encoder itself.
-@@ -361,8 +352,6 @@ aws-credential-types = "1"
+@@ -453,8 +444,6 @@ aws-credential-types = "1"
  # The same implementation the core's own listeners terminate TLS with, so one process has one
  # TLS stack, and `tokio-rustls` is that implementation over the in-process stream the
  # connection is.
@@ -1781,7 +2193,7 @@ index 08f3c6e..1d0156f 100644
  # The platform's own values for the names a complete POSIX module carries as plain data —
  # the `open` flags the standard library reads off `os` while being imported
  # (`state::execution::host_posix`) — taken from the C headers rather than written out here.
-@@ -377,6 +366,24 @@ libc = "0.2"
+@@ -469,6 +458,24 @@ libc = "0.2"
  # between them one dependency of their own (`bitflags`, already in this workspace's lock).
  ipnet = "2"
  simple-dns = "0.13"
@@ -1806,7 +2218,7 @@ index 08f3c6e..1d0156f 100644
  
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
-@@ -387,188 +394,5 @@ emulator-core-build-support = { workspace = true }
+@@ -479,201 +486,5 @@ emulator-core-build-support = { workspace = true }
  # naming where that library is — and nothing is read while a function runs.
  rustpython-pylib = { version = "0.6" }
  
@@ -1820,8 +2232,8 @@ index 08f3c6e..1d0156f 100644
 -# builds, signs and parses those `ec2Query` calls over the in-process callback is the one the
 -# guest SDK seam holds, declared under `[dependencies]` above.
 -# The key service a durable function's `DurableConfig` names a key in, mounted beside
--# lambda so a key really is disabled when the test says it is.
--service-com-amazonaws-kms-trentservice = { workspace = true }
+-# lambda so a key really is disabled when the test says it is, is declared under
+-# `[dependencies]` above.
 -# The two services that own what a VPC's own resolver answers a handler inside that VPC:
 -# Route 53 holds the PRIVATE hosted zones and their VPC associations, and Route 53 Resolver owns
 -# the in-VPC DNS data plane that reads them. Both are mounted beside lambda on ONE engine in the
@@ -1992,14 +2404,27 @@ index 08f3c6e..1d0156f 100644
 -# hands the same sentence over already unescaped, so the two are held against each other
 -# through this maintained unescaper rather than a hand-written one.
 -quick-xml = "0.41"
+-# The Apache Kafka wire protocol, CLIENT side: the records an MSK event source mapping consumes
+-# are produced over the bootstrap address the cluster published, so the suite over that mapping
+-# frames a real `Produce` on a socket of that address with the same implementation the cluster's
+-# own broker endpoint is served with — one reading of the protocol in this process.
+-kafka-protocol = { version = "0.18", default-features = false, features = [
+-    "broker",
+-    "client",
+-] }
+-# The identity POOL whose vend hands a caller the credentials an invocation is signed with,
+-# mounted beside lambda on ONE engine: the pool, the identity and the session an invocation
+-# reports in `context.identity` are the ones that service's own CreateIdentityPool, GetId and
+-# GetCredentialsForIdentity really made.
+-service-com-amazonaws-cognitoidentity-awscognitoidentityservice = { workspace = true }
 -
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/service/function_url.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/service/function_url.rs
-index de8a83e..1a3be1c 100644
+index b1a7374..816deb6 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/service/function_url.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/service/function_url.rs
-@@ -148,6 +148,13 @@ const LOOPBACK_SOURCE_IP: &str = "127.0.0.1";
+@@ -150,6 +150,13 @@ const LOOPBACK_SOURCE_IP: &str = "127.0.0.1";
  /// attributes a call to unspoofable — a header the client wrote is the client's claim about
  /// the hops ahead of this one, not a statement about where this one came from.
  fn connection_address() -> String {
@@ -2040,10 +2465,10 @@ index ccbd7c7..c47eac1 100644
  
  /// The NAME of the Amazon MQ broker `event_source_arn` names — the first segment of the
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/aws_api.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/aws_api.rs
-index 7477b31..cc4a9f5 100644
+index 2d12155..f6ca615 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/aws_api.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/aws_api.rs
-@@ -58,6 +58,14 @@ use ::std::time::Duration;
+@@ -63,6 +63,14 @@ use ::std::time::Duration;
  
  use ::smithy_server_runtime::EmbeddedEmulator;
  
@@ -2058,16 +2483,16 @@ index 7477b31..cc4a9f5 100644
  /// The header an AWS JSON client names the operation it calls in
  /// (`<target prefix>.<OperationName>`).
  const TARGET_HEADER: &str = "x-amz-target";
-@@ -2073,7 +2081,7 @@ pub struct AwsAccess {
+@@ -2185,7 +2193,7 @@ pub struct AwsAccess {
      /// The data planes this emulator has OPENED and the addresses they answer at, for a
      /// STREAM SOCKET the handler opens itself ([`super::guest_socket`]). `None` where this
      /// emulator vends no such records, and then no address answers at all.
 -    dialable: Option<::service_common::dialable_data_planes::DialablePlanes>,
 +    dialable: Option<DialablePlanes>,
-     /// The VPC the function this invocation runs is ATTACHED to
-     /// ([`super::vpc_network`]): the private address its traffic leaves from and the addresses
-     /// it reaches there. `None` for a function attached to no VPC, which then has no route to
-@@ -2187,7 +2195,7 @@ impl AwsAccess {
+     /// The name servers this emulator's public hosted zones are DELEGATED to, for a query the
+     /// handler carries to one of them itself ([`super::guest_socket`]) and for the name service
+     /// that resolves the published host ([`super::guest_resolver`]). `None` where this emulator
+@@ -2377,7 +2385,7 @@ impl AwsAccess {
      #[must_use]
      pub fn dialing_opened_planes(
          mut self,
@@ -2076,7 +2501,7 @@ index 7477b31..cc4a9f5 100644
      ) -> Self {
          self.dialable = dialable;
          self
-@@ -2196,7 +2204,7 @@ impl AwsAccess {
+@@ -2386,7 +2394,7 @@ impl AwsAccess {
      /// The records a STREAM SOCKET's destination is resolved against, for the seam that holds
      /// a running handler's connections ([`super::guest_socket`]).
      #[must_use]
@@ -2085,7 +2510,7 @@ index 7477b31..cc4a9f5 100644
          self.dialable.clone()
      }
  
-@@ -2231,6 +2239,39 @@ impl AwsAccess {
+@@ -2457,6 +2465,39 @@ impl AwsAccess {
          self.runtime.clone()
      }
  
@@ -2125,7 +2550,7 @@ index 7477b31..cc4a9f5 100644
      /// The same access, signing a URL the handler asks the SDK to PRESIGN for `endpoint` —
      /// the base URL this emulator is reached on, which is the one address a URL handed to a
      /// later caller can be fetched from ([`super::presigned_url`]).
-@@ -2276,8 +2317,7 @@ impl AwsAccess {
+@@ -2502,8 +2543,7 @@ impl AwsAccess {
          body: &str,
          within: Duration,
      ) -> Result<Answer, Refusal> {
@@ -2135,7 +2560,25 @@ index 7477b31..cc4a9f5 100644
      }
  
      /// The SAME call, for a caller that is already on the async runtime — the runtime itself
-@@ -2354,8 +2394,7 @@ impl AwsAccess {
+@@ -2594,7 +2634,7 @@ impl AwsAccess {
+             &self.region
+         };
+         let body = as_the_client_sends(api, &operation, body);
+-        let built = self.runtime.block_on(built(
++        let built = self.block(built(
+             &self.callback,
+             api,
+             region,
+@@ -2632,7 +2672,7 @@ impl AwsAccess {
+     ) -> Result<Answer, Refusal> {
+         let (api, operation) = addressed(service, operation)?;
+         let carried = Carried::of(headers);
+-        let read = self.runtime.block_on(async {
++        let read = self.block(async {
+             let answer = read(
+                 api,
+                 &operation,
+@@ -2680,8 +2720,7 @@ impl AwsAccess {
          } else {
              &self.region
          };
@@ -2143,9 +2586,9 @@ index 7477b31..cc4a9f5 100644
 -            .block_on(super::db_auth_token::db_auth_token(
 +        self.block(super::db_auth_token::db_auth_token(
                  &self.callback,
+                 self.identity.as_ref(),
                  host,
-                 port,
-@@ -2519,7 +2558,7 @@ impl AwsAccess {
+@@ -2848,7 +2887,7 @@ impl AwsAccess {
          let body = ::base64::engine::general_purpose::STANDARD
              .decode(body)
              .map_err(|error| Refusal::NotMade(format!("the request's body is not base64: {error}")))?;
@@ -2154,7 +2597,7 @@ index 7477b31..cc4a9f5 100644
              &super::guest_http::Sending {
                  callback: &self.callback,
                  default_region: &self.region,
-@@ -2893,6 +2932,14 @@ async fn sent(
+@@ -3463,6 +3502,14 @@ async fn read(
          (Some(model), true) => {
              let operation = operation.to_string();
              let body = body.clone();
@@ -2169,8 +2612,48 @@ index 7477b31..cc4a9f5 100644
              ::tokio::task::spawn_blocking(move || {
                  let document = ::serde_json::from_str::<::serde_json::Value>(&body)
                      .unwrap_or(::serde_json::Value::Null);
+@@ -3488,6 +3535,12 @@ async fn read(
+             let token = api.sdk_token;
+             let named = error_type.clone();
+             let body = body.clone();
++            // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
++            #[cfg(all(target_family = "wasm", not(emulator_full)))]
++            {
++                refused_members(token, named.as_deref(), &body)
++            }
++            #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+             ::tokio::task::spawn_blocking(move || refused_members(token, named.as_deref(), &body))
+                 .await
+                 .unwrap_or_default()
+@@ -3539,7 +3592,7 @@ async fn answer_instants(
+     let built = api.protocol.answer_is_built_here();
+     let operation = operation.to_string();
+     let body = answered.body.clone();
+-    ::tokio::task::spawn_blocking(move || {
++    let read = move || {
+         let document =
+             ::serde_json::from_str::<::serde_json::Value>(&body).unwrap_or(::serde_json::Value::Null);
+         let plan = &super::sdk_model::client_exports(token).answer_instants;
+@@ -3547,9 +3600,14 @@ async fn answer_instants(
+             true => plan.built_answer_paths(&operation, &document),
+             false => plan.answer_paths(&operation, &document),
+         }
+-    })
+-    .await
+-    .unwrap_or_default()
++    };
++    // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
++    #[cfg(all(target_family = "wasm", not(emulator_full)))]
++    {
++        read()
++    }
++    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
++    ::tokio::task::spawn_blocking(read).await.unwrap_or_default()
+ }
+ 
+ /// The members the error shape a refusal named declares, as the SDK the guest calls reports
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/execution_role_session.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/execution_role_session.rs
-index 9abb311..1e729cd 100644
+index 1ffafb9..07fe2ad 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/execution_role_session.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/execution_role_session.rs
 @@ -167,7 +167,11 @@ pub fn function_sdk_access<Eng: Send + Sync + 'static>(
@@ -2182,46 +2665,232 @@ index 9abb311..1e729cd 100644
                  ::service_common::dialable_data_planes::DialablePlanes::of(engine),
 +                #[cfg(target_family = "wasm")]
 +                None,
-             ),
-     )
+             )
+             .asking_the_authoritative_dns(
+                 ::service_common::authoritative_dns::AuthoritativeDnsPlane::of(engine),
+diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_service_endpoint.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_service_endpoint.rs
+index 88659cc..ba59e6f 100644
+--- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_service_endpoint.rs
++++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_service_endpoint.rs
+@@ -39,22 +39,33 @@
+ //! ceilings are the ones the seam that opened it applies ([`super::guest_socket`]), and what
+ //! one request may take is the core's own HTTP ceiling.
+ 
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use std::future::Future;
+ use std::net::Ipv4Addr;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use std::pin::Pin;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use std::sync::Arc;
+ 
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use ::bytes::Bytes;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use ::emulator_server::{ListenerConn, NativeHandler, TlsUpgrader};
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use ::http_body_util::Full;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use ::service_common::dialable_data_planes::DialablePlane;
+ use ::smithy_server_runtime::EmbeddedEmulator;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use aws_smithy_runtime_api::client::http::HttpConnector;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use aws_smithy_runtime_api::http::Request as RtRequest;
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use aws_smithy_types::body::SdkBody;
+ 
+ // The connection scaffolding and the bounds every address of this service answers under,
+ // stated and applied once ([`super::super::in_process_http_plane`]).
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use super::super::in_process_http_plane as http_plane;
+ 
+ /// The address a service's own endpoint host resolves to inside the execution environment:
+@@ -151,6 +162,7 @@ pub struct ApiEndpoint {
+     /// The core's own TLS server, lent for the handshake a client that dialled `https://`
+     /// opens with. `None` where this process could prepare none, and then the address serves
+     /// the plaintext half alone.
++    #[cfg(not(target_family = "wasm"))] // WASM SPIKE: no TLS server in a tab.
+     upgrader: Option<TlsUpgrader>,
  }
+ 
+@@ -158,6 +170,9 @@ pub struct ApiEndpoint {
+ /// what is diagnosable here is whether a handshake can be run at all.
+ impl ::std::fmt::Debug for ApiEndpoint {
+     fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
++        #[cfg(target_family = "wasm")] // WASM SPIKE: no TLS server in a tab.
++        return formatter.debug_struct("ApiEndpoint").finish_non_exhaustive();
++        #[cfg(not(target_family = "wasm"))]
+         formatter
+             .debug_struct("ApiEndpoint")
+             .field("encrypted", &self.upgrader.is_some())
+@@ -174,6 +189,14 @@ impl ApiEndpoint {
+     /// for each endpoint this is built for.
+     #[must_use]
+     pub fn new(callback: EmbeddedEmulator) -> Self {
++        // WASM SPIKE: the browser builds open no connection to this address (a handler's
++        // stream socket is refused there, `guest_socket_wasm.rs`), so it holds no TLS server.
++        #[cfg(target_family = "wasm")]
++        {
++            Self { callback }
++        }
++        #[cfg(not(target_family = "wasm"))]
++        {
+         static UPGRADER: ::std::sync::OnceLock<Option<TlsUpgrader>> =
+             ::std::sync::OnceLock::new();
+         Self {
+@@ -182,6 +205,7 @@ impl ApiEndpoint {
+                 .get_or_init(|| ::emulator_server::Listeners::new().tls_upgrader().ok())
+                 .clone(),
+         }
++        }
+     }
+ 
+     /// This endpoint as a plane a connection is opened to: the pipe and the task that serves
+@@ -192,6 +216,7 @@ impl ApiEndpoint {
+     /// `None` is passed for the core's TLS server there, because this handler reads byte 0
+     /// itself: the encryption is negotiated in band, so one address answers both schemes.
+     #[must_use]
++    #[cfg(not(target_family = "wasm"))] // WASM SPIKE
+     pub fn as_plane(&self) -> Arc<dyn DialablePlane> {
+         ::service_common::dialable_data_planes::served_in_process(Arc::new(self.clone()), None)
+     }
+@@ -202,11 +227,13 @@ impl ApiEndpoint {
+     ///
+     /// Stated as a method of its own so a caller that holds this endpoint can open a connection
+     /// to it without naming the register's own trait.
++    #[cfg(not(target_family = "wasm"))] // WASM SPIKE
+     pub async fn dialed(&self) -> ::std::io::Result<ListenerConn> {
+         self.as_plane().dial(None).await
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ impl NativeHandler for ApiEndpoint {
+     /// One call per connection opened to this address. The handles are cloned into the
+     /// connection's own future, which is what the `'static` handler contract asks for.
+@@ -226,6 +253,7 @@ impl NativeHandler for ApiEndpoint {
+ /// address of this service serves through
+ /// ([`super::super::in_process_http_plane::serve`]); what is this address's own is the answer
+ /// below.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ async fn serve_connection(
+     callback: EmbeddedEmulator,
+     upgrader: Option<TlsUpgrader>,
+@@ -247,6 +275,7 @@ async fn serve_connection(
+ ///
+ /// `parts` and `body` are the request as the scaffolding above read it, inside every bound it
+ /// applies ([`super::super::in_process_http_plane::serve`]).
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ async fn answer(
+     callback: EmbeddedEmulator,
+     parts: ::http::request::Parts,
+@@ -285,6 +314,7 @@ async fn answer(
+ ///
+ /// `None` for a request whose own fields cannot be carried into one at all, which is a request
+ /// this address could not have served.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ fn forwarded(parts: ::http::request::Parts, body: Bytes) -> Option<RtRequest> {
+     let authority = parts
+         .headers
+@@ -311,6 +341,7 @@ fn forwarded(parts: ::http::request::Parts, body: Bytes) -> Option<RtRequest> {
+ 
+ /// One answer this address writes itself, for a request it did not hand the router: a plain
+ /// sentence under its status, which is what a client reads back off the connection.
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ fn plain(status: u16, stated: &str) -> ::http::Response<Full<Bytes>> {
+     let body = Full::new(Bytes::from(stated.to_string()));
+     ::http::Response::builder()
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_socket_wasm.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_socket_wasm.rs
 new file mode 100644
-index 0000000..5e1f376
+index 0000000..32a72f4
 --- /dev/null
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/guest_socket_wasm.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,510 @@
 +// SPDX-License-Identifier: CC0-1.0
 +
 +//! WASM SPIKE: the browser build opens no data plane and has no socket, so every stream
-+//! socket a handler opens is refused, as a host with nothing listening refuses it. The
-+//! public surface matches `guest_socket.rs`, and `STREAM_SOURCE` is copied from it.
++//! socket a handler opens is refused, as a host with nothing listening refuses it, and a
++//! datagram reaches nothing. A NAME still resolves the way `guest_socket.rs` resolves it
++//! (`super::guest_resolver`). The public surface matches `guest_socket.rs`, and
++//! `STREAM_SOURCE` is copied from it.
 +
 +use ::std::time::Duration;
 +
-+use ::serde_json::json;
++use ::serde_json::{json, Value};
++use ::service_common::authoritative_dns::AuthoritativeDnsPlane;
 +use ::tokio::runtime::Handle;
 +
 +use super::aws_api::DialablePlanes;
++use super::vpc_network::VpcAttachment;
 +
 +/// See `guest_socket.rs`.
 +const ECONNREFUSED: i32 = 111;
++/// See `guest_socket.rs`.
++const EAI_NONAME: i32 = -2;
++
++/// See `guest_socket.rs`. The same fields; only `inside` and `served` are read here.
++#[derive(Clone, Copy, Default)]
++pub struct Reachable<'a> {
++    /// See `guest_socket.rs`. Always `None` in the browser build.
++    pub dialing: Option<&'a DialablePlanes>,
++    /// See `guest_socket.rs`.
++    pub served: Option<&'a AuthoritativeDnsPlane>,
++    /// See `guest_socket.rs`.
++    pub inside: Option<&'a VpcAttachment>,
++    /// See `guest_socket.rs`. Never dialled here.
++    pub api: Option<&'a super::guest_service_endpoint::ApiEndpoint>,
++}
 +
 +/// See `guest_socket.rs`. Holds nothing here.
 +#[derive(Debug, Default)]
 +pub struct Sockets;
 +
 +impl Sockets {
-+    /// Every call is refused: there is no connection to make.
++    /// A name is resolved as `guest_socket.rs` resolves it; every other call is refused, since
++    /// there is no connection to make.
 +    pub fn answered(
 +        &self,
-+        _dialing: Option<&DialablePlanes>,
-+        _inside: Option<&super::vpc_network::VpcAttachment>,
++        reach: Reachable<'_>,
 +        _runtime: &Handle,
-+        _verb: &str,
-+        _document: &str,
++        verb: &str,
++        document: &str,
 +        _within: Duration,
 +    ) -> String {
++        if verb == "resolve" {
++            let host = ::serde_json::from_str::<Value>(document)
++                .ok()
++                .and_then(|asked| asked.get("host").and_then(Value::as_str).map(str::to_string))
++                .unwrap_or_default();
++            let resolved =
++                super::guest_resolver::resolution_of(reach.inside, reach.served, host.trim());
++            if resolved.addresses.is_empty() {
++                return json!({
++                    "error": {
++                        "kind": "name",
++                        "errno": EAI_NONAME,
++                        "message": "Name or service not known",
++                    }
++                })
++                .to_string();
++            }
++            let answered: Vec<Value> = resolved
++                .addresses
++                .iter()
++                .map(|address| {
++                    json!({
++                        "address": address.to_string(),
++                        "family": if address.is_ipv4() { "inet" } else { "inet6" },
++                    })
++                })
++                .collect();
++            return json!({
++                "addresses": answered,
++                "canonical": resolved.canonical,
++                "aliases": resolved.aliases,
++            })
++            .to_string();
++        }
 +        json!({
 +            "error": {
 +                "kind": "refused",
@@ -2256,8 +2925,11 @@ index 0000000..5e1f376
 +import base64 as _base64
 +import io as _io
 +
++import _lambda_pipes as _pipes
++
 +# The numbers a host answers these failures with, which a program reads off `errno`.
 +_EBADF = 9
++_EAGAIN = 11
 +_EPIPE = 32
 +_ECONNRESET = 104
 +_EISCONN = 106
@@ -2298,6 +2970,8 @@ index 0000000..5e1f376
 +        return ConnectionRefusedError(number, message)
 +    if kind == "reset":
 +        return ConnectionResetError(number, message)
++    if kind == "wouldblock":
++        return BlockingIOError(number or _EAGAIN, message)
 +    if kind == "tls":
 +        return _TlsFailed(message)
 +    if number is not None:
@@ -2405,6 +3079,17 @@ index 0000000..5e1f376
 +    return int(answered.get("sent") or 0)
 +
 +
++def _stream_blocking(sock):
++    """Whether a call on this socket WAITS for its answer.
++
++    A socket a program put in NON-BLOCKING mode (`setblocking(False)`, or a timeout of zero)
++    does not wait: a call on it is answered with what the socket has, or with the error a
++    non-blocking call that has nothing to answer raises. Every other socket waits — as long as
++    its own timeout allows, and the runtime bounds that by what is left of the invocation.
++    """
++    return sock._timeout != 0.0
++
++
 +def _stream_recv(sock, size):
 +    """Read what has arrived, up to `size` bytes. An empty answer is the peer's end of file."""
 +    handle = _stream_handle(sock)
@@ -2418,9 +3103,116 @@ index 0000000..5e1f376
 +        return b""
 +    answered = _stream_asked(
 +        "recv",
-+        {"handle": handle, "size": size, "timeout": _stream_seconds(sock._timeout)},
++        {
++            "handle": handle,
++            "size": size,
++            "timeout": _stream_seconds(sock._timeout),
++            "blocking": _stream_blocking(sock),
++        },
 +    )
 +    return _base64.b64decode(answered.get("data") or "")
++
++
++def _stream_ready(handles, seconds, waiting):
++    """Which of `handles` have something for a read: the bytes their plane wrote standing on
++    them, the end of file it closed its end with, or the failure a gone connection raises.
++
++    `waiting` asks the host to WAIT for the first of them, no longer than `seconds`. Such a
++    wait can really end: the plane at the other end of these connections is served beside this
++    invocation, so it writes while the guest waits.
++    """
++    answered = _stream_asked(
++        "ready",
++        {"handles": list(handles), "timeout": seconds, "wait": bool(waiting)},
++    )
++    return list(answered.get("ready") or ())
++
++
++class _Descriptor(object):
++    """The DESCRIPTOR one socket of this invocation is watched by.
++
++    A program that multiplexes its connections registers each socket with the waiting
++    interface, which reads the socket's descriptor off `fileno()` and asks this environment's
++    own descriptor table what that descriptor has (`_lambda_pipes`, where the connected pairs
++    a run opens in process are held too). So a socket of this runtime holds one of those
++    descriptors, and the readings the waiting interface takes off it are these.
++
++    Nothing here invents readiness: a stream socket is readable when the bytes its plane wrote
++    are standing on its connection or the plane has closed it, and a datagram socket when a
++    reply it has not read yet has arrived.
++    """
++
++    def __init__(self, sock):
++        self._sock = sock
++        self._fd = _pipes.attach(self)
++
++    def fileno(self):
++        """The descriptor this socket is watched by, and -1 once it has given it up."""
++        return -1 if self._fd is None else self._fd
++
++    def release(self):
++        """Give this descriptor back to the table, and answer what it was."""
++        held = self.fileno()
++        if self._fd is not None:
++            _pipes.detach(self._fd)
++            self._fd = None
++        return held
++
++    def stale(self):
++        """Whether the socket this descriptor was handed to is closed, which is what lets the
++        table reclaim a descriptor a program never gave back."""
++        return bool(self._sock._closed)
++
++    def handle(self):
++        """The connection this descriptor's socket holds, which is what a wait names; `None`
++        for a socket holding none and for a datagram socket, which holds no connection."""
++        sock = self._sock
++        if sock._closed or not sock._is_stream():
++            return None
++        return sock._handle
++
++    def readable(self):
++        sock = self._sock
++        if sock._closed:
++            return False
++        if not sock._is_stream():
++            return bool(sock._arrived)
++        if sock._handle is None:
++            return False
++        return bool(_stream_ready([sock._handle], 0.0, False))
++
++    def writable(self):
++        """Whether a write on this socket would not wait.
++
++        A connection of this runtime is carried by the host as the call is made, and a write on
++        a socket holding none is answered where it is made rather than waiting — so an open
++        socket takes a write, and one a program closed takes none.
++        """
++        return not self._sock._closed
++
++
++def _stream_wait(fds, seconds):
++    """Wait until one of the STREAM SOCKETS among `fds` has something for a read.
++
++    This is what the waiting interface calls for the descriptors it is watching
++    (`_lambda_pipes.wait`): the sockets among them are waited on together, so a wait ends as
++    soon as the first of them has something. `False` where none of them is a socket holding a
++    connection, which leaves the wait to whatever else is watching.
++    """
++    handles = []
++    for fd in fds:
++        holder = _pipes.held(fd)
++        if isinstance(holder, _Descriptor):
++            handle = holder.handle()
++            if handle is not None and handle not in handles:
++                handles.append(handle)
++    if not handles:
++        return False
++    _stream_ready(handles, seconds, True)
++    return True
++
++
++_pipes.register_waiter(_stream_wait)
 +
 +
 +def _stream_recv_into(sock, buffer, nbytes=None):
@@ -2526,7 +3318,7 @@ index 0000000..5e1f376
 +    return _io.TextIOWrapper(buffered, encoding, errors, newline)
 +"#;
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/host_posix.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/host_posix.rs
-index 556b201..a7cac3e 100644
+index 441d484..722973b 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/host_posix.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/host_posix.rs
 @@ -240,8 +240,16 @@ const POSIX_FLAGS: &[(&str, i32)] = &[
@@ -2546,29 +3338,11 @@ index 556b201..a7cac3e 100644
  ];
  
  /// The TYPE a POSIX `stat` answers with, which `os` re-exports as `os.stat_result`.
-diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/run_memory.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/run_memory.rs
-index 9b6d42b..8cc39ba 100644
---- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/run_memory.rs
-+++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/run_memory.rs
-@@ -28,6 +28,13 @@ const PAGE_BYTES: u64 = 4_096;
- 
- /// How many bytes of memory THIS thread has faulted in, as the host reports it.
- pub(super) fn faulted_bytes() -> u64 {
-+    // WASM SPIKE: a WASI module has no per-thread resource usage to read, so a run's memory
-+    // reads as 0 and only the interpreter's own limits bound it.
-+    #[cfg(target_family = "wasm")]
-+    {
-+        return 0;
-+    }
-+    #[cfg(not(target_family = "wasm"))]
-     match ::nix::sys::resource::getrusage(::nix::sys::resource::UsageWho::RUSAGE_THREAD) {
-         Ok(usage) => {
-             let pages = usage.minor_page_faults().saturating_add(usage.major_page_faults());
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/warm_pool.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/warm_pool.rs
-index e0ae6ec..4adbcd2 100644
+index 277863e..4944c00 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/warm_pool.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution/warm_pool.rs
-@@ -214,6 +214,15 @@ impl Served {
+@@ -268,6 +268,15 @@ impl Served {
  /// the caller gave up on are [`super::run_invocation`]'s, whichever environment served it.
  #[must_use]
  pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
@@ -2584,7 +3358,7 @@ index e0ae6ec..4adbcd2 100644
      let mut served = served;
      // Two attempts at most: only an environment that was already standing can be lost this
      // way, so the second attempt builds one and has nothing to lose.
-@@ -254,6 +263,7 @@ pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
+@@ -312,6 +321,7 @@ pub fn serve(key: &EnvironmentKey, served: Served) -> Finished {
          };
      }
      reported("the execution environment did not take the invocation".to_string())
@@ -2593,10 +3367,10 @@ index e0ae6ec..4adbcd2 100644
  
  /// What this module reports for a run that did not happen at all: never a result, only the
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution.rs
-index ccf16cf..85f9fd8 100644
+index 7bffc93..2c7c7de 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/execution.rs
-@@ -141,6 +141,8 @@ pub mod guest_tls;
+@@ -155,6 +155,8 @@ pub mod guest_tls;
  
  /// The STREAM sockets of that same socket interface, and the connections the host holds for
  /// them: one TCP connection per socket, to a data-plane listener this emulator opened.
@@ -2604,11 +3378,11 @@ index ccf16cf..85f9fd8 100644
 +#[cfg_attr(target_family = "wasm", path = "execution/guest_socket_wasm.rs")]
  pub mod guest_socket;
  
- /// The waiting interface of that same standard library — the `select` module a handler, or a
-@@ -1131,10 +1133,7 @@ pub async fn run_invocation(
-         // another's invocation.
-         tenant_id: invocation.tenant_id.clone(),
-     };
+ /// The API ENDPOINT of this emulator, as the execution environment serves it: where a
+@@ -1312,10 +1314,7 @@ pub async fn run_invocation(
+     let lifecycle = Arc::new(AtomicU8::new(RUN_RUNNING));
+     let thread_lifecycle = Arc::clone(&lifecycle);
+     let environment = runtime_environment(&invocation, started, &metadata_session);
 -    let spawned = ::std::thread::Builder::new()
 -        .name("lambda-invocation".to_string())
 -        .stack_size(RUN_STACK_BYTES)
@@ -2617,9 +3391,9 @@ index ccf16cf..85f9fd8 100644
              // The two claims this run holds for as long as its own memory is live, moved
              // ONTO this thread so they go back when the thread ends rather than when the
              // caller stops waiting: its share of the run envelope, and its place in the
-@@ -1189,7 +1188,19 @@ pub async fn run_invocation(
-                 }),
-             };
+@@ -1357,7 +1356,19 @@ pub async fn run_invocation(
+                 },
+             );
              let _ = sender.send(finished);
 -        });
 +    };
@@ -2680,10 +3454,10 @@ index 0000000..a655b1d
 +}
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/mq_poller_wasm.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/mq_poller_wasm.rs
 new file mode 100644
-index 0000000..db869c9
+index 0000000..875c949
 --- /dev/null
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/mq_poller_wasm.rs
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,24 @@
 +// SPDX-License-Identifier: CC0-1.0
 +
 +//! WASM SPIKE: the browser build carries no Amazon MQ store (its crate links a real AMQP TCP
@@ -2699,11 +3473,20 @@ index 0000000..db869c9
 +) {
 +    let _ = (ctx, engine);
 +}
++
++/// The same, over the mapping `only` names: no poller either.
++pub fn drive_mq_pollers_of<Eng: Send + Sync + 'static>(
++    ctx: &smithy_server_runtime::OperationContext<'_>,
++    engine: &Arc<Eng>,
++    only: Option<&str>,
++) {
++    let _ = (ctx, engine, only);
++}
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state.rs
-index 3b8e5ea..c18ebfd 100644
+index eda3103..1d3ad93 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state.rs
-@@ -252,6 +252,8 @@ pub use sqs_poller::{
+@@ -256,6 +256,8 @@ pub use sqs_poller::{
  /// message at its head to ONE consumer and holds it out of the queue until that consumer
  /// acknowledges it — which is neither how a queue source's records are held nor how a shard's
  /// are positioned. It is re-exported here for the same reason as the two above.
@@ -2712,7 +3495,7 @@ index 3b8e5ea..c18ebfd 100644
  pub mod mq_poller;
  pub use mq_poller::drive_mq_pollers;
  
-@@ -532,6 +534,8 @@ pub use function_url::{AddressedFunctionUrl, FunctionUrlTarget};
+@@ -594,6 +596,8 @@ pub use function_url::{AddressedFunctionUrl, FunctionUrlTarget};
  /// function URL's identity belongs in the HOST a client is handed, because a consumer of a
  /// published endpoint carries a host and supplies the path itself. A SUBMODULE for the same
  /// reason as [`function_url`], re-exported here so a handler names it as `crate::state::…`.
@@ -2721,11 +3504,19 @@ index 3b8e5ea..c18ebfd 100644
  pub mod function_url_endpoint;
  pub use function_url_endpoint::{open_function_url_endpoint, FunctionUrlEndpoint};
  
+@@ -601,6 +605,7 @@ pub use function_url_endpoint::{open_function_url_endpoint, FunctionUrlEndpoint}
+ /// may take: the ONE statement of that scaffolding, which every address of this service
+ /// answers through ([`function_url_endpoint`], and the API endpoint the execution environment
+ /// serves).
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE: hyper; no address of this service is served in a tab.
+ pub mod in_process_http_plane;
+ 
+ /// The workspace's one reading of an authenticated pagination token, which this store's
 diff --git a/services/service-com-amazonaws-mq-mq/Cargo.toml b/services/service-com-amazonaws-mq-mq/Cargo.toml
-index 01cd0ae..0995f3e 100644
+index d1af6b3..cb5b246 100644
 --- a/services/service-com-amazonaws-mq-mq/Cargo.toml
 +++ b/services/service-com-amazonaws-mq-mq/Cargo.toml
-@@ -41,16 +41,5 @@ service-common = { path = "../common" }
+@@ -44,16 +44,5 @@ service-common = { path = "../common" }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -2763,6 +3554,35 @@ index 8cce58d..2fd5e49 100644
 -
  [lints]
  workspace = true
+diff --git a/services/service-com-amazonaws-organizations-awsorganizationsv20161128/Cargo.toml b/services/service-com-amazonaws-organizations-awsorganizationsv20161128/Cargo.toml
+index fa9ce4e..1a4c1c9 100644
+--- a/services/service-com-amazonaws-organizations-awsorganizationsv20161128/Cargo.toml
++++ b/services/service-com-amazonaws-organizations-awsorganizationsv20161128/Cargo.toml
+@@ -28,10 +28,5 @@ hex = { workspace = true }
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-sha2 = { workspace = true }
+-# `tests/all/main.rs` declares one module per suite file in `tests/all/`.
+-automod = { workspace = true }
+-
+ [lints]
+ workspace = true
+diff --git a/services/service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice/Cargo.toml b/services/service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice/Cargo.toml
+index 217686e..32d5398 100644
+--- a/services/service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice/Cargo.toml
++++ b/services/service-com-amazonaws-partnercentralbenefits-partnercentralbenefitsservice/Cargo.toml
+@@ -31,9 +31,5 @@ sha2 = { workspace = true }
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-sha2 = { workspace = true }
+-hex = { workspace = true }
+-
+ [lints]
+ workspace = true
 diff --git a/services/service-com-amazonaws-pricingplanmanager-awspricingplanmanager/Cargo.toml b/services/service-com-amazonaws-pricingplanmanager-awspricingplanmanager/Cargo.toml
 index f5b9416..823d03b 100644
 --- a/services/service-com-amazonaws-pricingplanmanager-awspricingplanmanager/Cargo.toml
@@ -2775,6 +3595,22 @@ index f5b9416..823d03b 100644
 -sha2 = { workspace = true }
 -hex = { workspace = true }
 -# Declares every `tests/all/<name>.rs` suite of the single integration-test target.
+-automod = { workspace = true }
+-
+ [lints]
+ workspace = true
+diff --git a/services/service-com-amazonaws-ram-amazonresourcesharing/Cargo.toml b/services/service-com-amazonaws-ram-amazonresourcesharing/Cargo.toml
+index 534c117..696780f 100644
+--- a/services/service-com-amazonaws-ram-amazonresourcesharing/Cargo.toml
++++ b/services/service-com-amazonaws-ram-amazonresourcesharing/Cargo.toml
+@@ -30,11 +30,5 @@ sha2 = { workspace = true }
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-sha2 = { workspace = true }
+-hex = { workspace = true }
+-# Declares one module per `tests/all/<name>.rs` suite in the single test target.
 -automod = { workspace = true }
 -
  [lints]
@@ -2795,14 +3631,16 @@ index fae142b..e14d775 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-route53-awsdnsv20130401/Cargo.toml b/services/service-com-amazonaws-route53-awsdnsv20130401/Cargo.toml
-index b6285ec..7ffeea4 100644
+index 116a6e1..5859844 100644
 --- a/services/service-com-amazonaws-route53-awsdnsv20130401/Cargo.toml
 +++ b/services/service-com-amazonaws-route53-awsdnsv20130401/Cargo.toml
-@@ -73,18 +73,5 @@ service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
+@@ -78,20 +78,5 @@ service-com-amazonaws-cloudwatchlogs-logs-20140328 = { workspace = true }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
 -[dev-dependencies]
+-# Declares tests/all/main.rs's suite modules, one per tests/all/<name>.rs.
+-automod = { workspace = true }
 -# The bounded generator the traffic-policy not-found suite draws its `(Id, Version)`
 -# pairs from: the refusal's sentence has no variable part, which is an invariant over
 -# the pair a request names rather than a property of any one pair. A maintained RNG,
@@ -2818,10 +3656,10 @@ index b6285ec..7ffeea4 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-route53domains-route53domains-v20140515/Cargo.toml b/services/service-com-amazonaws-route53domains-route53domains-v20140515/Cargo.toml
-index 150e314..331c7bf 100644
+index 7be2a88..dfa512f 100644
 --- a/services/service-com-amazonaws-route53domains-route53domains-v20140515/Cargo.toml
 +++ b/services/service-com-amazonaws-route53domains-route53domains-v20140515/Cargo.toml
-@@ -39,12 +39,5 @@ uuid = { version = "1", features = ["v4"] }
+@@ -44,12 +44,5 @@ uuid = { version = "1", features = ["v4"] }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
@@ -2835,7 +3673,7 @@ index 150e314..331c7bf 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-s3-amazons3/Cargo.toml b/services/service-com-amazonaws-s3-amazons3/Cargo.toml
-index 36a43d1..1c3c81a 100644
+index 432e866..e0d1bfc 100644
 --- a/services/service-com-amazonaws-s3-amazons3/Cargo.toml
 +++ b/services/service-com-amazonaws-s3-amazons3/Cargo.toml
 @@ -15,7 +15,6 @@ service-common = { path = "../common" }
@@ -2846,7 +3684,7 @@ index 36a43d1..1c3c81a 100644
  smithy-macros = { workspace = true }
  aws-smithy-schema = { workspace = true }
  aws-smithy-schema-server = { workspace = true }
-@@ -107,7 +106,6 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
+@@ -111,7 +110,6 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
  # (`service::policy_principals`). CloudFront takes this crate as a DEV-dependency only (its
  # own suites mount Amazon S3 beside it), so the cycle closes through a dev-dependency, which
  # Cargo allows.
@@ -2854,7 +3692,7 @@ index 36a43d1..1c3c81a 100644
  # The S3 Tables store owns the tables an S3 Metadata configuration is provisioned into: the
  # managed table bucket, the namespace of the general purpose bucket they belong to and the
  # journal, inventory and annotation tables themselves are written into that service's own
-@@ -115,44 +113,17 @@ service-com-amazonaws-cloudfront-cloudfront2020-05-31 = { workspace = true }
+@@ -119,43 +117,17 @@ service-com-amazonaws-cloudfront-cloudfront2020-05-31 = { workspace = true }
  # (`state::metadata_table_provisioning`).
  service-com-amazonaws-s3tables-s3tablebuckets = { workspace = true }
  
@@ -2901,26 +3739,25 @@ index 36a43d1..1c3c81a 100644
 -zip = { version = "9", default-features = false, features = ["deflate"] }
 -# The credential-scoped authorization suite enrols a virtual MFA device the way its holder
 -# does, which means computing the one-time pass code that device emits — the HMAC-SHA-1 of its
--# time step (RFC 6238) over the base32 seed the create answered with. `hmac` is already a
--# dependency above; these two are what the test needs beside it.
--sha1 = "0.10"
+-# time step (RFC 6238) over the base32 seed the create answered with. `hmac` and `sha1` are
+-# already dependencies above; this is what the test needs beside them.
 -data-encoding = "2"
 -
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-s3-amazons3/src/service/policy_principals.rs b/services/service-com-amazonaws-s3-amazons3/src/service/policy_principals.rs
-index 59f5b0a..d1e1762 100644
+index 12ff409..e5a3a1a 100644
 --- a/services/service-com-amazonaws-s3-amazons3/src/service/policy_principals.rs
 +++ b/services/service-com-amazonaws-s3-amazons3/src/service/policy_principals.rs
-@@ -44,6 +44,7 @@
- //! ([`crate::state::policy_principals`]); this module is only where those values meet the
- //! records that resolve them.
+@@ -49,6 +49,7 @@
+ //! module is where both meet the records that resolve them
+ //! ([`ungrantable_principal`], the one question `PutBucketPolicy` asks).
  
 +#[cfg(not(target_family = "wasm"))] // WASM SPIKE
  use ::service_com_amazonaws_cloudfront_cloudfront2020_05_31::state as cloudfront_store;
  use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
  
-@@ -73,9 +74,26 @@ fn unresolvable<Eng: Send + Sync + 'static>(engine: &Eng, principal: &str) -> bo
+@@ -94,9 +95,26 @@ fn unresolvable<Eng: Send + Sync + 'static>(engine: &Eng, principal: &str) -> bo
      // A CloudFront origin access identity is named as an IAM user of CLOUDFRONT's account, so
      // the value names one or names no identity of any kind: the question is CloudFront's, and
      // a store this engine does not carry answers it not at all.
@@ -3012,8 +3849,39 @@ index 2456615..c3069ef 100644
                  member: "NoncurrentDays",
                  action: "NoncurrentVersionTransition",
                  value: i64::from(days),
+diff --git a/services/service-com-amazonaws-s3-amazons3/src/state/policy_principal_form.rs b/services/service-com-amazonaws-s3-amazons3/src/state/policy_principal_form.rs
+index 3fd6730..cf6da7c 100644
+--- a/services/service-com-amazonaws-s3-amazons3/src/state/policy_principal_form.rs
++++ b/services/service-com-amazonaws-s3-amazons3/src/state/policy_principal_form.rs
+@@ -33,8 +33,26 @@
+ #[allow(unused_imports)]
+ use super::*;
+ 
++#[cfg(not(target_family = "wasm"))] // WASM SPIKE
+ use ::service_com_amazonaws_cloudfront_cloudfront2020_05_31::state as cloudfront_store;
+ 
++/// WASM SPIKE: the browser builds link no CloudFront crate (see
++/// `crate::service::policy_principals`), so the origin access identity's ARN form is read here
++/// the way that crate reads it: an IAM user of the `cloudfront` account, in no Region, named
++/// `CloudFront Origin Access Identity <id>`.
++#[cfg(target_family = "wasm")]
++mod cloudfront_store {
++    pub fn origin_access_identity_principal_id(principal: &str) -> Option<&str> {
++        let arn = ::service_common::arn::parse(principal)?;
++        if arn.vendor != "iam" || !arn.region.is_empty() || arn.account != "cloudfront" {
++            return None;
++        }
++        arn.resource
++            .strip_prefix("user/CloudFront Origin Access Identity ")
++            .filter(|id| !id.is_empty())
++    }
++}
++
+ /// The principal type an account or an IAM identity stands under, which is also the type S3
+ /// reads the untyped shorthand as.
+ const ACCOUNT_PRINCIPAL_TYPE: &str = "AWS";
 diff --git a/services/service-com-amazonaws-s3-amazons3/src/state/sse_kms.rs b/services/service-com-amazonaws-s3-amazons3/src/state/sse_kms.rs
-index 8f1f299..2485ae8 100644
+index 53589ac..9c40c68 100644
 --- a/services/service-com-amazonaws-s3-amazons3/src/state/sse_kms.rs
 +++ b/services/service-com-amazonaws-s3-amazons3/src/state/sse_kms.rs
 @@ -88,6 +88,7 @@
@@ -3312,7 +4180,7 @@ index 9f1b513..69f3f9d 100644
  emulator-core-build-support = { workspace = true }
  
 diff --git a/services/service-com-amazonaws-sqs-amazonsqs/Cargo.toml b/services/service-com-amazonaws-sqs-amazonsqs/Cargo.toml
-index ff2103f..04901b1 100644
+index 6e242ab..04901b1 100644
 --- a/services/service-com-amazonaws-sqs-amazonsqs/Cargo.toml
 +++ b/services/service-com-amazonaws-sqs-amazonsqs/Cargo.toml
 @@ -41,7 +41,6 @@ service-common = { path = "../common" }
@@ -3323,7 +4191,7 @@ index ff2103f..04901b1 100644
  # The STS store resolves which principal a request speaks for, and the IAM store holds
  # that principal's identity-based policies: the documents the queue-policy gate decides
  # with, and the two a KMS key policy delegating to IAM is decided with.
-@@ -53,21 +52,12 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
+@@ -53,24 +52,12 @@ service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true
  # copy of them (`state::queue_depth_metrics`).
  service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = true }
  
@@ -3335,6 +4203,9 @@ index ff2103f..04901b1 100644
  emulator-core-build-support = { workspace = true }
  
 -[dev-dependencies]
+-# Declares one module per `tests/all/<name>.rs`, so a new suite is picked up by being a
+-# file rather than by a hand-written `mod` line.
+-automod = { workspace = true }
 -# `roxmltree`: the suite that drives this endpoint's AWS Query surface
 -# (`tests/all/query_compatible_error_envelope.rs`) READS the XML documents that protocol
 -# answers with through a real XML parser, so an assertion sees the document a client's
@@ -3580,10 +4451,10 @@ index a2abcba..2c4da32 100644
  [lints]
  workspace = true
 diff --git a/services/service-com-amazonaws-sts-awssecuritytokenservicev20110615/src/state/web_identity.rs b/services/service-com-amazonaws-sts-awssecuritytokenservicev20110615/src/state/web_identity.rs
-index b7af43d..50e392c 100644
+index fb9f88f..2bac6dd 100644
 --- a/services/service-com-amazonaws-sts-awssecuritytokenservicev20110615/src/state/web_identity.rs
 +++ b/services/service-com-amazonaws-sts-awssecuritytokenservicev20110615/src/state/web_identity.rs
-@@ -549,6 +549,7 @@ pub fn registered_issuer<Eng: Send + Sync + 'static>(engine: &Eng, issuer: &str)
+@@ -634,6 +634,7 @@ pub fn registered_issuer<Eng: Send + Sync + 'static>(engine: &Eng, issuer: &str)
  /// session registry's lock is not held when a token is resolved. Nothing in the user-pool
  /// service reads this service's state, so that order is the only one taken.
  #[must_use]
@@ -3591,7 +4462,7 @@ index b7af43d..50e392c 100644
  pub fn published_key_set<Eng: Send + Sync + 'static>(
      engine: &Eng,
      issuer: &str,
-@@ -565,6 +566,17 @@ pub fn published_key_set<Eng: Send + Sync + 'static>(
+@@ -650,6 +651,17 @@ pub fn published_key_set<Eng: Send + Sync + 'static>(
      pool.publishes_issuer(issuer).then(|| pool.jwks())
  }
  
@@ -3609,15 +4480,32 @@ index b7af43d..50e392c 100644
  /// `at` as whole seconds since the Unix epoch, the unit a token's expiry claim is written in
  /// (RFC 7519 §2's NumericDate).
  fn unix_seconds(at: SystemTime) -> i64 {
-diff --git a/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml b/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
-index d4d7b7b..0c9487d 100644
---- a/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
-+++ b/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
-@@ -89,19 +89,5 @@ aws-sdk-firehose = { version = "=1.126.0", default-features = false }
+diff --git a/services/service-com-amazonaws-support-awssupport-20130415/Cargo.toml b/services/service-com-amazonaws-support-awssupport-20130415/Cargo.toml
+index cf87e0f..71b6c81 100644
+--- a/services/service-com-amazonaws-support-awssupport-20130415/Cargo.toml
++++ b/services/service-com-amazonaws-support-awssupport-20130415/Cargo.toml
+@@ -29,9 +29,5 @@ hex = { workspace = true }
  [build-dependencies]
  emulator-core-build-support = { workspace = true }
  
 -[dev-dependencies]
+-sha2 = { workspace = true }
+-hex = { workspace = true }
+-
+ [lints]
+ workspace = true
+diff --git a/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml b/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
+index 14067e6..507e807 100644
+--- a/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
++++ b/services/service-com-amazonaws-wafv2-awswaf-20190729/Cargo.toml
+@@ -125,22 +125,5 @@ aws-sdk-cloudfront = { version = "1", default-features = false }
+ [build-dependencies]
+ emulator-core-build-support = { workspace = true }
+ 
+-[dev-dependencies]
+-# `tests/all/main.rs` declares one module per suite file under `tests/all/`, so a new
+-# suite is picked up by being there.
+-automod = { workspace = true }
 -# `tests/all/logging_destination_delivery.rs` asserts where a web ACL's log records really
 -# ARRIVE, so each destination is created through the wire of the service that OWNS it and
 -# each delivered record is read back through that service's own reader: CloudWatch Logs for
