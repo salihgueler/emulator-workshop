@@ -10,7 +10,7 @@ import { CallLog, EmulatorHandler } from "../src/emulator/handler.ts";
 import { Shell } from "../src/workshop/cli/shell.ts";
 import { setEmulatorBuild } from "../src/workshop/cli/services.ts";
 import { LAB } from "../src/workshop/lab.ts";
-import { prepare, runnableCommands } from "../src/workshop/model.ts";
+import { checkFor, prepare, runnableCommands } from "../src/workshop/model.ts";
 import { parseOutput } from "../src/workshop/output.ts";
 import { runCommand } from "../src/workshop/runBlock.ts";
 import { WORKSHOPS } from "../src/workshop/workshops/index.ts";
@@ -51,6 +51,17 @@ const CLIS = [
 ];
 
 const pause = (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 200)));
+// How many times a step with an `until` rule (an index becoming ACTIVE) runs before the
+// test gives up. With the 200 ms pause that is about 15 s, well past the 6 s an index
+// added to a table that holds items takes to build in AWS Emulator v1.0.918 (two 3 s
+// status spans). At 30 repeats the built-in CLI polled for only about 6 s and lost the race.
+const UNTIL_REPEATS = 75;
+// A step whose `until` rule never held is a failure of its own, so a status that never
+// settles is reported where it happens rather than by the next command.
+const neverSettled = (until, result) =>
+  until && !until({ status: result.status, output: result.output, json: parseOutput(result.output) })
+    ? `still not settled after ${UNTIL_REPEATS} tries: ${result.output.trim().slice(0, 120)}`
+    : null;
 const verbose = process.argv.includes("--verbose");
 const started = performance.now();
 const failures = [];
@@ -82,7 +93,9 @@ for (const [cliName, awsCli] of CLIS) for (const workshop of WORKSHOPS) {
       if (!workshop.checks.has(`#${c.id}`) && !workshop.checks.has(c.command.replace(/\s+/g, " ").trim()) && !statusOnly(c.command)) {
         if (!awsCli) unchecked.push(`${workshop.id}: ${first}`);
       }
-      const run = await runCommand(workshop, c.command, (line) => shell.run(line), pause, c.id);
+      const run = await runCommand(workshop, c.command, (line) => shell.run(line), pause, c.id, UNTIL_REPEATS);
+      const stalled = neverSettled(checkFor(workshop, c.command, c.id).until, run.result);
+      if (stalled) run.verdict = { ok: false, why: stalled };
       if (run.verdict.ok) {
         p1 += 1;
         console.log(`  ok    ${first}`);
@@ -126,10 +139,10 @@ for (const step of LAB) {
     for (let attempt = 0; ; attempt++) {
       result = await shell.run(command.cmd);
       input = { status: result.status, output: result.output, json: parseOutput(result.output) };
-      if (!command.until || command.until(input) || attempt >= 30) break;
+      if (!command.until || command.until(input) || attempt >= UNTIL_REPEATS - 1) break;
       await pause(200);
     }
-    const failed = command.check(input);
+    const failed = neverSettled(command.until, result) ?? command.check(input);
     const first = command.cmd.split("\n")[0].slice(0, 70);
     if (failed) {
       failures.push(`${step.title} #${n + 1} (${first}): ${failed}`);
